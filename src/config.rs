@@ -16,20 +16,17 @@ const RETIRED_BUILTIN_IDS: &[&str] = &[
     "obsidian_crystal_3d",
 ];
 
-/// Honest resolution tier derived strictly from decoded physical pixel dimensions.
-pub fn resolution_tier_from_dims(width: u32, height: u32) -> &'static str {
-    let long = width.max(height);
-    let short = width.min(height);
-    if long >= 3840 || short >= 2160 {
-        "4K"
-    } else if long >= 2560 || short >= 1440 {
-        "2K"
-    } else if long >= 1920 || short >= 1080 {
-        "1080p"
-    } else if long >= 1280 || short >= 720 {
-        "720p"
+/// Honest ground-truth resolution tier derived strictly from decoded physical pixel dimensions:
+/// - `width >= 3840 || height >= 2160` -> `"TRUE 4K"`
+/// - `width >= 2560 || height >= 1440` -> `"2K"`
+/// - otherwise -> `"{height}p"` (e.g. `"1080p"`, `"720p"`, `"540p"`)
+pub fn verified_tier_label_from_dims(width: u32, height: u32) -> String {
+    if width >= 3840 || height >= 2160 {
+        "TRUE 4K".to_string()
+    } else if width >= 2560 || height >= 1440 {
+        "2K".to_string()
     } else {
-        "SD"
+        format!("{}p", height.max(1))
     }
 }
 
@@ -178,22 +175,22 @@ pub struct CustomWallpaper {
 }
 
 impl CustomWallpaper {
-    /// Short resolution tier badge (`4K`, `2K`, `1080p`, `720p`) strictly from real decoded dimensions.
-    pub fn verified_tier_tag(&self) -> Option<&'static str> {
+    /// Honest card pill badge (`TRUE 4K`, `2K`, `1080p`, `720p`, etc.) strictly from real decoded dimensions.
+    pub fn verified_tier_tag(&self) -> Option<String> {
         let (w, h) = (self.video_width?, self.video_height?);
         if w == 0 || h == 0 {
             return None;
         }
-        Some(resolution_tier_from_dims(w, h))
+        Some(verified_tier_label_from_dims(w, h))
     }
 
-    /// Ground-truth resolution + FPS badge, e.g. `4K · 3840×2160 · 60 FPS` or `1080p · 1920×1080 · 30 FPS`.
+    /// Ground-truth resolution + FPS badge, e.g. `TRUE 4K · 3840×2160 · 60 FPS` or `1080p · 1920×1080 · 30 FPS`.
     pub fn verified_specs_badge(&self) -> Option<String> {
         let (w, h) = (self.video_width?, self.video_height?);
         if w == 0 || h == 0 {
             return None;
         }
-        let tier = resolution_tier_from_dims(w, h);
+        let tier = verified_tier_label_from_dims(w, h);
         if let Some(fps) = self.video_fps.filter(|&f| f > 0) {
             Some(format!("{tier} · {w}×{h} · {fps} FPS"))
         } else {
@@ -201,7 +198,8 @@ impl CustomWallpaper {
         }
     }
 
-    /// Full specs summary including file size (when known) for the Right Active Wallpaper Inspector.
+    /// Full specs summary including file size (when known) for the Right Active Wallpaper Inspector,
+    /// e.g. `TRUE 4K · 3840×2160 · 30 FPS · 54.0 MB`.
     pub fn verified_specs_with_size(&self) -> Option<String> {
         let base = self.verified_specs_badge()?;
         if let Some(bytes) = self.file_size_bytes.filter(|&b| b > 0) {
@@ -809,12 +807,20 @@ mod tests {
         assert_eq!(decoded.custom_wallpapers[0].id, "yt_1");
         assert_eq!(
             decoded.custom_wallpapers[0].verified_specs_badge().as_deref(),
-            Some("4K · 3840×2160 · 60 FPS")
+            Some("TRUE 4K · 3840×2160 · 60 FPS")
         );
         assert_eq!(
-            decoded.custom_wallpapers[0].verified_tier_tag(),
-            Some("4K")
+            decoded.custom_wallpapers[0].verified_specs_with_size().as_deref(),
+            Some("TRUE 4K · 3840×2160 · 60 FPS · 54.0 MB")
         );
+        assert_eq!(
+            decoded.custom_wallpapers[0].verified_tier_tag().as_deref(),
+            Some("TRUE 4K")
+        );
+        assert_eq!(verified_tier_label_from_dims(2560, 1440), "2K");
+        assert_eq!(verified_tier_label_from_dims(1920, 1080), "1080p");
+        assert_eq!(verified_tier_label_from_dims(1280, 720), "720p");
+        assert_eq!(verified_tier_label_from_dims(960, 540), "540p");
     }
 
     #[test]

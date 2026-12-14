@@ -5,7 +5,7 @@ use crate::config::{
     normalize_path_key,
 };
 use crate::engine::discover::{
-    DiscoverCategory, DiscoverItem, DiscoverPage, DiscoverResolution, download_discover_wallpaper,
+    DiscoverCategory, DiscoverItem, DiscoverPage, DiscoverQuality, download_discover_wallpaper,
     fetch_discover_page, load_or_fetch_discover_thumbnail_rgba, search_url,
 };
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
@@ -738,7 +738,8 @@ struct ControlPanelApp {
 
     // Built-In Online 4K Wallpaper Browser (`Discover` tab)
     discover_category: DiscoverCategory,
-    discover_resolution: DiscoverResolution,
+    discover_quality: DiscoverQuality,
+    discover_4k_only: bool,
     discover_search_input: String,
     discover_active_query: String,
     discover_items: Vec<DiscoverItem>,
@@ -868,7 +869,8 @@ impl ControlPanelApp {
             thumb_rx,
             thumb_tx,
             discover_category: DiscoverCategory::Trending,
-            discover_resolution: DiscoverResolution::All,
+            discover_quality: DiscoverQuality::BestTrue4k,
+            discover_4k_only: false,
             discover_search_input: String::new(),
             discover_active_query: String::new(),
             discover_items: Vec::new(),
@@ -1300,13 +1302,13 @@ impl ControlPanelApp {
         id
     }
 
-    fn find_installed_discover_wallpaper(&self, item: &DiscoverItem) -> Option<(String, String)> {
+    fn find_installed_discover_wallpaper(&self, item: &DiscoverItem) -> Option<CustomWallpaper> {
         let tag = item.file_id_tag().to_ascii_lowercase();
         self.local_config
             .custom_wallpapers
             .iter()
             .find(|cw| cw.path.to_ascii_lowercase().contains(&tag))
-            .map(|cw| (cw.id.clone(), cw.path.clone()))
+            .cloned()
     }
 
     fn find_installed_steam_wallpaper_id(&self, item: &LocalSteamWorkshopItem) -> Option<String> {
@@ -1374,7 +1376,7 @@ impl ControlPanelApp {
         let item_title = item.title.clone();
         let out_dir = self.local_config.resolved_wallpapers_dir();
         let target_monitor = self.selected_monitor.clone();
-        let preferred_res = self.discover_resolution;
+        let quality = self.discover_quality;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
@@ -1401,7 +1403,7 @@ impl ControlPanelApp {
                     download_discover_wallpaper(
                         &item,
                         &out_dir,
-                        preferred_res,
+                        quality,
                         cancel_bg,
                         move |u| {
                             let _ = tx_u.send(u);
@@ -2130,7 +2132,7 @@ impl ControlPanelApp {
             } else if self.view == ActiveView::Discover && !self.discover_loaded_once {
                 let url = self
                     .discover_category
-                    .page_url_for_resolution(1, self.discover_resolution);
+                    .page_url_with_4k_filter(1, self.discover_4k_only);
                 self.request_discover_page(ui.ctx(), url, false);
             }
         }
@@ -2166,11 +2168,11 @@ impl ControlPanelApp {
                 };
                 let pill_tag = cw
                     .verified_tier_tag()
-                    .unwrap_or_else(|| cw.kind.badge_label());
-                let pill_col = match pill_tag {
-                    "4K" => ACCENT_CYAN,
+                    .unwrap_or_else(|| cw.kind.badge_label().to_string());
+                let pill_col = match pill_tag.as_str() {
+                    "TRUE 4K" | "4K" => ACCENT_CYAN,
                     "2K" => ACCENT_INDIGO,
-                    "1080p" | "720p" => ACCENT_EMERALD,
+                    s if s.ends_with('p') => ACCENT_EMERALD,
                     _ => col,
                 };
                 (
@@ -2185,7 +2187,7 @@ impl ControlPanelApp {
                     sh.name.to_string(),
                     sh.subtitle.to_string(),
                     None,
-                    "SHADER",
+                    "SHADER".to_string(),
                     ACCENT_INDIGO,
                 )
             } else {
@@ -2193,7 +2195,7 @@ impl ControlPanelApp {
                     "Starfield Nebula".to_string(),
                     "Deep parallax starfield with volumetric nebula clouds".to_string(),
                     None,
-                    "SHADER",
+                    "SHADER".to_string(),
                     ACCENT_INDIGO,
                 )
             };
@@ -2278,7 +2280,7 @@ impl ControlPanelApp {
                     StrokeKind::Inside,
                 );
                 paint_active_badge(ui.painter(), preview_rect);
-                paint_kind_pill_bottom_left(ui.painter(), preview_rect, active_tag, active_tag_col);
+                paint_kind_pill_bottom_left(ui.painter(), preview_rect, &active_tag, active_tag_col);
 
                 ui.add_space(9.0);
                 ui.add(
@@ -2940,14 +2942,14 @@ impl ControlPanelApp {
         if !self.discover_loaded_once && !self.discover_loading {
             let url = self
                 .discover_category
-                .page_url_for_resolution(1, self.discover_resolution);
+                .page_url_with_4k_filter(1, self.discover_4k_only);
             self.request_discover_page(ui.ctx(), url, false);
         }
 
         let mut trigger_search = false;
         let mut clear_search = false;
         let mut switch_category: Option<DiscoverCategory> = None;
-        let mut switch_resolution: Option<DiscoverResolution> = None;
+        let mut toggle_4k_only = false;
         let mut trigger_retry = false;
         let mut trigger_load_more: Option<String> = None;
 
@@ -3057,43 +3059,62 @@ impl ControlPanelApp {
 
         ui.add_space(8.0);
 
-        // Row 2 — Resolution Filter & Preferred Download Quality (`All` | `4K` | `2K` | `1080p`)
+        // Row 2 — Clear Download Quality Controls (`Best Quality (True 4K)` | `1080p (Light)`) + `4K Only` Toggle
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             ui.label(
-                RichText::new("Resolution:")
+                RichText::new("Download Quality:")
                     .font(FontId::proportional(11.5))
                     .strong()
                     .color(TEXT_MUTED),
             );
-            for res in DiscoverResolution::ALL {
-                let is_sel = self.discover_resolution == res;
+            for quality in DiscoverQuality::ALL {
+                let is_sel = self.discover_quality == quality;
+                let accent = match quality {
+                    DiscoverQuality::BestTrue4k => ACCENT_CYAN,
+                    DiscoverQuality::Light1080p => ACCENT_EMERALD,
+                };
                 if animated_pill(
                     ui,
-                    ("discover_res", res),
-                    res.label(),
+                    ("discover_dl_qual", quality),
+                    quality.label(),
                     is_sel,
                     true,
-                    ACCENT_INDIGO,
+                    accent,
                 )
                 .clicked()
                 {
-                    switch_resolution = Some(res);
+                    self.discover_quality = quality;
                 }
             }
+
             ui.add_space(6.0);
-            let res_hint = match self.discover_resolution {
-                DiscoverResolution::All => "Downloads highest true resolution available",
-                DiscoverResolution::Uhd4k => "4K (3840×2160) streams only",
-                DiscoverResolution::Qhd2k => "Crisp 2K / 4K streams for 1440p displays",
-                DiscoverResolution::Fhd1080p => "Downloads lightweight 1080p (1920×1080) streams",
+            let only_4k_label = if self.discover_4k_only {
+                "✓ 4K Only"
+            } else {
+                "4K Only"
             };
-            ui.label(
-                RichText::new(res_hint)
-                    .font(FontId::proportional(11.0))
-                    .color(TEXT_MUTED),
-            );
+            if animated_pill(
+                ui,
+                "discover_4k_only_toggle",
+                only_4k_label,
+                self.discover_4k_only,
+                true,
+                ACCENT_INDIGO,
+            )
+            .on_hover_text("Filter catalog strictly to genuine 4K listings")
+            .clicked()
+            {
+                toggle_4k_only = true;
+            }
         });
+
+        ui.add_space(4.0);
+        ui.label(
+            RichText::new(self.discover_quality.helper_text())
+                .font(FontId::proportional(11.0))
+                .color(TEXT_MUTED),
+        );
 
         ui.add_space(14.0);
 
@@ -3148,7 +3169,7 @@ impl ControlPanelApp {
         let filtered_items: Vec<DiscoverItem> = self
             .discover_items
             .iter()
-            .filter(|it| self.discover_resolution.matches_item(it))
+            .filter(|it| !self.discover_4k_only || it.has_4k)
             .cloned()
             .collect();
 
@@ -3176,11 +3197,8 @@ impl ControlPanelApp {
                 .show(ui, |ui| {
                     ui.set_min_width((ui.available_width() - 58.0).max(320.0));
                     ui.vertical_centered(|ui| {
-                        let empty_title = if !self.discover_items.is_empty() {
-                            format!(
-                                "No {} wallpapers in this page",
-                                self.discover_resolution.label()
-                            )
+                        let empty_title = if !self.discover_items.is_empty() && self.discover_4k_only {
+                            "No 4K-only wallpapers in this page".to_string()
                         } else {
                             "No wallpapers found for this search".to_string()
                         };
@@ -3193,17 +3211,17 @@ impl ControlPanelApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Try switching the resolution filter to All, loading another page, or picking another category.",
+                                "Try turning off 4K Only, loading another page, or picking another category.",
                             )
                             .font(FontId::proportional(12.0))
                             .color(TEXT_MUTED),
                         );
                         ui.add_space(12.0);
                         ui.horizontal(|ui| {
-                            if self.discover_resolution != DiscoverResolution::All
-                                && ui.button("Show All Resolutions").clicked()
+                            if self.discover_4k_only
+                                && ui.button("Turn Off 4K Only").clicked()
                             {
-                                switch_resolution = Some(DiscoverResolution::All);
+                                toggle_4k_only = true;
                             }
                             if !self.discover_active_query.is_empty()
                                 && ui.button("Back to Trending").clicked()
@@ -3221,12 +3239,11 @@ impl ControlPanelApp {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for item in row {
                         let installed = self.find_installed_discover_wallpaper(item);
-                        let is_installed = installed.is_some();
                         let is_active = installed
                             .as_ref()
-                            .is_some_and(|(id, _)| id == active_id.as_str());
-                        let is_confirming_del = installed.as_ref().is_some_and(|(id, _)| {
-                            self.discover_confirm_delete_id.as_deref() == Some(id.as_str())
+                            .is_some_and(|cw| cw.id == active_id.as_str());
+                        let is_confirming_del = installed.as_ref().is_some_and(|cw| {
+                            self.discover_confirm_delete_id.as_deref() == Some(cw.id.as_str())
                         });
                         let thumb = self.discover_thumbs.get(&item.id);
                         let dl_state = self
@@ -3239,9 +3256,10 @@ impl ControlPanelApp {
                             item,
                             thumb,
                             card_w,
-                            is_installed,
+                            installed.as_ref(),
                             is_active,
                             is_confirming_del,
+                            self.discover_quality,
                             dl_state,
                             time,
                         ) {
@@ -3249,21 +3267,21 @@ impl ControlPanelApp {
                                 clicked_download = Some(item.clone());
                             }
                             DiscoverCardAction::ApplyInstalled => {
-                                if let Some((id, _)) = installed {
-                                    clicked_apply_id = Some(id);
+                                if let Some(cw) = installed {
+                                    clicked_apply_id = Some(cw.id);
                                 }
                             }
                             DiscoverCardAction::CancelDownload => {
                                 clicked_cancel_id = Some(item.id.clone());
                             }
                             DiscoverCardAction::RequestDelete => {
-                                if let Some((id, _)) = installed {
-                                    request_delete_id = Some(id);
+                                if let Some(cw) = installed {
+                                    request_delete_id = Some(cw.id);
                                 }
                             }
                             DiscoverCardAction::ConfirmDelete => {
-                                if let Some((id, path)) = installed {
-                                    confirmed_delete = Some((id, path));
+                                if let Some(cw) = installed {
+                                    confirmed_delete = Some((cw.id, cw.path));
                                 }
                             }
                             DiscoverCardAction::CancelDelete => {
@@ -3325,7 +3343,7 @@ impl ControlPanelApp {
             self.discover_active_query.clear();
             let url = self
                 .discover_category
-                .page_url_for_resolution(1, self.discover_resolution);
+                .page_url_with_4k_filter(1, self.discover_4k_only);
             self.request_discover_page(ui.ctx(), url, false);
         } else if trigger_search {
             self.discover_confirm_delete_id = None;
@@ -3333,7 +3351,7 @@ impl ControlPanelApp {
             self.discover_active_query = q.clone();
             let url = if q.is_empty() {
                 self.discover_category
-                    .page_url_for_resolution(1, self.discover_resolution)
+                    .page_url_with_4k_filter(1, self.discover_4k_only)
             } else {
                 search_url(&q)
             };
@@ -3343,25 +3361,24 @@ impl ControlPanelApp {
             self.discover_category = cat;
             self.discover_search_input.clear();
             self.discover_active_query.clear();
-            let url = cat.page_url_for_resolution(1, self.discover_resolution);
+            let url = cat.page_url_with_4k_filter(1, self.discover_4k_only);
             self.request_discover_page(ui.ctx(), url, false);
-        } else if let Some(new_res) = switch_resolution {
-            let prev_res = self.discover_resolution;
-            self.discover_resolution = new_res;
-            // When browsing Trending (no active search), toggling 4K switches directly to/from `/4k/`
+        } else if toggle_4k_only {
+            self.discover_confirm_delete_id = None;
+            self.discover_4k_only = !self.discover_4k_only;
+            // When browsing Trending (no active search), toggling 4K Only switches cleanly between `/4k/` and `/`
             if self.discover_active_query.is_empty()
                 && self.discover_category == DiscoverCategory::Trending
-                && (prev_res == DiscoverResolution::Uhd4k) != (new_res == DiscoverResolution::Uhd4k)
             {
                 let url = self
                     .discover_category
-                    .page_url_for_resolution(1, self.discover_resolution);
+                    .page_url_with_4k_filter(1, self.discover_4k_only);
                 self.request_discover_page(ui.ctx(), url, false);
             }
         } else if trigger_retry {
             let url = if self.discover_active_query.is_empty() {
                 self.discover_category
-                    .page_url_for_resolution(1, self.discover_resolution)
+                    .page_url_with_4k_filter(1, self.discover_4k_only)
             } else {
                 search_url(&self.discover_active_query)
             };
@@ -5835,11 +5852,11 @@ fn draw_studio_video_card(
 
                 let badge_lbl = cw
                     .verified_tier_tag()
-                    .unwrap_or_else(|| cw.kind.badge_label());
-                let kind_col = match badge_lbl {
-                    "4K" => ACCENT_CYAN,
+                    .unwrap_or_else(|| cw.kind.badge_label().to_string());
+                let kind_col = match badge_lbl.as_str() {
+                    "TRUE 4K" | "4K" => ACCENT_CYAN,
                     "2K" => ACCENT_INDIGO,
-                    "1080p" | "720p" => ACCENT_EMERALD,
+                    s if s.ends_with('p') => ACCENT_EMERALD,
                     _ => match cw.kind {
                         CustomWallpaperKind::YouTubeVideo => ACCENT_CYAN,
                         CustomWallpaperKind::Video => ACCENT_EMERALD,
@@ -5849,7 +5866,7 @@ fn draw_studio_video_card(
                         CustomWallpaperKind::Web3D => ACCENT_CYAN,
                     },
                 };
-                paint_kind_pill_bottom_right(ui.painter(), card_rect, badge_lbl, kind_col);
+                paint_kind_pill_bottom_right(ui.painter(), card_rect, &badge_lbl, kind_col);
 
                 // Crisp top-right `×` delete button
                 let del_bg = lerp_color(
@@ -5885,8 +5902,8 @@ fn draw_studio_video_card(
                     });
                 }
 
-                // Overlay title + source over bottom-left scrim
-                let right_pad = if badge_lbl.len() > 5 { 68.0 } else { 58.0 };
+                // Overlay title + verified specs over bottom-left scrim (leaving clear space for pill)
+                let right_pad = (badge_lbl.len() as f32 * 6.4 + 26.0).max(58.0);
                 let text_rect = Rect::from_min_max(
                     pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
                     pos2(card_rect.right() - right_pad, card_rect.bottom() - 6.0),
@@ -6002,12 +6019,14 @@ fn draw_discover_card(
     item: &DiscoverItem,
     thumb: Option<&TextureHandle>,
     card_w: f32,
-    is_installed: bool,
+    installed: Option<&CustomWallpaper>,
     is_active: bool,
     is_confirming_delete: bool,
+    selected_quality: DiscoverQuality,
     downloading: Option<(f32, &str)>,
     time_secs: f64,
 ) -> DiscoverCardAction {
+    let is_installed = installed.is_some();
     let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
     let rounding = CornerRadius::same(10);
     let mut action = DiscoverCardAction::None;
@@ -6275,14 +6294,28 @@ fn draw_discover_card(
                     r.on_hover_text("Delete wallpaper from disk");
                 }
 
-                let q_col = if item.quality_badge == "4K" {
-                    ACCENT_CYAN
-                } else if item.quality_badge == "2K" {
-                    ACCENT_INDIGO
+                // Installed cards display real verified ground-truth specs (`TRUE 4K` / `2K` / `{h}p`);
+                // uninstalled cards dynamically reflect the active Download Quality target (`4K` vs `1080p`).
+                let (card_badge, card_badge_col) = if let Some(cw) = installed {
+                    let lbl = cw
+                        .verified_tier_tag()
+                        .unwrap_or_else(|| item.quality_badge.clone());
+                    let col = match lbl.as_str() {
+                        "TRUE 4K" | "4K" => ACCENT_CYAN,
+                        "2K" => ACCENT_INDIGO,
+                        _ => ACCENT_EMERALD,
+                    };
+                    (lbl, col)
+                } else if selected_quality == DiscoverQuality::Light1080p {
+                    ("1080p".to_string(), ACCENT_EMERALD)
+                } else if item.has_4k {
+                    ("4K".to_string(), ACCENT_CYAN)
+                } else if item.has_2k {
+                    ("2K".to_string(), ACCENT_INDIGO)
                 } else {
-                    ACCENT_EMERALD
+                    ("1080p".to_string(), ACCENT_EMERALD)
                 };
-                paint_kind_pill_bottom_right(ui.painter(), card_rect, &item.quality_badge, q_col);
+                paint_kind_pill_bottom_right(ui.painter(), card_rect, &card_badge, card_badge_col);
 
                 // Smooth centered hover pill (`Download & Apply` or `Apply Now`)
                 if hov_t > 0.04 {
@@ -6352,10 +6385,11 @@ fn draw_discover_card(
                     }
                 }
 
-                // Bottom-left title + concise hint over scrim
+                // Bottom-left title + honest specs / download target hint over scrim
+                let right_pad = (card_badge.len() as f32 * 6.4 + 26.0).max(58.0);
                 let text_rect = Rect::from_min_max(
                     pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
-                    pos2(card_rect.right() - 56.0, card_rect.bottom() - 6.0),
+                    pos2(card_rect.right() - right_pad, card_rect.bottom() - 6.0),
                 );
                 let mut text_ui = ui.new_child(
                     egui::UiBuilder::new()
@@ -6375,18 +6409,21 @@ fn draw_discover_card(
                         .selectable(false),
                     )
                     .on_hover_text(&item.title);
-                let sub = if is_installed {
-                    "Saved in My Wallpapers · Click to apply"
-                } else if item.quality_badge == "4K" {
-                    "4K Ultra HD Live Wallpaper"
-                } else if item.quality_badge == "2K" {
-                    "2K QHD Live Wallpaper"
+                let sub = if let Some(cw) = installed {
+                    cw.verified_specs_badge()
+                        .unwrap_or_else(|| "Saved in My Wallpapers · Click to apply".to_string())
+                } else if selected_quality == DiscoverQuality::Light1080p {
+                    "1080p (Light) · Click to download & apply".to_string()
+                } else if item.has_4k {
+                    "True 4K Master (3840×2160) · Click to download".to_string()
+                } else if item.has_2k {
+                    "2K QHD Live Wallpaper".to_string()
                 } else {
-                    "1080p Full HD Live Wallpaper"
+                    "1080p Full HD Live Wallpaper".to_string()
                 };
                 text_ui.add(
                     egui::Label::new(
-                        RichText::new(sub)
+                        RichText::new(&sub)
                             .font(FontId::proportional(10.5))
                             .color(TEXT_SECONDARY),
                     )

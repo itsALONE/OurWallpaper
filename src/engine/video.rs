@@ -1203,22 +1203,27 @@ pub struct VideoSpecs {
 }
 
 impl VideoSpecs {
-    /// Honest human-readable resolution tier (`4K`, `2K`, `1080p`, `720p`, `SD`).
-    pub fn tier_label(&self) -> &'static str {
-        crate::config::resolution_tier_from_dims(self.width, self.height)
+    /// Honest human-readable resolution tier (`TRUE 4K`, `2K`, `1080p`, `720p`, `{h}p`).
+    pub fn tier_label(&self) -> String {
+        crate::config::verified_tier_label_from_dims(self.width, self.height)
     }
 
     pub fn formatted_badge(&self) -> String {
+        let tier = self.tier_label();
         if self.fps > 0 {
-            format!(
-                "{} · {}×{} · {} FPS",
-                self.tier_label(),
-                self.width,
-                self.height,
-                self.fps
-            )
+            format!("{tier} · {}×{} · {} FPS", self.width, self.height, self.fps)
         } else {
-            format!("{} · {}×{}", self.tier_label(), self.width, self.height)
+            format!("{tier} · {}×{}", self.width, self.height)
+        }
+    }
+
+    pub fn formatted_badge_with_size(&self) -> String {
+        let base = self.formatted_badge();
+        if self.file_size_bytes > 0 {
+            let mb = self.file_size_bytes as f64 / (1024.0 * 1024.0);
+            format!("{base} · {mb:.1} MB")
+        } else {
+            base
         }
     }
 }
