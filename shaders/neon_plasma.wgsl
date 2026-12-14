@@ -130,6 +130,8 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     col = col / (vec3<f32>(1.0) + col * 0.35);
     let v = uv - 0.5;
     col = col * clamp(1.05 - dot(v, v) * 0.75, 0.58, 1.0);
+    let bright = select(u.iResolution.w, 1.0, u.iResolution.w <= 0.001);
+    col = col * clamp(bright, 0.3, 1.0);
 
     return vec4<f32>(col, 1.0);
 }

@@ -1,38 +1,35 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_WALLPAPER_ID: &str = "aurora_veil";
+pub const CURRENT_CONFIG_VERSION: u32 = 2;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub const MIN_BRIGHTNESS: f32 = 0.30;
+pub const MAX_BRIGHTNESS: f32 = 1.00;
+pub const MIN_PLAYBACK_SPEED: f32 = 0.25;
+pub const MAX_PLAYBACK_SPEED: f32 = 2.00;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorLayout {
     /// One spanning canvas across the entire virtual desktop.
     SpanAll,
     /// Independent wallpaper surface per monitor.
+    #[default]
     PerMonitor,
 }
 
-impl Default for MonitorLayout {
-    fn default() -> Self {
-        Self::PerMonitor
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum PauseMode {
+    #[default]
     Fullscreen,
     Maximized,
     AlwaysRun,
-}
-
-impl Default for PauseMode {
-    fn default() -> Self {
-        Self::Fullscreen
-    }
 }
 
 impl PauseMode {
@@ -45,18 +42,13 @@ impl PauseMode {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum VideoScaling {
+    #[default]
     Fill,
     Fit,
     Stretch,
-}
-
-impl Default for VideoScaling {
-    fn default() -> Self {
-        Self::Fill
-    }
 }
 
 impl VideoScaling {
@@ -72,6 +64,14 @@ impl VideoScaling {
         match self {
             Self::Fill => "Fill / Crop",
             Self::Fit => "Fit (Letterbox)",
+            Self::Stretch => "Stretch",
+        }
+    }
+
+    pub fn short_label(self) -> &'static str {
+        match self {
+            Self::Fill => "Fill",
+            Self::Fit => "Fit",
             Self::Stretch => "Stretch",
         }
     }
@@ -98,16 +98,24 @@ pub struct CustomWallpaper {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    /// Internal schema version used for one-time safe defaults migration (e.g. legacy 30 -> 60 FPS).
+    pub config_version: u32,
     pub active_wallpaper: String,
     pub monitor_layout: MonitorLayout,
     /// Optional per-monitor overrides keyed by Windows monitor device name (e.g. `\\.\DISPLAY1`).
     pub per_monitor_wallpapers: HashMap<String, String>,
-    /// Target FPS cap (0 = Unlimited).
+    /// Target FPS cap (0 = Unlimited; default = 60).
     pub fps_cap: u32,
     pub pause_mode: PauseMode,
+    /// Pause rendering & free VRAM automatically when running on laptop Battery or Windows Power Saver.
+    pub pause_on_battery: bool,
     pub mouse_reactive: bool,
     pub video_scaling: VideoScaling,
-    /// Optional custom download/storage directory for YouTube wallpapers.
+    /// Global wallpaper brightness multiplier (`0.30`..=`1.00`, default `1.00`).
+    pub brightness: f32,
+    /// Live playback speed multiplier (`0.25`..=`2.00`, default `1.00`) for videos and built-in shaders.
+    pub playback_speed: f32,
+    /// Optional custom download/storage directory for video wallpapers.
     pub wallpapers_dir: Option<String>,
     pub custom_wallpapers: Vec<CustomWallpaper>,
 }
@@ -115,13 +123,17 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            config_version: CURRENT_CONFIG_VERSION,
             active_wallpaper: DEFAULT_WALLPAPER_ID.to_string(),
             monitor_layout: MonitorLayout::PerMonitor,
             per_monitor_wallpapers: HashMap::new(),
             fps_cap: 60,
             pause_mode: PauseMode::Fullscreen,
+            pause_on_battery: true,
             mouse_reactive: true,
             video_scaling: VideoScaling::Fill,
+            brightness: 1.0,
+            playback_speed: 1.0,
             wallpapers_dir: None,
             custom_wallpapers: Vec::new(),
         }
@@ -153,7 +165,89 @@ pub fn bin_dir() -> PathBuf {
     app_data_dir().join("bin")
 }
 
+/// Atomically write text to `path` via a sibling temp file + rename so crashes or concurrent readers
+/// never observe a half-written or corrupted `config.toml` / `ipc.json`.
+pub fn atomic_write_text(path: &Path, body: &str) -> Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("creating {}", parent.display()))?;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let file_name = path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("file");
+    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{nanos:x}.tmp", std::process::id()));
+
+    {
+        let mut f = std::fs::File::create(&tmp_path)
+            .with_context(|| format!("creating temp file {}", tmp_path.display()))?;
+        f.write_all(body.as_bytes())
+            .with_context(|| format!("writing temp file {}", tmp_path.display()))?;
+        let _ = f.sync_all();
+    }
+
+    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
+        // On Windows, `rename` can fail if the target already exists and is momentarily read;
+        // remove + rename retry keeps writes atomic-best-effort without leaving temp files behind.
+        let mut replaced = false;
+        for _ in 0..4 {
+            let _ = std::fs::remove_file(path);
+            if std::fs::rename(&tmp_path, path).is_ok() {
+                replaced = true;
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(15));
+        }
+        if !replaced {
+            let _ = std::fs::remove_file(&tmp_path);
+            return Err(rename_err).with_context(|| format!("replacing {}", path.display()));
+        }
+    }
+    Ok(())
+}
+
 impl AppConfig {
+    /// Clamp numeric tuning knobs to safe bounds and migrate legacy v0/v1 configs cleanly.
+    pub fn sanitize_and_migrate(&mut self) -> bool {
+        let mut migrated = false;
+
+        if self.config_version < CURRENT_CONFIG_VERSION {
+            // Migrate legacy v0/v1 configs that still held the old 30 FPS default up to 60 FPS.
+            if self.fps_cap == 30 {
+                self.fps_cap = 60;
+            }
+            self.config_version = CURRENT_CONFIG_VERSION;
+            migrated = true;
+        }
+
+        let clean_brightness = if self.brightness.is_finite() {
+            self.brightness.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
+        } else {
+            1.0
+        };
+        if (clean_brightness - self.brightness).abs() > f32::EPSILON {
+            self.brightness = clean_brightness;
+            migrated = true;
+        }
+
+        let clean_speed = if self.playback_speed.is_finite() {
+            self.playback_speed
+                .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+        } else {
+            1.0
+        };
+        if (clean_speed - self.playback_speed).abs() > f32::EPSILON {
+            self.playback_speed = clean_speed;
+            migrated = true;
+        }
+
+        migrated
+    }
+
     pub fn load() -> Self {
         let path = config_file_path();
         if !path.exists() {
@@ -163,7 +257,20 @@ impl AppConfig {
         }
         match std::fs::read_to_string(&path) {
             Ok(text) => match toml::from_str::<Self>(&text) {
-                Ok(cfg) => cfg,
+                Ok(mut cfg) => {
+                    // Notice: `#[serde(default)]` sets `config_version = 2` if missing in a legacy file;
+                    // check explicitly whether `config_version` existed in TOML text so v0/v1 files migrate cleanly.
+                    let has_version_key = text.lines().any(|l| {
+                        l.trim_start().starts_with("config_version")
+                    });
+                    if !has_version_key {
+                        cfg.config_version = 1;
+                    }
+                    if cfg.sanitize_and_migrate() {
+                        let _ = cfg.save();
+                    }
+                    cfg
+                }
                 Err(err) => {
                     log::warn!("Failed to parse {}: {err}; using defaults", path.display());
                     Self::default()
@@ -178,13 +285,8 @@ impl AppConfig {
 
     pub fn save(&self) -> Result<()> {
         let path = config_file_path();
-        if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)
-                .with_context(|| format!("creating {}", parent.display()))?;
-        }
         let body = toml::to_string_pretty(self).context("serializing config.toml")?;
-        std::fs::write(&path, body).with_context(|| format!("writing {}", path.display()))?;
-        Ok(())
+        atomic_write_text(&path, &body)
     }
 
     /// Resolve the active wallpaper storage folder (user-chosen custom path or default `%APPDATA%\OurWallpaper\wallpapers`).
@@ -195,6 +297,11 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(default_wallpapers_dir)
+    }
+
+    /// Return `(video_file_count, total_bytes)` for all supported video files in the active wallpapers folder.
+    pub fn wallpapers_folder_stats(&self) -> (usize, u64) {
+        folder_video_stats(&self.resolved_wallpapers_dir())
     }
 
     /// Resolve which wallpaper ID should be shown on a given monitor device name.
@@ -279,8 +386,9 @@ impl AppConfig {
 
             if !discovered.is_empty() {
                 // Newest first so freshly added/dropped videos appear at top-left of My Wallpapers.
-                discovered.sort_by(|a, b| b.0.cmp(&a.0));
-                let mut new_entries = Vec::with_capacity(discovered.len() + self.custom_wallpapers.len());
+                discovered.sort_by_key(|a| std::cmp::Reverse(a.0));
+                let mut new_entries =
+                    Vec::with_capacity(discovered.len() + self.custom_wallpapers.len());
                 for (_, path) in discovered {
                     let path_str = path.to_string_lossy().to_string();
                     new_entries.push(CustomWallpaper {
@@ -299,6 +407,24 @@ impl AppConfig {
 
         changed
     }
+}
+
+pub fn folder_video_stats(dir: &Path) -> (usize, u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return (0, 0);
+    };
+    let mut count = 0usize;
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if is_supported_video_file(&path)
+            && let Ok(meta) = entry.metadata()
+        {
+            count += 1;
+            total_bytes = total_bytes.saturating_add(meta.len());
+        }
+    }
+    (count, total_bytes)
 }
 
 pub fn normalize_path_key(path: &str) -> String {
@@ -363,12 +489,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn config_toml_roundtrip() {
-        let mut cfg = AppConfig::default();
-        cfg.fps_cap = 120;
-        cfg.pause_mode = PauseMode::Maximized;
-        cfg.video_scaling = VideoScaling::Fit;
-        cfg.wallpapers_dir = Some(r"D:\Wallpapers".to_string());
+    fn config_toml_roundtrip_and_tuning_fields() {
+        let mut cfg = AppConfig {
+            fps_cap: 144,
+            pause_mode: PauseMode::Maximized,
+            pause_on_battery: false,
+            video_scaling: VideoScaling::Fit,
+            brightness: 0.72,
+            playback_speed: 1.5,
+            wallpapers_dir: Some(r"D:\Wallpapers".to_string()),
+            ..Default::default()
+        };
         cfg.per_monitor_wallpapers
             .insert(r"\\.\DISPLAY1".to_string(), "cyber_horizon".to_string());
         cfg.custom_wallpapers.push(CustomWallpaper {
@@ -376,15 +507,18 @@ mod tests {
             name: "Neon Rain Loop".to_string(),
             kind: CustomWallpaperKind::YouTubeVideo,
             path: r"D:\Wallpapers\neon_rain.mp4".to_string(),
-            description: "Downloaded from YouTube".to_string(),
+            description: "Imported from YouTube".to_string(),
         });
 
         let encoded = toml::to_string_pretty(&cfg).expect("serialize config");
         let decoded: AppConfig = toml::from_str(&encoded).expect("deserialize config");
 
-        assert_eq!(decoded.fps_cap, 120);
+        assert_eq!(decoded.fps_cap, 144);
         assert_eq!(decoded.pause_mode, PauseMode::Maximized);
+        assert!(!decoded.pause_on_battery);
         assert_eq!(decoded.video_scaling, VideoScaling::Fit);
+        assert!((decoded.brightness - 0.72).abs() < 0.001);
+        assert!((decoded.playback_speed - 1.5).abs() < 0.001);
         assert_eq!(
             decoded.resolved_wallpapers_dir(),
             PathBuf::from(r"D:\Wallpapers")
@@ -398,7 +532,28 @@ mod tests {
     }
 
     #[test]
-    fn folder_sync_registers_new_videos_and_prunes_deleted_files() {
+    fn migrates_legacy_30fps_config_to_60fps_and_clamps_tuning() {
+        let mut legacy = AppConfig {
+            config_version: 1,
+            fps_cap: 30,
+            brightness: 0.05,
+            playback_speed: 5.0,
+            ..Default::default()
+        };
+        assert!(legacy.sanitize_and_migrate());
+        assert_eq!(legacy.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(legacy.fps_cap, 60);
+        assert!((legacy.brightness - MIN_BRIGHTNESS).abs() < 0.001);
+        assert!((legacy.playback_speed - MAX_PLAYBACK_SPEED).abs() < 0.001);
+
+        // Once on v2, an explicit user choice of 30 FPS is preserved.
+        legacy.fps_cap = 30;
+        assert!(!legacy.sanitize_and_migrate());
+        assert_eq!(legacy.fps_cap, 30);
+    }
+
+    #[test]
+    fn folder_sync_registers_new_videos_prunes_deleted_and_reports_stats() {
         let tmp = std::env::temp_dir().join(format!(
             "ourwallpaper_sync_test_{}",
             std::process::id()
@@ -411,16 +566,18 @@ mod tests {
         std::fs::write(&vid_a, vec![0xAAu8; 4096]).unwrap();
         std::fs::write(&ignored, vec![0xBBu8; 4096]).unwrap();
 
+        let (count, bytes) = folder_video_stats(&tmp);
+        assert_eq!(count, 1);
+        assert_eq!(bytes, 4096);
+
         let mut cfg = AppConfig::default();
         assert!(cfg.sync_wallpapers_folder_in(&tmp));
         assert_eq!(cfg.custom_wallpapers.len(), 1);
         assert_eq!(cfg.custom_wallpapers[0].name, "Neon City");
         let synced_id = cfg.custom_wallpapers[0].id.clone();
 
-        // Second sync with no changes returns false.
         assert!(!cfg.sync_wallpapers_folder_in(&tmp));
 
-        // Simulate making it active, then deleting the file on disk -> auto-pruned & reset to aurora_veil.
         cfg.active_wallpaper = synced_id;
         std::fs::remove_file(&vid_a).unwrap();
         assert!(cfg.sync_wallpapers_folder_in(&tmp));

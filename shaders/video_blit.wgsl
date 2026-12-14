@@ -7,8 +7,8 @@ struct VideoParams {
     video_size: vec2<f32>,
     scaling_mode: u32,
     pixel_format: u32, // 0 = BGRA, 1 = NV12 (BT.709 limited-range)
+    brightness: f32,   // 0.30..=1.00 (<= 0.001 defaults to 1.0)
     _pad0: u32,
-    _pad1: u32,
 };
 
 @group(0) @binding(0)
@@ -93,5 +93,6 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
         return vec4<f32>(0.02, 0.02, 0.03, 1.0);
     }
 
-    return vec4<f32>(rgb, 1.0);
+    let bright = select(vp.brightness, 1.0, vp.brightness <= 0.001);
+    return vec4<f32>(rgb * clamp(bright, 0.3, 1.0), 1.0);
 }

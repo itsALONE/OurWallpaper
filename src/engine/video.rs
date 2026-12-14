@@ -1,5 +1,5 @@
 use anyhow::{Context, Result, bail};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
@@ -139,16 +139,18 @@ pub struct VideoFrameBuffer {
     pub seq: u64,
 }
 
-/// Wall-clock PTS synchronizer that anchors playback to `playback_start + sample_pts`,
-/// sleeps only for remaining slack, and drops stale intermediate frames if decode lags by `> 1.5`
-/// frame intervals so playback stays locked at `1.00x` real-time speed.
+/// Wall-clock PTS synchronizer that anchors playback to `playback_start + (sample_pts / speed)`,
+/// sleeps only for remaining slack, supports smooth live playback speed (`0.25x..=2.00x`),
+/// and drops stale intermediate frames if decode lags by `> 1.5` effective frame intervals.
 pub struct PtsPacer {
     playback_start: Instant,
     base_pts_100ns: Option<i64>,
     prev_raw_pts_100ns: Option<i64>,
     synthetic_pts_100ns: i64,
-    last_published_pts: Duration,
+    last_published_wall_offset: Duration,
+    last_effective_pts_100ns: i64,
     frame_duration: Duration,
+    speed: f64,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -156,7 +158,7 @@ pub enum PacerAction {
     Present {
         target_instant: Instant,
         effective_pts_100ns: i64,
-        pts_dur: Duration,
+        wall_offset: Duration,
     },
     DropStale {
         effective_pts_100ns: i64,
@@ -170,8 +172,10 @@ impl PtsPacer {
             base_pts_100ns: None,
             prev_raw_pts_100ns: None,
             synthetic_pts_100ns: 0,
-            last_published_pts: Duration::ZERO,
+            last_published_wall_offset: Duration::ZERO,
+            last_effective_pts_100ns: 0,
             frame_duration: frame_duration.max(Duration::from_millis(2)),
+            speed: 1.0,
         }
     }
 
@@ -179,22 +183,44 @@ impl PtsPacer {
         self.frame_duration = frame_duration.max(Duration::from_millis(2));
     }
 
+    /// Smoothly adjust live playback speed (`0.25..=2.00`), re-anchoring `playback_start` to `now`
+    /// so speed changes take effect immediately without jumping forward/backward or dropping frames.
+    pub fn set_speed(&mut self, speed: f64, now: Instant) {
+        let clamped = if speed.is_finite() {
+            speed.clamp(0.25, 2.0)
+        } else {
+            1.0
+        };
+        if (clamped - self.speed).abs() < 0.001 {
+            return;
+        }
+        self.speed = clamped;
+        if self.base_pts_100ns.is_some() {
+            self.base_pts_100ns = Some(self.last_effective_pts_100ns);
+            self.playback_start = now;
+            self.last_published_wall_offset = Duration::ZERO;
+        }
+    }
+
     pub fn reset_for_loop(&mut self, now: Instant) {
         self.playback_start = now;
         self.base_pts_100ns = None;
         self.prev_raw_pts_100ns = None;
         self.synthetic_pts_100ns = 0;
-        self.last_published_pts = Duration::ZERO;
+        self.last_published_wall_offset = Duration::ZERO;
+        self.last_effective_pts_100ns = 0;
     }
 
     pub fn on_resume(&mut self, now: Instant) {
         if self.base_pts_100ns.is_some() {
-            self.playback_start = now.checked_sub(self.last_published_pts).unwrap_or(now);
+            self.playback_start = now
+                .checked_sub(self.last_published_wall_offset)
+                .unwrap_or(now);
         }
     }
 
-    pub fn on_presented(&mut self, pts_dur: Duration) {
-        self.last_published_pts = pts_dur;
+    pub fn on_presented(&mut self, wall_offset: Duration) {
+        self.last_published_wall_offset = wall_offset;
     }
 
     pub fn evaluate(
@@ -209,6 +235,7 @@ impl PtsPacer {
                 self.base_pts_100ns = Some(raw_pts_100ns);
                 self.prev_raw_pts_100ns = Some(raw_pts_100ns);
                 self.synthetic_pts_100ns = raw_pts_100ns;
+                self.last_effective_pts_100ns = raw_pts_100ns;
                 self.playback_start = now;
                 raw_pts_100ns
             }
@@ -224,24 +251,28 @@ impl PtsPacer {
                 }
             }
         };
+        self.last_effective_pts_100ns = effective_pts_100ns;
 
         let base = self.base_pts_100ns.unwrap_or(effective_pts_100ns);
-        let rel_100ns = (effective_pts_100ns - base).max(0) as u64;
-        let pts_dur = Duration::from_nanos(rel_100ns.saturating_mul(100));
-        let target_instant = self.playback_start + pts_dur;
+        let rel_secs = ((effective_pts_100ns - base).max(0) as f64) / 10_000_000.0;
+        let wall_offset = Duration::from_secs_f64((rel_secs / self.speed).max(0.0));
+        let target_instant = self.playback_start + wall_offset;
 
         // If the process slept / suspended for > 2 seconds, re-anchor cleanly rather than burst-dropping.
         if now > target_instant + Duration::from_secs(2) {
-            self.playback_start = now.checked_sub(pts_dur).unwrap_or(now);
+            self.playback_start = now.checked_sub(wall_offset).unwrap_or(now);
             return PacerAction::Present {
                 target_instant: now,
                 effective_pts_100ns,
-                pts_dur,
+                wall_offset,
             };
         }
 
-        // Drop stale intermediate frames if decode fell behind wall clock by > 1.5 frame intervals.
-        let drop_threshold = self.frame_duration.mul_f64(1.5);
+        // Drop stale intermediate frames if decode fell behind wall clock by > 1.5 effective frame intervals.
+        let effective_frame = Duration::from_secs_f64(
+            (self.frame_duration.as_secs_f64() / self.speed).max(0.002),
+        );
+        let drop_threshold = effective_frame.mul_f64(1.5);
         if has_published_first && now > target_instant + drop_threshold {
             return PacerAction::DropStale {
                 effective_pts_100ns,
@@ -251,7 +282,7 @@ impl PtsPacer {
         PacerAction::Present {
             target_instant,
             effective_pts_100ns,
-            pts_dur,
+            wall_offset,
         }
     }
 }
@@ -261,6 +292,8 @@ struct SharedVideoState {
     last_error: Mutex<Option<String>>,
     decoder_label: Mutex<String>,
     dropped_frames: AtomicU64,
+    /// Fixed-point live playback speed (`speed * 1000`, e.g. `1000` = `1.00x`, range `250..=2000`).
+    speed_x1000: AtomicU32,
     paused: AtomicBool,
     stop: AtomicBool,
     wake_mutex: Mutex<()>,
@@ -278,11 +311,17 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     pub fn start(path: String) -> Self {
+        Self::start_with_speed(path, 1.0)
+    }
+
+    pub fn start_with_speed(path: String, speed: f32) -> Self {
+        let clamped_x1000 = ((speed.clamp(0.25, 2.0) * 1000.0).round() as u32).clamp(250, 2000);
         let shared = Arc::new(SharedVideoState {
             latest_frame: Mutex::new(VideoFrameBuffer::default()),
             last_error: Mutex::new(None),
             decoder_label: Mutex::new(String::new()),
             dropped_frames: AtomicU64::new(0),
+            speed_x1000: AtomicU32::new(clamped_x1000),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             wake_mutex: Mutex::new(()),
@@ -304,6 +343,13 @@ impl VideoDecoder {
             shared,
             handle,
         }
+    }
+
+    pub fn set_playback_speed(&self, speed: f32) {
+        let clamped_x1000 = ((speed.clamp(0.25, 2.0) * 1000.0).round() as u32).clamp(250, 2000);
+        self.shared
+            .speed_x1000
+            .store(clamped_x1000, Ordering::Relaxed);
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -464,12 +510,19 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
     let mut work_buf = VideoFrameBuffer::default();
     let mut seq = 0u64;
     let mut pacer = PtsPacer::new(opened.frame_duration, Instant::now());
+    pacer.set_speed(
+        shared.speed_x1000.load(Ordering::Relaxed) as f64 / 1000.0,
+        Instant::now(),
+    );
     let mut was_paused = false;
 
     while !shared.stop.load(Ordering::Relaxed) {
         if shared.paused.load(Ordering::Relaxed) {
             was_paused = true;
-            let guard = shared.wake_mutex.lock().unwrap();
+            let guard = shared
+                .wake_mutex
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             let _ = shared
                 .wake_cvar
                 .wait_timeout(guard, Duration::from_millis(120));
@@ -480,6 +533,9 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
             was_paused = false;
             pacer.on_resume(Instant::now());
         }
+
+        let live_speed = shared.speed_x1000.load(Ordering::Relaxed) as f64 / 1000.0;
+        pacer.set_speed(live_speed, Instant::now());
 
         let mut flags: u32 = 0;
         let mut timestamp_100ns: i64 = 0;
@@ -527,7 +583,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                 PacerAction::Present {
                     target_instant,
                     effective_pts_100ns,
-                    pts_dur,
+                    wall_offset,
                 } => {
                     if extract_sample_to_aligned_planes(&sample, &opened, &mut work_buf).is_ok() {
                         sleep_until_or_interrupt(&sleeper, target_instant, shared);
@@ -543,7 +599,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                         if let Ok(mut slot) = shared.latest_frame.lock() {
                             std::mem::swap(&mut *slot, &mut work_buf);
                         }
-                        pacer.on_presented(pts_dur);
+                        pacer.on_presented(wall_offset);
                     }
                 }
             }
@@ -714,6 +770,45 @@ unsafe fn parse_mf_fps(media_type: &IMFMediaType) -> Option<f64> {
     }
 }
 
+/// RAII lock guard guaranteeing `IMFMediaBuffer::Unlock` ALWAYS executes even on early return or panic.
+struct MediaBufferLockGuard<'a> {
+    buffer: &'a IMFMediaBuffer,
+    ptr: *mut u8,
+    len: usize,
+}
+
+impl<'a> MediaBufferLockGuard<'a> {
+    unsafe fn lock(buffer: &'a IMFMediaBuffer) -> Result<Self> {
+        let mut data_ptr: *mut u8 = std::ptr::null_mut();
+        let mut current_len: u32 = 0;
+        unsafe {
+            buffer
+                .Lock(&mut data_ptr, None, Some(&mut current_len))
+                .context("IMFMediaBuffer::Lock failed")?;
+        }
+        Ok(Self {
+            buffer,
+            ptr: data_ptr,
+            len: current_len as usize,
+        })
+    }
+
+    fn as_slice(&self) -> Result<&[u8]> {
+        if self.ptr.is_null() || self.len == 0 {
+            bail!("Media Foundation returned empty frame buffer");
+        }
+        Ok(unsafe { std::slice::from_raw_parts(self.ptr, self.len) })
+    }
+}
+
+impl Drop for MediaBufferLockGuard<'_> {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = self.buffer.Unlock();
+        }
+    }
+}
+
 /// Extract a Media Foundation sample directly into `dst` with 256-byte aligned row strides so
 /// `wgpu::Queue::write_texture` can upload `primary` (and `uv` for NV12) directly with zero extra copies.
 fn extract_sample_to_aligned_planes(
@@ -725,35 +820,21 @@ fn extract_sample_to_aligned_planes(
         let buffer: IMFMediaBuffer = sample
             .ConvertToContiguousBuffer()
             .context("ConvertToContiguousBuffer failed")?;
-        let mut data_ptr: *mut u8 = std::ptr::null_mut();
-        let mut current_len: u32 = 0;
-        buffer
-            .Lock(&mut data_ptr, None, Some(&mut current_len))
-            .context("IMFMediaBuffer::Lock failed")?;
-
-        let result = if data_ptr.is_null() || current_len == 0 {
-            Err(anyhow::anyhow!(
-                "Media Foundation returned empty frame buffer"
-            ))
-        } else {
-            let src = std::slice::from_raw_parts(data_ptr, current_len as usize);
-            match opened.pixel_format {
-                VideoPixelFormat::Nv12 => copy_nv12_to_aligned_planes(
-                    src,
-                    opened.width,
-                    opened.height,
-                    opened.surface_height,
-                    opened.stride,
-                    dst,
-                ),
-                VideoPixelFormat::Bgra => {
-                    copy_rgb32_to_aligned_bgra(src, opened.width, opened.height, opened.stride, dst)
-                }
+        let lock = MediaBufferLockGuard::lock(&buffer)?;
+        let src = lock.as_slice()?;
+        match opened.pixel_format {
+            VideoPixelFormat::Nv12 => copy_nv12_to_aligned_planes(
+                src,
+                opened.width,
+                opened.height,
+                opened.surface_height,
+                opened.stride,
+                dst,
+            ),
+            VideoPixelFormat::Bgra => {
+                copy_rgb32_to_aligned_bgra(src, opened.width, opened.height, opened.stride, dst)
             }
-        };
-
-        let _ = buffer.Unlock();
-        result
+        }
     }
 }
 
@@ -806,6 +887,9 @@ fn copy_nv12_to_aligned_planes(
     let y_plane = &src[..uv_base];
     let uv_plane = &src[uv_base..];
     let avail_uv_rows = (uv_plane.len() / src_stride).max(1);
+    if y_plane.len() < src_stride.saturating_mul(h) {
+        bail!("NV12 Y plane truncated");
+    }
 
     let y_dst_stride = align_up_256(w);
     let y_needed = y_dst_stride * h;
@@ -918,28 +1002,14 @@ fn extract_sample_to_bgra(
         let buffer: IMFMediaBuffer = sample
             .ConvertToContiguousBuffer()
             .context("ConvertToContiguousBuffer failed")?;
-        let mut data_ptr: *mut u8 = std::ptr::null_mut();
-        let mut current_len: u32 = 0;
-        buffer
-            .Lock(&mut data_ptr, None, Some(&mut current_len))
-            .context("IMFMediaBuffer::Lock failed")?;
-
-        let result = if data_ptr.is_null() || current_len == 0 {
-            Err(anyhow::anyhow!(
-                "Media Foundation returned empty frame buffer"
-            ))
-        } else {
-            let src = std::slice::from_raw_parts(data_ptr, current_len as usize);
-            match pixel_format {
-                VideoPixelFormat::Bgra => copy_rgb32_to_bgra(src, width, height, stride, dst_bgra),
-                VideoPixelFormat::Nv12 => {
-                    convert_nv12_to_bgra_bt709(src, width, height, stride, dst_bgra)
-                }
+        let lock = MediaBufferLockGuard::lock(&buffer)?;
+        let src = lock.as_slice()?;
+        match pixel_format {
+            VideoPixelFormat::Bgra => copy_rgb32_to_bgra(src, width, height, stride, dst_bgra),
+            VideoPixelFormat::Nv12 => {
+                convert_nv12_to_bgra_bt709(src, width, height, stride, dst_bgra)
             }
-        };
-
-        let _ = buffer.Unlock();
-        result
+        }
     }
 }
 
@@ -1251,7 +1321,7 @@ mod tests {
         convert_nv12_to_bgra_bt709(&nv12, w, h, stride, &mut bgra)
             .expect("NV12 conversion should succeed");
 
-        for px in bgra.chunks_exact(4) {
+        for px in bgra.as_chunks::<4>().0 {
             assert!(px[0] >= 253 && px[1] >= 253 && px[2] >= 253 && px[3] == 255);
         }
     }
@@ -1306,6 +1376,41 @@ mod tests {
         match pacer.evaluate(333_333, t0 + Duration::from_millis(70), true) {
             PacerAction::DropStale { .. } => {}
             other => panic!("Expected DropStale for late frame 2, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn pts_pacer_scales_intervals_for_live_playback_speed() {
+        let t0 = Instant::now();
+        let frame_dur = Duration::from_nanos(16_666_667); // 60 fps source
+        let mut pacer = PtsPacer::new(frame_dur, t0);
+
+        // Anchor frame 0 at t0, then switch to 2.0x speed -> 33.33ms PTS delta schedules at ~16.67ms
+        let _ = pacer.evaluate(0, t0, false);
+        pacer.set_speed(2.0, t0);
+        match pacer.evaluate(333_333, t0 + Duration::from_millis(2), true) {
+            PacerAction::Present { target_instant, .. } => {
+                let target_ms = target_instant.duration_since(t0).as_secs_f64() * 1000.0;
+                assert!(
+                    (target_ms - 16.6667).abs() < 0.2,
+                    "Expected ~16.67ms at 2.0x speed, got {target_ms:.2}ms"
+                );
+            }
+            other => panic!("Expected Present at 2.0x speed, got {other:?}"),
+        }
+
+        // Switch to 0.5x slow-motion -> +16.67ms PTS delta schedules at +33.33ms wall clock
+        let t1 = t0 + Duration::from_millis(17);
+        pacer.set_speed(0.5, t1);
+        match pacer.evaluate(500_000, t1 + Duration::from_millis(2), true) {
+            PacerAction::Present { target_instant, .. } => {
+                let delta_ms = target_instant.duration_since(t1).as_secs_f64() * 1000.0;
+                assert!(
+                    (delta_ms - 33.3333).abs() < 0.2,
+                    "Expected ~33.33ms at 0.5x speed, got {delta_ms:.2}ms"
+                );
+            }
+            other => panic!("Expected Present at 0.5x speed, got {other:?}"),
         }
     }
 }

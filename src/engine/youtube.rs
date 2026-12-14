@@ -1177,6 +1177,11 @@ where
                         }
                         let _ = std::fs::remove_file(&fixed_path);
                     }
+                    if cancel.load(Ordering::Relaxed) {
+                        let _ = std::fs::remove_file(&path);
+                        on_update(DownloadUpdate::Cancelled);
+                        return Ok(());
+                    }
                 }
 
                 // Remove unplayable stream before trying the next compatible fallback selector.
@@ -1396,7 +1401,11 @@ fn cleanup_partial_downloads(dir: &Path, since: SystemTime) {
             if path
                 .extension()
                 .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("part"))
+                .is_some_and(|e| {
+                    e.eq_ignore_ascii_case("part")
+                        || e.eq_ignore_ascii_case("ytdl")
+                        || e.eq_ignore_ascii_case("tmp")
+                })
                 && let Ok(meta) = entry.metadata()
                 && let Ok(modified) = meta.modified()
                 && modified >= since

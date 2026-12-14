@@ -30,8 +30,10 @@ pub fn run_smoke_test() -> Result<()> {
     println!("  OurWallpaper Automated End-to-End Smoke Test");
     println!("============================================================");
 
-    let mut config = AppConfig::default();
-    config.fps_cap = 0; // Uncapped during smoke test to measure raw GPU throughput cleanly
+    let config = AppConfig {
+        fps_cap: 0, // Uncapped during smoke test to measure raw GPU throughput cleanly
+        ..Default::default()
+    };
 
     // Step 1: Real Windows desktop host discovery
     let host = discover_desktop_host().context("Failed to discover Windows desktop host")?;

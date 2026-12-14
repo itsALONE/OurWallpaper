@@ -1,12 +1,18 @@
+use crate::config::CustomWallpaper;
+use crate::engine::shaders::BUILTIN_SHADERS;
 use anyhow::{Context, Result};
-use tray_icon::menu::{CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
+use std::collections::HashMap;
+use tray_icon::menu::{
+    CheckMenuItem, Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem, Submenu,
+};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum TrayAction {
     OpenUi,
     TogglePause,
     NextWallpaper,
+    SelectWallpaper(String),
     ToggleStartWithWindows(bool),
     Exit,
 }
@@ -82,23 +88,37 @@ pub struct SystemTray {
     id_exit: MenuId,
     item_pause: MenuItem,
     item_startup: CheckMenuItem,
+    switch_submenu: Submenu,
+    /// Maps submenu `MenuId` -> wallpaper ID for 1-click wallpaper switching from the tray.
+    wp_menu_to_id: HashMap<MenuId, String>,
+    /// Tracks active submenu `CheckMenuItem`s so checkmarks update cleanly.
+    wp_id_to_item: HashMap<String, CheckMenuItem>,
+    /// Cached list of `(id, name)` currently in the submenu so we only rebuild when the library changes.
+    cached_entries: Vec<(String, String)>,
 }
 
 impl SystemTray {
-    pub fn new(start_with_windows: bool) -> Result<Self> {
+    pub fn new(
+        start_with_windows: bool,
+        custom_wallpapers: &[CustomWallpaper],
+        active_wallpaper_id: &str,
+    ) -> Result<Self> {
         let icon_rgba = generate_app_icon_rgba(32);
         let icon = Icon::from_rgba(icon_rgba, 32, 32).context("Failed to create tray icon")?;
 
         let item_open = MenuItem::new("Open OurWallpaper", true, None);
         let item_pause = MenuItem::new("Pause Wallpaper", true, None);
         let item_next = MenuItem::new("Next Wallpaper", true, None);
+        let switch_submenu = Submenu::new("Switch Wallpaper", true);
         let item_startup = CheckMenuItem::new("Start with Windows", true, start_with_windows, None);
         let item_exit = MenuItem::new("Exit", true, None);
 
         let menu = Menu::new();
         menu.append(&item_open)?;
-        menu.append(&item_pause)?;
+        menu.append(&PredefinedMenuItem::separator())?;
+        menu.append(&switch_submenu)?;
         menu.append(&item_next)?;
+        menu.append(&item_pause)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&item_startup)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -111,7 +131,7 @@ impl SystemTray {
             .build()
             .context("Failed to initialize Windows system tray icon")?;
 
-        Ok(Self {
+        let mut this = Self {
             _tray: tray,
             id_open: item_open.id().clone(),
             id_pause: item_pause.id().clone(),
@@ -120,7 +140,64 @@ impl SystemTray {
             id_exit: item_exit.id().clone(),
             item_pause,
             item_startup,
-        })
+            switch_submenu,
+            wp_menu_to_id: HashMap::new(),
+            wp_id_to_item: HashMap::new(),
+            cached_entries: Vec::new(),
+        };
+        this.sync_wallpapers(custom_wallpapers, active_wallpaper_id);
+        Ok(this)
+    }
+
+    /// Synchronize the `Switch Wallpaper` submenu items (user videos + built-in shaders)
+    /// and update the active checkmark cleanly.
+    pub fn sync_wallpapers(&mut self, custom_wallpapers: &[CustomWallpaper], active_id: &str) {
+        let desired_entries: Vec<(String, String)> = custom_wallpapers
+            .iter()
+            .map(|c| (c.id.clone(), c.name.clone()))
+            .collect();
+
+        if desired_entries != self.cached_entries || self.wp_id_to_item.is_empty() {
+            // Clear existing submenu items before repopulating
+            while self.switch_submenu.remove_at(0).is_some() {}
+            self.wp_menu_to_id.clear();
+            self.wp_id_to_item.clear();
+
+            // 1. User videos first (matching Library tab order)
+            if !custom_wallpapers.is_empty() {
+                for cw in custom_wallpapers.iter().take(20) {
+                    let label = truncate_menu_label(&cw.name, 40);
+                    let item = CheckMenuItem::new(label, true, cw.id == active_id, None);
+                    if self.switch_submenu.append(&item).is_ok() {
+                        self.wp_menu_to_id.insert(item.id().clone(), cw.id.clone());
+                        self.wp_id_to_item.insert(cw.id.clone(), item);
+                    }
+                }
+                let _ = self
+                    .switch_submenu
+                    .append(&PredefinedMenuItem::separator());
+            }
+
+            // 2. Built-in showcase shaders
+            for sh in BUILTIN_SHADERS {
+                let item = CheckMenuItem::new(sh.name, true, sh.id == active_id, None);
+                if self.switch_submenu.append(&item).is_ok() {
+                    self.wp_menu_to_id
+                        .insert(item.id().clone(), sh.id.to_string());
+                    self.wp_id_to_item.insert(sh.id.to_string(), item);
+                }
+            }
+
+            self.cached_entries = desired_entries;
+        } else {
+            self.set_active_wallpaper(active_id);
+        }
+    }
+
+    pub fn set_active_wallpaper(&self, active_id: &str) {
+        for (id, item) in &self.wp_id_to_item {
+            item.set_checked(id == active_id);
+        }
     }
 
     pub fn set_paused_label(&self, paused: bool) {
@@ -148,6 +225,8 @@ impl SystemTray {
                 ));
             } else if event.id == self.id_exit {
                 actions.push(TrayAction::Exit);
+            } else if let Some(wp_id) = self.wp_menu_to_id.get(&event.id) {
+                actions.push(TrayAction::SelectWallpaper(wp_id.clone()));
             }
         }
 
@@ -169,5 +248,16 @@ impl SystemTray {
         }
 
         actions
+    }
+}
+
+fn truncate_menu_label(name: &str, max_chars: usize) -> String {
+    let trimmed = name.trim();
+    let count = trimmed.chars().count();
+    if count <= max_chars {
+        trimmed.to_string()
+    } else {
+        let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
+        format!("{prefix}…")
     }
 }

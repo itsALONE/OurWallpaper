@@ -2,11 +2,14 @@ use crate::config::AppConfig;
 use crate::platform::win32_desktop::{DesktopAttachMode, MonitorDesc};
 use anyhow::{Context, Result, bail};
 use serde::{Deserialize, Serialize};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+/// Hard ceiling for any single JSON-line IPC payload so malformed/hostile local traffic cannot exhaust RAM.
+const MAX_IPC_LINE_BYTES: u64 = 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IpcEndpoint {
@@ -164,7 +167,7 @@ impl IpcServer {
             let _ = std::fs::create_dir_all(parent);
         }
         let json = serde_json::to_string_pretty(&endpoint)?;
-        std::fs::write(&endpoint_path, json)?;
+        crate::config::atomic_write_text(&endpoint_path, &json)?;
 
         let (tx, rx) = mpsc::channel::<InboundIpcCommand>();
 
@@ -180,10 +183,12 @@ impl IpcServer {
 
                     let mut line = String::new();
                     let read_ok = {
-                        let mut reader = BufReader::new(&stream);
+                        let limited = (&stream).take(MAX_IPC_LINE_BYTES);
+                        let mut reader = BufReader::new(limited);
                         reader.read_line(&mut line).is_ok()
                     };
-                    if !read_ok || line.trim().is_empty() {
+                    if !read_ok || line.trim().is_empty() || line.len() as u64 >= MAX_IPC_LINE_BYTES
+                    {
                         continue;
                     }
 
@@ -259,10 +264,14 @@ pub fn send_request(request: IpcRequest) -> Result<IpcResponse> {
     stream.flush()?;
 
     let mut reply_line = String::new();
-    let mut reader = BufReader::new(&stream);
+    let limited = (&stream).take(MAX_IPC_LINE_BYTES);
+    let mut reader = BufReader::new(limited);
     let bytes = reader.read_line(&mut reply_line)?;
     if bytes == 0 {
         bail!("Daemon closed IPC connection without a response");
+    }
+    if bytes as u64 >= MAX_IPC_LINE_BYTES && !reply_line.ends_with('\n') {
+        bail!("Daemon IPC response exceeded safety size limit");
     }
 
     let response: IpcResponse =

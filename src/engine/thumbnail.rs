@@ -182,7 +182,7 @@ fn render_single_shader_thumb(
             THUMB_WIDTH as f32,
             THUMB_HEIGHT as f32,
             THUMB_WIDTH as f32 / THUMB_HEIGHT as f32,
-            0.0,
+            1.0,
         ],
         i_time_params: [shader.preview_time, 1.0 / 60.0, 240.0, 1.0],
         i_mouse: [
@@ -381,7 +381,9 @@ mod tests {
             assert_eq!(bytes.len(), (THUMB_WIDTH * THUMB_HEIGHT * 4) as usize);
             // Verify the rendered snapshot is genuinely non-black
             let non_zero_rgb = bytes
-                .chunks_exact(4)
+                .as_chunks::<4>()
+                .0
+                .iter()
                 .filter(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
                 .count();
             assert!(

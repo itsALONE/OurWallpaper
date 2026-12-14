@@ -7,6 +7,7 @@ use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, 
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
+use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
@@ -67,12 +68,18 @@ impl ActivityMonitor {
         }
     }
 
-    pub fn poll(&mut self, mode: PauseMode, total_monitors: usize) -> &ActivityDecision {
+    pub fn poll(
+        &mut self,
+        mode: PauseMode,
+        pause_on_battery: bool,
+        total_monitors: usize,
+    ) -> &ActivityDecision {
         if self.last_poll.elapsed() < self.poll_interval {
             return &self.last_decision;
         }
         self.last_poll = Instant::now();
-        self.last_decision = evaluate_desktop_activity(mode, total_monitors.max(1), self.self_pid);
+        self.last_decision =
+            evaluate_desktop_activity(mode, pause_on_battery, total_monitors.max(1), self.self_pid);
         &self.last_decision
     }
 
@@ -82,21 +89,71 @@ impl ActivityMonitor {
     }
 }
 
+/// Pure power-rule helper interpreting `SYSTEM_POWER_STATUS`:
+/// - `ac_line_status`: `0` = Offline (Battery), `1` = Online (AC), `255` = Unknown.
+/// - `battery_flag`: `128` = No system battery (desktop PC), `255` = Unknown.
+/// - `system_status_flag`: `1` = Windows Battery Saver / Power Saver active.
+pub fn evaluate_power_pause(
+    pause_on_battery: bool,
+    ac_line_status: u8,
+    battery_flag: u8,
+    system_status_flag: u8,
+) -> Option<&'static str> {
+    if !pause_on_battery {
+        return None;
+    }
+    if system_status_flag == 1 {
+        return Some("Windows Power Saver active");
+    }
+    let has_battery = battery_flag != 128 && battery_flag != 255;
+    if ac_line_status == 0 && has_battery {
+        return Some("Running on Battery power");
+    }
+    None
+}
+
+fn check_battery_or_power_saver(pause_on_battery: bool) -> Option<&'static str> {
+    if !pause_on_battery {
+        return None;
+    }
+    let mut status = SYSTEM_POWER_STATUS::default();
+    if unsafe { GetSystemPowerStatus(&mut status) }.is_ok() {
+        evaluate_power_pause(
+            pause_on_battery,
+            status.ACLineStatus,
+            status.BatteryFlag,
+            status.SystemStatusFlag,
+        )
+    } else {
+        None
+    }
+}
+
 fn evaluate_desktop_activity(
     mode: PauseMode,
+    pause_on_battery: bool,
     total_monitors: usize,
     self_pid: u32,
 ) -> ActivityDecision {
-    if mode == PauseMode::AlwaysRun {
-        return ActivityDecision::active();
-    }
-
     // Never auto-pause while the user is actively interacting with OurWallpaper Control Panel.
     unsafe {
         let fg = GetForegroundWindow();
         if !fg.is_invalid() && is_ourwallpaper_process(fg, self_pid) {
             return ActivityDecision::active();
         }
+    }
+
+    // 0. Battery / Windows Power Saver check (honored even if PauseMode == AlwaysRun).
+    if let Some(reason) = check_battery_or_power_saver(pause_on_battery) {
+        return ActivityDecision {
+            pause_all: true,
+            paused_monitors: HashSet::new(),
+            reason: reason.to_string(),
+        };
+    }
+
+    if mode == PauseMode::AlwaysRun {
+        return ActivityDecision::active();
     }
 
     // 1. Reliable Shell notification states ONLY (exclusive D3D fullscreen, presentation mode, lock screen).
@@ -387,5 +444,35 @@ unsafe fn process_exe_name_for_pid(pid: u32) -> Option<String> {
             .file_name()
             .and_then(|n| n.to_str())
             .map(|s| s.to_string())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn power_pause_handles_battery_power_saver_ac_and_desktop_pc() {
+        // Toggle disabled -> never pauses
+        assert_eq!(evaluate_power_pause(false, 0, 1, 1), None);
+
+        // Laptop on AC power, normal mode -> active
+        assert_eq!(evaluate_power_pause(true, 1, 1, 0), None);
+
+        // Desktop PC with no battery (battery_flag = 128) -> never falsely pauses
+        assert_eq!(evaluate_power_pause(true, 0, 128, 0), None);
+        assert_eq!(evaluate_power_pause(true, 1, 128, 0), None);
+
+        // Laptop unplugged on battery -> pauses
+        assert_eq!(
+            evaluate_power_pause(true, 0, 1, 0),
+            Some("Running on Battery power")
+        );
+
+        // Windows Power Saver active (even on AC or battery) -> pauses
+        assert_eq!(
+            evaluate_power_pause(true, 1, 1, 1),
+            Some("Windows Power Saver active")
+        );
     }
 }

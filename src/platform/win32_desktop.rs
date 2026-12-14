@@ -31,15 +31,16 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
-    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, IsWindow,
-    IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
-    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER,
-    SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
-    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
-    SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes, SetParent,
-    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
-    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    GetClientRect, GetCursorPos, GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
+    HWND_BOTTOM, IsWindow, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
+    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
+    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
+    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -116,15 +117,76 @@ pub struct WallpaperWindow {
 unsafe impl Send for WallpaperWindow {}
 unsafe impl Sync for WallpaperWindow {}
 
+/// Pure decision helper verifying whether our desktop-attached wallpaper surface must be rebuilt
+/// (e.g., Windows Explorer restarted, `Progman`/`WorkerW`/`DefView` changed, or monitors hot-plugged).
+#[allow(clippy::too_many_arguments)]
+pub fn needs_desktop_reattach(
+    window_alive: bool,
+    parent_alive: bool,
+    progman_alive: bool,
+    defview_alive: bool,
+    parent_matches: bool,
+    progman_matches: bool,
+    monitors_changed: bool,
+) -> bool {
+    !(window_alive
+        && parent_alive
+        && progman_alive
+        && defview_alive
+        && parent_matches
+        && progman_matches
+        && !monitors_changed)
+}
+
+/// Canonical display topology fingerprint used to detect monitor hot-plug/unplug or resolution changes.
+pub fn monitor_topology_signature(monitors: &[MonitorDesc]) -> Vec<(String, i32, i32, u32, u32)> {
+    monitors
+        .iter()
+        .map(|m| (m.device_name.clone(), m.x, m.y, m.width, m.height))
+        .collect()
+}
+
 impl WallpaperWindow {
-    /// Verify the desktop host window is alive and re-assert visibility & Z-order strictly behind icons
-    /// (protects against Win+D or Shell layout changes). Returns `false` if our HWND or parent died
-    /// (e.g. Explorer restarted) and the surface needs full re-attachment.
+    /// Query current client dimensions `(width, height)` for safe swapchain reconfiguration.
+    pub fn current_client_size(&self) -> (u32, u32) {
+        unsafe {
+            let mut rc = RECT::default();
+            if GetClientRect(self.hwnd, &mut rc).is_ok() {
+                let w = (rc.right - rc.left).max(1) as u32;
+                let h = (rc.bottom - rc.top).max(1) as u32;
+                return (w, h);
+            }
+        }
+        (self.width.max(1), self.height.max(1))
+    }
+
+    /// Verify the desktop host window hierarchy is alive (including `Progman`, `SHELLDLL_DefView`,
+    /// parent `WorkerW`, and Explorer identity) and re-assert visibility & Z-order strictly behind icons.
+    /// Returns `false` if Explorer restarted or our host changed and full re-attachment is required.
     pub fn ensure_visible_behind_icons(&self, host: &DesktopHost) -> bool {
         unsafe {
-            if !IsWindow(Some(self.hwnd)).as_bool()
-                || !IsWindow(Some(host.parent_hwnd)).as_bool()
-            {
+            let window_alive = IsWindow(Some(self.hwnd)).as_bool();
+            let parent_alive = IsWindow(Some(host.parent_hwnd)).as_bool();
+            let progman_alive = IsWindow(Some(host.progman_hwnd)).as_bool();
+            let defview_alive = host
+                .defview_hwnd
+                .is_none_or(|dv| IsWindow(Some(dv)).as_bool());
+            let parent_matches = GetParent(self.hwnd)
+                .map(|p| p == host.parent_hwnd)
+                .unwrap_or(false);
+            let progman_matches = FindWindowW(w!("Progman"), PCWSTR::null())
+                .map(|p| p == host.progman_hwnd)
+                .unwrap_or(false);
+
+            if needs_desktop_reattach(
+                window_alive,
+                parent_alive,
+                progman_alive,
+                defview_alive,
+                parent_matches,
+                progman_matches,
+                false,
+            ) {
                 return false;
             }
 
@@ -196,8 +258,10 @@ impl Drop for WallpaperWindow {
                 list.retain(|&h| h != raw);
             }
             unsafe {
-                let _ = ShowWindow(self.hwnd, SW_HIDE);
-                let _ = DestroyWindow(self.hwnd);
+                if IsWindow(Some(self.hwnd)).as_bool() {
+                    let _ = ShowWindow(self.hwnd, SW_HIDE);
+                    let _ = DestroyWindow(self.hwnd);
+                }
             }
         }
     }
@@ -328,8 +392,10 @@ pub fn cleanup_desktop_and_restore_wallpaper() {
         for raw in hwnds {
             if raw != 0 {
                 let hwnd = HWND(raw as *mut c_void);
-                let _ = ShowWindow(hwnd, SW_HIDE);
-                let _ = DestroyWindow(hwnd);
+                if IsWindow(Some(hwnd)).as_bool() {
+                    let _ = ShowWindow(hwnd, SW_HIDE);
+                    let _ = DestroyWindow(hwnd);
+                }
             }
         }
     }
@@ -457,6 +523,17 @@ pub fn enumerate_monitors() -> Vec<MonitorDesc> {
             width: vd.width,
             height: vd.height,
         });
+    } else {
+        // Stable ordering: primary display first, then left-to-right, top-to-bottom.
+        state.monitors.sort_by(|a, b| {
+            b.is_primary
+                .cmp(&a.is_primary)
+                .then_with(|| a.x.cmp(&b.x))
+                .then_with(|| a.y.cmp(&b.y))
+        });
+        for (idx, mon) in state.monitors.iter_mut().enumerate() {
+            mon.index = idx;
+        }
     }
 
     state.monitors
@@ -830,8 +907,10 @@ pub struct ProcessMemoryStats {
 pub fn current_process_memory_stats() -> ProcessMemoryStats {
     unsafe {
         let proc: HANDLE = GetCurrentProcess();
-        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
-        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
         if GetProcessMemoryInfo(
             proc,
             &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
@@ -867,3 +946,47 @@ pub fn trim_working_set() {
 /// Suppress unused warnings for `WINDOW_STYLE` imports if any.
 #[allow(dead_code)]
 fn _keep_types(_: WINDOW_STYLE) {}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn detects_explorer_restart_and_monitor_hotplug_reattachment() {
+        // Healthy attached state: no reattach needed
+        assert!(!needs_desktop_reattach(true, true, true, true, true, true, false));
+
+        // Explorer restarted: Progman HWND replaced or WorkerW parent invalidated
+        assert!(needs_desktop_reattach(true, false, true, true, true, true, false));
+        assert!(needs_desktop_reattach(true, true, false, true, true, true, false));
+        assert!(needs_desktop_reattach(true, true, true, false, true, true, false));
+        assert!(needs_desktop_reattach(true, true, true, true, false, true, false));
+        assert!(needs_desktop_reattach(true, true, true, true, true, false, false));
+
+        // Monitor plugged/unplugged or resolution changed
+        assert!(needs_desktop_reattach(true, true, true, true, true, true, true));
+
+        let m1 = vec![MonitorDesc {
+            device_name: r"\\.\DISPLAY1".to_string(),
+            index: 0,
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }];
+        let m2 = vec![MonitorDesc {
+            device_name: r"\\.\DISPLAY1".to_string(),
+            index: 0,
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        }];
+        assert_ne!(
+            monitor_topology_signature(&m1),
+            monitor_topology_signature(&m2)
+        );
+    }
+}

@@ -84,6 +84,15 @@ pub fn init(echo_stderr: bool, debug: bool) {
         if let Some(parent) = log_path.parent() {
             let _ = std::fs::create_dir_all(parent);
         }
+        // Prevent unbounded log growth across long-running background daemon sessions (> 2 MB rotates).
+        const MAX_LOG_BYTES: u64 = 2 * 1024 * 1024;
+        if let Ok(meta) = std::fs::metadata(&log_path)
+            && meta.len() >= MAX_LOG_BYTES
+        {
+            let backup = log_path.with_extension("log.old");
+            let _ = std::fs::remove_file(&backup);
+            let _ = std::fs::rename(&log_path, &backup);
+        }
         let file = OpenOptions::new()
             .create(true)
             .append(true)

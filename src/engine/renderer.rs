@@ -4,7 +4,7 @@ use crate::engine::uniforms::{ShaderUniforms, VideoUniforms};
 use crate::engine::video::{VideoFrameBuffer, VideoPixelFormat};
 use crate::platform::win32_desktop::{
     DesktopAttachMode, DesktopHost, MonitorDesc, WallpaperWindow, create_wallpaper_window,
-    cursor_position, enumerate_monitors, virtual_desktop_rect,
+    cursor_position, enumerate_monitors, monitor_topology_signature, virtual_desktop_rect,
 };
 use anyhow::{Context, Result, bail};
 use std::sync::Arc;
@@ -67,8 +67,9 @@ pub struct Renderer {
     video_sampler: wgpu::Sampler,
     pub surfaces: Vec<RenderSurface>,
     pub monitors: Vec<MonitorDesc>,
+    monitor_sig: Vec<(String, i32, i32, u32, u32)>,
     pub attach_mode: DesktopAttachMode,
-    start_time: Instant,
+    shader_time: f64,
     last_frame_time: Instant,
     frame_counter: u64,
     pub video_frames_rendered: u64,
@@ -273,6 +274,7 @@ impl Renderer {
             ..Default::default()
         });
 
+        let monitor_sig = monitor_topology_signature(&monitors);
         let mut renderer = Self {
             _instance: instance,
             device,
@@ -285,8 +287,9 @@ impl Renderer {
             video_sampler,
             surfaces: Vec::new(),
             monitors,
+            monitor_sig,
             attach_mode: host.mode,
-            start_time: Instant::now(),
+            shader_time: 0.0,
             last_frame_time: Instant::now(),
             frame_counter: 0,
             video_frames_rendered: 0,
@@ -338,9 +341,15 @@ impl Renderer {
         }
     }
 
-    /// Ensure every attached wallpaper HWND is alive, visible, and strictly behind desktop icons.
-    /// Returns `false` if any desktop window or Explorer host disappeared (triggering re-attachment).
+    /// Ensure every attached wallpaper HWND is alive, visible, strictly behind desktop icons,
+    /// and matches the current Windows display topology (monitors / resolutions).
+    /// Returns `false` if Explorer restarted or displays changed (triggering full re-attachment).
     pub fn ensure_surfaces_visible(&self, host: &DesktopHost) -> bool {
+        let current_sig = monitor_topology_signature(&enumerate_monitors());
+        if current_sig != self.monitor_sig {
+            log::info!("Display topology changed (hot-plug or resolution change); rebuilding surfaces...");
+            return false;
+        }
         self.surfaces
             .iter()
             .all(|s| s.window.ensure_visible_behind_icons(host))
@@ -392,6 +401,7 @@ impl Renderer {
         surface_idx: usize,
         frame: &VideoFrameBuffer,
         scaling: VideoScaling,
+        brightness: f32,
     ) {
         if self.vram_released || frame.width == 0 || frame.height == 0 {
             return;
@@ -450,7 +460,8 @@ impl Renderer {
                 video_size: [frame.width as f32, frame.height as f32],
                 scaling_mode: scaling.as_u32(),
                 pixel_format: frame.format.uniform_code(),
-                _pad: [0; 2],
+                brightness: brightness.clamp(0.30, 1.0),
+                _pad: 0,
             };
             self.queue
                 .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
@@ -521,12 +532,15 @@ impl Renderer {
         }
 
         let now = Instant::now();
-        let elapsed = now.duration_since(self.start_time).as_secs_f32();
         let dt = now
             .duration_since(self.last_frame_time)
             .as_secs_f32()
             .clamp(0.0001, 0.25);
         self.last_frame_time = now;
+        let speed = config.playback_speed.clamp(0.25, 2.0);
+        let brightness = config.brightness.clamp(0.30, 1.0);
+        self.shader_time += (dt as f64) * (speed as f64);
+        let elapsed = self.shader_time as f32;
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
         let global_cursor = if config.mouse_reactive {
@@ -546,6 +560,9 @@ impl Renderer {
                 wgpu::CurrentSurfaceTexture::Success(tex)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
                 wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                    let (cw, ch) = surf.window.current_client_size();
+                    surf.config.width = cw.max(1);
+                    surf.config.height = ch.max(1);
                     surf.surface.configure(&self.device, &surf.config);
                     continue;
                 }
@@ -585,8 +602,8 @@ impl Renderer {
                     };
 
                     let uniforms = ShaderUniforms {
-                        i_resolution: [w, h, w / h, 0.0],
-                        i_time_params: [elapsed, dt, self.frame_counter as f32, 0.0],
+                        i_resolution: [w, h, w / h, brightness],
+                        i_time_params: [elapsed, dt * speed, self.frame_counter as f32, 0.0],
                         i_mouse: [mx, my, nx, ny],
                         i_audio_levels: [0.0; 4],
                         i_audio: [[0.0; 4]; 16],
@@ -631,7 +648,8 @@ impl Renderer {
                         ],
                         scaling_mode: config.video_scaling.as_u32(),
                         pixel_format: vs.pixel_format.uniform_code(),
-                        _pad: [0; 2],
+                        brightness,
+                        _pad: 0,
                     };
                     self.queue
                         .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
@@ -700,7 +718,8 @@ impl Renderer {
                     video_size: [1920.0, 1080.0],
                     scaling_mode: 0,
                     pixel_format: VideoPixelFormat::Nv12.uniform_code(),
-                    _pad: [0; 2],
+                    brightness: 1.0,
+                    _pad: 0,
                 };
                 let uniform_buffer =
                     self.device
@@ -797,13 +816,12 @@ impl Renderer {
     }
 }
 
+type RawSurfaceEntry = (Arc<WallpaperWindow>, String, wgpu::Surface<'static>);
+type SurfaceInitResult = (wgpu::Instance, Vec<RawSurfaceEntry>, wgpu::Adapter);
+
 fn init_instance_and_adapter(
     windows: &[(Arc<WallpaperWindow>, String)],
-) -> Result<(
-    wgpu::Instance,
-    Vec<(Arc<WallpaperWindow>, String, wgpu::Surface<'static>)>,
-    wgpu::Adapter,
-)> {
+) -> Result<SurfaceInitResult> {
     let mut last_err = None;
     for backend in [wgpu::Backends::DX12, wgpu::Backends::VULKAN] {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
