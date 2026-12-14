@@ -4,10 +4,15 @@ use crate::config::{
     VideoScaling, deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path,
     normalize_path_key,
 };
+use crate::engine::discover::{
+    DiscoverCategory, DiscoverItem, DiscoverPage, download_discover_wallpaper, fetch_discover_page,
+    load_or_fetch_discover_thumbnail_rgba, search_url,
+};
 use crate::engine::scene3d::{BUILTIN_3D_SCENES, Builtin3DScene, find_builtin_3d};
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
 use crate::engine::steam_workshop::{
-    WorkshopItemType, download_steam_workshop_wallpaper, is_steam_workshop_url,
+    LocalSteamWorkshopItem, WorkshopItemType, download_steam_workshop_wallpaper,
+    import_local_steam_workshop_item, is_steam_workshop_url, scan_local_steam_workshop_items,
 };
 use crate::engine::thumbnail::{
     BUILTIN_THUMB_COUNT, THUMB_HEIGHT, THUMB_WIDTH, extract_video_thumbnail_rgba,
@@ -17,8 +22,8 @@ use crate::engine::thumbnail::{
     render_parallax_thumbnail_rgba,
 };
 use crate::engine::youtube::{
-    DownloadUpdate, ProbeUpdate, QualityTier, VideoProbeInfo, download_youtube_wallpaper,
-    probe_video_qualities, sanitize_video_title,
+    DownloadUpdate, DownloadedVideo, ProbeUpdate, QualityTier, VideoProbeInfo,
+    download_youtube_wallpaper, probe_video_qualities, sanitize_video_title,
 };
 use crate::ipc::{DaemonTelemetry, IpcRequest, IpcResponse, send_request};
 use crate::platform::win32_desktop::{
@@ -36,9 +41,9 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -71,6 +76,7 @@ const TEXT_MUTED: Color32 = Color32::from_rgb(128, 142, 170);
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ActiveView {
     Library,
+    Discover,
     AddWallpaper,
     Settings,
 }
@@ -336,6 +342,7 @@ enum UiIpcCmd {
         source_label: Option<String>,
         kind: Option<CustomWallpaperKind>,
         apply: bool,
+        monitor: Option<String>,
     },
     DeleteWallpaper {
         seq: u64,
@@ -476,6 +483,7 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                         source_label,
                         kind,
                         apply,
+                        monitor,
                     } => {
                         match send_or_autostart_daemon(IpcRequest::ImportVideo {
                             name,
@@ -484,6 +492,7 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             source_label,
                             kind,
                             apply,
+                            monitor,
                         }) {
                             Ok(IpcResponse::Imported { .. }) => {
                                 if let Ok(IpcResponse::Status { telemetry }) =
@@ -596,6 +605,77 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
     (cmd_tx, ev_rx)
 }
 
+/// Clear stale errors and dismiss previously inspected Step 2 metadata whenever the user edits
+/// or clears the always-visible URL box.
+fn apply_url_input_edit(flow: &mut VideoUrlFlowState, url_error: &mut Option<String>) {
+    *url_error = None;
+    if matches!(flow, VideoUrlFlowState::Selecting { .. }) {
+        *flow = VideoUrlFlowState::Idle;
+    }
+}
+
+/// Completely reset the URL input box, inspected metadata, and error state after a download finishes.
+fn reset_url_flow_after_download(
+    input: &mut String,
+    flow: &mut VideoUrlFlowState,
+    url_error: &mut Option<String>,
+) {
+    input.clear();
+    *flow = VideoUrlFlowState::Idle;
+    *url_error = None;
+}
+
+struct DiscoverDownloadTask {
+    item_title: String,
+    cancel: Arc<AtomicBool>,
+    rx: Receiver<DownloadUpdate>,
+    status: String,
+    progress: f32,
+    target_monitor: Option<String>,
+}
+
+type DiscoverPageResult = (u64, bool, Result<DiscoverPage, String>);
+type DiscoverThumbChannels = (Sender<(String, String)>, Receiver<(String, Option<Vec<u8>>)>);
+
+fn spawn_discover_thumb_pool(egui_ctx: egui::Context) -> DiscoverThumbChannels {
+    let (job_tx, job_rx) = mpsc::channel::<(String, String)>();
+    let (res_tx, res_rx) = mpsc::channel::<(String, Option<Vec<u8>>)>();
+    let shared_rx = Arc::new(Mutex::new(job_rx));
+
+    for worker_idx in 0..4 {
+        let rx_clone = Arc::clone(&shared_rx);
+        let tx_clone = res_tx.clone();
+        let ctx_clone = egui_ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("ourwallpaper-discover-thumb-{worker_idx}"))
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let guard = match rx_clone.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        guard.recv().ok()
+                    };
+                    let Some((id, url)) = job else {
+                        break;
+                    };
+                    let rgba = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        load_or_fetch_discover_thumbnail_rgba(&id, &url).ok()
+                    }))
+                    .ok()
+                    .flatten();
+                    if tx_clone.send((id, rgba)).is_err() {
+                        break;
+                    }
+                    ctx_clone.request_repaint();
+                }
+            });
+    }
+
+    (job_tx, res_rx)
+}
+
 struct ControlPanelApp {
     view: ActiveView,
     telemetry: Option<DaemonTelemetry>,
@@ -628,10 +708,38 @@ struct ControlPanelApp {
     thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
     thumb_tx: Sender<(String, Option<Vec<u8>>)>,
 
-    // Two-step Multi-Platform Video URL Quality & FPS picker state
+    // Built-In Online 4K Wallpaper Browser (`Discover` tab)
+    discover_category: DiscoverCategory,
+    discover_search_input: String,
+    discover_active_query: String,
+    discover_items: Vec<DiscoverItem>,
+    discover_next_page: Option<String>,
+    discover_loading: bool,
+    discover_loading_more: bool,
+    discover_error: Option<String>,
+    discover_loaded_once: bool,
+    discover_req_seq: u64,
+    discover_page_tx: Sender<DiscoverPageResult>,
+    discover_page_rx: Receiver<DiscoverPageResult>,
+    discover_thumb_job_tx: Sender<(String, String)>,
+    discover_thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
+    discover_thumbs: HashMap<String, TextureHandle>,
+    discover_thumbs_queued: HashSet<String>,
+    discover_downloads: HashMap<String, DiscoverDownloadTask>,
+
+    // Two-step Multi-Platform Video URL Quality & FPS picker state (always-visible URL input)
     video_url_input: String,
     url_flow: VideoUrlFlowState,
     url_error: Option<String>,
+
+    // 1-Click Local Steam Workshop Library Scanner (`Add Wallpaper` card)
+    steam_scan_loading: bool,
+    steam_scan_done: bool,
+    steam_local_items: Vec<LocalSteamWorkshopItem>,
+    steam_scan_rx: Option<Receiver<Vec<LocalSteamWorkshopItem>>>,
+    steam_importing_id: Option<String>,
+    steam_import_rx: Option<Receiver<(String, Result<DownloadedVideo, String>)>>,
+    steam_notice: Option<String>,
 
     // Automated `--ui-smoke-test` 3-pane geometry verification state
     smoke_test: bool,
@@ -654,6 +762,9 @@ impl ControlPanelApp {
         let init_t0 = Instant::now();
         let (thumb_tx, thumb_rx) = mpsc::channel();
         let (ipc_tx, ipc_rx) = spawn_ipc_worker(cc.egui_ctx.clone());
+        let (discover_page_tx, discover_page_rx) = mpsc::channel();
+        let (discover_thumb_job_tx, discover_thumb_rx) =
+            spawn_discover_thumb_pool(cc.egui_ctx.clone());
 
         let shared_wgpu = cc
             .wgpu_render_state
@@ -725,9 +836,33 @@ impl ControlPanelApp {
             video_thumb_in_flight: HashSet::new(),
             thumb_rx,
             thumb_tx,
+            discover_category: DiscoverCategory::Trending,
+            discover_search_input: String::new(),
+            discover_active_query: String::new(),
+            discover_items: Vec::new(),
+            discover_next_page: None,
+            discover_loading: false,
+            discover_loading_more: false,
+            discover_error: None,
+            discover_loaded_once: false,
+            discover_req_seq: 0,
+            discover_page_tx,
+            discover_page_rx,
+            discover_thumb_job_tx,
+            discover_thumb_rx,
+            discover_thumbs: HashMap::new(),
+            discover_thumbs_queued: HashSet::new(),
+            discover_downloads: HashMap::new(),
             video_url_input: String::new(),
             url_flow: VideoUrlFlowState::Idle,
             url_error: None,
+            steam_scan_loading: false,
+            steam_scan_done: false,
+            steam_local_items: Vec::new(),
+            steam_scan_rx: None,
+            steam_importing_id: None,
+            steam_import_rx: None,
+            steam_notice: None,
             smoke_test,
             smoke_started: Instant::now(),
             init_ms: 0.0,
@@ -1033,6 +1168,7 @@ impl ControlPanelApp {
             let path_str = video.path.to_string_lossy().to_string();
             let source_label = video.source_label.clone();
             let kind = video.kind.clone();
+            let target_monitor = self.selected_monitor.clone();
 
             self.insert_local_custom_wallpaper(
                 final_name.clone(),
@@ -1040,10 +1176,14 @@ impl ControlPanelApp {
                 kind.clone(),
                 source_label.clone(),
                 true,
+                target_monitor.as_deref(),
             );
             self.queue_missing_video_thumbnails(ctx.clone());
-            self.video_url_input.clear();
-            self.url_error = None;
+            reset_url_flow_after_download(
+                &mut self.video_url_input,
+                &mut self.url_flow,
+                &mut self.url_error,
+            );
             self.error_banner = None;
             self.library_filter = LibraryFilter::All;
             self.search_query.clear();
@@ -1058,6 +1198,7 @@ impl ControlPanelApp {
                 source_label: Some(source_label),
                 kind: Some(kind),
                 apply: true,
+                monitor: target_monitor,
             });
         }
     }
@@ -1069,7 +1210,8 @@ impl ControlPanelApp {
         kind: CustomWallpaperKind,
         description: String,
         make_active: bool,
-    ) {
+        target_monitor: Option<&str>,
+    ) -> String {
         let key = normalize_path_key(&path);
         let id = if let Some(pos) = self
             .local_config
@@ -1100,8 +1242,405 @@ impl ControlPanelApp {
         };
 
         if make_active {
-            self.local_config.active_wallpaper = id;
-            self.local_config.per_monitor_wallpapers.clear();
+            if let Some(mon) = target_monitor {
+                self.local_config
+                    .per_monitor_wallpapers
+                    .insert(mon.to_string(), id.clone());
+            } else {
+                self.local_config.active_wallpaper = id.clone();
+                self.local_config.per_monitor_wallpapers.clear();
+            }
+        }
+        id
+    }
+
+    fn find_installed_discover_wallpaper_id(&self, item: &DiscoverItem) -> Option<String> {
+        let tag = item.file_id_tag().to_ascii_lowercase();
+        self.local_config
+            .custom_wallpapers
+            .iter()
+            .find(|cw| cw.path.to_ascii_lowercase().contains(&tag))
+            .map(|cw| cw.id.clone())
+    }
+
+    fn find_installed_steam_wallpaper_id(&self, item: &LocalSteamWorkshopItem) -> Option<String> {
+        let tag = format!("[steam_{}]", item.item_id).to_ascii_lowercase();
+        let norm_title = item.title.trim().to_ascii_lowercase();
+        self.local_config
+            .custom_wallpapers
+            .iter()
+            .find(|cw| {
+                cw.path.to_ascii_lowercase().contains(&tag)
+                    || (cw.description.to_ascii_lowercase().contains("steam workshop")
+                        && cw.name.trim().to_ascii_lowercase() == norm_title)
+            })
+            .map(|cw| cw.id.clone())
+    }
+
+    fn request_discover_page(&mut self, ctx: &egui::Context, url: String, append: bool) {
+        self.discover_loaded_once = true;
+        self.discover_req_seq = self.discover_req_seq.wrapping_add(1);
+        let req_seq = self.discover_req_seq;
+        self.discover_error = None;
+        if append {
+            self.discover_loading_more = true;
+        } else {
+            self.discover_loading = true;
+            self.discover_loading_more = false;
+            self.discover_items.clear();
+            self.discover_next_page = None;
+        }
+
+        let tx = self.discover_page_tx.clone();
+        let bg_ctx = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-discover-fetch".to_string())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    fetch_discover_page(&url).map_err(|e| e.to_string())
+                }))
+                .unwrap_or_else(|_| Err("Unexpected error loading Discover catalog.".to_string()));
+                let _ = tx.send((req_seq, append, res));
+                bg_ctx.request_repaint();
+            });
+    }
+
+    fn queue_discover_thumbnails(&mut self) {
+        for item in &self.discover_items {
+            if self.discover_thumbs.contains_key(&item.id)
+                || self.discover_thumbs_queued.contains(&item.id)
+            {
+                continue;
+            }
+            self.discover_thumbs_queued.insert(item.id.clone());
+            let _ = self
+                .discover_thumb_job_tx
+                .send((item.id.clone(), item.thumb_url.clone()));
+        }
+    }
+
+    fn start_discover_download(&mut self, ctx: &egui::Context, item: DiscoverItem) {
+        if self.discover_downloads.contains_key(&item.id) {
+            return;
+        }
+
+        let item_id = item.id.clone();
+        let item_title = item.title.clone();
+        let out_dir = self.local_config.resolved_wallpapers_dir();
+        let target_monitor = self.selected_monitor.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let bg_ctx = ctx.clone();
+
+        self.discover_downloads.insert(
+            item_id,
+            DiscoverDownloadTask {
+                item_title,
+                cancel,
+                rx,
+                status: "Connecting...".to_string(),
+                progress: 0.0,
+                target_monitor,
+            },
+        );
+
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-discover-dl".to_string())
+            .spawn(move || {
+                let tx_u = tx.clone();
+                let ctx_u = bg_ctx.clone();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    download_discover_wallpaper(&item, &out_dir, cancel_bg, move |u| {
+                        let _ = tx_u.send(u);
+                        ctx_u.request_repaint();
+                    })
+                }));
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        let _ = tx.send(DownloadUpdate::Failed(err.to_string()));
+                        bg_ctx.request_repaint();
+                    }
+                    Err(_) => {
+                        let _ = tx.send(DownloadUpdate::Failed(
+                            "Unexpected error while downloading wallpaper.".to_string(),
+                        ));
+                        bg_ctx.request_repaint();
+                    }
+                }
+            });
+    }
+
+    fn poll_discover_events(&mut self, ctx: &egui::Context) {
+        // 1. Page results
+        while let Ok((seq, append, res)) = self.discover_page_rx.try_recv() {
+            if seq != self.discover_req_seq {
+                continue;
+            }
+            self.discover_loading = false;
+            self.discover_loading_more = false;
+            match res {
+                Ok(page) => {
+                    self.discover_error = None;
+                    if append {
+                        let mut existing: HashSet<String> =
+                            self.discover_items.iter().map(|i| i.id.clone()).collect();
+                        for it in page.items {
+                            if existing.insert(it.id.clone()) {
+                                self.discover_items.push(it);
+                            }
+                        }
+                    } else {
+                        self.discover_items = page.items;
+                    }
+                    self.discover_next_page = page.next_page_url;
+                    self.queue_discover_thumbnails();
+                }
+                Err(err) => {
+                    self.discover_error = Some(err);
+                }
+            }
+        }
+
+        // 2. Async cached thumbnails
+        while let Ok((id, maybe_rgba)) = self.discover_thumb_rx.try_recv() {
+            if let Some(rgba) = maybe_rgba {
+                let img = ColorImage::from_rgba_unmultiplied(
+                    [THUMB_WIDTH as usize, THUMB_HEIGHT as usize],
+                    &rgba,
+                );
+                let handle =
+                    ctx.load_texture(format!("discover_thumb_{id}"), img, TextureOptions::LINEAR);
+                self.discover_thumbs.insert(id, handle);
+            }
+        }
+
+        // Keep GPU thumbnail cache bounded during long Discover sessions
+        if self.discover_thumbs.len() > 220 {
+            let visible: HashSet<&str> = self
+                .discover_items
+                .iter()
+                .map(|i| i.id.as_str())
+                .collect();
+            self.discover_thumbs
+                .retain(|k, _| visible.contains(k.as_str()));
+            self.discover_thumbs_queued
+                .retain(|k| visible.contains(k.as_str()));
+        }
+
+        // 3. Per-card active Discover downloads
+        let mut finished_ids: Vec<String> = Vec::new();
+        let mut completed_imports: Vec<(String, DownloadedVideo, Option<String>)> = Vec::new();
+        let mut failed_msgs: Vec<String> = Vec::new();
+
+        for (id, task) in &mut self.discover_downloads {
+            loop {
+                match task.rx.try_recv() {
+                    Ok(DownloadUpdate::Status(msg)) => {
+                        task.status = msg;
+                    }
+                    Ok(DownloadUpdate::Progress { fraction, message }) => {
+                        task.progress = fraction;
+                        task.status = message;
+                    }
+                    Ok(DownloadUpdate::Completed(video)) => {
+                        task.progress = 1.0;
+                        task.status = "Applying wallpaper...".to_string();
+                        completed_imports.push((
+                            id.clone(),
+                            video,
+                            task.target_monitor.clone(),
+                        ));
+                        finished_ids.push(id.clone());
+                        break;
+                    }
+                    Ok(DownloadUpdate::Cancelled) => {
+                        finished_ids.push(id.clone());
+                        break;
+                    }
+                    Ok(DownloadUpdate::Failed(err)) => {
+                        failed_msgs.push(format!("{}: {err}", task.item_title));
+                        finished_ids.push(id.clone());
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        finished_ids.push(id.clone());
+                        break;
+                    }
+                }
+            }
+        }
+
+        for id in finished_ids {
+            self.discover_downloads.remove(&id);
+        }
+        if let Some(msg) = failed_msgs.into_iter().last() {
+            self.error_banner = Some(msg);
+        }
+
+        for (discover_id, video, target_monitor) in completed_imports {
+            let final_name = sanitize_video_title(&video.title);
+            let path_str = video.path.to_string_lossy().to_string();
+            let source_label = video.source_label.clone();
+            let kind = video.kind.clone();
+
+            let wp_id = self.insert_local_custom_wallpaper(
+                final_name.clone(),
+                path_str.clone(),
+                kind.clone(),
+                source_label.clone(),
+                true,
+                target_monitor.as_deref(),
+            );
+            // Instantly seed the Right Inspector preview with the cached Discover thumbnail
+            if let Some(tex) = self.discover_thumbs.get(&discover_id).cloned() {
+                self.thumbnails.insert(wp_id, tex);
+            } else {
+                self.queue_missing_video_thumbnails(ctx.clone());
+            }
+            self.error_banner = None;
+
+            self.mutation_seq = self.mutation_seq.wrapping_add(1);
+            let _ = self.ipc_tx.send(UiIpcCmd::ImportVideo {
+                seq: self.mutation_seq,
+                name: final_name,
+                path: path_str,
+                from_youtube: true,
+                source_label: Some(source_label),
+                kind: Some(kind),
+                apply: true,
+                monitor: target_monitor,
+            });
+        }
+    }
+
+    fn start_local_steam_scan(&mut self, ctx: &egui::Context) {
+        if self.steam_scan_loading {
+            return;
+        }
+        self.steam_scan_loading = true;
+        self.steam_notice = None;
+        let (tx, rx) = mpsc::channel();
+        self.steam_scan_rx = Some(rx);
+        let bg_ctx = ctx.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-steam-scan".to_string())
+            .spawn(move || {
+                let items = std::panic::catch_unwind(std::panic::AssertUnwindSafe(
+                    scan_local_steam_workshop_items,
+                ))
+                .unwrap_or_default();
+                let _ = tx.send(items);
+                bg_ctx.request_repaint();
+            });
+    }
+
+    fn start_local_steam_import(
+        &mut self,
+        ctx: &egui::Context,
+        item: LocalSteamWorkshopItem,
+    ) {
+        if self.steam_importing_id.is_some() {
+            return;
+        }
+        let item_id = item.item_id.clone();
+        let out_dir = self.local_config.resolved_wallpapers_dir();
+        let (tx, rx) = mpsc::channel();
+        self.steam_importing_id = Some(item_id.clone());
+        self.steam_import_rx = Some(rx);
+        self.steam_notice = None;
+        let bg_ctx = ctx.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-steam-import".to_string())
+            .spawn(move || {
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    import_local_steam_workshop_item(&item, &out_dir).map_err(|e| e.to_string())
+                }))
+                .unwrap_or_else(|_| Err("Unexpected error importing local Steam item.".to_string()));
+                let _ = tx.send((item_id, res));
+                bg_ctx.request_repaint();
+            });
+    }
+
+    fn poll_local_steam_events(&mut self, ctx: &egui::Context) {
+        if let Some(ref rx) = self.steam_scan_rx {
+            match rx.try_recv() {
+                Ok(items) => {
+                    self.steam_local_items = items;
+                    self.steam_scan_loading = false;
+                    self.steam_scan_done = true;
+                    self.steam_scan_rx = None;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.steam_scan_loading = false;
+                    self.steam_scan_done = true;
+                    self.steam_scan_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        let mut finished_import: Option<(String, Result<DownloadedVideo, String>)> = None;
+        let mut clear_import_rx = false;
+        if let Some(ref rx) = self.steam_import_rx {
+            match rx.try_recv() {
+                Ok(res) => {
+                    finished_import = Some(res);
+                    clear_import_rx = true;
+                }
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.steam_importing_id = None;
+                    clear_import_rx = true;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if clear_import_rx {
+            self.steam_import_rx = None;
+            self.steam_importing_id = None;
+        }
+
+        if let Some((_item_id, outcome)) = finished_import {
+            match outcome {
+                Ok(video) => {
+                    let final_name = sanitize_video_title(&video.title);
+                    let path_str = video.path.to_string_lossy().to_string();
+                    let source_label = video.source_label.clone();
+                    let kind = video.kind.clone();
+                    let target_monitor = self.selected_monitor.clone();
+
+                    self.insert_local_custom_wallpaper(
+                        final_name.clone(),
+                        path_str.clone(),
+                        kind.clone(),
+                        source_label.clone(),
+                        true,
+                        target_monitor.as_deref(),
+                    );
+                    self.queue_missing_video_thumbnails(ctx.clone());
+                    self.steam_notice = None;
+                    self.error_banner = None;
+
+                    self.mutation_seq = self.mutation_seq.wrapping_add(1);
+                    let _ = self.ipc_tx.send(UiIpcCmd::ImportVideo {
+                        seq: self.mutation_seq,
+                        name: final_name,
+                        path: path_str,
+                        from_youtube: true,
+                        source_label: Some(source_label),
+                        kind: Some(kind),
+                        apply: true,
+                        monitor: target_monitor,
+                    });
+                }
+                Err(err) => {
+                    self.steam_notice = Some(err);
+                }
+            }
         }
     }
 
@@ -1379,6 +1918,16 @@ impl ControlPanelApp {
         ui.add_space(3.0);
         if sidebar_nav_item(
             ui,
+            "nav_discover",
+            "Discover",
+            NavIconKind::DiscoverCompass,
+            self.view == ActiveView::Discover,
+        ) {
+            self.view = ActiveView::Discover;
+        }
+        ui.add_space(3.0);
+        if sidebar_nav_item(
+            ui,
             "nav_add",
             "Add Wallpaper",
             NavIconKind::AddCloud,
@@ -1521,6 +2070,9 @@ impl ControlPanelApp {
             self.confirm_delete_id = None;
             if self.view == ActiveView::Library {
                 self.request_async_poll(true);
+            } else if self.view == ActiveView::Discover && !self.discover_loaded_once {
+                let url = self.discover_category.page_url(1);
+                self.request_discover_page(ui.ctx(), url, false);
             }
         }
     }
@@ -2259,6 +2811,337 @@ impl ControlPanelApp {
         }
     }
 
+    fn render_discover_stage(&mut self, ui: &mut egui::Ui) {
+        if !self.discover_loaded_once && !self.discover_loading {
+            let url = self.discover_category.page_url(1);
+            self.request_discover_page(ui.ctx(), url, false);
+        }
+
+        let mut trigger_search = false;
+        let mut clear_search = false;
+        let mut switch_category: Option<DiscoverCategory> = None;
+        let mut trigger_retry = false;
+        let mut trigger_load_more: Option<String> = None;
+
+        // Top Header + Live Online Search Row
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(
+                    RichText::new("Discover")
+                        .font(FontId::proportional(19.0))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                let subtitle = if !self.discover_active_query.is_empty() {
+                    format!(
+                        "Results for \"{}\" · Click any wallpaper to download & apply",
+                        self.discover_active_query
+                    )
+                } else {
+                    format!(
+                        "{} · Direct 4K & HD live wallpapers — 1-click download & apply",
+                        self.discover_category.label()
+                    )
+                };
+                ui.label(
+                    RichText::new(subtitle)
+                        .font(FontId::proportional(11.5))
+                        .color(TEXT_MUTED),
+                );
+            });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let search_btn = egui::Button::new(
+                    RichText::new("Search")
+                        .size(11.5)
+                        .strong()
+                        .color(Color32::from_rgb(8, 12, 20)),
+                )
+                .fill(ACCENT_CYAN)
+                .corner_radius(CornerRadius::same(16))
+                .min_size(Vec2::new(66.0, 29.0));
+                if ui.add(search_btn).clicked() {
+                    trigger_search = true;
+                }
+
+                Frame::new()
+                    .fill(BG_INPUT)
+                    .corner_radius(CornerRadius::same(18))
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(12, 5))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (mag_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            paint_search_icon(ui.painter(), mag_rect, TEXT_MUTED);
+                            ui.add_space(2.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.discover_search_input)
+                                    .id_salt("studio_discover_search")
+                                    .hint_text("Search 4K live wallpapers...")
+                                    .frame(Frame::NONE)
+                                    .desired_width(196.0),
+                            );
+                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                                trigger_search = true;
+                            }
+                            if !self.discover_search_input.is_empty()
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("×").size(14.0).color(TEXT_MUTED),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Clear search")
+                                    .clicked()
+                            {
+                                clear_search = true;
+                            }
+                        });
+                    });
+            });
+        });
+
+        ui.add_space(12.0);
+
+        // Category Filter Pills Row
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            for cat in DiscoverCategory::ALL {
+                let is_sel =
+                    self.discover_active_query.is_empty() && self.discover_category == cat;
+                if animated_pill(
+                    ui,
+                    ("discover_cat", cat),
+                    cat.label(),
+                    is_sel,
+                    true,
+                    ACCENT_CYAN,
+                )
+                .clicked()
+                {
+                    switch_category = Some(cat);
+                }
+            }
+        });
+
+        ui.add_space(14.0);
+
+        // Error state with Retry
+        if let Some(ref err_msg) = self.discover_error {
+            Frame::new()
+                .fill(Color32::from_rgb(20, 14, 24))
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.8)))
+                .inner_margin(Margin::symmetric(14, 10))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 30.0).max(280.0));
+                    ui.horizontal(|ui| {
+                        ui.label(RichText::new(err_msg).color(ACCENT_ROSE).size(12.5));
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Retry")
+                                            .strong()
+                                            .size(11.5)
+                                            .color(Color32::from_rgb(8, 12, 20)),
+                                    )
+                                    .fill(ACCENT_CYAN)
+                                    .corner_radius(CornerRadius::same(7)),
+                                )
+                                .clicked()
+                            {
+                                trigger_retry = true;
+                            }
+                        });
+                    });
+                });
+            ui.add_space(12.0);
+        }
+
+        // Responsive 2/3-column grid geometry matching Library Studio cards
+        let spacing = 14.0;
+        let avail_w = (ui.available_width() - 4.0).max(400.0);
+        let cols: usize = if avail_w >= 820.0 { 3 } else { 2 };
+        let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor();
+        let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+
+        let active_id = self.current_active_wallpaper_id();
+        let mut clicked_apply_id: Option<String> = None;
+        let mut clicked_download: Option<DiscoverItem> = None;
+        let mut clicked_cancel_id: Option<String> = None;
+
+        if self.discover_loading && self.discover_items.is_empty() {
+            // Smooth animated loading skeletons while fetching catalog page asynchronously
+            let skeleton_rows = 3usize;
+            let time = ui.ctx().input(|i| i.time);
+            for _ in 0..skeleton_rows {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    for _ in 0..cols {
+                        let (rect, _) =
+                            ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
+                        paint_skeleton_placeholder(ui.painter(), rect, CornerRadius::same(10), time);
+                    }
+                });
+                ui.add_space(spacing);
+            }
+        } else if self.discover_items.is_empty() && self.discover_error.is_none() {
+            Frame::new()
+                .fill(BG_CARD)
+                .corner_radius(CornerRadius::same(12))
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .inner_margin(Margin::same(28))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 58.0).max(320.0));
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("No wallpapers found for this search")
+                                .font(FontId::proportional(15.0))
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(
+                                "Try a shorter keyword or pick one of the categories above.",
+                            )
+                            .font(FontId::proportional(12.0))
+                            .color(TEXT_MUTED),
+                        );
+                        if !self.discover_active_query.is_empty() {
+                            ui.add_space(12.0);
+                            if ui.button("Back to Trending").clicked() {
+                                clear_search = true;
+                            }
+                        }
+                    });
+                });
+        } else {
+            let items_snapshot = self.discover_items.clone();
+            let time = ui.ctx().input(|i| i.time);
+
+            for row in items_snapshot.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    for item in row {
+                        let installed_id = self.find_installed_discover_wallpaper_id(item);
+                        let is_active = installed_id
+                            .as_deref()
+                            .is_some_and(|id| id == active_id.as_str());
+                        let thumb = self.discover_thumbs.get(&item.id);
+                        let dl_state = self
+                            .discover_downloads
+                            .get(&item.id)
+                            .map(|t| (t.progress, t.status.as_str()));
+
+                        match draw_discover_card(
+                            ui,
+                            item,
+                            thumb,
+                            card_w,
+                            installed_id.is_some(),
+                            is_active,
+                            dl_state,
+                            time,
+                        ) {
+                            DiscoverCardAction::DownloadAndApply => {
+                                clicked_download = Some(item.clone());
+                            }
+                            DiscoverCardAction::ApplyInstalled => {
+                                if let Some(id) = installed_id {
+                                    clicked_apply_id = Some(id);
+                                }
+                            }
+                            DiscoverCardAction::CancelDownload => {
+                                clicked_cancel_id = Some(item.id.clone());
+                            }
+                            DiscoverCardAction::None => {}
+                        }
+                    }
+                });
+                ui.add_space(spacing);
+            }
+
+            // Pagination (`Load More`)
+            if let Some(ref next_url) = self.discover_next_page {
+                ui.add_space(6.0);
+                ui.vertical_centered(|ui| {
+                    if self.discover_loading_more {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Loading more wallpapers...")
+                                    .font(FontId::proportional(12.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    } else {
+                        let more_btn = egui::Button::new(
+                            RichText::new("Load More Wallpapers")
+                                .strong()
+                                .size(12.5)
+                                .color(TEXT_PRIMARY),
+                        )
+                        .fill(BG_CARD)
+                        .stroke(Stroke::new(1.0, ACCENT_CYAN.linear_multiply(0.75)))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(200.0, 36.0));
+                        if ui.add(more_btn).clicked() {
+                            trigger_load_more = Some(next_url.clone());
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+            }
+        }
+
+        // Dispatch actions cleanly after UI borrowing ends
+        if clear_search {
+            self.discover_search_input.clear();
+            self.discover_active_query.clear();
+            let url = self.discover_category.page_url(1);
+            self.request_discover_page(ui.ctx(), url, false);
+        } else if trigger_search {
+            let q = self.discover_search_input.trim().to_string();
+            self.discover_active_query = q.clone();
+            let url = if q.is_empty() {
+                self.discover_category.page_url(1)
+            } else {
+                search_url(&q)
+            };
+            self.request_discover_page(ui.ctx(), url, false);
+        } else if let Some(cat) = switch_category {
+            self.discover_category = cat;
+            self.discover_search_input.clear();
+            self.discover_active_query.clear();
+            let url = cat.page_url(1);
+            self.request_discover_page(ui.ctx(), url, false);
+        } else if trigger_retry {
+            let url = if self.discover_active_query.is_empty() {
+                self.discover_category.page_url(1)
+            } else {
+                search_url(&self.discover_active_query)
+            };
+            self.request_discover_page(ui.ctx(), url, false);
+        } else if let Some(next_url) = trigger_load_more {
+            self.request_discover_page(ui.ctx(), next_url, true);
+        }
+
+        if let Some(cancel_id) = clicked_cancel_id
+            && let Some(task) = self.discover_downloads.get(&cancel_id)
+        {
+            task.cancel.store(true, Ordering::SeqCst);
+        } else if let Some(apply_id) = clicked_apply_id {
+            self.apply_wallpaper_async(&apply_id);
+        } else if let Some(item) = clicked_download {
+            self.start_discover_download(ui.ctx(), item);
+        }
+    }
+
     fn render_add_wallpaper_stage(&mut self, ui: &mut egui::Ui) {
         ui.label(
             RichText::new("Add Wallpaper")
@@ -2277,10 +3160,12 @@ impl ControlPanelApp {
 
         let mut trigger_probe = false;
         let mut trigger_download: Option<(VideoProbeInfo, String, QualityTier, u32)> = None;
-        let mut trigger_reset = false;
+        let mut trigger_url_clear = false;
+        let mut url_was_edited = false;
+        let is_busy = self.is_url_busy();
         let save_dir = self.local_config.resolved_wallpapers_dir();
 
-        // Card 1: Multi-Platform Video URL Importer (8x parallel connections + MB/s + ETA)
+        // Card 1: Multi-Platform Video URL Importer (always-visible URL input + auto-reset)
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
@@ -2326,39 +3211,91 @@ impl ControlPanelApp {
                 );
                 ui.add_space(14.0);
 
-                match &mut self.url_flow {
-                    VideoUrlFlowState::Idle => {
-                        ui.horizontal(|ui| {
-                            let button_w = 148.0;
-                            let input_w = (inner_w - button_w - 10.0).max(200.0);
+                // Permanently visible URL bar with inline `×` clear button
+                ui.horizontal(|ui| {
+                    let button_w = 148.0;
+                    let box_w = (inner_w - button_w - 10.0).max(200.0);
+                    let show_clear = !self.video_url_input.is_empty() && !is_busy;
+                    let edit_w = (box_w - if show_clear { 36.0 } else { 18.0 }).max(140.0);
 
-                            let enter_pressed = ui
-                                .add(
+                    let mut enter_pressed = false;
+                    Frame::new()
+                        .fill(BG_INPUT)
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(
+                            1.0,
+                            if is_busy {
+                                BORDER_PANEL
+                            } else {
+                                BORDER_SUBTLE
+                            },
+                        ))
+                        .inner_margin(Margin::symmetric(10, 6))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                let resp = ui.add_enabled(
+                                    !is_busy,
                                     egui::TextEdit::singleline(&mut self.video_url_input)
                                         .id_salt("studio_url_input")
                                         .hint_text(
                                             "Paste link from YouTube, Steam Workshop, X, Instagram, TikTok...",
                                         )
-                                        .desired_width(input_w)
-                                        .margin(Margin::symmetric(10, 8)),
-                                )
-                                .lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
-
-                            let btn = egui::Button::new(
-                                RichText::new("Inspect / Download")
-                                    .strong()
-                                    .color(Color32::from_rgb(8, 12, 20)),
-                            )
-                            .fill(ACCENT_CYAN)
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(button_w, 34.0));
-
-                            if ui.add(btn).clicked() || enter_pressed {
-                                trigger_probe = true;
-                            }
+                                        .frame(Frame::NONE)
+                                        .desired_width(edit_w),
+                                );
+                                if resp.changed() {
+                                    url_was_edited = true;
+                                }
+                                if !is_busy
+                                    && resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    enter_pressed = true;
+                                }
+                                if show_clear
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("×").size(15.0).color(TEXT_MUTED),
+                                            )
+                                            .frame(false),
+                                        )
+                                        .on_hover_text("Clear link")
+                                        .clicked()
+                                {
+                                    trigger_url_clear = true;
+                                }
+                            });
                         });
+
+                    let btn = egui::Button::new(
+                        RichText::new("Inspect / Download")
+                            .strong()
+                            .color(if is_busy {
+                                TEXT_MUTED
+                            } else {
+                                Color32::from_rgb(8, 12, 20)
+                            }),
+                    )
+                    .fill(if is_busy {
+                        Color32::from_rgb(24, 32, 50)
+                    } else {
+                        ACCENT_CYAN
+                    })
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(button_w, 34.0));
+
+                    if ui.add_enabled(!is_busy, btn).clicked() || enter_pressed {
+                        trigger_probe = true;
                     }
+                });
+
+                if !matches!(self.url_flow, VideoUrlFlowState::Idle) {
+                    ui.add_space(12.0);
+                }
+
+                match &mut self.url_flow {
+                    VideoUrlFlowState::Idle => {}
                     VideoUrlFlowState::Probing {
                         cancel,
                         status,
@@ -2532,35 +3469,22 @@ impl ControlPanelApp {
 
                         ui.add_space(14.0);
 
-                        ui.horizontal(|ui| {
-                            let dl_btn = egui::Button::new(
-                                RichText::new("Download & Apply")
-                                    .strong()
-                                    .color(Color32::from_rgb(8, 12, 20)),
-                            )
-                            .fill(ACCENT_CYAN)
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(164.0, 36.0));
-                            if ui.add(dl_btn).clicked() {
-                                trigger_download = Some((
-                                    info.clone(),
-                                    custom_name.clone(),
-                                    *selected_tier,
-                                    *selected_fps,
-                                ));
-                            }
-
-                            ui.add_space(6.0);
-
-                            let reset_btn = egui::Button::new(
-                                RichText::new("Reset / Change Link").color(TEXT_MUTED),
-                            )
-                            .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(146.0, 36.0));
-                            if ui.add(reset_btn).clicked() {
-                                trigger_reset = true;
-                            }
-                        });
+                        let dl_btn = egui::Button::new(
+                            RichText::new("Download & Apply")
+                                .strong()
+                                .color(Color32::from_rgb(8, 12, 20)),
+                        )
+                        .fill(ACCENT_CYAN)
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(164.0, 36.0));
+                        if ui.add(dl_btn).clicked() {
+                            trigger_download = Some((
+                                info.clone(),
+                                custom_name.clone(),
+                                *selected_tier,
+                                *selected_fps,
+                            ));
+                        }
                     }
                     VideoUrlFlowState::Downloading {
                         info,
@@ -2704,13 +3628,17 @@ impl ControlPanelApp {
                 }
             });
 
+        if trigger_url_clear {
+            self.video_url_input.clear();
+            apply_url_input_edit(&mut self.url_flow, &mut self.url_error);
+        } else if url_was_edited {
+            apply_url_input_edit(&mut self.url_flow, &mut self.url_error);
+        }
+
         if trigger_probe {
             self.start_video_url_probe(ui.ctx());
         } else if let Some((info, custom_name, tier, fps)) = trigger_download {
             self.start_video_url_download(ui.ctx(), info, custom_name, tier, fps);
-        } else if trigger_reset {
-            self.url_flow = VideoUrlFlowState::Idle;
-            self.url_error = None;
         }
 
         ui.add_space(14.0);
@@ -2781,12 +3709,14 @@ impl ControlPanelApp {
                         _ => "Local hardware-accelerated video".to_string(),
                     };
                     let path_str = path.to_string_lossy().to_string();
+                    let target_monitor = self.selected_monitor.clone();
                     self.insert_local_custom_wallpaper(
                         default_name.clone(),
                         path_str.clone(),
                         kind.clone(),
                         desc.clone(),
                         true,
+                        target_monitor.as_deref(),
                     );
                     self.queue_missing_video_thumbnails(ui.ctx().clone());
                     self.error_banner = None;
@@ -2803,9 +3733,251 @@ impl ControlPanelApp {
                         source_label: Some(desc),
                         kind: Some(kind),
                         apply: true,
+                        monitor: target_monitor,
                     });
                 }
             });
+
+        ui.add_space(14.0);
+
+        // Card 3: 1-Click Local Steam Workshop Library Importer
+        let mut trigger_steam_scan = false;
+        let mut trigger_steam_import: Option<LocalSteamWorkshopItem> = None;
+        let mut trigger_steam_apply_id: Option<String> = None;
+
+        Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(12))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .inner_margin(Margin::same(20))
+            .show(ui, |ui| {
+                let inner_w = (ui.available_width() - 42.0).max(320.0);
+                ui.set_width(inner_w);
+
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Import from Local Steam Workshop")
+                            .font(FontId::proportional(16.0))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(129, 140, 248, 22))
+                            .corner_radius(CornerRadius::same(10))
+                            .stroke(Stroke::new(
+                                0.8,
+                                Color32::from_rgba_unmultiplied(129, 140, 248, 95),
+                            ))
+                            .inner_margin(Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("1-CLICK LOCAL IMPORT")
+                                        .font(FontId::proportional(10.0))
+                                        .strong()
+                                        .color(ACCENT_INDIGO),
+                                );
+                            });
+                    });
+                });
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Scan your local Steam libraries for subscribed Video, 3D Web, and Scene wallpapers and import them into OurWallpaper in 1 click.",
+                    )
+                    .font(FontId::proportional(12.0))
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(14.0);
+
+                ui.horizontal(|ui| {
+                    let scan_btn = egui::Button::new(
+                        RichText::new(if self.steam_scan_done {
+                            "Rescan Local Steam Folders"
+                        } else {
+                            "Scan Local Steam Folders"
+                        })
+                        .strong()
+                        .color(if self.steam_scan_loading {
+                            TEXT_MUTED
+                        } else {
+                            TEXT_PRIMARY
+                        }),
+                    )
+                    .fill(Color32::from_rgb(24, 32, 52))
+                    .stroke(Stroke::new(1.0, ACCENT_INDIGO.linear_multiply(0.8)))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(210.0, 36.0));
+
+                    if ui.add_enabled(!self.steam_scan_loading, scan_btn).clicked() {
+                        trigger_steam_scan = true;
+                    }
+
+                    if self.steam_scan_loading {
+                        ui.add_space(8.0);
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Scanning Steam library folders...")
+                                .font(FontId::proportional(12.0))
+                                .color(TEXT_MUTED),
+                        );
+                    } else if self.steam_scan_done && !self.steam_local_items.is_empty() {
+                        ui.add_space(8.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Found {} local Steam Workshop {}",
+                                self.steam_local_items.len(),
+                                if self.steam_local_items.len() == 1 {
+                                    "wallpaper"
+                                } else {
+                                    "wallpapers"
+                                }
+                            ))
+                            .font(FontId::proportional(12.0))
+                            .strong()
+                            .color(ACCENT_EMERALD),
+                        );
+                    }
+                });
+
+                if self.steam_scan_done && !self.steam_scan_loading {
+                    ui.add_space(12.0);
+                    if self.steam_local_items.is_empty() {
+                        Frame::new()
+                            .fill(BG_INPUT)
+                            .corner_radius(CornerRadius::same(8))
+                            .stroke(Stroke::new(1.0, BORDER_PANEL))
+                            .inner_margin(Margin::symmetric(14, 10))
+                            .show(ui, |ui| {
+                                ui.set_min_width((inner_w - 30.0).max(240.0));
+                                ui.label(
+                                    RichText::new(
+                                        "No local Steam Workshop wallpapers found on this PC",
+                                    )
+                                    .font(FontId::proportional(12.5))
+                                    .color(TEXT_MUTED),
+                                );
+                            });
+                    } else {
+                        let items_clone = self.steam_local_items.clone();
+                        for item in &items_clone {
+                            let installed_id = self.find_installed_steam_wallpaper_id(item);
+                            let is_importing =
+                                self.steam_importing_id.as_deref() == Some(item.item_id.as_str());
+                            let any_importing = self.steam_importing_id.is_some();
+                            let (type_label, type_col) = match item.item_type {
+                                WorkshopItemType::Video => ("VIDEO", ACCENT_EMERALD),
+                                WorkshopItemType::Web => ("3D WEB", ACCENT_CYAN),
+                                WorkshopItemType::Scene => ("3D SCENE", ACCENT_VIOLET),
+                            };
+
+                            Frame::new()
+                                .fill(BG_INPUT)
+                                .corner_radius(CornerRadius::same(8))
+                                .stroke(Stroke::new(1.0, BORDER_PANEL))
+                                .inner_margin(Margin::symmetric(12, 8))
+                                .show(ui, |ui| {
+                                    ui.set_min_width((inner_w - 26.0).max(240.0));
+                                    ui.horizontal(|ui| {
+                                        ui.vertical(|ui| {
+                                            ui.spacing_mut().item_spacing.y = 2.0;
+                                            ui.add(
+                                                egui::Label::new(
+                                                    RichText::new(&item.title)
+                                                        .font(FontId::proportional(13.0))
+                                                        .strong()
+                                                        .color(TEXT_PRIMARY),
+                                                )
+                                                .truncate(),
+                                            );
+                                            ui.horizontal(|ui| {
+                                                ui.label(
+                                                    RichText::new(type_label)
+                                                        .font(FontId::proportional(10.0))
+                                                        .strong()
+                                                        .color(type_col),
+                                                );
+                                                ui.label(
+                                                    RichText::new(format!(
+                                                        "· {} · ID {}",
+                                                        item.size_mb_label(),
+                                                        item.item_id
+                                                    ))
+                                                    .font(FontId::proportional(11.0))
+                                                    .color(TEXT_MUTED),
+                                                );
+                                            });
+                                        });
+
+                                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                            if is_importing {
+                                                ui.label(
+                                                    RichText::new("Importing...")
+                                                        .size(11.5)
+                                                        .color(ACCENT_CYAN),
+                                                );
+                                                ui.spinner();
+                                            } else if let Some(ref wp_id) = installed_id {
+                                                let apply_btn = egui::Button::new(
+                                                    RichText::new("Apply")
+                                                        .strong()
+                                                        .size(11.5)
+                                                        .color(ACCENT_EMERALD),
+                                                )
+                                                .fill(Color32::from_rgba_unmultiplied(
+                                                    16, 185, 129, 28,
+                                                ))
+                                                .stroke(Stroke::new(1.0, ACCENT_EMERALD))
+                                                .corner_radius(CornerRadius::same(7))
+                                                .min_size(Vec2::new(92.0, 28.0));
+                                                if ui.add(apply_btn).clicked() {
+                                                    trigger_steam_apply_id = Some(wp_id.clone());
+                                                }
+                                            } else {
+                                                let imp_btn = egui::Button::new(
+                                                    RichText::new("Import & Apply")
+                                                        .strong()
+                                                        .size(11.5)
+                                                        .color(Color32::from_rgb(8, 12, 20)),
+                                                )
+                                                .fill(ACCENT_CYAN)
+                                                .corner_radius(CornerRadius::same(7))
+                                                .min_size(Vec2::new(112.0, 28.0));
+                                                if ui
+                                                    .add_enabled(!any_importing, imp_btn)
+                                                    .clicked()
+                                                {
+                                                    trigger_steam_import = Some(item.clone());
+                                                }
+                                            }
+                                        });
+                                    });
+                                });
+                            ui.add_space(6.0);
+                        }
+                    }
+                }
+
+                if let Some(ref msg) = self.steam_notice {
+                    ui.add_space(8.0);
+                    Frame::new()
+                        .fill(Color32::from_rgb(20, 14, 24))
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.75)))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.label(RichText::new(msg).color(ACCENT_ROSE).size(12.0));
+                        });
+                }
+            });
+
+        if trigger_steam_scan {
+            self.start_local_steam_scan(ui.ctx());
+        } else if let Some(wp_id) = trigger_steam_apply_id {
+            self.apply_wallpaper_async(&wp_id);
+        } else if let Some(item) = trigger_steam_import {
+            self.start_local_steam_import(ui.ctx(), item);
+        }
     }
 
     fn render_settings_stage(&mut self, ui: &mut egui::Ui) {
@@ -3167,6 +4339,8 @@ impl eframe::App for ControlPanelApp {
         self.flush_pending_config_push();
         self.poll_thumbnails(ui.ctx());
         self.poll_video_url_flow(ui.ctx());
+        self.poll_discover_events(ui.ctx());
+        self.poll_local_steam_events(ui.ctx());
         self.tick_smoke_test(ui.ctx());
 
         let poll_interval = if self.view == ActiveView::Library {
@@ -3178,10 +4352,22 @@ impl eframe::App for ControlPanelApp {
             self.request_async_poll(self.view == ActiveView::Library);
         }
 
+        let discover_has_pending_thumbs = self.view == ActiveView::Discover
+            && self
+                .discover_items
+                .iter()
+                .any(|it| !self.discover_thumbs.contains_key(&it.id));
+
         let repaint_ms = if self.is_url_busy()
             || self.pending_config_push
             || self.smoke_test
             || self.thumbnails.len() < BUILTIN_THUMB_COUNT
+            || self.discover_loading
+            || self.discover_loading_more
+            || discover_has_pending_thumbs
+            || !self.discover_downloads.is_empty()
+            || self.steam_scan_loading
+            || self.steam_importing_id.is_some()
         {
             60
         } else {
@@ -3262,6 +4448,7 @@ impl eframe::App for ControlPanelApp {
                     .auto_shrink([false, false])
                     .show(ui, |ui| match self.view {
                         ActiveView::Library => self.render_library_stage(ui),
+                        ActiveView::Discover => self.render_discover_stage(ui),
                         ActiveView::AddWallpaper => self.render_add_wallpaper_stage(ui),
                         ActiveView::Settings => self.render_settings_stage(ui),
                     });
@@ -3310,6 +4497,7 @@ fn open_folder_in_explorer(path: &Path) {
 #[derive(Clone, Copy)]
 enum NavIconKind {
     LibraryGrid,
+    DiscoverCompass,
     AddCloud,
     Sliders,
 }
@@ -3359,6 +4547,19 @@ fn paint_nav_icon(painter: &egui::Painter, rect: Rect, kind: NavIconKind, color:
                     );
                 }
             }
+        }
+        NavIconKind::DiscoverCompass => {
+            let r = 6.2;
+            painter.circle_stroke(c, r, Stroke::new(1.3, color));
+            // Stylized compass needle pointing NE / SW
+            let ne = pos2(c.x + 2.8, c.y - 2.8);
+            let sw = pos2(c.x - 2.8, c.y + 2.8);
+            let nw = pos2(c.x - 1.2, c.y - 1.2);
+            let se = pos2(c.x + 1.2, c.y + 1.2);
+            painter.line_segment([sw, ne], Stroke::new(1.35, color));
+            painter.line_segment([nw, ne], Stroke::new(1.1, color));
+            painter.line_segment([se, ne], Stroke::new(1.1, color));
+            painter.circle_filled(c, 1.3, color);
         }
         NavIconKind::AddCloud => {
             let r = 6.2;
@@ -4593,4 +5794,430 @@ fn draw_studio_video_card(
     );
 
     action
+}
+
+fn paint_installed_badge(painter: &egui::Painter, rect: Rect) {
+    let badge_rect = Rect::from_min_size(
+        pos2(rect.left() + 8.0, rect.top() + 8.0),
+        Vec2::new(72.0, 19.0),
+    );
+    painter.rect_filled(
+        badge_rect,
+        CornerRadius::same(5),
+        Color32::from_rgba_unmultiplied(8, 22, 18, 230),
+    );
+    painter.rect_stroke(
+        badge_rect,
+        CornerRadius::same(5),
+        Stroke::new(1.0, ACCENT_EMERALD),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        "INSTALLED",
+        FontId::proportional(9.2),
+        ACCENT_EMERALD,
+    );
+}
+
+fn paint_skeleton_placeholder(
+    painter: &egui::Painter,
+    rect: Rect,
+    rounding: CornerRadius,
+    time_secs: f64,
+) {
+    let pulse = ((time_secs * 2.4).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+    let bg = lerp_color(
+        Color32::from_rgb(16, 21, 34),
+        Color32::from_rgb(24, 32, 50),
+        pulse,
+    );
+    painter.rect_filled(rect, rounding, bg);
+    painter.rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0, BORDER_PANEL),
+        StrokeKind::Inside,
+    );
+    // Subtle shimmer bar near bottom-left where the title sits
+    let bar_w = (rect.width() * 0.52).max(60.0);
+    let title_bar = Rect::from_min_size(
+        pos2(rect.left() + 12.0, rect.bottom() - 28.0),
+        Vec2::new(bar_w, 10.0),
+    );
+    let bar_col = lerp_color(
+        Color32::from_rgb(26, 34, 52),
+        Color32::from_rgb(38, 50, 74),
+        pulse,
+    );
+    painter.rect_filled(title_bar, CornerRadius::same(4), bar_col);
+}
+
+enum DiscoverCardAction {
+    None,
+    DownloadAndApply,
+    ApplyInstalled,
+    CancelDownload,
+}
+
+#[allow(clippy::too_many_arguments)]
+fn draw_discover_card(
+    ui: &mut egui::Ui,
+    item: &DiscoverItem,
+    thumb: Option<&TextureHandle>,
+    card_w: f32,
+    is_installed: bool,
+    is_active: bool,
+    downloading: Option<(f32, &str)>,
+    time_secs: f64,
+) -> DiscoverCardAction {
+    let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+    let rounding = CornerRadius::same(10);
+    let mut action = DiscoverCardAction::None;
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(card_w, card_h),
+        Layout::top_down(Align::Min),
+        |ui| {
+            let is_downloading = downloading.is_some();
+            let sense = if is_downloading {
+                Sense::hover()
+            } else {
+                Sense::click()
+            };
+            let (card_rect, card_resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), sense);
+            let hovered = !is_downloading && card_resp.hovered();
+
+            if hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if !is_downloading && card_resp.clicked() {
+                action = if is_installed {
+                    DiscoverCardAction::ApplyInstalled
+                } else {
+                    DiscoverCardAction::DownloadAndApply
+                };
+            }
+
+            let anim_id = ui.scope_id().with("discover_card").with(&item.id);
+            let hov_t = ui.ctx().animate_bool_with_time(anim_id, hovered, 0.14);
+            let act_t = ui
+                .ctx()
+                .animate_bool_with_time(anim_id.with("act"), is_active, 0.16);
+
+            let glow = (hov_t * 0.72).max(act_t);
+            if glow > 0.02 && !is_downloading {
+                let glow_base = if is_installed && !is_active {
+                    ACCENT_EMERALD
+                } else {
+                    ACCENT_CYAN
+                };
+                let glow_col = Color32::from_rgba_unmultiplied(
+                    glow_base.r(),
+                    glow_base.g(),
+                    glow_base.b(),
+                    (glow * 54.0) as u8,
+                );
+                ui.painter().rect_stroke(
+                    card_rect.expand(1.5),
+                    CornerRadius::same(11),
+                    Stroke::new(2.2, glow_col),
+                    StrokeKind::Outside,
+                );
+            }
+
+            // Full-bleed thumbnail or smooth animated skeleton while fetching
+            if let Some(tex) = thumb {
+                ui.painter().image(
+                    tex.id(),
+                    card_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            } else {
+                paint_skeleton_placeholder(ui.painter(), card_rect, rounding, time_secs);
+            }
+
+            if let Some((progress, status)) = downloading {
+                // Live in-card download overlay with MB + MB/s progress and Cancel button
+                ui.painter().rect_filled(
+                    card_rect,
+                    rounding,
+                    Color32::from_rgba_unmultiplied(8, 12, 22, 224),
+                );
+                ui.painter().rect_stroke(
+                    card_rect,
+                    rounding,
+                    Stroke::new(1.5, ACCENT_CYAN),
+                    StrokeKind::Inside,
+                );
+
+                let overlay_rect = card_rect.shrink(14.0);
+                let mut ov = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(overlay_rect)
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                let top_pad = ((overlay_rect.height() - 88.0) * 0.5).max(4.0);
+                ov.add_space(top_pad);
+                ov.add(
+                    egui::Label::new(
+                        RichText::new(&item.title)
+                            .font(FontId::proportional(12.5))
+                            .strong()
+                            .color(Color32::WHITE),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+                ov.add_space(6.0);
+                ov.add(
+                    egui::ProgressBar::new(progress.clamp(0.0, 1.0))
+                        .desired_height(7.0)
+                        .fill(ACCENT_CYAN)
+                        .animate(true),
+                );
+                ov.add_space(6.0);
+                ov.add(
+                    egui::Label::new(
+                        RichText::new(status)
+                            .font(FontId::proportional(10.8))
+                            .color(ACCENT_CYAN),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+                ov.add_space(8.0);
+                let cancel_btn = egui::Button::new(
+                    RichText::new("Cancel")
+                        .size(11.0)
+                        .strong()
+                        .color(ACCENT_ROSE),
+                )
+                .fill(Color32::from_rgb(28, 20, 30))
+                .stroke(Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.8)))
+                .corner_radius(CornerRadius::same(6))
+                .min_size(Vec2::new(78.0, 24.0));
+                if ov.add(cancel_btn).clicked() {
+                    action = DiscoverCardAction::CancelDownload;
+                }
+            } else {
+                paint_bottom_scrim(ui.painter(), card_rect);
+
+                let border_target = if is_installed && !is_active {
+                    ACCENT_EMERALD
+                } else {
+                    ACCENT_CYAN
+                };
+                let border = lerp_color(BORDER_SUBTLE, border_target, act_t.max(hov_t * 0.9));
+                ui.painter().rect_stroke(
+                    card_rect,
+                    rounding,
+                    Stroke::new(1.0 + act_t * 0.9 + hov_t * 0.35, border),
+                    StrokeKind::Inside,
+                );
+
+                if is_active {
+                    paint_active_badge(ui.painter(), card_rect);
+                } else if is_installed {
+                    paint_installed_badge(ui.painter(), card_rect);
+                }
+
+                let q_col = if item.quality_badge == "4K" {
+                    ACCENT_CYAN
+                } else {
+                    ACCENT_INDIGO
+                };
+                paint_kind_pill_bottom_right(ui.painter(), card_rect, &item.quality_badge, q_col);
+
+                // Smooth centered hover pill (`Download & Apply` or `Apply Now`)
+                if hov_t > 0.04 {
+                    let pill_label = if is_active {
+                        "Active Wallpaper"
+                    } else if is_installed {
+                        "Apply Now"
+                    } else {
+                        "Download & Apply"
+                    };
+                    let pill_w = if is_installed { 112.0 } else { 138.0 };
+                    let pill_rect = Rect::from_center_size(
+                        pos2(card_rect.center().x, card_rect.center().y - 8.0),
+                        Vec2::new(pill_w, 30.0),
+                    );
+                    let a = (hov_t * 242.0) as u8;
+                    if is_installed {
+                        ui.painter().rect_filled(
+                            pill_rect,
+                            CornerRadius::same(15),
+                            Color32::from_rgba_unmultiplied(8, 22, 20, a),
+                        );
+                        ui.painter().rect_stroke(
+                            pill_rect,
+                            CornerRadius::same(15),
+                            Stroke::new(
+                                1.2,
+                                Color32::from_rgba_unmultiplied(
+                                    ACCENT_EMERALD.r(),
+                                    ACCENT_EMERALD.g(),
+                                    ACCENT_EMERALD.b(),
+                                    a,
+                                ),
+                            ),
+                            StrokeKind::Inside,
+                        );
+                        ui.painter().text(
+                            pill_rect.center(),
+                            Align2::CENTER_CENTER,
+                            pill_label,
+                            FontId::proportional(11.8),
+                            Color32::from_rgba_unmultiplied(
+                                ACCENT_EMERALD.r(),
+                                ACCENT_EMERALD.g(),
+                                ACCENT_EMERALD.b(),
+                                a,
+                            ),
+                        );
+                    } else {
+                        ui.painter().rect_filled(
+                            pill_rect,
+                            CornerRadius::same(15),
+                            Color32::from_rgba_unmultiplied(
+                                ACCENT_CYAN.r(),
+                                ACCENT_CYAN.g(),
+                                ACCENT_CYAN.b(),
+                                a,
+                            ),
+                        );
+                        ui.painter().text(
+                            pill_rect.center(),
+                            Align2::CENTER_CENTER,
+                            pill_label,
+                            FontId::proportional(11.8),
+                            Color32::from_rgba_unmultiplied(8, 12, 20, a),
+                        );
+                    }
+                }
+
+                // Bottom-left title + concise hint over scrim
+                let text_rect = Rect::from_min_max(
+                    pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
+                    pos2(card_rect.right() - 56.0, card_rect.bottom() - 6.0),
+                );
+                let mut text_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(text_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                text_ui.spacing_mut().item_spacing.y = 1.0;
+                text_ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(&item.title)
+                                .font(FontId::proportional(13.2))
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    )
+                    .on_hover_text(&item.title);
+                let sub = if is_installed {
+                    "Saved in My Wallpapers · Click to apply"
+                } else if item.quality_badge == "4K" {
+                    "4K Ultra HD Live Wallpaper"
+                } else {
+                    "Full HD Live Wallpaper"
+                };
+                text_ui.add(
+                    egui::Label::new(
+                        RichText::new(sub)
+                            .font(FontId::proportional(10.5))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+            }
+        },
+    );
+
+    action
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::engine::youtube::TierAvailability;
+
+    fn sample_probe_info() -> VideoProbeInfo {
+        VideoProbeInfo {
+            url: "https://www.youtube.com/watch?v=demo123".to_string(),
+            title: "Demo Wallpaper".to_string(),
+            tiers: [
+                TierAvailability {
+                    tier: QualityTier::P480,
+                    available: true,
+                    has_60fps: false,
+                },
+                TierAvailability {
+                    tier: QualityTier::P720,
+                    available: true,
+                    has_60fps: true,
+                },
+                TierAvailability {
+                    tier: QualityTier::P1080,
+                    available: true,
+                    has_60fps: true,
+                },
+                TierAvailability {
+                    tier: QualityTier::P1440,
+                    available: false,
+                    has_60fps: false,
+                },
+                TierAvailability {
+                    tier: QualityTier::P2160,
+                    available: false,
+                    has_60fps: false,
+                },
+            ],
+            default_tier: QualityTier::P1080,
+            default_fps: 60,
+            steam_workshop: None,
+        }
+    }
+
+    #[test]
+    fn url_edit_clears_error_and_resets_selecting_to_idle() {
+        let mut flow = VideoUrlFlowState::Selecting {
+            info: sample_probe_info(),
+            custom_name: "Demo Wallpaper".to_string(),
+            selected_tier: QualityTier::P1080,
+            selected_fps: 60,
+        };
+        let mut err = Some("Previous network error".to_string());
+
+        apply_url_input_edit(&mut flow, &mut err);
+
+        assert!(err.is_none());
+        assert!(matches!(flow, VideoUrlFlowState::Idle));
+    }
+
+    #[test]
+    fn url_flow_auto_resets_cleanly_after_download() {
+        let mut input = "https://www.youtube.com/watch?v=demo123".to_string();
+        let mut flow = VideoUrlFlowState::Selecting {
+            info: sample_probe_info(),
+            custom_name: "Custom Name".to_string(),
+            selected_tier: QualityTier::P1080,
+            selected_fps: 60,
+        };
+        let mut err = Some("Stale error".to_string());
+
+        reset_url_flow_after_download(&mut input, &mut flow, &mut err);
+
+        assert!(input.is_empty());
+        assert!(err.is_none());
+        assert!(matches!(flow, VideoUrlFlowState::Idle));
+    }
 }

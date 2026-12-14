@@ -564,6 +564,7 @@ pub fn run_daemon() -> Result<()> {
                     from_youtube,
                     source_label,
                     kind,
+                    monitor,
                     apply,
                 } => {
                     let path_ref = std::path::Path::new(&path);
@@ -627,8 +628,14 @@ pub fn run_daemon() -> Result<()> {
                             if let Some(ref t) = tray {
                                 t.set_paused_label(false);
                             }
-                            config.active_wallpaper = id.clone();
-                            config.per_monitor_wallpapers.clear();
+                            if let Some(ref mon) = monitor {
+                                config
+                                    .per_monitor_wallpapers
+                                    .insert(mon.clone(), id.clone());
+                            } else {
+                                config.active_wallpaper = id.clone();
+                                config.per_monitor_wallpapers.clear();
+                            }
                             ensure_desktop_attached(
                                 &mut host,
                                 &mut renderer,
@@ -636,7 +643,9 @@ pub fn run_daemon() -> Result<()> {
                                 &mut video_slots,
                             );
                             let _ = renderer.resume_from_pause();
-                            if let Err(err) = renderer.apply_wallpaper(None, &id, &config) {
+                            if let Err(err) =
+                                renderer.apply_wallpaper(monitor.as_deref(), &id, &config)
+                            {
                                 last_error = Some(err.to_string());
                             } else {
                                 last_error = None;

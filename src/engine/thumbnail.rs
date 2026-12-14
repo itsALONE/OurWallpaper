@@ -706,7 +706,7 @@ fn resize_bgra_cover_to_rgba(
     out
 }
 
-fn resize_rgba_cover(
+pub(crate) fn resize_rgba_cover(
     src_rgba: &[u8],
     src_w: u32,
     src_h: u32,

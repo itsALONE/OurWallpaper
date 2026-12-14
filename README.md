@@ -13,10 +13,11 @@
 - **Single-Binary Dual-Mode Architecture (`ourwallpaper.exe`):**
   - **Daemon Mode (`--daemon` / default):** Runs headlessly behind your desktop with a lightweight Win32 message loop, system tray icon, local TCP IPC, and single-instance Windows Named Mutex.
   - **Control Panel Mode (`--ui`):** Spawned on demand from the tray icon (or by re-launching `ourwallpaper.exe`). Closing the window terminates the UI process completely so background RAM returns to bare daemon levels.
+- **Built-In Online 4K Wallpaper Browser (`Discover` Tab):** Browse curated **4K & HD live wallpapers** directly inside OurWallpaper across **Trending, Anime, Gaming, Sci-Fi & Cyberpunk, Cars, Nature, and Abstract**, with live online search, `Load More` pagination, fast cached async thumbnails (`%APPDATA%\OurWallpaper\cache\discover`), and **1-click `Download & Apply`** (4-connection parallel HTTP Range download with live `MB` + `MB/s` progress right on the card and instant `INSTALLED` badge detection).
 - **Native `wgpu` 3D Model & Showcase Engine (`.glb` / `.gltf` + `Obsidian Crystal`):** Load any `.glb` or `.gltf` 3D model (auto-centered & normalized with directional + dual cyan/indigo rim lighting, `Depth32Float`, ACES tone mapping, live Brightness & Playback Speed, interactive desktop cursor 3D parallax, and offscreen `240×135` GPU previews). Ships with **Obsidian Crystal**, a built-in interactive 3D showcase ready on launch.
 - **Interactive 3D WebGL / Three.js Wallpapers (Windows 11 WebView2):** Host local `index.html` or Steam Workshop `Type: Web` Three.js / WebGL 3D scenes inside a borderless child surface strictly behind `SHELLDLL_DefView`, with live desktop mouse forwarding, live Brightness control, clean zero-flicker switching back to `wgpu`, and instant suspension (`0% GPU`) on fullscreen games or battery.
 - **5 Built-In 60+ FPS Showcase Shaders + Built-In 3D Showcase with Real GPU Previews:** Embedded directly in the binary with click-to-apply cards and async offscreen `240×135` `wgpu` snapshot previews.
-- **Multi-Platform Video URL & Steam Workshop Importer (`Video` / `3D Web` / `3D Scene` · 8× Downloads):** Paste links from **YouTube, Steam Workshop (`steamcommunity.com/sharedfiles/filedetails/?id=...`), X (Twitter), Instagram, TikTok, Reddit, Vimeo** & more in **Add Wallpaper**. Steam Workshop links import `Video` loops, `Type: Web` WebGL folders, `.glb`/`.gltf` 3D models, and `.pkg` `.png`/`.jpg`/`.tex` image layers assembled into **2.5D/3D Multi-Layer Parallax Scenes** in pure Rust.
+- **Multi-Platform Video URL Importer & 1-Click Local Steam Workshop Scanner:** Paste links from **YouTube, X (Twitter), Instagram, TikTok, Reddit, Vimeo** & more into the always-visible auto-resetting URL bar (with 8× parallel fragment downloads, live `MB/s` + ETA, and 480p–4K 60 FPS quality picker), or click **Scan Local Steam Folders** to discover and import locally subscribed Steam Workshop (`431960` / `4056970`) Video, 3D Web, `.glb`/`.gltf`, and `.pkg` parallax wallpapers in 1 click.
 - **Zero-Overhead GPU `NV12` Pipeline & Real-Time Wall-Clock PTS Sync (`1.00x` at 4K 60 FPS):** Plays `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) via **Windows Media Foundation** (`IMFSourceReader`), uploading native `Y` (`R8Unorm`) + `UV` (`Rg8Unorm`) planes directly to the GPU (62.5% less PCIe bandwidth than BGRA) with GPU BT.709 color conversion, pre-allocated reusable buffers, high-resolution waitable timer pacing, and stale-frame catch-up so 2K/4K 60fps always plays at true `1.00x` speed.
 - **Live Wallpaper Folder Sync & Safe Delete Confirmation:** Videos downloaded or dropped into your Wallpapers folder automatically appear at the top of **Library** under **My Wallpapers** (newest first) with auto-generated thumbnails, and removed files are pruned automatically. Clicking `×` on any user video card opens an inline **Confirm Delete / Cancel** prompt before removing it from disk.
 - **Wallpaper Engine-Style 3-Pane Studio Interface (`1180×740`):** Left Studio navigation sidebar with custom vector icons & collection counts, full-bleed `16:9` gallery cards with bottom gradient scrims, and an always-visible right **Active Wallpaper Inspector** featuring a live preview card, visual mini-monitor selector, and live **Brightness (`30%–100%`)**, **Playback Speed (`0.25×–2.00×`)**, **Fit Mode**, and **Auto-Pause** controls.
@@ -74,10 +75,13 @@ cargo build --release
 # Automated Control Panel window visibility & async thumbnail verification
 .\target\release\ourwallpaper.exe --ui-smoke-test
 
+# Automated Built-In Discover 4K catalog fetch, thumbnail decode & live MP4 download + decode check
+.\target\release\ourwallpaper.exe --test-discover
+
 # Automated 9-tier (480p30 -> 4K60) download + GPU NV12 upload & 1.00x speed check (cleans up temp files)
 .\target\release\ourwallpaper.exe --test-youtube-qualities "https://www.youtube.com/watch?v=7fmW9faGDDI"
 
-# Automated Steam Workshop metadata probe, 3-tier video fetch/extract & decode check (cleans up temp files)
+# Automated Steam Workshop metadata probe & local/direct import check (cleans up temp files)
 .\target\release\ourwallpaper.exe --test-steam-workshop "https://steamcommunity.com/sharedfiles/filedetails/?id=3737783343"
 ```
 
@@ -87,7 +91,8 @@ cargo build --release
 - **Double-click `ourwallpaper.exe`** to launch the background daemon with `Aurora Veil`.
 - **Click the System Tray icon** (or re-launch `ourwallpaper.exe`) to open the 3-Pane Studio Control Panel (`1180×740`). Click any wallpaper card to apply it immediately.
 - **Configuration:** `%APPDATA%\OurWallpaper\config.toml`
-- **Default Wallpaper Folder:** `%APPDATA%\OurWallpaper\wallpapers\` *(customizable in **Performance & Rules**)*
+- **Default Wallpaper Folder:** `%APPDATA%\OurWallpaper\wallpapers\` *(customizable in **Settings**)*
+- **Discover Thumbnail Cache:** `%APPDATA%\OurWallpaper\cache\discover\`
 - **Diagnostic Log:** `%APPDATA%\OurWallpaper\ourwallpaper.log`
 
 ---

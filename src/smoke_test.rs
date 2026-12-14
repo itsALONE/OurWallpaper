@@ -250,6 +250,7 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         from_youtube: true,
         source_label: Some(video.source_label.clone()),
         kind: Some(CustomWallpaperKind::YouTubeVideo),
+        monitor: None,
         apply: true,
     })? {
         IpcResponse::Imported { id, .. } => id,

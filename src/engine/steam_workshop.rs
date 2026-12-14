@@ -1,4 +1,4 @@
-use crate::config::{CustomWallpaperKind, bin_dir};
+use crate::config::CustomWallpaperKind;
 use crate::engine::scene3d::{
     PARALLAX_MANIFEST_FILENAME, ParallaxLayerSpec, ParallaxManifest, verify_gltf_loads,
 };
@@ -10,21 +10,15 @@ use crate::engine::youtube::{
 use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
-use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const STEAM_API_FILE_DETAILS_URL: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
-const STEAMCMD_ZIP_URL: &str =
-    "https://steamcdn-a.akamaihd.net/client/installer/steamcmd.zip";
-const MIN_STEAMCMD_BYTES: u64 = 100_000;
 const MIN_VIDEO_BYTES: u64 = 4_096;
-const STEAMCMD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
+const STEAM_WALLPAPER_APP_IDS: &[u32] = &[431_960, 4_056_970];
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov", "avi"];
 const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
@@ -624,140 +618,28 @@ fn find_local_steam_workshop_dir(consumer_app_id: u32, published_file_id: &str) 
 }
 
 // =========================================================================
-// Tier 3: Silent `steamcmd.exe` Discovery, Bootstrap & Anonymous Fetch
+// 1-Click Local Steam Workshop Library Scanner (`431960` & `4056970`)
 // =========================================================================
 
-fn local_steamcmd_dir() -> PathBuf {
-    bin_dir().join("steamcmd")
+#[derive(Debug, Clone)]
+pub struct LocalSteamWorkshopItem {
+    pub item_id: String,
+    pub app_id: u32,
+    pub title: String,
+    pub item_type: WorkshopItemType,
+    pub content_dir: PathBuf,
+    pub size_bytes: u64,
 }
 
-fn is_valid_file(path: &Path, min_bytes: u64) -> bool {
-    std::fs::metadata(path)
-        .map(|m| m.is_file() && m.len() >= min_bytes)
-        .unwrap_or(false)
-}
-
-pub fn find_existing_steamcmd() -> Option<PathBuf> {
-    let app_bin = local_steamcmd_dir().join("steamcmd.exe");
-    if is_valid_file(&app_bin, MIN_STEAMCMD_BYTES) {
-        return Some(app_bin);
-    }
-
-    if let Some(path_var) = std::env::var_os("PATH") {
-        for dir in std::env::split_paths(&path_var) {
-            let candidate = dir.join("steamcmd.exe");
-            if is_valid_file(&candidate, MIN_STEAMCMD_BYTES) {
-                return Some(candidate);
-            }
+impl LocalSteamWorkshopItem {
+    pub fn size_mb_label(&self) -> String {
+        let mb = self.size_bytes as f64 / (1024.0 * 1024.0);
+        if mb >= 0.1 {
+            format!("{mb:.1} MB")
+        } else {
+            format!("{} KB", (self.size_bytes / 1024).max(1))
         }
     }
-
-    let c_steamcmd = PathBuf::from(r"C:\steamcmd\steamcmd.exe");
-    if is_valid_file(&c_steamcmd, MIN_STEAMCMD_BYTES) {
-        return Some(c_steamcmd);
-    }
-
-    None
-}
-
-enum SteamCmdReady {
-    Path(PathBuf),
-    Cancelled,
-}
-
-fn ensure_steamcmd<F>(cancel: &AtomicBool, on_update: &mut F) -> Result<SteamCmdReady>
-where
-    F: FnMut(DownloadUpdate),
-{
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(SteamCmdReady::Cancelled);
-    }
-    if let Some(existing) = find_existing_steamcmd() {
-        log::info!("Located existing Workshop downloader at {}", existing.display());
-        return Ok(SteamCmdReady::Path(existing));
-    }
-
-    let dir = local_steamcmd_dir();
-    std::fs::create_dir_all(&dir)
-        .with_context(|| format!("Failed to create {}", dir.display()))?;
-
-    let zip_part = dir.join("steamcmd.zip.part");
-    let zip_path = dir.join("steamcmd.zip");
-    let exe_part = dir.join("steamcmd.exe.part");
-    let exe_path = dir.join("steamcmd.exe");
-    let _ = std::fs::remove_file(&zip_part);
-    let _ = std::fs::remove_file(&exe_part);
-
-    log::info!(
-        "No local SteamCMD binary found; downloading archive into {}",
-        dir.display()
-    );
-    on_update(DownloadUpdate::Progress {
-        fraction: 0.0,
-        message: "Preparing Workshop downloader...".to_string(),
-    });
-
-    let completed = stream_download_file(STEAMCMD_ZIP_URL, &zip_part, 2_500_000, cancel, |done, total, _| {
-        if total > 0 {
-            let frac = (done as f64 / total as f64).clamp(0.0, 1.0) as f32;
-            let pct = (frac * 100.0).round() as u32;
-            on_update(DownloadUpdate::Progress {
-                fraction: frac * 0.25,
-                message: format!("Preparing Workshop downloader ({pct}%)..."),
-            });
-        }
-    })?;
-
-    if !completed {
-        let _ = std::fs::remove_file(&zip_part);
-        return Ok(SteamCmdReady::Cancelled);
-    }
-
-    if zip_path.exists() {
-        let _ = std::fs::remove_file(&zip_path);
-    }
-    std::fs::rename(&zip_part, &zip_path)
-        .with_context(|| format!("Failed to finalize {}", zip_path.display()))?;
-
-    // Extract steamcmd.exe from the zip archive in pure Rust.
-    {
-        let f = std::fs::File::open(&zip_path)
-            .with_context(|| format!("Failed to open {}", zip_path.display()))?;
-        let mut archive = zip::ZipArchive::new(f)
-            .context("Downloaded Workshop downloader archive was invalid.")?;
-
-        let mut extracted = false;
-        for i in 0..archive.len() {
-            let mut entry = archive.by_index(i)?;
-            let name = entry.name()?.to_ascii_lowercase();
-            if name == "steamcmd.exe" || name.ends_with("/steamcmd.exe") {
-                let mut out = std::fs::File::create(&exe_part)?;
-                std::io::copy(&mut entry, &mut out)?;
-                out.flush()?;
-                extracted = true;
-                break;
-            }
-        }
-        if !extracted {
-            let _ = std::fs::remove_file(&zip_path);
-            let _ = std::fs::remove_file(&exe_part);
-            bail!("Workshop downloader archive did not contain the expected executable.");
-        }
-    }
-
-    let _ = std::fs::remove_file(&zip_path);
-    if !is_valid_file(&exe_part, MIN_STEAMCMD_BYTES) {
-        let _ = std::fs::remove_file(&exe_part);
-        bail!("Workshop downloader setup was incomplete. Please try again.");
-    }
-
-    if exe_path.exists() {
-        let _ = std::fs::remove_file(&exe_path);
-    }
-    std::fs::rename(&exe_part, &exe_path)
-        .with_context(|| format!("Failed to install {}", exe_path.display()))?;
-
-    Ok(SteamCmdReady::Path(exe_path))
 }
 
 fn dir_size_bytes(dir: &Path) -> u64 {
@@ -778,403 +660,176 @@ fn dir_size_bytes(dir: &Path) -> u64 {
     total
 }
 
-fn parse_steamcmd_self_update_pct(line: &str) -> Option<u32> {
-    // e.g. `Downloading update (12,345 of 42,000 KB)...`
-    let lower = line.to_ascii_lowercase();
-    let idx = lower.find("downloading update (")?;
-    let inside = &lower[idx + "downloading update (".len()..];
-    let end = inside.find(')')?;
-    let body = &inside[..end];
-    let (lhs, rhs) = body.split_once(" of ")?;
-    let parse_num = |s: &str| -> Option<f64> {
-        let digits: String = s
-            .chars()
-            .filter(|c| c.is_ascii_digit() || *c == '.')
-            .collect();
-        digits.parse::<f64>().ok()
-    };
-    let done = parse_num(lhs)?;
-    let total = parse_num(rhs)?;
-    if total > 0.0 {
-        Some(((done / total) * 100.0).round().clamp(0.0, 100.0) as u32)
+fn inspect_local_workshop_item_dir(app_id: u32, dir: &Path) -> Option<LocalSteamWorkshopItem> {
+    let item_id = dir.file_name()?.to_str()?.trim().to_string();
+    if item_id.is_empty() || !item_id.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+
+    let mut files = Vec::new();
+    collect_files_recursive(dir, &mut files);
+    if files.is_empty() {
+        return None;
+    }
+
+    let mut title: Option<String> = None;
+    let mut item_type: Option<WorkshopItemType> = None;
+
+    let project_json = dir.join("project.json");
+    if project_json.is_file()
+        && let Ok(text) = std::fs::read_to_string(&project_json)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+    {
+        if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
+            let clean = sanitize_video_title(t);
+            if !clean.is_empty() && clean != "Imported Video" {
+                title = Some(clean);
+            }
+        }
+        if let Some(ty) = val.get("type").and_then(|v| v.as_str()) {
+            let lower = ty.trim().to_ascii_lowercase();
+            item_type = match lower.as_str() {
+                "video" => Some(WorkshopItemType::Video),
+                "web" => Some(WorkshopItemType::Web),
+                "scene" | "preset" | "application" => Some(WorkshopItemType::Scene),
+                _ => None,
+            };
+        }
+    }
+
+    let has_video = files
+        .iter()
+        .any(|(p, len)| *len >= MIN_VIDEO_BYTES && is_video_ext(p));
+    let has_html = files.iter().any(|(p, _)| is_html_ext(p));
+    let has_model = files
+        .iter()
+        .any(|(p, len)| *len >= 64 && is_model_ext(p));
+    let has_pkg = files.iter().any(|(p, len)| {
+        *len >= 32
+            && p.extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
+    });
+
+    if !(has_video || has_html || has_model || has_pkg) {
+        return None;
+    }
+
+    let resolved_type = item_type.unwrap_or(if has_video {
+        WorkshopItemType::Video
+    } else if has_html {
+        WorkshopItemType::Web
     } else {
-        None
-    }
+        WorkshopItemType::Scene
+    });
+
+    let resolved_title = title.unwrap_or_else(|| {
+        files
+            .iter()
+            .find(|(p, _)| is_video_ext(p) || is_model_ext(p))
+            .and_then(|(p, _)| p.file_stem().and_then(|s| s.to_str()))
+            .map(sanitize_video_title)
+            .filter(|s| !s.is_empty() && s != "Imported Video")
+            .unwrap_or_else(|| format!("Steam Wallpaper #{item_id}"))
+    });
+
+    Some(LocalSteamWorkshopItem {
+        item_id,
+        app_id,
+        title: resolved_title,
+        item_type: resolved_type,
+        content_dir: dir.to_path_buf(),
+        size_bytes: dir_size_bytes(dir),
+    })
 }
 
-fn parse_steamcmd_success_path(line: &str) -> Option<PathBuf> {
-    // e.g. `Success. Downloaded item 3737783343 to "C:\...\steamapps\workshop\content\4056970\3737783343" (160441796 bytes)`
-    let idx = line.find("Success. Downloaded item ")?;
-    let rest = &line[idx..];
-    let to_idx = rest.find(" to \"")?;
-    let after = &rest[to_idx + 5..];
-    let end_quote = after.find('"')?;
-    let p = after[..end_quote].trim();
-    if p.is_empty() {
-        None
-    } else {
-        Some(PathBuf::from(p))
-    }
-}
+/// Scan specific Steam library root directories under `steamapps\workshop\content\431960` and `4056970`.
+pub fn scan_local_steam_workshop_in_roots(roots: &[PathBuf]) -> Vec<LocalSteamWorkshopItem> {
+    let mut results = Vec::new();
+    let mut seen_keys = HashSet::new();
 
-fn read_stream_chunks<R: Read>(mut reader: R, tx: std::sync::mpsc::Sender<String>) {
-    let mut buf = [0u8; 4096];
-    let mut current = String::new();
-    while let Ok(n) = reader.read(&mut buf) {
-        if n == 0 {
-            break;
-        }
-        let chunk = String::from_utf8_lossy(&buf[..n]);
-        for ch in chunk.chars() {
-            if ch == '\n' || ch == '\r' {
-                let trimmed = current.trim();
-                if !trimmed.is_empty() {
-                    let _ = tx.send(trimmed.to_string());
-                }
-                current.clear();
-            } else {
-                current.push(ch);
-            }
-        }
-    }
-    let trimmed = current.trim();
-    if !trimmed.is_empty() {
-        let _ = tx.send(trimmed.to_string());
-    }
-}
-
-enum SteamCmdRunResult {
-    Downloaded {
-        content_dir: PathBuf,
-        extra_cleanup_dirs: Vec<PathBuf>,
-    },
-    Cancelled,
-}
-
-fn download_via_steamcmd<F>(
-    details: &SteamWorkshopDetails,
-    temp_root: &Path,
-    cancel: &AtomicBool,
-    on_update: &mut F,
-) -> Result<SteamCmdRunResult>
-where
-    F: FnMut(DownloadUpdate),
-{
-    let steamcmd_exe = match ensure_steamcmd(cancel, on_update)? {
-        SteamCmdReady::Path(p) => p,
-        SteamCmdReady::Cancelled => return Ok(SteamCmdRunResult::Cancelled),
-    };
-    let steamcmd_dir = steamcmd_exe
-        .parent()
-        .map(Path::to_path_buf)
-        .unwrap_or_else(local_steamcmd_dir);
-
-    let install_dir = temp_root.join("workshop_staging");
-    std::fs::create_dir_all(&install_dir)?;
-
-    let app_id_str = details.consumer_app_id.to_string();
-    let item_id_str = details.published_file_id.clone();
-
-    let watch_dirs = [
-        install_dir
-            .join("steamapps")
-            .join("workshop")
-            .join("downloads")
-            .join(&app_id_str)
-            .join(&item_id_str),
-        install_dir
-            .join("steamapps")
-            .join("workshop")
-            .join("content")
-            .join(&app_id_str)
-            .join(&item_id_str),
-        steamcmd_dir
-            .join("steamapps")
-            .join("workshop")
-            .join("downloads")
-            .join(&app_id_str)
-            .join(&item_id_str),
-        steamcmd_dir
-            .join("steamapps")
-            .join("workshop")
-            .join("content")
-            .join(&app_id_str)
-            .join(&item_id_str),
-    ];
-
-    // Up to 2 attempts: SteamCMD's very first run self-updates (~40 MB) and occasionally exits
-    // before running the workshop command, so retry seamlessly once if a self-update occurred.
-    for attempt in 0..2 {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(SteamCmdRunResult::Cancelled);
-        }
-
-        on_update(DownloadUpdate::Progress {
-            fraction: 0.0,
-            message: "Downloading Workshop wallpaper...".to_string(),
-        });
-
-        let mut child = Command::new(&steamcmd_exe)
-            .current_dir(&steamcmd_dir)
-            .args([
-                "+force_install_dir",
-                &install_dir.to_string_lossy(),
-                "+login",
-                "anonymous",
-                "+app_info_update",
-                "1",
-                "+app_info_print",
-                &app_id_str,
-                "+workshop_download_item",
-                &app_id_str,
-                &item_id_str,
-                "+quit",
-            ])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .context("Failed to start Workshop downloader.")?;
-
-        let stdout = child.stdout.take();
-        let stderr = child.stderr.take();
-        let (tx, rx) = std::sync::mpsc::channel::<String>();
-        let tx_out = tx.clone();
-        let out_handle = std::thread::spawn(move || {
-            if let Some(s) = stdout {
-                read_stream_chunks(s, tx_out);
-            }
-        });
-        let err_handle = std::thread::spawn(move || {
-            if let Some(s) = stderr {
-                read_stream_chunks(s, tx);
-            }
-        });
-
-        let mut saw_self_update = false;
-        let mut saw_download_error = false;
-        let mut saw_error_line: Option<String> = None;
-        let mut parsed_success_path: Option<PathBuf> = None;
-        let mut all_lines = Vec::new();
-
-        let mut dl_started: Option<Instant> = None;
-        let mut last_activity = Instant::now();
-        let mut last_poll = Instant::now();
-        let mut last_bytes = 0u64;
-
-        loop {
-            while let Ok(line) = rx.try_recv() {
-                last_activity = Instant::now();
-                log::debug!("[steamcmd] {line}");
-                if let Some(pct) = parse_steamcmd_self_update_pct(&line) {
-                    saw_self_update = true;
-                    on_update(DownloadUpdate::Progress {
-                        fraction: (pct as f32 / 100.0) * 0.25,
-                        message: format!("Preparing Workshop downloader ({pct}%)..."),
-                    });
-                } else if line.contains("Updating Steam")
-                    || line.contains("Checking for available updates")
-                    || line.contains("Extracting package")
-                    || line.contains("Installing update")
-                {
-                    saw_self_update = true;
-                    on_update(DownloadUpdate::Status(
-                        "Preparing Workshop downloader...".to_string(),
-                    ));
-                } else if line.contains("Downloading item ") {
-                    if dl_started.is_none() {
-                        dl_started = Some(Instant::now());
-                    }
-                    on_update(DownloadUpdate::Progress {
-                        fraction: 0.0,
-                        message: "Downloading Workshop wallpaper...".to_string(),
-                    });
-                } else if let Some(p) = parse_steamcmd_success_path(&line) {
-                    parsed_success_path = Some(p);
-                } else if is_steamcmd_error_line(&line) {
-                    saw_download_error = true;
-                    saw_error_line = Some(line.clone());
-                }
-                all_lines.push(line);
-            }
-
-            if cancel.load(Ordering::Relaxed) {
-                let _ = child.kill();
-                let _ = child.wait();
-                cleanup_steamcmd_item_dirs(&steamcmd_dir, &app_id_str, &item_id_str);
-                return Ok(SteamCmdRunResult::Cancelled);
-            }
-
-            if last_poll.elapsed() >= Duration::from_millis(250) {
-                last_poll = Instant::now();
-                let current_bytes: u64 = watch_dirs.iter().map(|d| dir_size_bytes(d)).max().unwrap_or(0);
-                if current_bytes > 0 {
-                    if current_bytes != last_bytes {
-                        last_activity = Instant::now();
-                        last_bytes = current_bytes;
-                    }
-                    let start = *dl_started.get_or_insert_with(Instant::now);
-                    let elapsed = start.elapsed().as_secs_f64().max(0.1);
-                    let speed = current_bytes as f64 / elapsed;
-                    let (frac, msg) = format_download_progress_msg(
-                        "Downloading Workshop wallpaper",
-                        current_bytes,
-                        details.file_size,
-                        speed,
-                    );
-                    on_update(DownloadUpdate::Progress {
-                        fraction: frac,
-                        message: msg,
-                    });
-                }
-            }
-
-            if last_activity.elapsed() >= STEAMCMD_IDLE_TIMEOUT {
-                let _ = child.kill();
-                let _ = child.wait();
-                cleanup_steamcmd_item_dirs(&steamcmd_dir, &app_id_str, &item_id_str);
-                bail!("Workshop download timed out while waiting for Steam servers. Please try again.");
-            }
-
-            match child.try_wait()? {
-                Some(_status) => break,
-                None => std::thread::sleep(Duration::from_millis(60)),
-            }
-        }
-
-        let _ = out_handle.join();
-        let _ = err_handle.join();
-        while let Ok(line) = rx.try_recv() {
-            log::debug!("[steamcmd] {line}");
-            if let Some(p) = parse_steamcmd_success_path(&line) {
-                parsed_success_path = Some(p);
-            } else if is_steamcmd_error_line(&line) {
-                saw_download_error = true;
-                saw_error_line = Some(line.clone());
-            }
-            all_lines.push(line);
-        }
-
-        let mut extra_cleanup = vec![
-            steamcmd_dir
-                .join("steamapps")
-                .join("workshop")
-                .join("downloads")
-                .join(&app_id_str)
-                .join(&item_id_str),
-            steamcmd_dir
-                .join("steamapps")
-                .join("workshop")
-                .join("content")
-                .join(&app_id_str)
-                .join(&item_id_str),
-        ];
-
-        // Locate downloaded folder from stdout path or standard staging/steamcmd locations.
-        let candidates = [
-            parsed_success_path.clone(),
-            Some(
-                install_dir
-                    .join("steamapps")
-                    .join("workshop")
-                    .join("content")
-                    .join(&app_id_str)
-                    .join(&item_id_str),
-            ),
-            Some(
-                steamcmd_dir
-                    .join("steamapps")
-                    .join("workshop")
-                    .join("content")
-                    .join(&app_id_str)
-                    .join(&item_id_str),
-            ),
-        ];
-
-        for cand in candidates.into_iter().flatten() {
-            if cand.is_dir()
-                && std::fs::read_dir(&cand)
-                    .ok()
-                    .and_then(|mut it| it.next())
-                    .is_some()
-            {
-                if cand.starts_with(&steamcmd_dir) && !extra_cleanup.contains(&cand) {
-                    extra_cleanup.push(cand.clone());
-                }
-                return Ok(SteamCmdRunResult::Downloaded {
-                    content_dir: cand,
-                    extra_cleanup_dirs: extra_cleanup,
-                });
-            }
-        }
-
-        if saw_download_error {
-            log::warn!(
-                "SteamCMD rejected Workshop download for app={} item={}: {}",
-                details.consumer_app_id,
-                details.published_file_id,
-                saw_error_line.as_deref().unwrap_or("unknown error")
-            );
-            cleanup_steamcmd_item_dirs(&steamcmd_dir, &app_id_str, &item_id_str);
-            bail!(
-                "Steam requires owning this Workshop app — click Subscribe in Steam and OurWallpaper will import it automatically."
-            );
-        }
-
-        if attempt == 0 && saw_self_update {
-            log::info!("Workshop downloader completed initial self-update; retrying item download...");
+    for root in roots {
+        let workshop_content = root.join("steamapps").join("workshop").join("content");
+        if !workshop_content.is_dir() {
             continue;
         }
-
-        let tail = all_lines
-            .iter()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .cloned()
-            .unwrap_or_default();
-        log::warn!(
-            "Workshop download produced no files for app={} item={} (last output: {})",
-            details.consumer_app_id,
-            details.published_file_id,
-            tail
-        );
-        cleanup_steamcmd_item_dirs(&steamcmd_dir, &app_id_str, &item_id_str);
-        bail!(
-            "Steam requires owning this Workshop app — click Subscribe in Steam and OurWallpaper will import it automatically."
-        );
+        for &app_id in STEAM_WALLPAPER_APP_IDS {
+            let app_dir = workshop_content.join(app_id.to_string());
+            let Ok(entries) = std::fs::read_dir(&app_dir) else {
+                continue;
+            };
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_dir() {
+                    continue;
+                }
+                if let Some(item) = inspect_local_workshop_item_dir(app_id, &p) {
+                    let dedup = format!("{}:{}", item.app_id, item.item_id);
+                    if seen_keys.insert(dedup) {
+                        results.push(item);
+                    }
+                }
+            }
+        }
     }
 
-    bail!("Unable to download this Steam Workshop wallpaper. Please try again.")
+    results.sort_by_key(|a| a.title.to_ascii_lowercase());
+    results
 }
 
-fn is_steamcmd_error_line(line: &str) -> bool {
-    let trimmed = line.trim_start();
-    // Ignore VDF metadata lines printed by `+app_info_print`.
-    if trimmed.starts_with('"') || trimmed.starts_with('{') || trimmed.starts_with('}') {
-        return false;
-    }
-    trimmed.contains("ERROR! Download item")
-        || trimmed.contains("Access Denied")
-        || trimmed.contains("No subscription")
-        || trimmed.contains("Account Logon Denied")
+/// Discover all locally subscribed Steam Workshop wallpapers across every Steam library on this PC
+/// (`HKCU\Software\Valve\Steam\SteamPath`, default Steam paths, and `libraryfolders.vdf`)
+/// under Wallpaper Engine (`431960`) and Live Wallpaper (`4056970`).
+pub fn scan_local_steam_workshop_items() -> Vec<LocalSteamWorkshopItem> {
+    let roots = discover_steam_library_roots();
+    scan_local_steam_workshop_in_roots(&roots)
 }
 
-fn cleanup_steamcmd_item_dirs(steamcmd_dir: &Path, app_id: &str, item_id: &str) {
-    let dl = steamcmd_dir
-        .join("steamapps")
-        .join("workshop")
-        .join("downloads")
-        .join(app_id)
-        .join(item_id);
-    let content = steamcmd_dir
-        .join("steamapps")
-        .join("workshop")
-        .join("content")
-        .join(app_id)
-        .join(item_id);
-    let _ = std::fs::remove_dir_all(dl);
-    let _ = std::fs::remove_dir_all(content);
+/// Import a locally subscribed Steam Workshop folder directly into `out_dir` in 1 click.
+pub fn import_local_steam_workshop_item(
+    item: &LocalSteamWorkshopItem,
+    out_dir: &Path,
+) -> Result<DownloadedVideo> {
+    let details = SteamWorkshopDetails {
+        published_file_id: item.item_id.clone(),
+        title: item.title.clone(),
+        consumer_app_id: item.app_id,
+        file_size: item.size_bytes,
+        file_url: None,
+        preview_url: None,
+        tags: Vec::new(),
+        resolution_label: None,
+        item_type: item.item_type,
+    };
+
+    let temp_root = std::env::temp_dir().join(format!(
+        "ourwallpaper_local_steam_{}_{}",
+        std::process::id(),
+        item.item_id
+    ));
+    let _ = std::fs::remove_dir_all(&temp_root);
+    let extract_dir = temp_root.join("extracted");
+    std::fs::create_dir_all(&extract_dir)?;
+    let _guard = TempDirGuard(temp_root.clone());
+
+    let cancel = Arc::new(AtomicBool::new(false));
+    let mut completed = None;
+    finalize_workshop_content_dir(
+        &details,
+        &item.content_dir,
+        &temp_root,
+        &extract_dir,
+        out_dir,
+        Some(&item.title),
+        &cancel,
+        &mut |upd| {
+            if let DownloadUpdate::Completed(v) = upd {
+                completed = Some(v);
+            }
+        },
+    )?;
+
+    completed.context("Local Steam Workshop import produced no playable wallpaper.")
 }
 
 // =========================================================================
@@ -1843,7 +1498,6 @@ where
     let extract_dir = temp_root.join("extracted");
     std::fs::create_dir_all(&extract_dir)?;
 
-    let mut extra_cleanup_dirs: Vec<PathBuf> = Vec::new();
     let mut source_dir: Option<PathBuf> = None;
 
     // Tier 1: Direct Steam CDN (`file_url`)
@@ -1882,7 +1536,6 @@ where
                 return Ok(());
             }
             Ok(true) => {
-                // Rename untyped CDN payloads if they start with PKGV magic so the scanner unpacks them.
                 if url_ext.eq_ignore_ascii_case("bin") && is_pkg_magic(&raw_file) {
                     let pkg_renamed = direct_dir.join("workshop_item.pkg");
                     let _ = std::fs::rename(&raw_file, &pkg_renamed);
@@ -1891,13 +1544,13 @@ where
             }
             Err(err) => {
                 log::warn!(
-                    "Tier 1 direct Steam CDN download failed ({err}); falling back to local cache / Workshop fetch"
+                    "Direct Steam CDN download failed ({err}); checking local Steam library..."
                 );
             }
         }
     }
 
-    // Tier 2: Local Steam Workshop cache check
+    // Tier 2: Local Steam Workshop cache check (`steamapps\workshop\content\<app_id>\<item_id>`)
     if source_dir.is_none()
         && let Some(local_cache) =
             find_local_steam_workshop_dir(details.consumer_app_id, &details.published_file_id)
@@ -1913,59 +1566,51 @@ where
         source_dir = Some(local_cache);
     }
 
-    // Tier 3: Silent SteamCMD anonymous Workshop fetch
-    if source_dir.is_none() {
-        log::info!(
-            "Steam Workshop {}: fetching via Tier 3 anonymous Workshop download (app={})",
-            details.published_file_id,
-            details.consumer_app_id
-        );
-        match download_via_steamcmd(details, &temp_root, &cancel, &mut on_update)? {
-            SteamCmdRunResult::Cancelled => {
-                on_update(DownloadUpdate::Cancelled);
-                return Ok(());
-            }
-            SteamCmdRunResult::Downloaded {
-                content_dir,
-                extra_cleanup_dirs: extra,
-            } => {
-                extra_cleanup_dirs = extra;
-                source_dir = Some(content_dir);
-            }
-        }
-    }
-
-    let cleanup_extra = || {
-        for d in &extra_cleanup_dirs {
-            let _ = std::fs::remove_dir_all(d);
-        }
-    };
-
     if cancel.load(Ordering::Relaxed) {
-        cleanup_extra();
         on_update(DownloadUpdate::Cancelled);
         return Ok(());
     }
 
-    let content_dir = match source_dir {
-        Some(d) => d,
-        None => {
-            cleanup_extra();
-            bail!("Unable to download this Steam Workshop wallpaper.");
-        }
+    let Some(content_dir) = source_dir else {
+        bail!(
+            "Steam requires owning this Workshop app — click Subscribe in Steam, then use Scan Local Steam Folders below to import it automatically."
+        );
     };
+
+    finalize_workshop_content_dir(
+        details,
+        &content_dir,
+        &temp_root,
+        &extract_dir,
+        out_dir,
+        custom_name,
+        &cancel,
+        &mut on_update,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn finalize_workshop_content_dir<F>(
+    details: &SteamWorkshopDetails,
+    content_dir: &Path,
+    temp_root: &Path,
+    extract_dir: &Path,
+    out_dir: &Path,
+    custom_name: Option<&str>,
+    cancel: &AtomicBool,
+    on_update: &mut F,
+) -> Result<()>
+where
+    F: FnMut(DownloadUpdate),
+{
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("Failed to create {}", out_dir.display()))?;
 
     // Extract & route the Workshop payload (Video / 3D .glb/.gltf / 3D Web / 3D Parallax Scene).
     on_update(DownloadUpdate::Status(
         "Unpacking Workshop wallpaper...".to_string(),
     ));
-    let payload = match resolve_workshop_payload(&content_dir, &extract_dir, details.item_type) {
-        Ok(p) => p,
-        Err(err) => {
-            cleanup_extra();
-            return Err(err);
-        }
-    };
+    let payload = resolve_workshop_payload(content_dir, extract_dir, details.item_type)?;
 
     let display_title = custom_name
         .map(str::trim)
@@ -1989,14 +1634,14 @@ where
                         .file_name()
                         .unwrap_or_else(|| std::ffi::OsStr::new("workshop_video.mp4")),
                 );
-                let ffmpeg_input = if video_path.starts_with(&temp_root) {
+                let ffmpeg_input = if video_path.starts_with(temp_root) {
                     video_path.clone()
                 } else if std::fs::copy(&video_path, &staged_copy).is_ok() {
                     staged_copy
                 } else {
                     video_path.clone()
                 };
-                if let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&ffmpeg_input, &cancel) {
+                if let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&ffmpeg_input, cancel) {
                     let check = verify_video_decodes(&fixed.to_string_lossy());
                     if check.is_ok() {
                         video_path = fixed;
@@ -2006,18 +1651,15 @@ where
             }
 
             if cancel.load(Ordering::Relaxed) {
-                cleanup_extra();
                 on_update(DownloadUpdate::Cancelled);
                 return Ok(());
             }
 
-            let (w, h, decoder_desc) = match decoded_dims {
-                Ok(res) => res,
-                Err(err) => {
-                    cleanup_extra();
-                    bail!("This Steam Workshop video could not be decoded on this PC ({err}).");
-                }
-            };
+            let (w, h, decoder_desc) = decoded_dims.map_err(|err| {
+                anyhow::anyhow!(
+                    "This Steam Workshop video could not be decoded on this PC ({err})."
+                )
+            })?;
 
             let ext = video_path
                 .extension()
@@ -2028,7 +1670,6 @@ where
                 out_dir.join(format!("{stem} [steam_{}].{ext}", details.published_file_id));
 
             copy_file_atomic(&video_path, &dest_path)?;
-            cleanup_extra();
 
             log::info!(
                 "Imported Steam Workshop video {} ('{}') -> {} ({}x{} via {})",
@@ -2055,13 +1696,9 @@ where
             is_single_glb,
         } => {
             on_update(DownloadUpdate::Status("Validating 3D model...".to_string()));
-            let (meshes, tris) = match verify_gltf_loads(&entry_path.to_string_lossy()) {
-                Ok(stats) => stats,
-                Err(err) => {
-                    cleanup_extra();
-                    bail!("This Steam Workshop 3D model could not be loaded ({err}).");
-                }
-            };
+            let (meshes, tris) = verify_gltf_loads(&entry_path.to_string_lossy()).map_err(|err| {
+                anyhow::anyhow!("This Steam Workshop 3D model could not be loaded ({err}).")
+            })?;
 
             let dest_path = if is_single_glb {
                 let p = out_dir.join(format!("{stem} [steam_3d_{}].glb", details.published_file_id));
@@ -2077,7 +1714,6 @@ where
                     .unwrap_or_else(|| std::ffi::OsStr::new("scene.gltf"));
                 target_dir.join(entry_name)
             };
-            cleanup_extra();
 
             log::info!(
                 "Imported Steam Workshop 3D model {} ('{}') -> {} ({meshes} meshes, {tris} tris)",
@@ -2107,7 +1743,6 @@ where
                 .strip_prefix(&web_root)
                 .unwrap_or_else(|_| Path::new("index.html"));
             let dest_html = target_dir.join(rel_html);
-            cleanup_extra();
 
             log::info!(
                 "Imported Steam Workshop 3D Web scene {} ('{}') -> {}",
@@ -2162,7 +1797,6 @@ where
             let manifest_path = target_dir.join(PARALLAX_MANIFEST_FILENAME);
             let json = serde_json::to_string_pretty(&manifest)?;
             crate::config::atomic_write_text(&manifest_path, &json)?;
-            cleanup_extra();
 
             log::info!(
                 "Imported Steam Workshop 3D Parallax Scene {} ('{}') -> {} ({} layers)",
@@ -2545,5 +2179,43 @@ mod tests {
             "Cyber City 4K Loop"
         );
         assert_eq!(sanitize_windows_filename_stem("...   ", "fallback"), "fallback");
+    }
+
+    #[test]
+    fn scans_local_steam_library_for_431960_and_4056970_wallpapers() {
+        let root = std::env::temp_dir().join(format!(
+            "ourwallpaper_steam_scan_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let _guard = TempDirGuard(root.clone());
+
+        let item_a = root.join(r"steamapps\workshop\content\431960\291001122");
+        let item_b = root.join(r"steamapps\workshop\content\4056970\3737783343");
+        std::fs::create_dir_all(&item_a).unwrap();
+        std::fs::create_dir_all(&item_b).unwrap();
+
+        std::fs::write(
+            item_a.join("project.json"),
+            r#"{"title":"Cyberpunk Rain 3D Web","type":"web","file":"index.html"}"#,
+        )
+        .unwrap();
+        std::fs::write(item_a.join("index.html"), "<!doctype html><canvas></canvas>").unwrap();
+
+        std::fs::write(
+            item_b.join("project.json"),
+            r#"{"title":"Cat Vibes 4K","type":"video","file":"cat.mp4"}"#,
+        )
+        .unwrap();
+        std::fs::write(item_b.join("cat.mp4"), vec![0u8; 8192]).unwrap();
+
+        let found = scan_local_steam_workshop_in_roots(&[root]);
+        assert_eq!(found.len(), 2);
+        assert_eq!(found[0].title, "Cat Vibes 4K");
+        assert_eq!(found[0].app_id, 4_056_970);
+        assert_eq!(found[0].item_type, WorkshopItemType::Video);
+        assert_eq!(found[1].title, "Cyberpunk Rain 3D Web");
+        assert_eq!(found[1].app_id, 431_960);
+        assert_eq!(found[1].item_type, WorkshopItemType::Web);
     }
 }

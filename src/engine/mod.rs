@@ -1,3 +1,4 @@
+pub mod discover;
 pub mod renderer;
 pub mod scene3d;
 pub mod shaders;

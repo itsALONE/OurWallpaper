@@ -77,6 +77,8 @@ pub enum IpcRequest {
         source_label: Option<String>,
         #[serde(default)]
         kind: Option<crate::config::CustomWallpaperKind>,
+        #[serde(default)]
+        monitor: Option<String>,
         apply: bool,
     },
     RemoveCustomWallpaper {

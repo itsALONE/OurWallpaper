@@ -29,6 +29,7 @@ fn print_usage() {
            ourwallpaper.exe --e2e-live-test URL         Full live E2E test: daemon + 2K 60fps video + shader + UI\n\
            ourwallpaper.exe --test-youtube-qualities U  Test 480p->4K 60fps download & decode with cleanup\n\
            ourwallpaper.exe --test-steam-workshop URL   Probe & download a Steam Workshop video with cleanup\n\
+           ourwallpaper.exe --test-discover             Verify live Discover 4K catalog, thumbnails & MP4 decode\n\
            ourwallpaper.exe --version                   Print version information\n\
            ourwallpaper.exe --help                      Show this help message",
         env!("CARGO_PKG_VERSION")
@@ -93,6 +94,12 @@ fn main() -> Result<()> {
     {
         logging::init(true, debug_logs);
         return engine::youtube::run_all_qualities_decode_test(url);
+    }
+
+    // Automated live Discover 4K catalog, thumbnail & MP4 Media Foundation decode verification with cleanup.
+    if args.iter().any(|a| a == "--test-discover") {
+        logging::init(true, debug_logs);
+        return engine::discover::run_discover_live_test();
     }
 
     // Automated Steam Workshop probe, 3-tier download/extraction, and Media Foundation decode test with cleanup.
