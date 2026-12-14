@@ -28,7 +28,7 @@ pub fn render_builtin_shader_thumbnails(
     Ok(results)
 }
 
-/// Stream offscreen `240x135` RGBA snapshots one by one to a callback (ideal for async UI background threads).
+/// Stream crisp offscreen `640×360` RGBA snapshots one by one to a callback (ideal for async UI background threads).
 pub fn render_builtin_shader_thumbnails_streaming<F>(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -38,9 +38,9 @@ where
     F: FnMut(String, Vec<u8>),
 {
     let format = wgpu::TextureFormat::Rgba8Unorm;
-    let unpadded_row = THUMB_WIDTH * 4; // 960 bytes
+    let unpadded_row = THUMB_WIDTH * 4; // 2560 bytes
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256 bytes
-    let padded_row = unpadded_row.div_ceil(align) * align; // 1024 bytes
+    let padded_row = unpadded_row.div_ceil(align) * align; // 2560 bytes
 
     let target_tex = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("OurWallpaper Offscreen Thumbnail Texture"),
@@ -138,7 +138,7 @@ pub fn render_builtin_shader_thumbnails_headless() -> Result<HashMap<String, Vec
     render_builtin_shader_thumbnails(&device, &queue)
 }
 
-/// Render an offscreen `240x135` `wgpu` 3D preview thumbnail of any imported `.glb` or `.gltf` model.
+/// Render an offscreen `640×360` `wgpu` 3D preview thumbnail of any imported `.glb` or `.gltf` model.
 pub fn render_3d_model_thumbnail_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -191,7 +191,7 @@ pub fn render_3d_model_thumbnail_headless(model_path: &Path) -> Result<Vec<u8>> 
     render_3d_model_thumbnail_rgba(&device, &queue, model_path)
 }
 
-/// Render an offscreen `240x135` `wgpu` preview thumbnail of a 2.5D/3D Multi-Layer Parallax Scene.
+/// Render an offscreen `640×360` `wgpu` preview thumbnail of a 2.5D/3D Multi-Layer Parallax Scene.
 pub fn render_parallax_thumbnail_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
@@ -258,7 +258,7 @@ pub fn render_parallax_thumbnail_headless(manifest_path: &Path) -> Result<Vec<u8
     render_parallax_thumbnail_rgba(&device, &queue, manifest_path)
 }
 
-/// Load a `240x135` preview thumbnail for a `3D Web` (`index.html`) wallpaper:
+/// Load a `640×360` preview thumbnail for a `3D Web` (`index.html`) wallpaper:
 /// Uses `preview.jpg`/`preview.png`/`preview.webp` in the scene folder when available,
 /// otherwise generates a crisp dark obsidian 3D WebGL wireframe studio preview.
 pub fn extract_web3d_thumbnail_rgba(html_path: &Path) -> Result<Vec<u8>> {
@@ -495,20 +495,15 @@ fn render_single_shader_thumb(
         cache: None,
     });
 
-    // Populate visually appealing uniform inputs so audio/mouse-reactive shaders showcase nicely.
-    let mut bands = [0.0f32; 64];
-    for (i, b) in bands.iter_mut().enumerate() {
-        let x = i as f32 / 64.0;
-        *b = ((x * 9.0 + 0.8).sin().abs() * (1.0 - x * 0.55) * 0.55).clamp(0.0, 1.0);
-    }
-    let mut uniforms = ShaderUniforms {
+    // Match live desktop shader uniforms 1:1 (audio uniforms permanently zeroed).
+    let uniforms = ShaderUniforms {
         i_resolution: [
             THUMB_WIDTH as f32,
             THUMB_HEIGHT as f32,
             THUMB_WIDTH as f32 / THUMB_HEIGHT as f32,
             1.0,
         ],
-        i_time_params: [shader.preview_time, 1.0 / 60.0, 240.0, 1.0],
+        i_time_params: [shader.preview_time, 1.0 / 60.0, 240.0, 0.0],
         i_mouse: [
             THUMB_WIDTH as f32 * 0.62,
             THUMB_HEIGHT as f32 * 0.54,
@@ -518,7 +513,6 @@ fn render_single_shader_thumb(
         i_audio_levels: [0.0; 4],
         i_audio: [[0.0; 4]; 16],
     };
-    uniforms.set_audio_bands(&bands, 0.42, 0.30, 0.22);
 
     let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
         label: Some("Thumbnail Uniform Buffer"),
@@ -561,53 +555,15 @@ fn render_single_shader_thumb(
         pass.draw(0..3, 0..1);
     }
 
-    encoder.copy_texture_to_buffer(
-        wgpu::TexelCopyTextureInfo {
-            texture: target_tex,
-            mip_level: 0,
-            origin: wgpu::Origin3d::ZERO,
-            aspect: wgpu::TextureAspect::All,
-        },
-        wgpu::TexelCopyBufferInfo {
-            buffer: readback_buf,
-            layout: wgpu::TexelCopyBufferLayout {
-                offset: 0,
-                bytes_per_row: Some(padded_row),
-                rows_per_image: Some(THUMB_HEIGHT),
-            },
-        },
-        wgpu::Extent3d {
-            width: THUMB_WIDTH,
-            height: THUMB_HEIGHT,
-            depth_or_array_layers: 1,
-        },
-    );
-
-    queue.submit(Some(encoder.finish()));
-
-    let slice = readback_buf.slice(..);
-    let (tx, rx) = std::sync::mpsc::channel();
-    slice.map_async(wgpu::MapMode::Read, move |res| {
-        let _ = tx.send(res);
-    });
-    let _ = device.poll(wgpu::PollType::wait_indefinitely());
-    rx.recv()
-        .context("Thumbnail GPU readback channel closed")?
-        .context("Failed to map GPU thumbnail buffer")?;
-
-    let mapped = slice
-        .get_mapped_range()
-        .context("Failed to read mapped GPU thumbnail buffer")?;
-    let mut rgba = Vec::with_capacity((unpadded_row * THUMB_HEIGHT) as usize);
-    for y in 0..THUMB_HEIGHT as usize {
-        let start = y * padded_row as usize;
-        let end = start + unpadded_row as usize;
-        rgba.extend_from_slice(&mapped[start..end]);
-    }
-    drop(mapped);
-    readback_buf.unmap();
-
-    Ok(rgba)
+    readback_texture_rgba(
+        device,
+        queue,
+        encoder,
+        target_tex,
+        readback_buf,
+        unpadded_row,
+        padded_row,
+    )
 }
 
 /// Extract a real first-frame thumbnail from a local or downloaded video file

@@ -166,7 +166,8 @@ impl Renderer {
                     wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Rgba8Unorm
                 )
             })
-            .unwrap_or(caps.formats[0]);
+            .or_else(|| caps.formats.first().copied())
+            .context("GPU surface reported no supported texture formats")?;
 
         let present_mode = pick_present_mode(&caps.present_modes, config.fps_cap);
         let alpha_mode = caps
@@ -174,7 +175,8 @@ impl Renderer {
             .iter()
             .copied()
             .find(|m| *m == wgpu::CompositeAlphaMode::Opaque)
-            .unwrap_or(caps.alpha_modes[0]);
+            .or_else(|| caps.alpha_modes.first().copied())
+            .unwrap_or(wgpu::CompositeAlphaMode::Auto);
 
         let shader_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Shader Uniform BGL"),
@@ -404,6 +406,12 @@ impl Renderer {
 
         if indices.is_empty() {
             bail!("Target monitor not found");
+        }
+
+        // If engine VRAM was previously released during pause and we are updating only a subset
+        // of monitors, resume all released surfaces first so untouched monitors never stay blank.
+        if self.vram_released {
+            let _ = self.resume_from_pause();
         }
 
         for idx in indices {
@@ -1044,7 +1052,7 @@ fn pick_present_mode(modes: &[wgpu::PresentMode], _fps_cap: u32) -> wgpu::Presen
     if modes.contains(&wgpu::PresentMode::Fifo) {
         wgpu::PresentMode::Fifo
     } else {
-        modes[0]
+        modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
     }
 }
 

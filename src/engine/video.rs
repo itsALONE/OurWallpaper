@@ -22,7 +22,7 @@ use windows::Win32::System::Threading::{
     CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
     WaitForSingleObject,
 };
-use windows::Win32::System::Variant::VT_I8;
+use windows::Win32::System::Variant::{VT_I8, VT_UI8};
 use windows::core::{GUID, HSTRING};
 
 const WGPU_ROW_ALIGN: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
@@ -516,6 +516,8 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
         Instant::now(),
     );
     let mut was_paused = false;
+    let mut consecutive_eos = 0u32;
+    let mut consecutive_read_errors = 0u32;
 
     while !shared.stop.load(Ordering::Relaxed) {
         if shared.paused.load(Ordering::Relaxed) {
@@ -554,10 +556,23 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
         };
 
         if let Err(err) = read_res {
+            consecutive_read_errors = consecutive_read_errors.saturating_add(1);
             set_video_error(shared, format!("Video decode error: {err}"));
-            std::thread::sleep(Duration::from_millis(250));
+            if consecutive_read_errors >= 6 {
+                // Attempt clean reader reopen once after persistent decode error (e.g. GPU reset); exit if file is gone.
+                if let Ok(reopened) = open_mf_reader(path) {
+                    opened = reopened;
+                    pacer.reset_for_loop(Instant::now());
+                    consecutive_read_errors = 0;
+                } else {
+                    return;
+                }
+            } else {
+                std::thread::sleep(Duration::from_millis(250));
+            }
             continue;
         }
+        consecutive_read_errors = 0;
 
         if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
             refresh_reader_metrics(&mut opened, stream_index);
@@ -565,17 +580,40 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
         }
 
         if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+            consecutive_eos = consecutive_eos.saturating_add(1);
             let zero_pos = make_i64_propvariant(0);
-            unsafe {
-                let _ = opened
+            let seek_ok = unsafe {
+                opened
                     .reader
-                    .SetCurrentPosition(&GUID::zeroed(), &zero_pos);
-            }
+                    .SetCurrentPosition(&GUID::zeroed(), &zero_pos)
+                    .is_ok()
+            };
             pacer.reset_for_loop(Instant::now());
+
+            // Guard against 100% CPU infinite EOS spin on non-seekable or 0-frame corrupt containers.
+            if !seek_ok || consecutive_eos >= 3 {
+                if let Ok(reopened) = open_mf_reader(path) {
+                    opened = reopened;
+                    if consecutive_eos >= 4 {
+                        set_video_error(
+                            shared,
+                            format!("Video file '{}' produced no playable frames on loop", path),
+                        );
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                } else {
+                    set_video_error(
+                        shared,
+                        format!("Failed to loop video '{}'", path),
+                    );
+                    return;
+                }
+            }
             continue;
         }
 
         if let Some(sample) = sample_opt {
+            consecutive_eos = 0;
             match pacer.evaluate(timestamp_100ns, Instant::now(), seq > 0) {
                 PacerAction::DropStale { .. } => {
                     shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
@@ -847,6 +885,9 @@ fn copy_nv12_to_aligned_planes(
     stride: i32,
     dst: &mut VideoFrameBuffer,
 ) -> Result<()> {
+    if width == 0 || height == 0 {
+        bail!("Invalid NV12 dimensions {width}x{height}");
+    }
     let w = width as usize;
     let h = height as usize;
     let surf_h = (surface_height as usize).max(h);
@@ -917,14 +958,17 @@ fn copy_nv12_to_aligned_planes(
         dst.uv.resize(uv_needed, 128);
     }
 
-    if src_stride == uv_dst_stride && avail_uv_rows >= uv_h {
+    if src_stride == uv_dst_stride && avail_uv_rows >= uv_h && uv_plane.len() >= uv_needed {
         dst.uv[..uv_needed].copy_from_slice(&uv_plane[..uv_needed]);
     } else {
         for r in 0..uv_h {
             let src_r = r.min(avail_uv_rows - 1);
             let s0 = src_r * src_stride;
             let d0 = r * uv_dst_stride;
-            dst.uv[d0..d0 + uv_row_bytes].copy_from_slice(&uv_plane[s0..s0 + uv_row_bytes]);
+            let avail = uv_plane.len().saturating_sub(s0).min(uv_row_bytes);
+            if avail > 0 {
+                dst.uv[d0..d0 + avail].copy_from_slice(&uv_plane[s0..s0 + avail]);
+            }
         }
     }
 
@@ -945,6 +989,9 @@ fn copy_rgb32_to_aligned_bgra(
     stride: i32,
     dst: &mut VideoFrameBuffer,
 ) -> Result<()> {
+    if width == 0 || height == 0 {
+        bail!("Invalid RGB32 dimensions {width}x{height}");
+    }
     let w = width as usize;
     let h = height as usize;
     let row_bytes = w * 4;
@@ -995,6 +1042,7 @@ fn extract_sample_to_bgra(
     sample: &IMFSample,
     width: u32,
     height: u32,
+    surface_height: u32,
     stride: i32,
     pixel_format: VideoPixelFormat,
     dst_bgra: &mut [u8],
@@ -1007,9 +1055,14 @@ fn extract_sample_to_bgra(
         let src = lock.as_slice()?;
         match pixel_format {
             VideoPixelFormat::Bgra => copy_rgb32_to_bgra(src, width, height, stride, dst_bgra),
-            VideoPixelFormat::Nv12 => {
-                convert_nv12_to_bgra_bt709(src, width, height, stride, dst_bgra)
-            }
+            VideoPixelFormat::Nv12 => convert_nv12_to_bgra_bt709_with_surface(
+                src,
+                width,
+                height,
+                surface_height,
+                stride,
+                dst_bgra,
+            ),
         }
     }
 }
@@ -1052,6 +1105,7 @@ fn copy_rgb32_to_bgra(
 
 /// Fixed-point BT.709 limited-range NV12 (`Y` + interleaved `UV`) -> BGRA conversion.
 /// Used strictly for single-frame thumbnail extraction (live playback runs NV12->RGB on GPU).
+#[cfg(test)]
 pub fn convert_nv12_to_bgra_bt709(
     src: &[u8],
     width: u32,
@@ -1059,8 +1113,23 @@ pub fn convert_nv12_to_bgra_bt709(
     stride: i32,
     dst: &mut [u8],
 ) -> Result<()> {
+    convert_nv12_to_bgra_bt709_with_surface(src, width, height, height, stride, dst)
+}
+
+pub fn convert_nv12_to_bgra_bt709_with_surface(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    surface_height: u32,
+    stride: i32,
+    dst: &mut [u8],
+) -> Result<()> {
+    if width == 0 || height == 0 {
+        bail!("Invalid NV12 dimensions {width}x{height}");
+    }
     let w = width as usize;
     let h = height as usize;
+    let surf_h = (surface_height as usize).max(h);
     if dst.len() < w * h * 4 {
         bail!("Destination BGRA buffer too small");
     }
@@ -1068,8 +1137,8 @@ pub fn convert_nv12_to_bgra_bt709(
     let abs_stride = stride.unsigned_abs() as usize;
     let src_stride = abs_stride.max(w);
 
-    let aligned16 = (h + 15) & !15;
-    let min_packed = src_stride.saturating_mul(h + h.div_ceil(2));
+    let min_uv_rows = (h / 2).max(1);
+    let min_packed = src_stride.saturating_mul(h + min_uv_rows);
     if src.len() < min_packed {
         bail!(
             "NV12 buffer shorter than expected ({} < {})",
@@ -1078,7 +1147,11 @@ pub fn convert_nv12_to_bgra_bt709(
         );
     }
 
-    let y_plane_rows = if aligned16 > h {
+    let aligned16 = (h + 15) & !15;
+    let y_plane_rows = if surf_h > h && src.len() >= src_stride.saturating_mul(surf_h + min_uv_rows)
+    {
+        surf_h
+    } else if aligned16 > h {
         let padded_total = src_stride.saturating_mul(aligned16 + aligned16 / 2);
         if src.len() >= padded_total && src.len() < padded_total + src_stride * 32 {
             aligned16
@@ -1090,24 +1163,29 @@ pub fn convert_nv12_to_bgra_bt709(
     };
 
     let uv_base = src_stride * y_plane_rows;
-    if uv_base + src_stride * (h / 2) > src.len() {
+    if uv_base + src_stride * min_uv_rows > src.len() {
         bail!("NV12 UV plane exceeds buffer bounds");
     }
 
     let y_plane = &src[..uv_base];
     let uv_plane = &src[uv_base..];
+    let avail_uv_rows = (uv_plane.len() / src_stride).max(1);
 
     for y in 0..h {
         let y_row = &y_plane[y * src_stride..y * src_stride + w];
-        let uv_row_idx = (y >> 1) * src_stride;
+        let uv_r = (y >> 1).min(avail_uv_rows - 1);
+        let uv_row_idx = uv_r * src_stride;
         let uv_row = &uv_plane[uv_row_idx..uv_row_idx + src_stride];
         let dst_row = &mut dst[y * w * 4..(y + 1) * w * 4];
 
         let mut x = 0usize;
         while x + 1 < w {
             let uv_idx = x & !1;
-            let d = uv_row[uv_idx] as i32 - 128;
-            let e = uv_row[uv_idx + 1] as i32 - 128;
+            let (d, e) = if uv_idx + 1 < uv_row.len() {
+                (uv_row[uv_idx] as i32 - 128, uv_row[uv_idx + 1] as i32 - 128)
+            } else {
+                (0, 0)
+            };
 
             let r_uv = 1836 * e + 512;
             let g_uv = -218 * d - 546 * e + 512;
@@ -1131,9 +1209,12 @@ pub fn convert_nv12_to_bgra_bt709(
         }
 
         if x < w {
-            let uv_idx = (x & !1).min(src_stride.saturating_sub(2));
-            let d = uv_row[uv_idx] as i32 - 128;
-            let e = uv_row[uv_idx + 1] as i32 - 128;
+            let uv_idx = (x & !1).min(uv_row.len().saturating_sub(2));
+            let (d, e) = if uv_idx + 1 < uv_row.len() {
+                (uv_row[uv_idx] as i32 - 128, uv_row[uv_idx + 1] as i32 - 128)
+            } else {
+                (0, 0)
+            };
             let c0 = 1192 * (y_row[x] as i32 - 16);
             let di0 = x * 4;
             dst_row[di0] = ((c0 + 2163 * d + 512) >> 10).clamp(0, 255) as u8;
@@ -1236,7 +1317,14 @@ fn read_reader_duration_secs(reader: &IMFSourceReader) -> f64 {
         ) else {
             return 0.0;
         };
-        let raw_100ns = pv.Anonymous.Anonymous.Anonymous.uhVal;
+        let vt = pv.Anonymous.Anonymous.vt;
+        let raw_100ns = if vt == VT_UI8 {
+            pv.Anonymous.Anonymous.Anonymous.uhVal
+        } else if vt == VT_I8 {
+            pv.Anonymous.Anonymous.Anonymous.hVal.max(0) as u64
+        } else {
+            0
+        };
         if raw_100ns > 0 {
             raw_100ns as f64 / 10_000_000.0
         } else {
@@ -1361,6 +1449,7 @@ fn extract_frame_bgra_with_seek(path: &str, seek_past_intro: bool) -> Result<(u3
                     &sample,
                     opened.width,
                     opened.height,
+                    opened.surface_height,
                     opened.stride,
                     opened.pixel_format,
                     &mut dst,
@@ -1492,5 +1581,44 @@ mod tests {
             }
             other => panic!("Expected Present at 0.5x speed, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn nv12_handles_odd_dimensions_and_padded_surface_height_without_panicking() {
+        // Odd width=1, height=3, stride=1 (extreme edge case that previously indexed uv_row[1])
+        let src_1x3 = vec![128u8; 5];
+        let mut dst_1x3 = vec![0u8; 3 * 4];
+        convert_nv12_to_bgra_bt709(&src_1x3, 1, 3, 1, &mut dst_1x3)
+            .expect("1x3 NV12 must not panic");
+
+        // Odd width=7, height=5 with padded surface_height=16
+        let stride = 8usize;
+        let surf_h = 16usize;
+        let mut src_odd = vec![16u8; stride * (surf_h + 4)];
+        // Fill Y rows 0..5 with white (235)
+        for y in 0..5 {
+            for x in 0..7 {
+                src_odd[y * stride + x] = 235;
+            }
+        }
+        // Fill UV plane at exact surface_height offset with neutral 128
+        for b in &mut src_odd[stride * surf_h..] {
+            *b = 128;
+        }
+        let mut dst_odd = vec![0u8; 7 * 5 * 4];
+        convert_nv12_to_bgra_bt709_with_surface(&src_odd, 7, 5, surf_h as u32, stride as i32, &mut dst_odd)
+            .expect("odd padded NV12 must decode cleanly");
+        for px in dst_odd.as_chunks::<4>().0 {
+            assert!(px[0] >= 253 && px[1] >= 253 && px[2] >= 253 && px[3] == 255);
+        }
+
+        // Also test aligned GPU plane copy for odd dimensions
+        let mut frame = VideoFrameBuffer::default();
+        copy_nv12_to_aligned_planes(&src_odd, 7, 5, surf_h as u32, stride as i32, &mut frame)
+            .expect("odd GPU aligned plane copy must succeed");
+        assert_eq!(frame.width, 7);
+        assert_eq!(frame.height, 5);
+        assert_eq!(frame.uv_width, 4);
+        assert_eq!(frame.uv_height, 3);
     }
 }

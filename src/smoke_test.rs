@@ -146,6 +146,48 @@ impl Drop for E2eTempDir {
     }
 }
 
+/// Guarantees the test daemon is cleanly shut down and reaped on ANY early error or unwind.
+struct E2eDaemonGuard {
+    child: Option<std::process::Child>,
+    temp_wp_id: Option<String>,
+    restore_active_wp: Option<String>,
+}
+
+impl E2eDaemonGuard {
+    fn shutdown_and_reap(&mut self) {
+        if let Some(id) = self.temp_wp_id.take() {
+            let _ = send_request(IpcRequest::RemoveCustomWallpaper {
+                id,
+                delete_file: true,
+            });
+        }
+        if let Some(prev_wp) = self.restore_active_wp.take() {
+            let _ = send_request(IpcRequest::SetWallpaper {
+                monitor: None,
+                wallpaper_id: prev_wp,
+            });
+        }
+        let _ = send_request(IpcRequest::Shutdown);
+        if let Some(mut child) = self.child.take() {
+            let exit_deadline = Instant::now() + Duration::from_secs(4);
+            while Instant::now() < exit_deadline {
+                if let Ok(Some(_)) = child.try_wait() {
+                    return;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+        }
+    }
+}
+
+impl Drop for E2eDaemonGuard {
+    fn drop(&mut self) {
+        self.shutdown_and_reap();
+    }
+}
+
 /// Complete live end-to-end integration test (`ourwallpaper.exe --e2e-live-test <URL>`):
 /// 1. Spawns the real `ourwallpaper.exe --daemon` attached to the live Windows 11 desktop.
 /// 2. Downloads a 2K 60fps YouTube video into a temporary folder and applies it over real IPC.
@@ -169,7 +211,7 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
     std::thread::sleep(Duration::from_millis(500));
 
     // Step 1: Launch real daemon attached to Windows desktop
-    let mut daemon_child = Command::new(&exe)
+    let daemon_child = Command::new(&exe)
         .arg("--daemon")
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -177,6 +219,12 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         .creation_flags(CREATE_NO_WINDOW)
         .spawn()
         .context("Failed to launch real ourwallpaper.exe --daemon")?;
+    let daemon_pid = daemon_child.id();
+    let mut daemon_guard = E2eDaemonGuard {
+        child: Some(daemon_child),
+        temp_wp_id: None,
+        restore_active_wp: None,
+    };
 
     let ready_deadline = Instant::now() + Duration::from_secs(6);
     let mut connected = false;
@@ -188,20 +236,19 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(120));
     }
     if !connected {
-        let _ = daemon_child.kill();
         bail!("Live daemon did not become IPC-ready within 6 seconds");
     }
 
     let initial_status = match send_request(IpcRequest::GetStatus)? {
         IpcResponse::Status { telemetry } => *telemetry,
         other => {
-            let _ = send_request(IpcRequest::Shutdown);
             bail!("Unexpected GetStatus response: {other:?}");
         }
     };
+    daemon_guard.restore_active_wp = Some(initial_status.active_wallpaper.clone());
     println!(
         "[1/6] Live Daemon Attached    : PID={}, mode={}, monitors={}, state={:?}, RAM={:.1} MB",
-        daemon_child.id(),
+        daemon_pid,
         initial_status.attach_mode.label(),
         initial_status.monitors.len(),
         initial_status.state,
@@ -223,10 +270,7 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
                 downloaded = Some(v);
             }
         },
-    )
-    .inspect_err(|_| {
-        let _ = send_request(IpcRequest::Shutdown);
-    })?;
+    )?;
 
     let video = downloaded.context("2K 60fps download produced no file")?;
     println!(
@@ -247,10 +291,10 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
     })? {
         IpcResponse::Imported { id, .. } => id,
         other => {
-            let _ = send_request(IpcRequest::Shutdown);
             bail!("ImportVideo IPC failed: {other:?}");
         }
     };
+    daemon_guard.temp_wp_id = Some(imported_id.clone());
 
     let vid_start = Instant::now();
     let mut vid_frames = 0u64;
@@ -264,11 +308,6 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
             vid_ram = telemetry.ram_mb;
             vid_state = telemetry.state;
             if let Some(err) = telemetry.last_error {
-                let _ = send_request(IpcRequest::RemoveCustomWallpaper {
-                    id: imported_id,
-                    delete_file: true,
-                });
-                let _ = send_request(IpcRequest::Shutdown);
                 bail!("Live daemon reported video error: {err}");
             }
             if vid_frames >= 30 {
@@ -278,11 +317,6 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(120));
     }
     if vid_frames < 30 {
-        let _ = send_request(IpcRequest::RemoveCustomWallpaper {
-            id: imported_id,
-            delete_file: true,
-        });
-        let _ = send_request(IpcRequest::Shutdown);
         bail!(
             "Live desktop rendered only {vid_frames} video frames (< 30) within 10s (state={vid_state:?})"
         );
@@ -302,11 +336,6 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
     })? {
         IpcResponse::Ok => {}
         other => {
-            let _ = send_request(IpcRequest::RemoveCustomWallpaper {
-                id: imported_id,
-                delete_file: true,
-            });
-            let _ = send_request(IpcRequest::Shutdown);
             bail!("SetWallpaper({DEFAULT_WALLPAPER_ID}) failed: {other:?}");
         }
     }
@@ -325,26 +354,25 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     if sh_delta < 30 {
-        let _ = send_request(IpcRequest::RemoveCustomWallpaper {
-            id: imported_id,
-            delete_file: true,
-        });
-        let _ = send_request(IpcRequest::Shutdown);
         bail!("Live desktop rendered only {sh_delta} {DEFAULT_WALLPAPER_ID} frames (< 30)");
     }
     println!(
         "[4/6] Live Shader Switch      : Switched to '{DEFAULT_WALLPAPER_ID}' via IPC and rendered {sh_delta} live frames ({sh_fps:.1} FPS)"
     );
 
-    // Clean temporary custom wallpaper from config & restore default `starfield_nebula`
-    let _ = send_request(IpcRequest::RemoveCustomWallpaper {
-        id: imported_id,
-        delete_file: true,
-    });
-    let _ = send_request(IpcRequest::SetWallpaper {
-        monitor: None,
-        wallpaper_id: DEFAULT_WALLPAPER_ID.to_string(),
-    });
+    // Clean temporary custom wallpaper from config & restore user's original wallpaper
+    if let Some(id) = daemon_guard.temp_wp_id.take() {
+        let _ = send_request(IpcRequest::RemoveCustomWallpaper {
+            id,
+            delete_file: true,
+        });
+    }
+    if let Some(prev_wp) = daemon_guard.restore_active_wp.take() {
+        let _ = send_request(IpcRequest::SetWallpaper {
+            monitor: None,
+            wallpaper_id: prev_wp,
+        });
+    }
 
     // Step 5: Launch real Control Panel UI smoke test while live daemon is running
     let ui_status = Command::new(&exe)
@@ -352,22 +380,12 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         .status()
         .context("Failed to execute --ui-smoke-test")?;
     if !ui_status.success() {
-        let _ = send_request(IpcRequest::Shutdown);
         bail!("--ui-smoke-test failed with code {:?}", ui_status.code());
     }
-    println!("[5/6] Control Panel UI Check  : Full-width header, unclipped layout & 5/5 previews passed");
+    println!("[5/6] Control Panel UI Check  : 3-pane studio layout & 1/1 crisp 640x360 preview passed");
 
     // Step 6: Cleanly shut down test daemon (restores native Windows wallpaper) and delete temp files
-    let _ = send_request(IpcRequest::Shutdown);
-    let exit_deadline = Instant::now() + Duration::from_secs(4);
-    while Instant::now() < exit_deadline {
-        if let Ok(Some(_)) = daemon_child.try_wait() {
-            break;
-        }
-        std::thread::sleep(Duration::from_millis(80));
-    }
-    let _ = daemon_child.kill();
-    let _ = daemon_child.wait();
+    daemon_guard.shutdown_and_reap();
     let _ = std::fs::remove_file(&video.path);
 
     println!("[6/6] Clean Teardown          : Test daemon exited cleanly, native wallpaper restored & temp files removed");

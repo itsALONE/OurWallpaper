@@ -54,6 +54,11 @@ fn vs_bg(@builtin(vertex_index) vid: u32) -> BgOut {
     return out;
 }
 
+fn safe_normalize(v: vec3<f32>) -> vec3<f32> {
+    let l = length(v);
+    return select(vec3<f32>(0.0, 1.0, 0.0), v / l, l > 1e-6);
+}
+
 fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     let a = 2.51;
     let b = 0.03;
@@ -94,8 +99,8 @@ fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
     let vig = 1.0 - smoothstep(0.45, 1.35, length(p));
     col *= (0.72 + 0.28 * vig);
 
-    let mapped = aces_tonemap(col) * u_frame.light_dir.w;
-    let srgb = pow(max(mapped, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+    let mapped = aces_tonemap(col) * clamp(u_frame.light_dir.w, 0.30, 1.0);
+    let srgb = pow(max(mapped, vec3<f32>(0.0001)), vec3<f32>(1.0 / 2.2));
     return vec4<f32>(srgb, 1.0);
 }
 
@@ -123,7 +128,7 @@ fn vs_main(in: VertexIn) -> VertexOut {
     let wp = u_frame.model * vec4<f32>(in.position, 1.0);
     out.clip_pos = u_frame.mvp * vec4<f32>(in.position, 1.0);
     out.world_pos = wp.xyz;
-    out.world_normal = normalize((u_frame.normal_mat * vec4<f32>(in.normal, 0.0)).xyz);
+    out.world_normal = safe_normalize((u_frame.normal_mat * vec4<f32>(in.normal, 0.0)).xyz);
     out.uv = in.uv;
     out.color = in.color;
     return out;
@@ -131,15 +136,15 @@ fn vs_main(in: VertexIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let n = normalize(in.world_normal);
-    let v = normalize(u_frame.camera_pos.xyz - in.world_pos);
+    let n = safe_normalize(in.world_normal);
+    let v = safe_normalize(u_frame.camera_pos.xyz - in.world_pos);
     let t = u_frame.camera_pos.w;
 
     var albedo = u_mat.base_color.rgb * in.color.rgb;
     if (u_mat.params.z > 0.5) {
         let tex_sample = textureSample(base_tex, base_sampler, in.uv);
         // Convert sRGB texture color to linear space for physically consistent lighting
-        let tex_lin = pow(max(tex_sample.rgb, vec3<f32>(0.0)), vec3<f32>(2.2));
+        let tex_lin = pow(max(tex_sample.rgb, vec3<f32>(0.0001)), vec3<f32>(2.2));
         albedo *= tex_lin;
     }
 
@@ -148,24 +153,24 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let emissive_strength = u_mat.params.w;
 
     // 1. Key directional light (soft warm-white studio key)
-    let l_key = normalize(u_frame.light_dir.xyz);
-    let h_key = normalize(l_key + v);
+    let l_key = safe_normalize(u_frame.light_dir.xyz);
+    let h_key = safe_normalize(l_key + v);
     let ndl_key = max(dot(n, l_key), 0.0);
-    let ndh_key = max(dot(n, h_key), 0.0);
+    let ndh_key = max(dot(n, h_key), 0.0001);
     let spec_pow = mix(128.0, 12.0, roughness * roughness);
     let spec_key = pow(ndh_key, spec_pow) * (0.45 + 0.85 * metallic);
 
     // 2. Dual colored rim lights (cyan left-back & indigo/violet right-low)
-    let l_rim_a = normalize(vec3<f32>(-0.82, 0.36, -0.45));
-    let l_rim_b = normalize(vec3<f32>(0.78, -0.42, -0.46));
+    let l_rim_a = safe_normalize(vec3<f32>(-0.82, 0.36, -0.45));
+    let l_rim_b = safe_normalize(vec3<f32>(0.78, -0.42, -0.46));
     let ndl_a = max(dot(n, l_rim_a), 0.0);
     let ndl_b = max(dot(n, l_rim_b), 0.0);
-    let spec_a = pow(max(dot(n, normalize(l_rim_a + v)), 0.0), spec_pow * 0.7);
-    let spec_b = pow(max(dot(n, normalize(l_rim_b + v)), 0.0), spec_pow * 0.7);
+    let spec_a = pow(max(dot(n, safe_normalize(l_rim_a + v)), 0.0001), spec_pow * 0.7);
+    let spec_b = pow(max(dot(n, safe_normalize(l_rim_b + v)), 0.0001), spec_pow * 0.7);
 
     // 3. Fresnel edge iridescence for obsidian/crystal craft
     let ndv = clamp(dot(n, v), 0.0, 1.0);
-    let fresnel = pow(1.0 - ndv, 3.2);
+    let fresnel = pow(max(1.0 - ndv, 0.0001), 3.2);
     let iri_phase = ndv * 5.2 + in.world_pos.y * 1.4 + t * 0.55;
     let iridescence = 0.5 + 0.5 * vec3<f32>(
         sin(iri_phase + 0.0),
@@ -199,7 +204,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     // Emissive contribution (for crystal energy core / glowing accents)
     lit += albedo * emissive_strength;
 
-    let mapped = aces_tonemap(lit) * u_frame.light_dir.w;
-    let srgb = pow(max(mapped, vec3<f32>(0.0)), vec3<f32>(1.0 / 2.2));
+    let mapped = aces_tonemap(lit) * clamp(u_frame.light_dir.w, 0.30, 1.0);
+    let srgb = pow(max(mapped, vec3<f32>(0.0001)), vec3<f32>(1.0 / 2.2));
     return vec4<f32>(srgb, 1.0);
 }

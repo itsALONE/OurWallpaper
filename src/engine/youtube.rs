@@ -4,7 +4,9 @@ use crate::engine::steam_workshop::{
     SteamWorkshopDetails, download_steam_workshop_wallpaper, extract_steam_workshop_id,
     fetch_workshop_details, is_steam_workshop_url,
 };
-use crate::engine::video::{HighResSleeper, VideoDecoder, VideoFrameBuffer, verify_video_decodes};
+use crate::engine::video::{
+    HighResSleeper, VideoDecoder, VideoFrameBuffer, probe_video_specs, verify_video_decodes,
+};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -945,12 +947,16 @@ where
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
             on_update(ProbeUpdate::Cancelled);
             return Ok(());
         }
         if start.elapsed() >= PROBE_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = stdout_handle.join();
+            let _ = stderr_handle.join();
             bail!("Timed out while checking video qualities (20s). Check the link and try again.");
         }
         match child.try_wait()? {
@@ -1056,6 +1062,8 @@ where
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
             cleanup_partial_downloads(out_dir, started_at);
             return Ok(SingleDownloadOutcome::Cancelled);
         }
@@ -1124,6 +1132,9 @@ pub(crate) fn try_remux_or_transcode_with_ffmpeg(
     src_path: &Path,
     cancel: &AtomicBool,
 ) -> Option<PathBuf> {
+    if cancel.load(Ordering::Relaxed) {
+        return None;
+    }
     let ffmpeg = find_ffmpeg_on_path()?;
     let stem = src_path.file_stem()?.to_string_lossy();
     let remux_path = src_path.with_file_name(format!("{stem}_ready.mp4"));
@@ -1149,7 +1160,11 @@ pub(crate) fn try_remux_or_transcode_with_ffmpeg(
         if verify_video_decodes(&r_str).is_ok() {
             return Some(remux_path);
         }
-        let _ = std::fs::remove_file(&remux_path);
+    }
+    let _ = std::fs::remove_file(&remux_path);
+
+    if cancel.load(Ordering::Relaxed) {
+        return None;
     }
 
     // Pass 2: Full H.264 transcode fallback if codec itself is unsupported by Media Foundation.
@@ -1266,6 +1281,10 @@ where
     let mut last_decode_err = String::new();
 
     for (attempt_idx, (format_sel, suffix)) in selectors.iter().enumerate() {
+        if cancel.load(Ordering::Relaxed) {
+            on_update(DownloadUpdate::Cancelled);
+            return Ok(());
+        }
         if attempt_idx == 0 {
             on_update(DownloadUpdate::Progress {
                 fraction: 0.0,
@@ -1301,17 +1320,22 @@ where
             }
         };
 
-        // Post-download decode verification: guarantee Windows Media Foundation decodes frame 0!
+        // Post-download decode verification: guarantee Windows Media Foundation decodes frame 0
+        // and read honest ground-truth pixel dimensions + real FPS!
         on_update(DownloadUpdate::Status("Verifying video playback...".to_string()));
         let path_str = path.to_string_lossy().to_string();
-        match verify_video_decodes(&path_str) {
-            Ok((w, h, decoder_desc)) => {
+        match probe_video_specs(&path_str) {
+            Ok(specs) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(&path);
+                    on_update(DownloadUpdate::Cancelled);
+                    return Ok(());
+                }
                 log::info!(
-                    "Verified downloaded video '{}': {}x{} via {}",
+                    "Verified downloaded video '{}': {} via {}",
                     path.display(),
-                    w,
-                    h,
-                    decoder_desc
+                    specs.formatted_badge_with_size(),
+                    specs.decoder_desc
                 );
                 let final_name = custom_name
                     .map(str::trim)
@@ -1323,7 +1347,7 @@ where
                 on_update(DownloadUpdate::Completed(DownloadedVideo {
                     title: final_name,
                     path,
-                    quality_label: format!("{w}×{h} · {} FPS", max_fps),
+                    quality_label: specs.formatted_badge(),
                     source_label: source_label.clone(),
                     kind: CustomWallpaperKind::YouTubeVideo,
                 }));
@@ -1337,14 +1361,14 @@ where
                 last_decode_err = dec_err.to_string();
 
                 // If ffmpeg is available on system PATH, try instant lossless remux first (~50ms), then H.264 transcode.
-                if attempt_idx == 0 && find_ffmpeg_on_path().is_some() {
+                if attempt_idx == 0 && !cancel.load(Ordering::Relaxed) && find_ffmpeg_on_path().is_some() {
                     on_update(DownloadUpdate::Status(
                         "Preparing video for native hardware playback...".to_string(),
                     ));
                     if let Some(fixed_path) = try_remux_or_transcode_with_ffmpeg(&path, &cancel) {
                         let _ = std::fs::remove_file(&path);
                         let t_str = fixed_path.to_string_lossy().to_string();
-                        if let Ok((w, h, _)) = verify_video_decodes(&t_str) {
+                        if let Ok(specs) = probe_video_specs(&t_str) {
                             path = fixed_path;
                             let final_name = custom_name
                                 .map(str::trim)
@@ -1355,7 +1379,7 @@ where
                             on_update(DownloadUpdate::Completed(DownloadedVideo {
                                 title: final_name,
                                 path,
-                                quality_label: format!("{w}×{h} · {} FPS", max_fps),
+                                quality_label: specs.formatted_badge(),
                                 source_label: source_label.clone(),
                                 kind: CustomWallpaperKind::YouTubeVideo,
                             }));
@@ -1580,21 +1604,31 @@ pub fn run_all_qualities_decode_test(url: &str) -> Result<()> {
     Ok(())
 }
 
+fn is_partial_download_filename(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.ends_with(".part")
+        || lower.ends_with(".ytdl")
+        || lower.ends_with(".tmp")
+        || lower.contains(".part-frag")
+        || lower.contains(".part.")
+}
+
 fn cleanup_partial_downloads(dir: &Path, since: SystemTime) {
+    let cutoff = since
+        .checked_sub(Duration::from_secs(2))
+        .unwrap_or(since);
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
-            if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| {
-                    e.eq_ignore_ascii_case("part")
-                        || e.eq_ignore_ascii_case("ytdl")
-                        || e.eq_ignore_ascii_case("tmp")
-                })
+            let is_partial = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .is_some_and(is_partial_download_filename);
+            if is_partial
                 && let Ok(meta) = entry.metadata()
+                && meta.is_file()
                 && let Ok(modified) = meta.modified()
-                && modified >= since
+                && modified >= cutoff
             {
                 let _ = std::fs::remove_file(path);
             }
@@ -1779,5 +1813,14 @@ mod tests {
         assert!(!info.tier_info(QualityTier::P2160).available);
         assert_eq!(info.default_tier, QualityTier::P1080);
         assert_eq!(info.default_fps, 60);
+    }
+
+    #[test]
+    fn cleans_up_concurrent_fragment_part_files_on_cancel() {
+        assert!(is_partial_download_filename("Neon_Loop [abc].mp4.part"));
+        assert!(is_partial_download_filename("Neon_Loop [abc].mp4.part-Frag1"));
+        assert!(is_partial_download_filename("Neon_Loop [abc].mp4.part-Frag8"));
+        assert!(is_partial_download_filename("Neon_Loop [abc].mp4.ytdl"));
+        assert!(!is_partial_download_filename("Neon_Loop [abc].mp4"));
     }
 }

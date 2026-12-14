@@ -89,9 +89,10 @@ fn main() -> Result<()> {
     }
 
     // Automated multi-quality YouTube download + Media Foundation decode test (480p -> 4K 60fps) with cleanup.
-    if let Some(pos) = args.iter().position(|a| a == "--test-youtube-qualities")
-        && let Some(url) = args.get(pos + 1)
-    {
+    if let Some(pos) = args.iter().position(|a| a == "--test-youtube-qualities") {
+        let Some(url) = args.get(pos + 1) else {
+            anyhow::bail!("--test-youtube-qualities requires a video URL argument");
+        };
         logging::init(true, debug_logs);
         return engine::youtube::run_all_qualities_decode_test(url);
     }
@@ -102,18 +103,20 @@ fn main() -> Result<()> {
         return engine::discover::run_discover_live_test();
     }
 
-    // Automated Steam Workshop probe, 3-tier download/extraction, and Media Foundation decode test with cleanup.
-    if let Some(pos) = args.iter().position(|a| a == "--test-steam-workshop")
-        && let Some(url) = args.get(pos + 1)
-    {
+    // Automated Steam Workshop probe, 2-tier download/extraction, and Media Foundation decode test with cleanup.
+    if let Some(pos) = args.iter().position(|a| a == "--test-steam-workshop") {
+        let Some(url) = args.get(pos + 1) else {
+            anyhow::bail!("--test-steam-workshop requires a Steam Workshop URL argument");
+        };
         logging::init(true, debug_logs);
         return engine::steam_workshop::run_steam_workshop_live_test(url);
     }
 
     // CLI helper to verify video quality/FPS metadata discovery cleanly without hanging.
-    if let Some(pos) = args.iter().position(|a| a == "--probe-url")
-        && let Some(url) = args.get(pos + 1)
-    {
+    if let Some(pos) = args.iter().position(|a| a == "--probe-url") {
+        let Some(url) = args.get(pos + 1) else {
+            anyhow::bail!("--probe-url requires a video URL argument");
+        };
         logging::init(true, debug_logs);
         let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let t0 = std::time::Instant::now();
@@ -189,7 +192,7 @@ fn main() -> Result<()> {
             if running_stale {
                 log::info!("Detected outdated background daemon; replacing with newer build...");
                 let _ = ipc::send_request(ipc::IpcRequest::Shutdown);
-                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
                 while std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(120));
                     if let Ok(InstanceCheck::Primary(_new_guard)) = SingleInstanceGuard::acquire() {

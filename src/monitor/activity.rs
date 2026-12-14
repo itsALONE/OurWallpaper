@@ -16,8 +16,9 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WS_CAPTION,
+    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
+    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WS_CAPTION,
+    WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PWSTR};
 
@@ -209,18 +210,40 @@ fn scan_covered_monitors(mode: PauseMode, self_pid: u32) -> (HashSet<String>, Op
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
             let ctx = &mut *(lparam.0 as *mut ScanCtx);
-            if !IsWindowVisible(hwnd).as_bool()
+            if hwnd.is_invalid()
+                || !IsWindowVisible(hwnd).as_bool()
                 || IsIconic(hwnd).as_bool()
                 || is_window_cloaked(hwnd)
-                || is_ignored_window(hwnd, ctx.self_pid)
             {
                 return BOOL(1);
             }
 
+            // Ignore click-through transparent overlays (Discord/RTSS/f.lux/screen dimmers) before any expensive syscall.
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+                return BOOL(1);
+            }
+
+            // Evaluate cheap monitor geometry FIRST so we only invoke `OpenProcess` on windows
+            // that actually cover a monitor (cuts background syscalls by >95%).
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFOEXW::default();
             mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
             if !GetMonitorInfoW(hmon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+                return BOOL(1);
+            }
+
+            let is_fullscreen =
+                is_hwnd_true_fullscreen(hwnd, mi.monitorInfo.rcMonitor, mi.monitorInfo.rcWork);
+            let is_maximized = ctx.mode == PauseMode::Maximized
+                && (IsZoomed(hwnd).as_bool()
+                    || is_hwnd_covering_work_area(hwnd, mi.monitorInfo.rcWork));
+
+            if !(is_fullscreen || is_maximized) {
+                return BOOL(1);
+            }
+
+            if is_ignored_window(hwnd, ctx.self_pid) {
                 return BOOL(1);
             }
 
@@ -231,22 +254,16 @@ fn scan_covered_monitors(mode: PauseMode, self_pid: u32) -> (HashSet<String>, Op
                 .unwrap_or(mi.szDevice.len());
             let mon_name = String::from_utf16_lossy(&mi.szDevice[..nul]);
 
-            let is_fullscreen = is_hwnd_true_fullscreen(hwnd, mi.monitorInfo.rcMonitor, mi.monitorInfo.rcWork);
-            let is_maximized = ctx.mode == PauseMode::Maximized
-                && (IsZoomed(hwnd).as_bool() || is_hwnd_covering_work_area(hwnd, mi.monitorInfo.rcWork));
-
-            if is_fullscreen || is_maximized {
-                if ctx.reason.is_none() {
-                    let proc_name =
-                        process_exe_name_for_hwnd(hwnd).unwrap_or_else(|| "App".to_string());
-                    ctx.reason = Some(if is_fullscreen {
-                        format!("Fullscreen active ({proc_name})")
-                    } else {
-                        format!("Maximized window ({proc_name})")
-                    });
-                }
-                ctx.covered.insert(mon_name);
+            if ctx.reason.is_none() {
+                let proc_name =
+                    process_exe_name_for_hwnd(hwnd).unwrap_or_else(|| "App".to_string());
+                ctx.reason = Some(if is_fullscreen {
+                    format!("Fullscreen active ({proc_name})")
+                } else {
+                    format!("Maximized window ({proc_name})")
+                });
             }
+            ctx.covered.insert(mon_name);
 
             BOOL(1)
         }
@@ -339,7 +356,8 @@ unsafe fn is_ignored_window(hwnd: HWND, self_pid: u32) -> bool {
         let mut class_buf = [0u16; 128];
         let len = GetClassNameW(hwnd, &mut class_buf);
         if len > 0 {
-            let class_name = String::from_utf16_lossy(&class_buf[..len as usize]);
+            let safe_len = (len as usize).min(class_buf.len());
+            let class_name = String::from_utf16_lossy(&class_buf[..safe_len]);
             if matches!(
                 class_name.as_str(),
                 "Progman"
@@ -439,7 +457,8 @@ unsafe fn process_exe_name_for_pid(pid: u32) -> Option<String> {
         if !ok || len == 0 {
             return None;
         }
-        let full = String::from_utf16_lossy(&buf[..len as usize]);
+        let safe_len = (len as usize).min(buf.len());
+        let full = String::from_utf16_lossy(&buf[..safe_len]);
         std::path::Path::new(&full)
             .file_name()
             .and_then(|n| n.to_str())

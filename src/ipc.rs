@@ -207,7 +207,7 @@ impl IpcServer {
                                 .is_ok()
                             {
                                 reply_rx
-                                    .recv_timeout(Duration::from_secs(5))
+                                    .recv_timeout(Duration::from_secs(7))
                                     .unwrap_or_else(|_| IpcResponse::Error {
                                         message: "Daemon timed out handling IPC request".to_string(),
                                     })
@@ -240,7 +240,13 @@ impl IpcServer {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.endpoint_path);
+        // Only remove ipc.json if it still belongs to THIS daemon PID so a shutting-down
+        // daemon never deletes a newly launched successor daemon's discovery file.
+        let owned_by_self = read_running_endpoint()
+            .is_none_or(|ep| ep.pid == std::process::id());
+        if owned_by_self {
+            let _ = std::fs::remove_file(&self.endpoint_path);
+        }
     }
 }
 
@@ -255,8 +261,8 @@ pub fn send_request(request: IpcRequest) -> Result<IpcResponse> {
     let addr: SocketAddr = format!("127.0.0.1:{}", endpoint.port).parse()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
         .context("Failed to connect to OurWallpaper daemon IPC port")?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
-    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
     let env = Envelope {
         token: endpoint.token,

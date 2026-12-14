@@ -1,16 +1,20 @@
 use crate::config::app_data_dir;
 use crate::platform::win32_desktop::{DesktopHost, WallpaperWindow, create_wallpaper_window};
 use anyhow::{Context, Result, bail};
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::Path;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+
+const MAX_HTTP_REQ_LINE_BYTES: u64 = 8192;
+const MAX_CONCURRENT_HTTP_WORKERS: usize = 16;
 
 const WEBVIEW_INIT_SCRIPT: &str = r#"
 (function() {
@@ -115,6 +119,21 @@ fn ensure_com_sta_initialized() {
     }
 }
 
+fn percent_encode_path_segment(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for b in input.bytes() {
+        match b {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(b as char);
+            }
+            other => {
+                out.push_str(&format!("%{other:02X}"));
+            }
+        }
+    }
+    out
+}
+
 fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
@@ -196,6 +215,7 @@ impl LocalWebAssetServer {
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
+        let active_workers = Arc::new(AtomicUsize::new(0));
 
         let worker = std::thread::Builder::new()
             .name("ourwallpaper-web-assets".to_string())
@@ -204,11 +224,22 @@ impl LocalWebAssetServer {
                     match listener.accept() {
                         Ok((stream, _)) => {
                             let root_clone = root_dir.clone();
-                            let _ = std::thread::Builder::new()
-                                .name("ourwallpaper-web-req".to_string())
-                                .spawn(move || {
-                                    serve_http_connection(stream, &root_clone);
-                                });
+                            let prev = active_workers.fetch_add(1, Ordering::AcqRel);
+                            if prev < MAX_CONCURRENT_HTTP_WORKERS {
+                                let workers_ref = Arc::clone(&active_workers);
+                                let spawned = std::thread::Builder::new()
+                                    .name("ourwallpaper-web-req".to_string())
+                                    .spawn(move || {
+                                        serve_http_connection(stream, &root_clone);
+                                        workers_ref.fetch_sub(1, Ordering::AcqRel);
+                                    });
+                                if spawned.is_err() {
+                                    active_workers.fetch_sub(1, Ordering::AcqRel);
+                                }
+                            } else {
+                                active_workers.fetch_sub(1, Ordering::AcqRel);
+                                serve_http_connection(stream, &root_clone);
+                            }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
                             std::thread::sleep(Duration::from_millis(12));
@@ -228,7 +259,11 @@ impl LocalWebAssetServer {
     }
 
     pub fn entry_url(&self) -> String {
-        format!("http://127.0.0.1:{}/{}", self.port, self.entry_file)
+        format!(
+            "http://127.0.0.1:{}/{}",
+            self.port,
+            percent_encode_path_segment(&self.entry_file)
+        )
     }
 }
 
@@ -251,8 +286,11 @@ fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
 
     let mut request_line = String::new();
     {
-        let mut reader = BufReader::new(&stream);
-        if reader.read_line(&mut request_line).is_err() {
+        let limited = (&stream).take(MAX_HTTP_REQ_LINE_BYTES);
+        let mut reader = BufReader::new(limited);
+        if reader.read_line(&mut request_line).is_err()
+            || request_line.len() as u64 >= MAX_HTTP_REQ_LINE_BYTES
+        {
             return;
         }
     }
@@ -270,8 +308,12 @@ fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
     let rel = decoded.trim_start_matches('/');
     let rel = if rel.is_empty() { "index.html" } else { rel };
 
-    // Reject path traversal cleanly before filesystem access
-    if rel.split(['/', '\\']).any(|seg| seg == "..") {
+    // Reject path traversal, NUL bytes, Windows drive-letter prefixes, and absolute paths cleanly.
+    if rel.contains('\0')
+        || rel.contains(':')
+        || Path::new(rel).is_absolute()
+        || rel.split(['/', '\\']).any(|seg| seg == "..")
+    {
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
@@ -286,18 +328,18 @@ fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
         return;
     }
 
-    let Ok(bytes) = std::fs::read(&resolved) else {
+    let Ok(mut file) = std::fs::File::open(&resolved) else {
         let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     };
+    let file_len = file.metadata().map(|m| m.len()).unwrap_or(0);
     let mime = mime_type_for_path(&resolved);
+    // Same-origin loopback server: omit wildcard CORS so external websites cannot probe local assets.
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
-        bytes.len()
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {file_len}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
     );
-    let _ = stream.write_all(header.as_bytes());
-    if method == "GET" {
-        let _ = stream.write_all(&bytes);
+    if stream.write_all(header.as_bytes()).is_ok() && method == "GET" {
+        let _ = std::io::copy(&mut file, &mut stream);
     }
     let _ = stream.flush();
 }
@@ -407,7 +449,11 @@ impl WebViewWallpaperHost {
 
     pub fn ensure_visible_behind_icons(&self, host: &DesktopHost) -> bool {
         if self.paused {
-            return true;
+            // Even while paused, verify Explorer/Progman/parent are still alive so Explorer restarts trigger reattach.
+            return unsafe {
+                IsWindow(Some(host.parent_hwnd)).as_bool()
+                    && IsWindow(Some(host.progman_hwnd)).as_bool()
+            };
         }
         let ok = self.window.ensure_visible_behind_icons(host);
         if ok && let Some(ref wv) = self.webview {
@@ -499,10 +545,21 @@ mod tests {
         let body = resp.body_mut().read_to_string().unwrap();
         assert!(body.contains("<canvas id='c'>"));
 
-        // Verify path traversal attempt is rejected cleanly
+        // Verify path traversal & Windows drive-letter attempts are rejected cleanly
         let bad_url = format!("http://127.0.0.1:{}/../Windows/win.ini", server.port);
-        let bad_res = ureq::get(&bad_url).call();
-        assert!(bad_res.is_err());
+        assert!(ureq::get(&bad_url).call().is_err());
+        let bad_drive = format!("http://127.0.0.1:{}/C:/Windows/win.ini", server.port);
+        assert!(ureq::get(&bad_drive).call().is_err());
+
+        // Verify spaces & `#` in entry filename are properly percent-encoded and served
+        let fancy_html = dir.join("My 3D Scene #1.html");
+        std::fs::write(&fancy_html, "<!doctype html><div>ok</div>").unwrap();
+        let server2 = LocalWebAssetServer::start(&fancy_html).expect("start server with fancy name");
+        let url2 = server2.entry_url();
+        assert!(url2.contains("%231.html"));
+        let mut resp2 = ureq::get(&url2).call().expect("GET encoded html");
+        assert!(resp2.body_mut().read_to_string().unwrap().contains("<div>ok</div>"));
+        drop(server2);
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);

@@ -740,10 +740,18 @@ fn visit_gltf_node(
             let raw_colors: Option<Vec<[f32; 4]>> =
                 reader.read_colors(0).map(|c| c.into_rgba_f32().collect());
 
-            let indices: Vec<u32> = match reader.read_indices() {
+            let raw_indices: Vec<u32> = match reader.read_indices() {
                 Some(idx_reader) => idx_reader.into_u32().collect(),
                 None => (0..raw_positions.len() as u32).collect(),
             };
+            // Filter out malformed/out-of-bounds triangles and trailing partial indices so DX12/Vulkan never fault.
+            let v_count = raw_positions.len() as u32;
+            let mut indices = Vec::with_capacity(raw_indices.len());
+            for tri in raw_indices.as_chunks::<3>().0 {
+                if tri[0] < v_count && tri[1] < v_count && tri[2] < v_count {
+                    indices.extend_from_slice(tri);
+                }
+            }
             if indices.len() < 3 {
                 continue;
             }
@@ -752,15 +760,31 @@ fn visit_gltf_node(
                 .iter()
                 .enumerate()
                 .map(|(i, &p)| {
-                    let wp = mat4_transform_point(world, p);
+                    let safe_p = [
+                        if p[0].is_finite() { p[0] } else { 0.0 },
+                        if p[1].is_finite() { p[1] } else { 0.0 },
+                        if p[2].is_finite() { p[2] } else { 0.0 },
+                    ];
+                    let wp = mat4_transform_point(world, safe_p);
                     let wn = raw_normals
                         .as_ref()
                         .and_then(|ns| ns.get(i).copied())
-                        .map(|n| mat4_transform_normal(world, n))
+                        .map(|n| {
+                            let safe_n = [
+                                if n[0].is_finite() { n[0] } else { 0.0 },
+                                if n[1].is_finite() { n[1] } else { 1.0 },
+                                if n[2].is_finite() { n[2] } else { 0.0 },
+                            ];
+                            mat4_transform_normal(world, safe_n)
+                        })
                         .unwrap_or([0.0, 0.0, 0.0]);
                     let uv = raw_uvs
                         .as_ref()
                         .and_then(|us| us.get(i).copied())
+                        .map(|u| [
+                            if u[0].is_finite() { u[0] } else { 0.0 },
+                            if u[1].is_finite() { u[1] } else { 0.0 },
+                        ])
                         .unwrap_or([0.0, 0.0]);
                     let color = raw_colors
                         .as_ref()
@@ -1143,14 +1167,35 @@ impl GpuScene3DState {
             }],
         });
 
+        let max_dim = device.limits().max_texture_dimension_2d.max(256);
         let mut gpu_textures = Vec::with_capacity(cpu.textures.len());
         let mut gpu_views = Vec::with_capacity(cpu.textures.len());
         for tex in &cpu.textures {
+            let (up_w, up_h, up_rgba): (u32, u32, std::borrow::Cow<'_, [u8]>) =
+                if tex.width > max_dim || tex.height > max_dim {
+                    let scale = (max_dim as f64 / tex.width.max(tex.height) as f64).min(1.0);
+                    let nw = ((tex.width as f64 * scale).round() as u32).clamp(1, max_dim);
+                    let nh = ((tex.height as f64 * scale).round() as u32).clamp(1, max_dim);
+                    if let Some(img) = image::RgbaImage::from_raw(tex.width, tex.height, tex.rgba.clone()) {
+                        let resized = image::imageops::resize(
+                            &img,
+                            nw,
+                            nh,
+                            image::imageops::FilterType::Triangle,
+                        );
+                        (nw, nh, std::borrow::Cow::Owned(resized.into_raw()))
+                    } else {
+                        (1, 1, std::borrow::Cow::Owned(vec![255, 255, 255, 255]))
+                    }
+                } else {
+                    (tex.width.max(1), tex.height.max(1), std::borrow::Cow::Borrowed(&tex.rgba))
+                };
+
             let t = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Scene3D BaseColor Texture"),
                 size: wgpu::Extent3d {
-                    width: tex.width.max(1),
-                    height: tex.height.max(1),
+                    width: up_w,
+                    height: up_h,
                     depth_or_array_layers: 1,
                 },
                 mip_level_count: 1,
@@ -1167,15 +1212,15 @@ impl GpuScene3DState {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &tex.rgba,
+                &up_rgba,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(tex.width.max(1) * 4),
-                    rows_per_image: Some(tex.height.max(1)),
+                    bytes_per_row: Some(up_w * 4),
+                    rows_per_image: Some(up_h),
                 },
                 wgpu::Extent3d {
-                    width: tex.width.max(1),
-                    height: tex.height.max(1),
+                    width: up_w,
+                    height: up_h,
                     depth_or_array_layers: 1,
                 },
             );
@@ -1607,6 +1652,7 @@ impl GpuParallaxSceneState {
             serde_json::from_str(&raw).context("Invalid parallax scene manifest JSON")?;
         let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
 
+        let max_dim = device.limits().max_texture_dimension_2d.max(256);
         let mut layers = Vec::new();
         for spec in manifest.layers.iter().take(6) {
             let img_path = if Path::new(&spec.path).is_absolute() {
@@ -1618,10 +1664,16 @@ impl GpuParallaxSceneState {
                 log::warn!("Skipping unreadable parallax layer {}", img_path.display());
                 continue;
             };
-            let rgba = dyn_img.to_rgba8();
-            let (w, h) = rgba.dimensions();
+            let mut rgba = dyn_img.to_rgba8();
+            let (mut w, mut h) = rgba.dimensions();
             if w == 0 || h == 0 {
                 continue;
+            }
+            if w > max_dim || h > max_dim {
+                let scale = (max_dim as f64 / w.max(h) as f64).min(1.0);
+                w = ((w as f64 * scale).round() as u32).clamp(1, max_dim);
+                h = ((h as f64 * scale).round() as u32).clamp(1, max_dim);
+                rgba = image::imageops::resize(&rgba, w, h, image::imageops::FilterType::Triangle);
             }
             let tex = device.create_texture(&wgpu::TextureDescriptor {
                 label: Some("Parallax Layer Texture"),

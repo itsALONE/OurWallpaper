@@ -1,4 +1,4 @@
-// OurWallpaper Built-In Showcase Shader #4: Starfield Nebula
+// OurWallpaper Built-In Shader: Starfield Nebula
 // Multi-layer deep parallax cosmic starfield with drifting volumetric nebula clouds.
 
 struct Uniforms {
@@ -93,10 +93,6 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);
 
     let t = u.iTimeParams.x;
-    let sens = u.iTimeParams.w;
-    let bass = u.iAudioLevels.x * sens;
-    let mid = u.iAudioLevels.y * sens;
-    let high = u.iAudioLevels.z * sens;
     let parallax = (u.iMouse.zw - vec2<f32>(0.5, 0.5)) * 0.24;
 
     // Deep obsidian cosmic void base
@@ -121,9 +117,8 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let dust_lanes = smoothstep(0.55, 0.30, fbm(neb_p * 2.8 + q * 2.2));
 
     var nebula = mix(violet, teal, smoothstep(0.28, 0.76, n2)) * cloud_mask * 0.68;
-    nebula = nebula + mix(rose, gold, smoothstep(0.45, 0.85, n1)) * core_mask * (0.48 + bass * 0.35);
+    nebula = nebula + mix(rose, gold, smoothstep(0.45, 0.85, n1)) * core_mask * 0.48;
     nebula = nebula * (0.55 + 0.45 * dust_lanes);
-    nebula = nebula * (1.0 + mid * 0.28);
 
     col = col + nebula;
 
@@ -135,7 +130,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         let fade = smoothstep(0.0, 0.22, depth) * smoothstep(1.0, 0.78, depth);
         let layer_uv = p * (1.2 - depth * 0.35) + parallax * (0.18 + depth * 0.55)
             + vec2<f32>(t * (0.01 + depth * 0.025), fi * 3.7);
-        col = col + star_layer(layer_uv, scale, t, fi + 1.0) * fade * (0.65 + high * 0.35);
+        col = col + star_layer(layer_uv, scale, t, fi + 1.0) * fade * 0.65;
     }
 
     // Filmic tone-map & subtle vignette

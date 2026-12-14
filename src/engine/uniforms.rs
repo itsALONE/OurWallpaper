@@ -29,16 +29,6 @@ impl Default for ShaderUniforms {
     }
 }
 
-impl ShaderUniforms {
-    pub fn set_audio_bands(&mut self, bands: &[f32; 64], bass: f32, mid: f32, high: f32) {
-        for (i, chunk) in bands.as_chunks::<4>().0.iter().enumerate() {
-            self.i_audio[i] = *chunk;
-        }
-        let overall = (bass * 0.45 + mid * 0.35 + high * 0.20).clamp(0.0, 1.5);
-        self.i_audio_levels = [bass, mid, high, overall];
-    }
-}
-
 /// Uniform buffer for the hardware-accelerated video presentation shader (`shaders/video_blit.wgsl`).
 /// Total size: 32 bytes (strictly 16-byte aligned).
 #[repr(C)]

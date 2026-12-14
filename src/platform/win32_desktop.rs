@@ -32,10 +32,10 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
     GetClientRect, GetCursorPos, GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    HWND_BOTTOM, IsWindow, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
+    HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
     RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
-    SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
     SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
@@ -318,14 +318,19 @@ pub fn detach_console_if_owned() -> bool {
     }
 }
 
-/// Find an existing OurWallpaper Control Panel window and bring it cleanly to the foreground.
+/// Find an existing OurWallpaper Control Panel window and bring it cleanly to the foreground
+/// without un-maximizing a maximized window.
 pub fn bring_window_to_foreground(title: &str) -> bool {
     let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
     unsafe {
         if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr()))
             && !hwnd.is_invalid()
         {
-            let _ = ShowWindow(hwnd, SW_RESTORE);
+            if IsIconic(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_RESTORE);
+            } else {
+                let _ = ShowWindow(hwnd, SW_SHOW);
+            }
             let _ = SetForegroundWindow(hwnd);
             return true;
         }
@@ -788,6 +793,9 @@ pub fn create_wallpaper_window(
         let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
         let initial_style = WS_POPUP | WS_CLIPSIBLINGS;
 
+        let width = width.max(1);
+        let height = height.max(1);
+
         let hwnd = CreateWindowExW(
             ex_style,
             WINDOW_CLASS_NAME,
@@ -814,12 +822,11 @@ pub fn create_wallpaper_window(
         // Preserve layered check compatibility on Win11 24H2+ raised desktop if parent is layered.
         let mut final_ex = ex_style;
         if host.mode == DesktopAttachMode::Win11RaisedDesktop24H2 && host.parent_is_layered {
-            // Check whether parent WorkerW/Progman uses WS_EX_LAYERED; keep icons crisp above us.
             let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
             if (current_ex & WS_EX_LAYERED.0) != 0 {
+                final_ex = WINDOW_EX_STYLE(final_ex.0 | WS_EX_LAYERED.0);
                 let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
             }
-            final_ex = WINDOW_EX_STYLE(final_ex.0);
         }
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, final_ex.0 as isize);
 

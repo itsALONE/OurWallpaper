@@ -345,16 +345,41 @@ pub fn run_daemon() -> Result<()> {
                     if last_folder_sync.elapsed() >= Duration::from_millis(1500) {
                         last_folder_sync = Instant::now();
                         let prev_active = config.active_wallpaper.clone();
+                        let prev_per_mon = config.per_monitor_wallpapers.clone();
                         let synced = config.sync_wallpapers_folder();
                         let enriched = config.enrich_missing_video_specs(2);
                         if synced || enriched {
                             let _ = config.save();
-                            if synced && config.active_wallpaper != prev_active {
-                                let _ = renderer.apply_wallpaper(
-                                    None,
-                                    &config.active_wallpaper,
-                                    &config,
-                                );
+                            if synced {
+                                if config.active_wallpaper != prev_active {
+                                    let _ = renderer.apply_wallpaper(
+                                        None,
+                                        &config.active_wallpaper,
+                                        &config,
+                                    );
+                                }
+                                if config.per_monitor_wallpapers != prev_per_mon {
+                                    let mons: Vec<String> = renderer
+                                        .surfaces
+                                        .iter()
+                                        .map(|s| s.monitor_name.clone())
+                                        .collect();
+                                    for mon in mons {
+                                        let want = config.wallpaper_for_monitor(&mon).to_string();
+                                        let cur = renderer
+                                            .surfaces
+                                            .iter()
+                                            .find(|s| s.monitor_name == mon)
+                                            .map(|s| s.wallpaper_id.as_str());
+                                        if cur != Some(want.as_str()) {
+                                            let _ = renderer.apply_wallpaper(
+                                                Some(&mon),
+                                                &want,
+                                                &config,
+                                            );
+                                        }
+                                    }
+                                }
                                 sync_video_decoders(
                                     &renderer,
                                     &mut video_slots,
@@ -454,6 +479,9 @@ pub fn run_daemon() -> Result<()> {
                         Some(ids[(cur + 1) % ids.len()].clone())
                     } {
                         manual_paused = false;
+                        if let Some(ref t) = tray {
+                            t.set_paused_label(false);
+                        }
                         config.active_wallpaper = next.clone();
                         config.per_monitor_wallpapers.clear();
                         ensure_desktop_attached(
@@ -472,6 +500,9 @@ pub fn run_daemon() -> Result<()> {
                                     &mut video_slots,
                                     config.playback_speed,
                                 );
+                                for slot in video_slots.values() {
+                                    slot.decoder.set_paused(false);
+                                }
                                 activity.invalidate();
                                 if let Some(ref mut t) = tray {
                                     t.sync_wallpapers(
@@ -635,7 +666,7 @@ pub fn run_daemon() -> Result<()> {
                             // Update custom display name and move to front (newest first).
                             let mut existing = config.custom_wallpapers.remove(pos);
                             existing.name = clean_name.clone();
-                            existing.kind = resolved_kind;
+                            existing.kind = resolved_kind.clone();
                             existing.description = description;
                             existing.video_width = video_width;
                             existing.video_height = video_height;
@@ -651,7 +682,7 @@ pub fn run_daemon() -> Result<()> {
                                 CustomWallpaper {
                                     id: new_id.clone(),
                                     name: clean_name.clone(),
-                                    kind: resolved_kind,
+                                    kind: resolved_kind.clone(),
                                     path: path.clone(),
                                     description,
                                     video_width,
@@ -705,9 +736,18 @@ pub fn run_daemon() -> Result<()> {
                             t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
                         }
                         let _ = config.save();
+                        let action_word = if apply { "Applied" } else { "Added" };
+                        let kind_word = match resolved_kind {
+                            CustomWallpaperKind::Scene3D => "3D scene",
+                            CustomWallpaperKind::Web3D => "3D Web wallpaper",
+                            CustomWallpaperKind::Parallax3D => "3D parallax wallpaper",
+                            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => {
+                                "video wallpaper"
+                            }
+                        };
                         IpcResponse::Imported {
                             id,
-                            message: format!("Applied video wallpaper '{clean_name}'."),
+                            message: format!("{action_word} {kind_word} '{clean_name}'."),
                         }
                     }
                 }
@@ -719,10 +759,9 @@ pub fn run_daemon() -> Result<()> {
                         .cloned();
                     let target_path = target_entry.as_ref().map(|w| w.path.clone());
 
-                    let mut need_reapply = false;
-                    if config.active_wallpaper == id {
+                    let global_deleted = config.active_wallpaper == id;
+                    if global_deleted {
                         config.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
-                        need_reapply = true;
                     }
                     let affected_monitors: Vec<String> = config
                         .per_monitor_wallpapers
@@ -730,18 +769,26 @@ pub fn run_daemon() -> Result<()> {
                         .filter(|(_, v)| v.as_str() == id.as_str())
                         .map(|(k, _)| k.clone())
                         .collect();
-                    for mon in affected_monitors {
-                        config.per_monitor_wallpapers.remove(&mon);
-                        need_reapply = true;
+                    for mon in &affected_monitors {
+                        config.per_monitor_wallpapers.remove(mon);
                     }
 
                     config.custom_wallpapers.retain(|w| w.id != id);
 
-                    // Stop and drop any VideoDecoder holding this file BEFORE deleting from disk!
-                    if need_reapply {
-                        let _ = renderer.apply_wallpaper(None, &config.active_wallpaper, &config);
-                        sync_video_decoders(&renderer, &mut video_slots, config.playback_speed);
-                    } else if let Some(ref p) = target_path {
+                    // Drop ANY active VideoDecoder / WebView2 / 3D surface holding this wallpaper
+                    // BEFORE deleting from disk (preserving unrelated per-monitor assignments!).
+                    let surfaces_using_id: Vec<String> = renderer
+                        .surfaces
+                        .iter()
+                        .filter(|s| s.wallpaper_id == id)
+                        .map(|s| s.monitor_name.clone())
+                        .collect();
+                    for mon in surfaces_using_id {
+                        let fallback_wp = config.wallpaper_for_monitor(&mon).to_string();
+                        let _ = renderer.apply_wallpaper(Some(&mon), &fallback_wp, &config);
+                    }
+                    sync_video_decoders(&renderer, &mut video_slots, config.playback_speed);
+                    if let Some(ref p) = target_path {
                         let key = normalize_path_key(p);
                         video_slots.retain(|_, slot| normalize_path_key(&slot.decoder.path) != key);
                     }
@@ -755,34 +802,27 @@ pub fn run_daemon() -> Result<()> {
                         let managed_dir = config.resolved_wallpapers_dir();
                         let is_folder_bundle = matches!(
                             entry.kind,
-                            CustomWallpaperKind::Web3D | CustomWallpaperKind::Parallax3D
+                            CustomWallpaperKind::Web3D
+                                | CustomWallpaperKind::Parallax3D
+                                | CustomWallpaperKind::Scene3D
                         ) && p
                             .parent()
                             .is_some_and(|par| par != managed_dir && par.starts_with(&managed_dir));
 
                         if is_folder_bundle && let Some(bundle_dir) = p.parent() {
-                            if let Err(err) = std::fs::remove_dir_all(bundle_dir) {
-                                log::warn!("Failed to delete folder '{}': {err}", bundle_dir.display());
+                            if let Err(err) =
+                                crate::config::remove_path_with_retry(bundle_dir, true)
+                            {
+                                log::warn!(
+                                    "Failed to delete folder '{}': {err}",
+                                    bundle_dir.display()
+                                );
                                 delete_err = Some(format!("Could not delete scene folder: {err}"));
                             } else {
                                 log::info!("Deleted 3D scene folder '{}'", bundle_dir.display());
                             }
                         } else if p.is_file() {
-                            let mut deleted = false;
-                            let mut last_io_err = None;
-                            for _ in 0..8 {
-                                match std::fs::remove_file(p) {
-                                    Ok(()) => {
-                                        deleted = true;
-                                        break;
-                                    }
-                                    Err(err) => {
-                                        last_io_err = Some(err);
-                                        std::thread::sleep(Duration::from_millis(40));
-                                    }
-                                }
-                            }
-                            if !deleted && let Some(err) = last_io_err {
+                            if let Err(err) = crate::config::remove_path_with_retry(p, false) {
                                 log::warn!("Failed to delete '{}': {err}", p.display());
                                 delete_err = Some(format!("Could not delete wallpaper file: {err}"));
                             } else {

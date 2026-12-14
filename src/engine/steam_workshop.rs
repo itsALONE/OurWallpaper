@@ -12,8 +12,13 @@ use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
+
+static COPY_PART_SEQ: AtomicU64 = AtomicU64::new(0);
+const MAX_ZIP_ENTRIES: usize = 2_000;
+const MAX_ZIP_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
+const MAX_FS_RECURSION_DEPTH: usize = 12;
 
 const STEAM_API_FILE_DETAILS_URL: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
@@ -498,7 +503,7 @@ fn read_steam_path_from_registry() -> Option<PathBuf> {
             return None;
         }
 
-        let u16_len = (buf_len as usize) / 2;
+        let u16_len = (buf_len as usize).min(buf_bytes.len()) / 2;
         let wide: Vec<u16> = buf_bytes[..u16_len * 2]
             .as_chunks::<2>()
             .0
@@ -643,17 +648,29 @@ impl LocalSteamWorkshopItem {
 }
 
 fn dir_size_bytes(dir: &Path) -> u64 {
+    dir_size_bytes_bounded(dir, MAX_FS_RECURSION_DEPTH)
+}
+
+fn dir_size_bytes_bounded(dir: &Path, max_depth: usize) -> u64 {
+    if max_depth == 0 {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut total = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                total = total.saturating_add(dir_size_bytes(&path));
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    total = total.saturating_add(meta.len());
+                }
+            } else if ft.is_dir() {
+                total = total.saturating_add(dir_size_bytes_bounded(&path, max_depth - 1));
             }
         }
     }
@@ -951,7 +968,7 @@ fn sanitize_pkg_relative_path(raw: &str) -> PathBuf {
         if clean.is_empty() || clean == "." || clean == ".." {
             continue;
         }
-        let safe: String = clean
+        let mut safe: String = clean
             .chars()
             .map(|c| {
                 if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control() {
@@ -961,9 +978,16 @@ fn sanitize_pkg_relative_path(raw: &str) -> PathBuf {
                 }
             })
             .collect();
-        if !safe.is_empty() {
-            rel.push(safe);
+        safe = safe
+            .trim_end_matches(|c: char| c == '.' || c.is_whitespace())
+            .to_string();
+        if safe.is_empty() {
+            continue;
         }
+        if crate::config::is_reserved_windows_device_name(&safe) {
+            safe = format!("_{safe}");
+        }
+        rel.push(safe);
     }
     if rel.as_os_str().is_empty() {
         rel.push("asset.bin");
@@ -1126,15 +1150,31 @@ pub enum ResolvedWorkshopPayload {
 }
 
 fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
+    collect_files_recursive_bounded(dir, out, MAX_FS_RECURSION_DEPTH);
+}
+
+fn collect_files_recursive_bounded(
+    dir: &Path,
+    out: &mut Vec<(PathBuf, u64)>,
+    max_depth: usize,
+) {
+    if max_depth == 0 {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
     for entry in entries.flatten() {
         let path = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_dir() {
-                collect_files_recursive(&path, out);
-            } else if meta.is_file() {
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_dir() {
+                collect_files_recursive_bounded(&path, out, max_depth - 1);
+            } else if ft.is_file()
+                && let Ok(meta) = entry.metadata()
+            {
                 out.push((path, meta.len()));
             }
         }
@@ -1142,14 +1182,25 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    copy_dir_recursive_bounded(src, dst, MAX_FS_RECURSION_DEPTH)
+}
+
+fn copy_dir_recursive_bounded(src: &Path, dst: &Path, max_depth: usize) -> Result<()> {
+    if max_depth == 0 {
+        return Ok(());
+    }
     std::fs::create_dir_all(dst)?;
     for entry in std::fs::read_dir(src)? {
         let entry = entry?;
+        let ft = entry.file_type()?;
+        if ft.is_symlink() {
+            continue;
+        }
         let src_path = entry.path();
         let dst_path = dst.join(entry.file_name());
-        if src_path.is_dir() {
-            copy_dir_recursive(&src_path, &dst_path)?;
-        } else if src_path.is_file() {
+        if ft.is_dir() {
+            copy_dir_recursive_bounded(&src_path, &dst_path, max_depth - 1)?;
+        } else if ft.is_file() {
             std::fs::copy(&src_path, &dst_path)?;
         }
     }
@@ -1161,12 +1212,20 @@ fn unpack_zip_to_dir(zip_path: &Path, out_dir: &Path) -> Result<bool> {
     let Ok(mut archive) = zip::ZipArchive::new(f) else {
         return Ok(false);
     };
+    if archive.len() > MAX_ZIP_ENTRIES {
+        bail!("Archive entry count ({}) exceeds safety limit", archive.len());
+    }
     std::fs::create_dir_all(out_dir)?;
     let mut extracted_any = false;
+    let mut total_written = 0u64;
     for i in 0..archive.len() {
-        let mut entry = archive.by_index(i)?;
+        let entry = archive.by_index(i)?;
         if entry.is_dir() {
             continue;
+        }
+        let remaining = MAX_ZIP_EXTRACTED_BYTES.saturating_sub(total_written);
+        if remaining == 0 {
+            bail!("Archive extracted size exceeded 512 MB safety limit");
         }
         let raw_name = entry.name()?.into_owned();
         let rel = sanitize_pkg_relative_path(&raw_name);
@@ -1175,8 +1234,14 @@ fn unpack_zip_to_dir(zip_path: &Path, out_dir: &Path) -> Result<bool> {
             let _ = std::fs::create_dir_all(p);
         }
         let mut out = std::fs::File::create(&dest)?;
-        std::io::copy(&mut entry, &mut out)?;
+        let mut limited = entry.take(remaining.saturating_add(1));
+        let copied = std::io::copy(&mut limited, &mut out)?;
         out.flush()?;
+        total_written = total_written.saturating_add(copied);
+        if total_written > MAX_ZIP_EXTRACTED_BYTES {
+            let _ = std::fs::remove_file(&dest);
+            bail!("Archive extracted size exceeded 512 MB safety limit");
+        }
         extracted_any = true;
     }
     Ok(extracted_any)
@@ -1228,13 +1293,17 @@ pub fn resolve_workshop_payload(
             let ptype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if ptype.eq_ignore_ascii_case("web")
                 && let Some(file_rel) = val.get("file").and_then(|v| v.as_str())
+                && !file_rel.contains("..")
+                && !Path::new(file_rel).is_absolute()
             {
-                let candidate = path
-                    .parent()
-                    .unwrap_or(root_dir)
-                    .join(file_rel);
-                if candidate.is_file() {
-                    project_web_html = Some(candidate);
+                let base = path.parent().unwrap_or(root_dir);
+                let candidate = base.join(file_rel);
+                if candidate.is_file()
+                    && let (Ok(canon_base), Ok(canon_cand)) =
+                        (base.canonicalize(), candidate.canonicalize())
+                    && canon_cand.starts_with(&canon_base)
+                {
+                    project_web_html = Some(canon_cand);
                 }
             }
         }
@@ -1424,50 +1493,41 @@ fn is_pkg_magic(path: &Path) -> bool {
 }
 
 fn sanitize_windows_filename_stem(raw: &str, fallback: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.trim().chars() {
-        let forbidden = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-            || ch.is_control();
-        if forbidden {
-            out.push(' ');
-        } else {
-            out.push(ch);
-        }
-    }
-    let collapsed: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed = collapsed.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    let truncated: String = trimmed.chars().take(60).collect();
-    let final_stem = truncated.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    if final_stem.is_empty() {
-        fallback.to_string()
-    } else {
-        final_stem.to_string()
-    }
+    crate::config::sanitize_windows_filename(raw, fallback, 60)
 }
 
 fn copy_file_atomic(src: &Path, dst: &Path) -> Result<()> {
     if let Some(parent) = dst.parent() {
         std::fs::create_dir_all(parent)?;
     }
-    let part = dst.with_extension("part");
+    let seq = COPY_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let fname = dst
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("wallpaper");
+    let part = dst.with_file_name(format!(".{fname}.{}.{seq}.part", std::process::id()));
     let _ = std::fs::remove_file(&part);
-    std::fs::copy(src, &part)
-        .with_context(|| format!("Failed to save wallpaper to {}", dst.display()))?;
-    if dst.exists() {
-        let _ = std::fs::remove_file(dst);
+    if let Err(err) = std::fs::copy(src, &part) {
+        let _ = std::fs::remove_file(&part);
+        return Err(err).with_context(|| format!("Failed to save wallpaper to {}", dst.display()));
     }
-    std::fs::rename(&part, dst)
-        .with_context(|| format!("Failed to finalize {}", dst.display()))?;
+    if dst.exists() {
+        let _ = crate::config::remove_path_with_retry(dst, false);
+    }
+    if let Err(err) = std::fs::rename(&part, dst) {
+        let _ = std::fs::remove_file(&part);
+        return Err(err).with_context(|| format!("Failed to finalize {}", dst.display()));
+    }
     Ok(())
 }
 
-/// Multi-source 3-tier Steam Workshop video downloader:
+/// Multi-source 2-tier Steam Workshop wallpaper importer:
 /// 1. Tier 1: Direct Steam CDN (`file_url`) if provided by `GetPublishedFileDetails`.
-/// 2. Tier 2: Local Steam Workshop cache check (`libraryfolders.vdf` + standard Steam install).
-/// 3. Tier 3: Silent `steamcmd.exe` anonymous Workshop fetch.
+/// 2. Tier 2: Local Steam Workshop cache check (`libraryfolders.vdf` + Registry + standard Steam installs).
 ///
-/// Extracts loose or `.pkg`-embedded videos, verifies Windows Media Foundation frame-0 decode,
-/// saves cleanly into `out_dir`, and cleans up all temporary files.
+/// Extracts loose or `.pkg`/`.zip`-embedded videos, 3D `.glb`/`.gltf` models, WebGL scenes, and
+/// multi-layer parallax textures, verifies decoding/loading, saves cleanly into `out_dir`,
+/// and cleans up all temporary files.
 pub fn download_steam_workshop_wallpaper<F>(
     details: &SteamWorkshopDetails,
     out_dir: &Path,
@@ -1823,7 +1883,7 @@ where
 }
 
 /// CLI live verification helper (`ourwallpaper.exe --test-steam-workshop <URL>`):
-/// Probes the Workshop item via Steam's public Web API, runs the 3-tier download/extraction
+/// Probes the Workshop item via Steam's public Web API, runs the 2-tier download/extraction
 /// pipeline into a temporary directory, verifies frame-0 Media Foundation decoding, and
 /// cleans up all temporary files afterward.
 pub fn run_steam_workshop_live_test(url: &str) -> Result<()> {
@@ -2179,6 +2239,12 @@ mod tests {
             "Cyber City 4K Loop"
         );
         assert_eq!(sanitize_windows_filename_stem("...   ", "fallback"), "fallback");
+        assert_eq!(sanitize_windows_filename_stem("CON", "fallback"), "_CON");
+        assert_eq!(sanitize_windows_filename_stem("NUL", "fallback"), "_NUL");
+        assert_eq!(
+            sanitize_pkg_relative_path("../../materials/CON.png"),
+            PathBuf::from("materials").join("_CON.png")
+        );
     }
 
     #[test]

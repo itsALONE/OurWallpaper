@@ -17,8 +17,13 @@ const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/
 const PARALLEL_WORKERS: usize = 4;
 const MIN_PARALLEL_BYTES: u64 = 4 * 1024 * 1024;
 const THUMB_CACHE_PREFIX: &str = "v2_";
+const MAX_DISCOVER_CACHE_FILES: usize = 250;
+const TARGET_DISCOVER_CACHE_FILES: usize = 180;
+const MAX_DISCOVER_CACHE_BYTES: u64 = 40 * 1024 * 1024;
+const TARGET_DISCOVER_CACHE_BYTES: u64 = 30 * 1024 * 1024;
 
 static CACHE_PURGED_ONCE: OnceLock<()> = OnceLock::new();
+static CACHE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiscoverCategory {
@@ -255,7 +260,9 @@ fn decode_html_entities(input: &str) -> String {
                 continue;
             }
         }
-        let ch = input[i..].chars().next().unwrap();
+        let Some(ch) = input[i..].chars().next() else {
+            break;
+        };
         out.push(ch);
         i += ch.len_utf8();
     }
@@ -854,7 +861,49 @@ fn resolve_download_candidates_inner(
         .collect()
 }
 
-/// Remove old low-res (`240×135`) cached thumbnails once when upgrading to crisp `v2_` `640×360` cache.
+/// Evict oldest cached thumbnails when `cache_dir` exceeds `max_files` or `max_bytes`
+/// so `%APPDATA%\OurWallpaper\cache\discover` stays cleanly bounded over months of browsing.
+fn evict_discover_cache_if_oversized(
+    cache_dir: &Path,
+    max_files: usize,
+    target_files: usize,
+    max_bytes: u64,
+    target_bytes: u64,
+) {
+    let Ok(entries) = std::fs::read_dir(cache_dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata()
+            && meta.is_file()
+        {
+            let len = meta.len();
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            total_bytes = total_bytes.saturating_add(len);
+            files.push((modified, len, p));
+        }
+    }
+    if files.len() <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+    files.sort_by_key(|a| a.0);
+    let mut remaining_files = files.len();
+    for (_, len, path) in files {
+        if remaining_files <= target_files && total_bytes <= target_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            remaining_files = remaining_files.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+/// Remove old low-res (`240×135`) cached thumbnails once when upgrading to crisp `v2_` `640×360` cache,
+/// and enforce disk cache size limits.
 fn purge_legacy_lowres_discover_cache(cache_dir: &Path) {
     CACHE_PURGED_ONCE.get_or_init(|| {
         let Ok(entries) = std::fs::read_dir(cache_dir) else {
@@ -869,6 +918,13 @@ fn purge_legacy_lowres_discover_cache(cache_dir: &Path) {
                 let _ = std::fs::remove_file(&p);
             }
         }
+        evict_discover_cache_if_oversized(
+            cache_dir,
+            MAX_DISCOVER_CACHE_FILES,
+            TARGET_DISCOVER_CACHE_FILES,
+            MAX_DISCOVER_CACHE_BYTES,
+            TARGET_DISCOVER_CACHE_BYTES,
+        );
     });
 }
 
@@ -895,10 +951,13 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
     let cache_dir = discover_cache_dir();
     purge_legacy_lowres_discover_cache(&cache_dir);
 
-    let safe_id: String = id
+    let mut safe_id: String = id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
+    if safe_id.is_empty() {
+        safe_id = crate::config::deterministic_file_wallpaper_id(thumb_url);
+    }
     let cache_path = cache_dir.join(format!("{THUMB_CACHE_PREFIX}{safe_id}.jpg"));
 
     let raw_bytes = if cache_path.is_file() {
@@ -952,9 +1011,24 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
             })?;
 
             if std::fs::create_dir_all(&cache_dir).is_ok() {
-                let part = cache_dir.join(format!("{THUMB_CACHE_PREFIX}{safe_id}.part"));
+                let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+                let part = cache_dir.join(format!(
+                    "{THUMB_CACHE_PREFIX}{safe_id}.{}.{seq}.part",
+                    std::process::id()
+                ));
                 if std::fs::write(&part, &buf).is_ok() {
-                    let _ = std::fs::rename(&part, &cache_path);
+                    if std::fs::rename(&part, &cache_path).is_err() {
+                        let _ = std::fs::remove_file(&part);
+                    }
+                    if seq.is_multiple_of(32) {
+                        evict_discover_cache_if_oversized(
+                            &cache_dir,
+                            MAX_DISCOVER_CACHE_FILES,
+                            TARGET_DISCOVER_CACHE_FILES,
+                            MAX_DISCOVER_CACHE_BYTES,
+                            TARGET_DISCOVER_CACHE_BYTES,
+                        );
+                    }
                 }
             }
             buf
@@ -977,24 +1051,7 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
 }
 
 fn sanitize_filename_stem(raw: &str, fallback: &str) -> String {
-    let mut out = String::new();
-    for ch in raw.trim().chars() {
-        let bad = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
-            || ch.is_control();
-        out.push(if bad { ' ' } else { ch });
-    }
-    let collapsed: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
-    let trimmed: String = collapsed
-        .trim_matches(|c: char| c == '.' || c.is_whitespace())
-        .chars()
-        .take(56)
-        .collect();
-    let clean = trimmed.trim_matches(|c: char| c == '.' || c.is_whitespace());
-    if clean.is_empty() {
-        fallback.to_string()
-    } else {
-        clean.to_string()
-    }
+    crate::config::sanitize_windows_filename(raw, fallback, 56)
 }
 
 fn format_dl_progress(done: u64, total: u64, bytes_per_sec: f64) -> (f32, String) {
@@ -1161,43 +1218,50 @@ where
         let fail_c = Arc::clone(&failed);
 
         handles.push(std::thread::spawn(move || -> Result<()> {
-            let agent = build_http_agent(45);
-            let mut resp = agent
-                .get(&url_c)
-                .header("User-Agent", USER_AGENT)
-                .header("Referer", &ref_c)
-                .header("Range", &format!("bytes={start}-{end}"))
-                .call()?;
-            if resp.status().as_u16() != 206 {
-                fail_c.store(true, Ordering::SeqCst);
-                bail!("Server did not honor byte range request");
-            }
-            let mut reader = resp.body_mut().as_reader();
-            let mut file = std::fs::OpenOptions::new().write(true).open(&path_c)?;
-            file.seek(SeekFrom::Start(start))?;
-            let mut buf = [0u8; 64 * 1024];
-            let mut written = 0u64;
-            let expected = end - start + 1;
-
-            while written < expected {
+            let res: Result<()> = (|| {
                 if cancel_c.load(Ordering::Relaxed) || fail_c.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let to_read = (expected - written).min(buf.len() as u64) as usize;
-                let n = reader.read(&mut buf[..to_read])?;
-                if n == 0 {
-                    break;
+                let agent = build_http_agent(15);
+                let mut resp = agent
+                    .get(&url_c)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Referer", &ref_c)
+                    .header("Range", &format!("bytes={start}-{end}"))
+                    .call()?;
+                if resp.status().as_u16() != 206 {
+                    bail!("Server did not honor byte range request");
                 }
-                file.write_all(&buf[..n])?;
-                written += n as u64;
-                dl_c.fetch_add(n as u64, Ordering::Relaxed);
-            }
-            file.flush()?;
-            if written != expected && !cancel_c.load(Ordering::Relaxed) {
+                let mut reader = resp.body_mut().as_reader();
+                let mut file = std::fs::OpenOptions::new().write(true).open(&path_c)?;
+                file.seek(SeekFrom::Start(start))?;
+                let mut buf = [0u8; 64 * 1024];
+                let mut written = 0u64;
+                let expected = end - start + 1;
+
+                while written < expected {
+                    if cancel_c.load(Ordering::Relaxed) || fail_c.load(Ordering::Relaxed) {
+                        return Ok(());
+                    }
+                    let to_read = (expected - written).min(buf.len() as u64) as usize;
+                    let n = reader.read(&mut buf[..to_read])?;
+                    if n == 0 {
+                        break;
+                    }
+                    file.write_all(&buf[..n])?;
+                    written += n as u64;
+                    dl_c.fetch_add(n as u64, Ordering::Relaxed);
+                }
+                file.flush()?;
+                if written != expected && !cancel_c.load(Ordering::Relaxed) {
+                    bail!("Incomplete chunk ({written}/{expected} bytes)");
+                }
+                Ok(())
+            })();
+            if res.is_err() {
                 fail_c.store(true, Ordering::SeqCst);
-                bail!("Incomplete chunk ({written}/{expected} bytes)");
             }
-            Ok(())
+            res
         }));
     }
 
@@ -1305,6 +1369,12 @@ where
 
     let mut last_err = String::new();
     for (tier_label, dl_url) in urls {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&part_path);
+            on_update(DownloadUpdate::Cancelled);
+            return Ok(());
+        }
+
         on_update(DownloadUpdate::Progress {
             fraction: 0.0,
             message: format!("Connecting ({tier_label})..."),
@@ -1312,6 +1382,7 @@ where
 
         match download_mp4_fast(&dl_url, &item.page_url, &part_path, &cancel, &mut on_update) {
             Ok(false) => {
+                let _ = std::fs::remove_file(&part_path);
                 on_update(DownloadUpdate::Cancelled);
                 return Ok(());
             }
@@ -1326,7 +1397,7 @@ where
 
         // Rename temporarily to `.mp4` so Media Foundation inspects container cleanly
         if dest_path.exists() {
-            let _ = std::fs::remove_file(&dest_path);
+            let _ = crate::config::remove_path_with_retry(&dest_path, false);
         }
         std::fs::rename(&part_path, &dest_path)
             .with_context(|| format!("Failed to save {}", dest_path.display()))?;
@@ -1334,6 +1405,7 @@ where
         on_update(DownloadUpdate::Status("Verifying playback...".to_string()));
         let mut specs_res = probe_video_specs(&dest_path.to_string_lossy());
         if specs_res.is_err()
+            && !cancel.load(Ordering::Relaxed)
             && find_ffmpeg_on_path().is_some()
             && let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&dest_path, &cancel)
         {
@@ -1345,6 +1417,13 @@ where
             } else {
                 let _ = std::fs::remove_file(&fixed);
             }
+        }
+
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(&dest_path);
+            let _ = std::fs::remove_file(&part_path);
+            on_update(DownloadUpdate::Cancelled);
+            return Ok(());
         }
 
         match specs_res {
@@ -1684,5 +1763,28 @@ mod tests {
             mk(1280, 720, 30, 4.1).formatted_badge_with_size(),
             "720p · 1280×720 · 30 FPS · 4.1 MB"
         );
+    }
+
+    #[test]
+    fn evicts_oldest_discover_cache_files_and_decodes_unicode_entities_safely() {
+        assert_eq!(
+            decode_html_entities("кот &amp; 🌌 &#x27;ok&#x27;"),
+            "кот & 🌌 'ok'"
+        );
+        assert_eq!(sanitize_filename_stem("CON", "fallback"), "_CON");
+
+        let tmp = std::env::temp_dir().join(format!(
+            "ourwallpaper_cache_evict_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _guard = TempDirGuard(tmp.clone());
+        for i in 0..8 {
+            std::fs::write(tmp.join(format!("v2_{i}.jpg")), vec![0xAAu8; 2048]).unwrap();
+        }
+        evict_discover_cache_if_oversized(&tmp, 5, 3, 1024 * 1024, 1024 * 1024);
+        let remaining = std::fs::read_dir(&tmp).unwrap().count();
+        assert_eq!(remaining, 3);
     }
 }

@@ -110,7 +110,7 @@ pub fn run_control_panel() -> Result<()> {
 /// Automated UI visibility smoke test (`ourwallpaper.exe --ui-smoke-test`):
 /// Opens the real `eframe` 3-pane Studio window (`1180×740`) for ~2 seconds, verifies instant
 /// non-blocking startup, Win32 visibility/bounds, 3-pane geometry (left rail, center grid,
-/// right inspector with zero clipping/overlap), and 5/5 async GPU shader previews.
+/// right inspector with zero clipping/overlap), and 1/1 crisp 640×360 async GPU preview.
 pub fn run_ui_smoke_test() -> Result<()> {
     println!("============================================================");
     println!("  OurWallpaper 3-Pane Studio UI Visibility Smoke Test");
@@ -195,7 +195,10 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
     }
 
     if smoke_test {
-        let report = smoke_state.lock().unwrap().clone();
+        let report = smoke_state
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone();
         if let Some(err) = report.error {
             bail!("UI smoke test failed: {err}");
         }
@@ -565,22 +568,27 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                                 let is_folder_bundle = target_entry.as_ref().is_some_and(|e| {
                                     matches!(
                                         e.kind,
-                                        CustomWallpaperKind::Web3D | CustomWallpaperKind::Parallax3D
+                                        CustomWallpaperKind::Web3D
+                                            | CustomWallpaperKind::Parallax3D
+                                            | CustomWallpaperKind::Scene3D
                                     ) && p.parent().is_some_and(|par| {
                                         par != managed_dir && par.starts_with(&managed_dir)
                                     })
                                 });
                                 if is_folder_bundle && let Some(bundle_dir) = p.parent() {
-                                    if let Err(err) = std::fs::remove_dir_all(bundle_dir) {
+                                    if let Err(err) =
+                                        crate::config::remove_path_with_retry(bundle_dir, true)
+                                    {
                                         emit(UiIpcEvent::Error(format!(
                                             "Could not delete scene folder: {err}"
                                         )));
                                     }
                                 } else if p.is_file()
-                                    && let Err(err) = std::fs::remove_file(p)
+                                    && let Err(err) =
+                                        crate::config::remove_path_with_retry(p, false)
                                 {
                                     emit(UiIpcEvent::Error(format!(
-                                        "Could not delete video file: {err}"
+                                        "Could not delete wallpaper file: {err}"
                                     )));
                                 }
                                 cfg.custom_wallpapers.retain(|w| w.id != id);
@@ -662,6 +670,76 @@ struct DiscoverDownloadTask {
 
 type DiscoverPageResult = (u64, bool, Result<DiscoverPage, String>);
 type DiscoverThumbChannels = (Sender<(String, String)>, Receiver<(String, Option<Vec<u8>>)>);
+type CustomThumbJob = (String, String, CustomWallpaperKind);
+
+/// Bounded 3-thread background pool for extracting crisp 640×360 thumbnails of user videos,
+/// `.glb`/`.gltf` 3D models, Parallax scenes, and Web3D folders (prevents thread storms when
+/// dropping dozens of files into the Wallpapers folder at once).
+fn spawn_custom_thumb_pool(
+    egui_ctx: egui::Context,
+    shared_wgpu: Option<(wgpu::Device, wgpu::Queue)>,
+    res_tx: Sender<(String, Option<Vec<u8>>)>,
+) -> Sender<CustomThumbJob> {
+    let (job_tx, job_rx) = mpsc::channel::<CustomThumbJob>();
+    let shared_rx = Arc::new(Mutex::new(job_rx));
+
+    for worker_idx in 0..3 {
+        let rx_clone = Arc::clone(&shared_rx);
+        let tx_clone = res_tx.clone();
+        let ctx_clone = egui_ctx.clone();
+        let wgpu_clone = shared_wgpu.clone();
+        let _ = std::thread::Builder::new()
+            .name(format!("ourwallpaper-custom-thumb-{worker_idx}"))
+            .spawn(move || {
+                loop {
+                    let job = {
+                        let guard = match rx_clone.lock() {
+                            Ok(g) => g,
+                            Err(_) => break,
+                        };
+                        guard.recv().ok()
+                    };
+                    let Some((id, path, kind)) = job else {
+                        break;
+                    };
+                    let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        match kind {
+                            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => {
+                                extract_video_thumbnail_rgba(&path).ok()
+                            }
+                            CustomWallpaperKind::Scene3D => {
+                                let p = Path::new(&path);
+                                if let Some((ref dev, ref queue)) = wgpu_clone {
+                                    render_3d_model_thumbnail_rgba(dev, queue, p).ok()
+                                } else {
+                                    render_3d_model_thumbnail_headless(p).ok()
+                                }
+                            }
+                            CustomWallpaperKind::Parallax3D => {
+                                let p = Path::new(&path);
+                                if let Some((ref dev, ref queue)) = wgpu_clone {
+                                    render_parallax_thumbnail_rgba(dev, queue, p).ok()
+                                } else {
+                                    render_parallax_thumbnail_headless(p).ok()
+                                }
+                            }
+                            CustomWallpaperKind::Web3D => {
+                                extract_web3d_thumbnail_rgba(Path::new(&path)).ok()
+                            }
+                        }
+                    }))
+                    .ok()
+                    .flatten();
+                    if tx_clone.send((id, pixels)).is_err() {
+                        break;
+                    }
+                    ctx_clone.request_repaint();
+                }
+            });
+    }
+
+    job_tx
+}
 
 fn spawn_discover_thumb_pool(egui_ctx: egui::Context) -> DiscoverThumbChannels {
     let (job_tx, job_rx) = mpsc::channel::<(String, String)>();
@@ -730,11 +808,10 @@ struct ControlPanelApp {
     last_poll: Instant,
 
     // Crisp 640x360 GPU shader, 3D model & first-frame video thumbnails loaded asynchronously
-    shared_wgpu: Option<(wgpu::Device, wgpu::Queue)>,
     thumbnails: HashMap<String, TextureHandle>,
     video_thumb_in_flight: HashSet<String>,
     thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
-    thumb_tx: Sender<(String, Option<Vec<u8>>)>,
+    custom_thumb_job_tx: Sender<CustomThumbJob>,
 
     // Built-In Online 4K Wallpaper Browser (`Discover` tab)
     discover_category: DiscoverCategory,
@@ -755,6 +832,7 @@ struct ControlPanelApp {
     discover_thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
     discover_thumbs: HashMap<String, TextureHandle>,
     discover_thumbs_queued: HashSet<String>,
+    discover_thumbs_failed: HashSet<String>,
     discover_downloads: HashMap<String, DiscoverDownloadTask>,
 
     // Two-step Multi-Platform Video URL Quality & FPS picker state (always-visible URL input)
@@ -800,8 +878,10 @@ impl ControlPanelApp {
             .wgpu_render_state
             .as_ref()
             .map(|rs| (rs.device.clone(), rs.queue.clone()));
-        let shared_wgpu_bg = shared_wgpu.clone();
-        let bg_tx = thumb_tx.clone();
+        let custom_thumb_job_tx =
+            spawn_custom_thumb_pool(cc.egui_ctx.clone(), shared_wgpu.clone(), thumb_tx.clone());
+        let shared_wgpu_bg = shared_wgpu;
+        let bg_tx = thumb_tx;
         let bg_ctx = cc.egui_ctx.clone();
         let _ = std::thread::Builder::new()
             .name("ourwallpaper-shader-thumbs".to_string())
@@ -863,11 +943,10 @@ impl ControlPanelApp {
             mutation_seq: 0,
             poll_in_flight: false,
             last_poll: Instant::now() - Duration::from_secs(5),
-            shared_wgpu,
             thumbnails: HashMap::new(),
             video_thumb_in_flight: HashSet::new(),
             thumb_rx,
-            thumb_tx,
+            custom_thumb_job_tx,
             discover_category: DiscoverCategory::Trending,
             discover_quality: DiscoverQuality::BestTrue4k,
             discover_4k_only: false,
@@ -886,6 +965,7 @@ impl ControlPanelApp {
             discover_thumb_rx,
             discover_thumbs: HashMap::new(),
             discover_thumbs_queued: HashSet::new(),
+            discover_thumbs_failed: HashSet::new(),
             discover_downloads: HashMap::new(),
             video_url_input: String::new(),
             url_flow: VideoUrlFlowState::Idle,
@@ -908,7 +988,7 @@ impl ControlPanelApp {
         };
 
         app.request_async_poll(true);
-        app.queue_missing_video_thumbnails(cc.egui_ctx.clone());
+        app.queue_missing_video_thumbnails();
         app.init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
         app
     }
@@ -933,7 +1013,7 @@ impl ControlPanelApp {
         });
     }
 
-    fn poll_ipc_events(&mut self, ctx: &egui::Context) {
+    fn poll_ipc_events(&mut self) {
         let mut config_updated = false;
         while let Ok(ev) = self.ipc_rx.try_recv() {
             match ev {
@@ -946,6 +1026,7 @@ impl ControlPanelApp {
                     self.folder_stats = folder_stats;
                     if !telemetry.monitors.is_empty() {
                         self.known_monitors = telemetry.monitors.clone();
+                        prune_stale_selected_monitor(&mut self.selected_monitor, &self.known_monitors);
                     }
                     if seq >= self.mutation_seq && !self.pending_config_push {
                         self.local_config = telemetry.config.clone();
@@ -1005,56 +1086,19 @@ impl ControlPanelApp {
             {
                 self.discover_confirm_delete_id = None;
             }
-            self.queue_missing_video_thumbnails(ctx.clone());
+            self.queue_missing_video_thumbnails();
         }
     }
 
-    fn queue_missing_video_thumbnails(&mut self, ctx: egui::Context) {
+    fn queue_missing_video_thumbnails(&mut self) {
         for cw in &self.local_config.custom_wallpapers {
             if self.thumbnails.contains_key(&cw.id) || self.video_thumb_in_flight.contains(&cw.id) {
                 continue;
             }
             self.video_thumb_in_flight.insert(cw.id.clone());
-            let id = cw.id.clone();
-            let path = cw.path.clone();
-            let kind = cw.kind.clone();
-            let shared_wgpu = self.shared_wgpu.clone();
-            let tx = self.thumb_tx.clone();
-            let bg_ctx = ctx.clone();
-            let _ = std::thread::Builder::new()
-                .name("ourwallpaper-custom-thumb".to_string())
-                .spawn(move || {
-                    let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        match kind {
-                            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => {
-                                extract_video_thumbnail_rgba(&path).ok()
-                            }
-                            CustomWallpaperKind::Scene3D => {
-                                let p = Path::new(&path);
-                                if let Some((dev, queue)) = shared_wgpu {
-                                    render_3d_model_thumbnail_rgba(&dev, &queue, p).ok()
-                                } else {
-                                    render_3d_model_thumbnail_headless(p).ok()
-                                }
-                            }
-                            CustomWallpaperKind::Parallax3D => {
-                                let p = Path::new(&path);
-                                if let Some((dev, queue)) = shared_wgpu {
-                                    render_parallax_thumbnail_rgba(&dev, &queue, p).ok()
-                                } else {
-                                    render_parallax_thumbnail_headless(p).ok()
-                                }
-                            }
-                            CustomWallpaperKind::Web3D => {
-                                extract_web3d_thumbnail_rgba(Path::new(&path)).ok()
-                            }
-                        }
-                    }))
-                    .ok()
-                    .flatten();
-                    let _ = tx.send((id, pixels));
-                    bg_ctx.request_repaint();
-                });
+            let _ = self
+                .custom_thumb_job_tx
+                .send((cw.id.clone(), cw.path.clone(), cw.kind.clone()));
         }
     }
 
@@ -1078,7 +1122,7 @@ impl ControlPanelApp {
         )
     }
 
-    fn poll_video_url_flow(&mut self, ctx: &egui::Context) {
+    fn poll_video_url_flow(&mut self) {
         let mut next_state: Option<VideoUrlFlowState> = None;
         let mut completed_video = None;
         let mut completed_custom_name: Option<String> = None;
@@ -1221,7 +1265,7 @@ impl ControlPanelApp {
                 true,
                 target_monitor.as_deref(),
             );
-            self.queue_missing_video_thumbnails(ctx.clone());
+            self.queue_missing_video_thumbnails();
             reset_url_flow_after_download(
                 &mut self.video_url_input,
                 &mut self.url_flow,
@@ -1289,6 +1333,8 @@ impl ControlPanelApp {
             new_id
         };
 
+        self.video_thumb_in_flight.remove(&id);
+
         if make_active {
             if let Some(mon) = target_monitor {
                 self.local_config
@@ -1303,24 +1349,24 @@ impl ControlPanelApp {
     }
 
     fn find_installed_discover_wallpaper(&self, item: &DiscoverItem) -> Option<CustomWallpaper> {
-        let tag = item.file_id_tag().to_ascii_lowercase();
+        let tag = item.file_id_tag().to_lowercase();
         self.local_config
             .custom_wallpapers
             .iter()
-            .find(|cw| cw.path.to_ascii_lowercase().contains(&tag))
+            .find(|cw| cw.path.to_lowercase().contains(&tag))
             .cloned()
     }
 
     fn find_installed_steam_wallpaper_id(&self, item: &LocalSteamWorkshopItem) -> Option<String> {
-        let tag = format!("[steam_{}]", item.item_id).to_ascii_lowercase();
-        let norm_title = item.title.trim().to_ascii_lowercase();
+        let tag = format!("[steam_{}]", item.item_id).to_lowercase();
+        let norm_title = item.title.trim().to_lowercase();
         self.local_config
             .custom_wallpapers
             .iter()
             .find(|cw| {
-                cw.path.to_ascii_lowercase().contains(&tag)
-                    || (cw.description.to_ascii_lowercase().contains("steam workshop")
-                        && cw.name.trim().to_ascii_lowercase() == norm_title)
+                cw.path.to_lowercase().contains(&tag)
+                    || (cw.description.to_lowercase().contains("steam workshop")
+                        && cw.name.trim().to_lowercase() == norm_title)
             })
             .map(|cw| cw.id.clone())
     }
@@ -1337,6 +1383,9 @@ impl ControlPanelApp {
             self.discover_loading_more = false;
             self.discover_items.clear();
             self.discover_next_page = None;
+            for failed_id in self.discover_thumbs_failed.drain() {
+                self.discover_thumbs_queued.remove(&failed_id);
+            }
         }
 
         let tx = self.discover_page_tx.clone();
@@ -1467,7 +1516,10 @@ impl ControlPanelApp {
                 );
                 let handle =
                     ctx.load_texture(format!("discover_thumb_{id}"), img, TextureOptions::LINEAR);
+                self.discover_thumbs_failed.remove(&id);
                 self.discover_thumbs.insert(id, handle);
+            } else {
+                self.discover_thumbs_failed.insert(id);
             }
         }
 
@@ -1481,6 +1533,8 @@ impl ControlPanelApp {
             self.discover_thumbs
                 .retain(|k, _| visible.contains(k.as_str()));
             self.discover_thumbs_queued
+                .retain(|k| visible.contains(k.as_str()));
+            self.discover_thumbs_failed
                 .retain(|k| visible.contains(k.as_str()));
         }
 
@@ -1553,7 +1607,7 @@ impl ControlPanelApp {
             if let Some(tex) = self.discover_thumbs.get(&discover_id).cloned() {
                 self.thumbnails.insert(wp_id, tex);
             } else {
-                self.queue_missing_video_thumbnails(ctx.clone());
+                self.queue_missing_video_thumbnails();
             }
             self.error_banner = None;
 
@@ -1621,7 +1675,7 @@ impl ControlPanelApp {
             });
     }
 
-    fn poll_local_steam_events(&mut self, ctx: &egui::Context) {
+    fn poll_local_steam_events(&mut self) {
         if let Some(ref rx) = self.steam_scan_rx {
             match rx.try_recv() {
                 Ok(items) => {
@@ -1676,7 +1730,7 @@ impl ControlPanelApp {
                         true,
                         target_monitor.as_deref(),
                     );
-                    self.queue_missing_video_thumbnails(ctx.clone());
+                    self.queue_missing_video_thumbnails();
                     self.steam_notice = None;
                     self.error_banner = None;
 
@@ -2662,7 +2716,7 @@ impl ControlPanelApp {
     // PANE 3: CENTER MAIN STAGE (#0D111B) — Library / Add Wallpaper / Settings
     // =========================================================================
     fn render_library_stage(&mut self, ui: &mut egui::Ui) {
-        let query = self.search_query.trim().to_ascii_lowercase();
+        let query = self.search_query.trim().to_lowercase();
         let show_shaders = matches!(
             self.library_filter,
             LibraryFilter::All | LibraryFilter::Shaders
@@ -2678,22 +2732,14 @@ impl ControlPanelApp {
                 LibraryFilter::Scenes3D => cw.kind.is_3d(),
                 LibraryFilter::Shaders => false,
             })
-            .filter(|cw| {
-                query.is_empty()
-                    || cw.name.to_ascii_lowercase().contains(&query)
-                    || cw.description.to_ascii_lowercase().contains(&query)
-            })
+            .filter(|cw| matches_library_query(&query, &cw.name, &cw.description))
             .cloned()
             .collect();
 
         let filtered_shaders: Vec<&BuiltinShader> = if show_shaders {
             BUILTIN_SHADERS
                 .iter()
-                .filter(|sh| {
-                    query.is_empty()
-                        || sh.name.to_ascii_lowercase().contains(&query)
-                        || sh.subtitle.to_ascii_lowercase().contains(&query)
-                })
+                .filter(|sh| matches_library_query(&query, sh.name, sh.subtitle))
                 .collect()
         } else {
             Vec::new()
@@ -2728,6 +2774,7 @@ impl ControlPanelApp {
             });
 
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                let search_w = (ui.available_width() * 0.44).clamp(130.0, 210.0);
                 Frame::new()
                     .fill(BG_INPUT)
                     .corner_radius(CornerRadius::same(18))
@@ -2744,7 +2791,7 @@ impl ControlPanelApp {
                                     .id_salt("studio_library_search")
                                     .hint_text("Search wallpapers by name...")
                                     .frame(Frame::NONE)
-                                    .desired_width(210.0),
+                                    .desired_width(search_w),
                             );
                             if !self.search_query.is_empty()
                                 && ui
@@ -2856,21 +2903,76 @@ impl ControlPanelApp {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(
-                                "Paste a link from YouTube, Steam Workshop, X, Instagram, or TikTok — or drop .mp4/.webm files into your Wallpapers folder.",
+                                "Browse 4K live wallpapers in Discover, paste a link from YouTube / Steam Workshop / X / TikTok, or drop .mp4/.webm files into your Wallpapers folder.",
                             )
                             .font(FontId::proportional(12.0))
                             .color(TEXT_MUTED),
                         );
                         ui.add_space(14.0);
-                        let add_btn = egui::Button::new(
-                            RichText::new("Add Video Wallpaper")
+                        ui.horizontal(|ui| {
+                            let btns_w = 342.0;
+                            let pad = ((ui.available_width() - btns_w) * 0.5).max(0.0);
+                            ui.add_space(pad);
+                            let discover_btn = egui::Button::new(
+                                RichText::new("Browse Discover")
+                                    .strong()
+                                    .color(Color32::from_rgb(8, 12, 20)),
+                            )
+                            .fill(ACCENT_CYAN)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(152.0, 36.0));
+                            if ui.add(discover_btn).clicked() {
+                                self.view = ActiveView::Discover;
+                            }
+                            ui.add_space(8.0);
+                            let add_btn = egui::Button::new(
+                                RichText::new("Add Video Wallpaper")
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_CARD_HOVER)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(178.0, 36.0));
+                            if ui.add(add_btn).clicked() {
+                                self.view = ActiveView::AddWallpaper;
+                            }
+                        });
+                    });
+                });
+        } else if self.library_filter == LibraryFilter::Scenes3D && query.is_empty() {
+            Frame::new()
+                .fill(BG_CARD)
+                .corner_radius(CornerRadius::same(12))
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .inner_margin(Margin::same(28))
+                .show(ui, |ui| {
+                    ui.set_min_width((ui.available_width() - 58.0).max(320.0));
+                    ui.vertical_centered(|ui| {
+                        ui.label(
+                            RichText::new("No 3D scenes in your library yet")
+                                .font(FontId::proportional(15.0))
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(
+                                "Import local .glb / .gltf 3D models, interactive .html WebGL scenes, or scan your local Steam Workshop folder.",
+                            )
+                            .font(FontId::proportional(12.0))
+                            .color(TEXT_MUTED),
+                        );
+                        ui.add_space(14.0);
+                        let import_3d_btn = egui::Button::new(
+                            RichText::new("Import 3D Scene")
                                 .strong()
                                 .color(Color32::from_rgb(8, 12, 20)),
                         )
-                        .fill(ACCENT_CYAN)
+                        .fill(ACCENT_VIOLET)
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(178.0, 36.0));
-                        if ui.add(add_btn).clicked() {
+                        .min_size(Vec2::new(164.0, 36.0));
+                        if ui.add(import_3d_btn).clicked() {
                             self.view = ActiveView::AddWallpaper;
                         }
                     });
@@ -3006,12 +3108,14 @@ impl ControlPanelApp {
                                 ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
                             paint_search_icon(ui.painter(), mag_rect, TEXT_MUTED);
                             ui.add_space(2.0);
+                            let discover_search_w =
+                                (ui.available_width() * 0.42).clamp(120.0, 196.0);
                             let resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.discover_search_input)
                                     .id_salt("studio_discover_search")
                                     .hint_text("Search 4K live wallpapers...")
                                     .frame(Frame::NONE)
-                                    .desired_width(196.0),
+                                    .desired_width(discover_search_w),
                             );
                             if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
                                 trigger_search = true;
@@ -3591,6 +3695,7 @@ impl ControlPanelApp {
                         selected_tier,
                         selected_fps,
                     } => {
+                        let mut name_submit = false;
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Name:")
@@ -3600,13 +3705,18 @@ impl ControlPanelApp {
                             );
                             ui.add_space(6.0);
                             let name_w = (inner_w - 64.0).max(200.0);
-                            ui.add(
+                            let name_resp = ui.add(
                                 egui::TextEdit::singleline(custom_name)
                                     .id_salt("studio_name_select")
                                     .hint_text("Wallpaper display name")
                                     .desired_width(name_w)
                                     .margin(Margin::symmetric(10, 7)),
                             );
+                            if name_resp.lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
+                                name_submit = true;
+                            }
                         });
 
                         ui.add_space(12.0);
@@ -3732,7 +3842,7 @@ impl ControlPanelApp {
                         .fill(ACCENT_CYAN)
                         .corner_radius(CornerRadius::same(8))
                         .min_size(Vec2::new(164.0, 36.0));
-                        if ui.add(dl_btn).clicked() {
+                        if ui.add(dl_btn).clicked() || name_submit {
                             trigger_download = Some((
                                 info.clone(),
                                 custom_name.clone(),
@@ -3905,7 +4015,8 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 42.0).max(320.0));
+                let card2_w = (ui.available_width() - 42.0).max(320.0);
+                ui.set_width(card2_w);
 
                 ui.label(
                     RichText::new("Import Local Video or 3D Scene")
@@ -3928,7 +4039,7 @@ impl ControlPanelApp {
                         .strong()
                         .color(TEXT_PRIMARY),
                 )
-                .min_size(Vec2::new(360.0, 36.0))
+                .min_size(Vec2::new(card2_w.min(360.0), 36.0))
                 .corner_radius(CornerRadius::same(8));
 
                 if ui.add(pick_btn).clicked()
@@ -3973,7 +4084,7 @@ impl ControlPanelApp {
                         true,
                         target_monitor.as_deref(),
                     );
-                    self.queue_missing_video_thumbnails(ui.ctx().clone());
+                    self.queue_missing_video_thumbnails();
                     self.error_banner = None;
                     self.library_filter = LibraryFilter::All;
                     self.search_query.clear();
@@ -4403,7 +4514,11 @@ impl ControlPanelApp {
                 let (vid_count, vid_bytes) = self.folder_stats;
                 let stats_text = format!(
                     "{vid_count} {} · {} used",
-                    if vid_count == 1 { "video" } else { "videos" },
+                    if vid_count == 1 {
+                        "wallpaper"
+                    } else {
+                        "wallpapers"
+                    },
                     format_storage_bytes(vid_bytes)
                 );
 
@@ -4491,7 +4606,7 @@ impl ControlPanelApp {
                     "toggle_mouse_reactive",
                     &mut self.local_config.mouse_reactive,
                     "Enable Mouse Reactivity",
-                    "Subtle cursor parallax and ripple physics on built-in procedural shaders",
+                    "Smooth cursor parallax on Starfield Nebula and 3D / WebGL scenes",
                 ) {
                     dirty = true;
                 }
@@ -4579,6 +4694,21 @@ impl ControlPanelApp {
     }
 }
 
+impl Drop for ControlPanelApp {
+    fn drop(&mut self) {
+        match &self.url_flow {
+            VideoUrlFlowState::Probing { cancel, .. }
+            | VideoUrlFlowState::Downloading { cancel, .. } => {
+                cancel.store(true, Ordering::SeqCst);
+            }
+            _ => {}
+        }
+        for task in self.discover_downloads.values() {
+            task.cancel.store(true, Ordering::SeqCst);
+        }
+    }
+}
+
 impl eframe::App for ControlPanelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if !self.focused_once {
@@ -4586,12 +4716,19 @@ impl eframe::App for ControlPanelApp {
             bring_window_to_foreground(CONTROL_PANEL_TITLE);
         }
 
-        self.poll_ipc_events(ui.ctx());
+        if ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+            self.confirm_delete_id = None;
+            self.inspector_confirm_delete_id = None;
+            self.discover_confirm_delete_id = None;
+            self.error_banner = None;
+        }
+
+        self.poll_ipc_events();
         self.flush_pending_config_push();
         self.poll_thumbnails(ui.ctx());
-        self.poll_video_url_flow(ui.ctx());
+        self.poll_video_url_flow();
         self.poll_discover_events(ui.ctx());
-        self.poll_local_steam_events(ui.ctx());
+        self.poll_local_steam_events();
         self.tick_smoke_test(ui.ctx());
 
         let poll_interval = if self.view == ActiveView::Library {
@@ -4604,10 +4741,10 @@ impl eframe::App for ControlPanelApp {
         }
 
         let discover_has_pending_thumbs = self.view == ActiveView::Discover
-            && self
-                .discover_items
-                .iter()
-                .any(|it| !self.discover_thumbs.contains_key(&it.id));
+            && self.discover_items.iter().any(|it| {
+                !self.discover_thumbs.contains_key(&it.id)
+                    && !self.discover_thumbs_failed.contains(&it.id)
+            });
 
         let repaint_ms = if self.is_url_busy()
             || self.pending_config_push
@@ -5493,7 +5630,7 @@ fn paint_kind_pill_bottom_left(
     label: &str,
     accent: Color32,
 ) {
-    let tag_w = (label.len() as f32 * 6.4 + 12.0).max(44.0);
+    let tag_w = (label.chars().count() as f32 * 6.4 + 12.0).max(44.0);
     let tag_rect = Rect::from_min_size(
         pos2(rect.left() + 8.0, rect.bottom() - 24.0),
         Vec2::new(tag_w, 17.0),
@@ -5527,7 +5664,7 @@ fn paint_kind_pill_bottom_right(
     label: &str,
     accent: Color32,
 ) {
-    let tag_w = (label.len() as f32 * 6.4 + 12.0).max(44.0);
+    let tag_w = (label.chars().count() as f32 * 6.4 + 12.0).max(44.0);
     let tag_rect = Rect::from_min_size(
         pos2(rect.right() - tag_w - 8.0, rect.bottom() - 25.0),
         Vec2::new(tag_w, 17.0),
@@ -5903,7 +6040,7 @@ fn draw_studio_video_card(
                 }
 
                 // Overlay title + verified specs over bottom-left scrim (leaving clear space for pill)
-                let right_pad = (badge_lbl.len() as f32 * 6.4 + 26.0).max(58.0);
+                let right_pad = (badge_lbl.chars().count() as f32 * 6.4 + 26.0).max(58.0);
                 let text_rect = Rect::from_min_max(
                     pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
                     pos2(card_rect.right() - right_pad, card_rect.bottom() - 6.0),
@@ -6386,7 +6523,7 @@ fn draw_discover_card(
                 }
 
                 // Bottom-left title + honest specs / download target hint over scrim
-                let right_pad = (card_badge.len() as f32 * 6.4 + 26.0).max(58.0);
+                let right_pad = (card_badge.chars().count() as f32 * 6.4 + 26.0).max(58.0);
                 let text_rect = Rect::from_min_max(
                     pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
                     pos2(card_rect.right() - right_pad, card_rect.bottom() - 6.0),
@@ -6435,6 +6572,21 @@ fn draw_discover_card(
     );
 
     action
+}
+
+fn prune_stale_selected_monitor(selected: &mut Option<String>, monitors: &[MonitorDesc]) {
+    if let Some(ref sel) = *selected
+        && !monitors.iter().any(|m| m.device_name == *sel)
+    {
+        *selected = None;
+    }
+}
+
+fn matches_library_query(query_lower: &str, title: &str, subtitle: &str) -> bool {
+    if query_lower.is_empty() {
+        return true;
+    }
+    title.to_lowercase().contains(query_lower) || subtitle.to_lowercase().contains(query_lower)
 }
 
 #[cfg(test)]
@@ -6519,5 +6671,45 @@ mod tests {
         assert_eq!(responsive_grid_columns(1050.0), 3);
         assert_eq!(responsive_grid_columns(1400.0), 4);
         assert_eq!(responsive_grid_columns(2040.0), 4);
+    }
+
+    #[test]
+    fn unicode_library_search_matches_non_ascii_case_insensitively() {
+        assert!(matches_library_query(
+            &"привет".to_lowercase(),
+            "ПРИВЕТ Космос",
+            ""
+        ));
+        assert!(matches_library_query(
+            &"über".to_lowercase(),
+            "ÜBER Cyber City",
+            ""
+        ));
+        assert!(matches_library_query(
+            "العربية",
+            "خلفية العربية 4K",
+            "Discover"
+        ));
+        assert!(!matches_library_query("anime", "Starfield Nebula", "Shader"));
+    }
+
+    #[test]
+    fn stale_selected_monitor_resets_when_unplugged() {
+        let monitors = vec![MonitorDesc {
+            device_name: r"\\.\DISPLAY1".to_string(),
+            index: 0,
+            is_primary: true,
+            x: 0,
+            y: 0,
+            width: 2560,
+            height: 1440,
+        }];
+        let mut selected = Some(r"\\.\DISPLAY2".to_string());
+        prune_stale_selected_monitor(&mut selected, &monitors);
+        assert!(selected.is_none());
+
+        let mut still_connected = Some(r"\\.\DISPLAY1".to_string());
+        prune_stale_selected_monitor(&mut still_connected, &monitors);
+        assert_eq!(still_connected.as_deref(), Some(r"\\.\DISPLAY1"));
     }
 }

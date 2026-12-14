@@ -230,6 +230,7 @@ impl SystemTray {
             }
         }
 
+        let mut queued_open = actions.contains(&TrayAction::OpenUi);
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -237,13 +238,18 @@ impl SystemTray {
                 ..
             } = event
             {
-                actions.push(TrayAction::OpenUi);
+                if !queued_open {
+                    actions.push(TrayAction::OpenUi);
+                    queued_open = true;
+                }
             } else if let TrayIconEvent::DoubleClick {
                 button: MouseButton::Left,
                 ..
             } = event
+                && !queued_open
             {
                 actions.push(TrayAction::OpenUi);
+                queued_open = true;
             }
         }
 

@@ -3,7 +3,10 @@ use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
 pub const DEFAULT_WALLPAPER_ID: &str = "starfield_nebula";
 pub const CURRENT_CONFIG_VERSION: u32 = 2;
@@ -292,11 +295,13 @@ pub fn atomic_write_text(path: &Path, body: &str) -> Result<()> {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
+    let seq = ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let file_name = path
         .file_name()
         .and_then(|n| n.to_str())
         .unwrap_or("file");
-    let tmp_path = path.with_file_name(format!(".{file_name}.{}.{nanos:x}.tmp", std::process::id()));
+    let tmp_path =
+        path.with_file_name(format!(".{file_name}.{}.{nanos:x}.{seq}.tmp", std::process::id()));
 
     {
         let mut f = std::fs::File::create(&tmp_path)
@@ -499,6 +504,11 @@ impl AppConfig {
                 .iter()
                 .map(|cw| normalize_path_key(&cw.path))
                 .collect();
+            let mut known_ids: HashSet<String> = self
+                .custom_wallpapers
+                .iter()
+                .map(|cw| cw.id.clone())
+                .collect();
 
             let mut discovered: Vec<(SystemTime, PathBuf, CustomWallpaperKind, String, String)> =
                 Vec::new();
@@ -582,8 +592,14 @@ impl AppConfig {
                 for (_, path, kind, name, description) in discovered {
                     let file_size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
                     let path_str = path.to_string_lossy().to_string();
+                    let mut id = deterministic_file_wallpaper_id(&path_str);
+                    let mut salt = 1u32;
+                    while !known_ids.insert(id.clone()) {
+                        id = deterministic_file_wallpaper_id(&format!("{path_str}#{salt}"));
+                        salt = salt.wrapping_add(1);
+                    }
                     new_entries.push(CustomWallpaper {
-                        id: deterministic_file_wallpaper_id(&path_str),
+                        id,
                         name,
                         kind,
                         path: path_str,
@@ -632,17 +648,29 @@ impl AppConfig {
 }
 
 fn dir_total_bytes(dir: &Path) -> u64 {
+    dir_total_bytes_bounded(dir, 8)
+}
+
+fn dir_total_bytes_bounded(dir: &Path, max_depth: usize) -> u64 {
+    if max_depth == 0 {
+        return 0;
+    }
     let Ok(entries) = std::fs::read_dir(dir) else {
         return 0;
     };
     let mut sum = 0u64;
     for entry in entries.flatten() {
         let p = entry.path();
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                sum = sum.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                sum = sum.saturating_add(dir_total_bytes(&p));
+        if let Ok(ft) = entry.file_type() {
+            if ft.is_symlink() {
+                continue;
+            }
+            if ft.is_file() {
+                if let Ok(meta) = entry.metadata() {
+                    sum = sum.saturating_add(meta.len());
+                }
+            } else if ft.is_dir() {
+                sum = sum.saturating_add(dir_total_bytes_bounded(&p, max_depth - 1));
             }
         }
     }
@@ -699,7 +727,97 @@ pub fn is_supported_3d_model_file(path: &Path) -> bool {
 }
 
 pub fn normalize_path_key(path: &str) -> String {
-    path.trim().replace('/', "\\").to_ascii_lowercase()
+    path.trim().replace('/', "\\").to_lowercase()
+}
+
+/// Returns `true` if `stem` (case-insensitive, ignoring any `.ext` suffix) matches a reserved
+/// Windows DOS device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`).
+pub fn is_reserved_windows_device_name(stem: &str) -> bool {
+    let base = stem
+        .split('.')
+        .next()
+        .unwrap_or(stem)
+        .trim()
+        .to_ascii_uppercase();
+    matches!(
+        base.as_str(),
+        "CON"
+            | "PRN"
+            | "AUX"
+            | "NUL"
+            | "COM1"
+            | "COM2"
+            | "COM3"
+            | "COM4"
+            | "COM5"
+            | "COM6"
+            | "COM7"
+            | "COM8"
+            | "COM9"
+            | "LPT1"
+            | "LPT2"
+            | "LPT3"
+            | "LPT4"
+            | "LPT5"
+            | "LPT6"
+            | "LPT7"
+            | "LPT8"
+            | "LPT9"
+    )
+}
+
+/// UTF-8-safe Windows filename sanitizer: strips illegal characters (`<>:"/\|?*`) and control chars,
+/// collapses whitespace, trims leading/trailing dots & spaces, caps length by Unicode scalar count,
+/// and protects against reserved Windows DOS device names (`CON`, `PRN`, `AUX`, `NUL`, `COM1..9`, `LPT1..9`).
+pub fn sanitize_windows_filename(raw: &str, fallback: &str, max_chars: usize) -> String {
+    let mut out = String::new();
+    for ch in raw.trim().chars() {
+        let forbidden = matches!(ch, '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*')
+            || ch.is_control();
+        out.push(if forbidden { ' ' } else { ch });
+    }
+    let collapsed: String = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    let trimmed: String = collapsed
+        .trim_matches(|c: char| c == '.' || c.is_whitespace())
+        .chars()
+        .take(max_chars.max(8))
+        .collect();
+    let clean = trimmed.trim_matches(|c: char| c == '.' || c.is_whitespace());
+    if clean.is_empty() {
+        return fallback.to_string();
+    }
+    if is_reserved_windows_device_name(clean) {
+        return format!("_{clean}");
+    }
+    clean.to_string()
+}
+
+/// Remove a file or directory on Windows with short retry backoff so transient sharing locks
+/// (e.g., Media Foundation decoder or WebView2 process teardown) never cause spurious OS Error 32.
+pub fn remove_path_with_retry(path: &Path, is_dir: bool) -> std::io::Result<()> {
+    let mut last_err = None;
+    for attempt in 0..10 {
+        let res = if is_dir {
+            if !path.exists() {
+                return Ok(());
+            }
+            std::fs::remove_dir_all(path)
+        } else {
+            if !path.exists() {
+                return Ok(());
+            }
+            std::fs::remove_file(path)
+        };
+        match res {
+            Ok(()) => return Ok(()),
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+            Err(err) => {
+                last_err = Some(err);
+                std::thread::sleep(Duration::from_millis(40 + attempt * 15));
+            }
+        }
+    }
+    Err(last_err.unwrap_or_else(|| std::io::Error::other("Failed to remove path")))
 }
 
 pub fn is_supported_video_file(path: &Path) -> bool {
@@ -883,5 +1001,30 @@ mod tests {
         assert_eq!(cfg.active_wallpaper, DEFAULT_WALLPAPER_ID);
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn sanitizes_reserved_windows_device_names_and_multibyte_unicode_safely() {
+        assert!(is_reserved_windows_device_name("CON"));
+        assert!(is_reserved_windows_device_name("nul.mp4"));
+        assert!(is_reserved_windows_device_name("com1"));
+        assert!(is_reserved_windows_device_name("LPT9"));
+        assert!(!is_reserved_windows_device_name("CONSOLE"));
+
+        assert_eq!(sanitize_windows_filename("CON", "fallback", 56), "_CON");
+        assert_eq!(sanitize_windows_filename("aux.mp4", "fallback", 56), "_aux.mp4");
+        assert_eq!(sanitize_windows_filename("...   ", "fallback", 56), "fallback");
+
+        // Multi-byte Arabic, Cyrillic, CJK, and emoji truncation must never split UTF-8 bytes
+        let long_unicode = "🌌 شفق قطبي ليلي رائع — кот кайфует — 夜のネオン東京サイバーパンク4Kループ動画 ✨🔥";
+        let sanitized = sanitize_windows_filename(long_unicode, "fallback", 24);
+        assert!(sanitized.chars().count() <= 24);
+        assert!(!sanitized.is_empty());
+
+        // Full Unicode path case-folding on NTFS
+        assert_eq!(
+            normalize_path_key(r"C:/Wallpapers/Кот/Äpfel.MP4"),
+            normalize_path_key(r"c:\wallpapers\кот\äpfel.mp4")
+        );
     }
 }
