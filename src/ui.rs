@@ -3,14 +3,14 @@ use crate::config::{
     MAX_PLAYBACK_SPEED, MIN_BRIGHTNESS, MIN_PLAYBACK_SPEED, MonitorLayout, PauseMode,
     VideoScaling, deterministic_file_wallpaper_id, normalize_path_key,
 };
-use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader};
+use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
 use crate::engine::thumbnail::{
     THUMB_HEIGHT, THUMB_WIDTH, extract_video_thumbnail_rgba,
     render_builtin_shader_thumbnails_headless, render_builtin_shader_thumbnails_streaming,
 };
 use crate::engine::youtube::{
     DownloadUpdate, ProbeUpdate, QualityTier, VideoProbeInfo, download_youtube_wallpaper,
-    probe_video_qualities,
+    probe_video_qualities, sanitize_video_title,
 };
 use crate::ipc::{DaemonTelemetry, IpcRequest, IpcResponse, send_request};
 use crate::platform::win32_desktop::{
@@ -37,29 +37,33 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const CONTROL_PANEL_TITLE: &str = "OurWallpaper Control Panel";
 
-const DEFAULT_WIN_W: f32 = 960.0;
-const DEFAULT_WIN_H: f32 = 640.0;
+const DEFAULT_WIN_W: f32 = 1180.0;
+const DEFAULT_WIN_H: f32 = 740.0;
+const LEFT_RAIL_W: f32 = 210.0;
+const RIGHT_INSPECTOR_W: f32 = 300.0;
 
-// Refined Obsidian Design System
-const BG_CANVAS: Color32 = Color32::from_rgb(10, 13, 20); // #0A0D14
-const BG_HEADER: Color32 = Color32::from_rgb(13, 17, 27); // #0D111B
-const BG_CARD: Color32 = Color32::from_rgb(17, 22, 34); // #111622
-const BG_CARD_HOVER: Color32 = Color32::from_rgb(23, 30, 46); // #171E2E
-const BG_CARD_ACTIVE: Color32 = Color32::from_rgb(20, 31, 52); // #141F34
-const BG_SURFACE_ALT: Color32 = Color32::from_rgb(14, 18, 29);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 43, 62); // #222B3E
+// Wallpaper Engine-inspired Deep Obsidian Studio Palette
+const BG_LEFT_RAIL: Color32 = Color32::from_rgb(8, 11, 17); // #080B11
+const BG_INSPECTOR: Color32 = Color32::from_rgb(11, 15, 24); // #0B0F18
+const BG_STAGE: Color32 = Color32::from_rgb(13, 17, 27); // #0D111B
+const BG_CARD: Color32 = Color32::from_rgb(18, 24, 38); // #121826
+const BG_CARD_HOVER: Color32 = Color32::from_rgb(24, 32, 50); // #182032
+const BG_INPUT: Color32 = Color32::from_rgb(15, 20, 32);
+const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 44, 64); // #222C40
+const BORDER_PANEL: Color32 = Color32::from_rgb(26, 34, 52);
 const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248); // #38BDF8
 const ACCENT_INDIGO: Color32 = Color32::from_rgb(129, 140, 248); // #818CF8
 const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129); // #10B981
 const ACCENT_ROSE: Color32 = Color32::from_rgb(244, 63, 94); // #F43F5E
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 251);
-const TEXT_MUTED: Color32 = Color32::from_rgb(144, 157, 184);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(174, 186, 210);
+const TEXT_MUTED: Color32 = Color32::from_rgb(128, 142, 170);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-enum ActiveTab {
+enum ActiveView {
     Library,
     AddWallpaper,
-    Performance,
+    Settings,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -76,9 +80,9 @@ struct UiSmokeVerification {
     rect: (i32, i32, i32, i32),
     width: i32,
     height: i32,
-    header_width: f32,
-    header_bottom: f32,
-    content_top: f32,
+    left_rect: Rect,
+    center_rect: Rect,
+    right_rect: Rect,
     thumbs_loaded: usize,
     init_ms: f64,
     error: Option<String>,
@@ -89,11 +93,12 @@ pub fn run_control_panel() -> Result<()> {
 }
 
 /// Automated UI visibility smoke test (`ourwallpaper.exe --ui-smoke-test`):
-/// Opens the real `eframe` Control Panel window for ~2 seconds, verifies instant non-blocking startup,
-/// Win32 visibility/bounds, full-width header, zero top clipping, and async GPU previews.
+/// Opens the real `eframe` 3-pane Studio window (`1180×740`) for ~2 seconds, verifies instant
+/// non-blocking startup, Win32 visibility/bounds, 3-pane geometry (left rail, center grid,
+/// right inspector with zero clipping/overlap), and 5/5 async GPU shader previews.
 pub fn run_ui_smoke_test() -> Result<()> {
     println!("============================================================");
-    println!("  OurWallpaper Control Panel UI Visibility Smoke Test");
+    println!("  OurWallpaper 3-Pane Studio UI Visibility Smoke Test");
     println!("============================================================");
     run_control_panel_inner(true)
 }
@@ -107,8 +112,8 @@ fn build_native_options() -> eframe::NativeOptions {
     };
 
     let (pm_x, pm_y, pm_w, pm_h) = primary_monitor_bounds();
-    let pos_x = pm_x as f32 + ((pm_w as f32 - DEFAULT_WIN_W) * 0.5).max(24.0);
-    let pos_y = pm_y as f32 + ((pm_h as f32 - DEFAULT_WIN_H) * 0.5).max(24.0);
+    let pos_x = pm_x as f32 + ((pm_w as f32 - DEFAULT_WIN_W) * 0.5).max(20.0);
+    let pos_y = pm_y as f32 + ((pm_h as f32 - DEFAULT_WIN_H) * 0.5).max(20.0);
 
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
@@ -122,7 +127,7 @@ fn build_native_options() -> eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(CONTROL_PANEL_TITLE)
             .with_inner_size([DEFAULT_WIN_W, DEFAULT_WIN_H])
-            .with_min_inner_size([780.0, 520.0])
+            .with_min_inner_size([960.0, 580.0])
             .with_position([pos_x, pos_y])
             .with_active(true)
             .with_visible(true)
@@ -134,7 +139,7 @@ fn build_native_options() -> eframe::NativeOptions {
 }
 
 fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
-    log::info!("Launching OurWallpaper Control Panel UI (smoke_test={smoke_test})...");
+    log::info!("Launching OurWallpaper 3-Pane Studio UI (smoke_test={smoke_test})...");
 
     let smoke_state = Arc::new(std::sync::Mutex::new(UiSmokeVerification {
         verified: false,
@@ -142,9 +147,9 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
         rect: (0, 0, 0, 0),
         width: 0,
         height: 0,
-        header_width: 0.0,
-        header_bottom: 0.0,
-        content_top: 0.0,
+        left_rect: Rect::NOTHING,
+        center_rect: Rect::NOTHING,
+        right_rect: Rect::NOTHING,
         thumbs_loaded: 0,
         init_ms: 0.0,
         error: None,
@@ -159,7 +164,7 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
         CONTROL_PANEL_TITLE,
         options,
         Box::new(move |cc| {
-            apply_obsidian_theme(&cc.egui_ctx);
+            apply_studio_theme(&cc.egui_ctx);
             Ok(Box::new(ControlPanelApp::new(
                 cc,
                 smoke_test,
@@ -170,7 +175,7 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
     );
 
     if let Err(err) = run_res {
-        log::error!("eframe Control Panel failed to start: {err}");
+        log::error!("eframe Studio UI failed to start: {err}");
         bail!("OurWallpaper Control Panel UI failed: {err}");
     }
 
@@ -194,25 +199,27 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
             report.init_ms
         );
         println!(
-            "[2/3] Header & Layout Bounds  : header_width={:.0}px (full width), header_bottom={:.0}px <= content_top={:.0}px (zero clipping)",
-            report.header_width, report.header_bottom, report.content_top
+            "[2/3] 3-Pane Studio Bounds    : left={:.0}px | center={:.0}px | right={:.0}px (zero overlap/clipping)",
+            report.left_rect.width(),
+            report.center_rect.width(),
+            report.right_rect.width()
         );
         println!(
             "[3/3] Async GPU Thumbnails    : {}/5 built-in shader previews loaded smoothly (zero UI freeze)",
             report.thumbs_loaded
         );
         println!("============================================================");
-        println!("  UI SMOKE TEST PASSED (Exit Code 0)");
+        println!("  3-PANE STUDIO UI SMOKE TEST PASSED (Exit Code 0)");
         println!("============================================================");
     }
 
     Ok(())
 }
 
-fn apply_obsidian_theme(ctx: &egui::Context) {
+fn apply_studio_theme(ctx: &egui::Context) {
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = BG_CANVAS;
-    visuals.panel_fill = BG_CANVAS;
+    visuals.window_fill = BG_STAGE;
+    visuals.panel_fill = BG_STAGE;
     visuals.faint_bg_color = BG_CARD;
     visuals.extreme_bg_color = Color32::from_rgb(7, 10, 16);
 
@@ -221,17 +228,17 @@ fn apply_obsidian_theme(ctx: &egui::Context) {
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(24, 31, 48);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(22, 29, 46);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(31, 41, 64);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(30, 40, 62);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(22, 56, 78);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(20, 54, 78);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
     visuals.widgets.active.bg_stroke = Stroke::new(1.4, ACCENT_CYAN);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
@@ -296,7 +303,7 @@ enum VideoUrlFlowState {
 }
 
 /// Commands dispatched off the GUI thread to the background IPC + folder-sync worker so
-/// the Control Panel NEVER freezes or shows `(Not Responding)` on startup or clicks.
+/// the Studio UI NEVER freezes or shows `(Not Responding)` on startup or clicks.
 enum UiIpcCmd {
     PollStatus {
         seq: u64,
@@ -577,23 +584,20 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
 }
 
 struct ControlPanelApp {
-    tab: ActiveTab,
+    view: ActiveView,
     telemetry: Option<DaemonTelemetry>,
     local_config: AppConfig,
     known_monitors: Vec<MonitorDesc>,
     folder_stats: (usize, u64),
     start_with_windows: bool,
     selected_monitor: Option<String>,
-    /// Library toolbar filter & live search state
     library_filter: LibraryFilter,
     search_query: String,
-    /// Error-only banner (never cluttered with green success banners)
     error_banner: Option<String>,
-    /// Wallpaper ID currently awaiting inline `Confirm Delete` / `Cancel` in `My Wallpapers`
     confirm_delete_id: Option<String>,
     focused_once: bool,
 
-    // Smooth debounced live-tuning IPC push (for Brightness / Speed slider drags)
+    // Smooth debounced live-tuning IPC push (for Brightness / Speed drags)
     pending_config_push: bool,
     last_config_push: Instant,
 
@@ -615,12 +619,13 @@ struct ControlPanelApp {
     url_flow: VideoUrlFlowState,
     url_error: Option<String>,
 
-    // Optional `--ui-smoke-test` automated visibility & layout check state
+    // Automated `--ui-smoke-test` 3-pane geometry verification state
     smoke_test: bool,
     smoke_started: Instant,
     init_ms: f64,
-    last_header_rect: Rect,
-    last_content_top: f32,
+    last_left_rect: Rect,
+    last_center_rect: Rect,
+    last_right_rect: Rect,
     smoke_state: Arc<std::sync::Mutex<UiSmokeVerification>>,
     smoke_done: Arc<AtomicBool>,
 }
@@ -636,7 +641,6 @@ impl ControlPanelApp {
         let (thumb_tx, thumb_rx) = mpsc::channel();
         let (ipc_tx, ipc_rx) = spawn_ipc_worker(cc.egui_ctx.clone());
 
-        // Kick off async GPU shader thumbnail generation on a background thread.
         let shared_wgpu = cc
             .wgpu_render_state
             .as_ref()
@@ -682,7 +686,7 @@ impl ControlPanelApp {
         let start_with_windows = crate::platform::startup::is_start_with_windows_enabled();
 
         let mut app = Self {
-            tab: ActiveTab::Library,
+            view: ActiveView::Library,
             telemetry: None,
             local_config,
             known_monitors,
@@ -711,17 +715,25 @@ impl ControlPanelApp {
             smoke_test,
             smoke_started: Instant::now(),
             init_ms: 0.0,
-            last_header_rect: Rect::NOTHING,
-            last_content_top: 0.0,
+            last_left_rect: Rect::NOTHING,
+            last_center_rect: Rect::NOTHING,
+            last_right_rect: Rect::NOTHING,
             smoke_state,
             smoke_done,
         };
 
-        // Queue instant background poll + folder sync (ZERO blocking on frame 1!).
         app.request_async_poll(true);
         app.queue_missing_video_thumbnails(cc.egui_ctx.clone());
         app.init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
         app
+    }
+
+    fn current_active_wallpaper_id(&self) -> String {
+        self.selected_monitor
+            .as_deref()
+            .and_then(|m| self.local_config.per_monitor_wallpapers.get(m))
+            .cloned()
+            .unwrap_or_else(|| self.local_config.active_wallpaper.clone())
     }
 
     fn request_async_poll(&mut self, sync_folder: bool) {
@@ -870,7 +882,7 @@ impl ControlPanelApp {
                     Ok(ProbeUpdate::Ready(info)) => {
                         let tier = info.default_tier;
                         let fps = info.default_fps;
-                        let custom_name = info.title.clone();
+                        let custom_name = sanitize_video_title(&info.title);
                         self.url_error = None;
                         next_state = Some(VideoUrlFlowState::Selecting {
                             info,
@@ -972,8 +984,8 @@ impl ControlPanelApp {
                 .as_deref()
                 .map(str::trim)
                 .filter(|s| !s.is_empty())
-                .map(str::to_string)
-                .unwrap_or_else(|| video.title.clone());
+                .map(sanitize_video_title)
+                .unwrap_or_else(|| sanitize_video_title(&video.title));
 
             let path_str = video.path.to_string_lossy().to_string();
             let source_label = video.source_label.clone();
@@ -991,7 +1003,7 @@ impl ControlPanelApp {
             self.error_banner = None;
             self.library_filter = LibraryFilter::All;
             self.search_query.clear();
-            self.tab = ActiveTab::Library;
+            self.view = ActiveView::Library;
 
             self.mutation_seq = self.mutation_seq.wrapping_add(1);
             let _ = self.ipc_tx.send(UiIpcCmd::ImportVideo {
@@ -1120,7 +1132,8 @@ impl ControlPanelApp {
 
         let url = info.url.clone();
         let out_dir = self.local_config.resolved_wallpapers_dir();
-        let name_clone = custom_name.clone();
+        let clean_name = sanitize_video_title(&custom_name);
+        let name_clone = clean_name.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
@@ -1129,12 +1142,12 @@ impl ControlPanelApp {
         self.url_error = None;
         self.url_flow = VideoUrlFlowState::Downloading {
             info,
-            custom_name,
+            custom_name: clean_name,
             selected_tier,
             selected_fps,
             cancel,
             rx,
-            status: "Downloading: 0.0 MB (0%)...".to_string(),
+            status: "Connecting across 8 parallel streams...".to_string(),
             progress: 0.0,
         };
 
@@ -1184,8 +1197,6 @@ impl ControlPanelApp {
         });
     }
 
-    /// Smoothly throttle slider drags (~60ms cadence) so live Brightness & Speed adjustments update
-    /// the desktop GPU in real time without queuing redundant IPC messages.
     fn schedule_live_config_push(&mut self, immediate: bool) {
         if immediate || self.last_config_push.elapsed() >= Duration::from_millis(60) {
             self.push_config_async();
@@ -1244,233 +1255,576 @@ impl ControlPanelApp {
         });
     }
 
-    /// Clean minimal full-width header: title + subtitle on the left, 3 animated navigation tabs below.
-    fn render_header(&mut self, ui: &mut egui::Ui) {
-        ui.set_min_width(ui.available_width());
-        ui.vertical(|ui| {
-            ui.horizontal(|ui| {
+    // =========================================================================
+    // PANE 1: LEFT STUDIO NAVIGATION SIDEBAR (210px, #080B11)
+    // =========================================================================
+    fn render_left_sidebar(&mut self, ui: &mut egui::Ui) {
+        let prev_view = self.view;
+
+        // 1. Brand Header with custom-painted glowing prism emblem
+        ui.horizontal(|ui| {
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
+            paint_brand_prism_icon(ui.painter(), icon_rect);
+            ui.add_space(4.0);
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
                 ui.label(
                     RichText::new("OurWallpaper")
-                        .font(FontId::proportional(20.0))
+                        .font(FontId::proportional(15.5))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                ui.label(
-                    RichText::new("v0.1")
-                        .font(FontId::proportional(11.0))
-                        .strong()
-                        .color(ACCENT_CYAN),
-                );
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 22))
+                    .corner_radius(CornerRadius::same(4))
+                    .stroke(Stroke::new(
+                        0.8,
+                        Color32::from_rgba_unmultiplied(56, 189, 248, 100),
+                    ))
+                    .inner_margin(Margin::symmetric(5, 1))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new("STUDIO")
+                                .font(FontId::proportional(8.5))
+                                .strong()
+                                .color(ACCENT_CYAN),
+                        );
+                    });
             });
+        });
+
+        ui.add_space(18.0);
+
+        // 2. Primary Studio Navigation with vector icons
+        ui.label(
+            RichText::new("WORKSPACE")
+                .font(FontId::proportional(10.0))
+                .strong()
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+
+        if sidebar_nav_item(
+            ui,
+            "nav_library",
+            "Library",
+            NavIconKind::LibraryGrid,
+            self.view == ActiveView::Library,
+        ) {
+            self.view = ActiveView::Library;
+        }
+        ui.add_space(3.0);
+        if sidebar_nav_item(
+            ui,
+            "nav_add",
+            "Add Wallpaper",
+            NavIconKind::AddCloud,
+            self.view == ActiveView::AddWallpaper,
+        ) {
+            self.view = ActiveView::AddWallpaper;
+        }
+        ui.add_space(3.0);
+        if sidebar_nav_item(
+            ui,
+            "nav_settings",
+            "Settings",
+            NavIconKind::Sliders,
+            self.view == ActiveView::Settings,
+        ) {
+            self.view = ActiveView::Settings;
+        }
+
+        ui.add_space(20.0);
+
+        // 3. Quick Library Filters with live counts
+        let custom_count = self.local_config.custom_wallpapers.len();
+        let shader_count = BUILTIN_SHADERS.len();
+        let total_count = custom_count + shader_count;
+
+        ui.label(
+            RichText::new("COLLECTIONS")
+                .font(FontId::proportional(10.0))
+                .strong()
+                .color(TEXT_MUTED),
+        );
+        ui.add_space(6.0);
+
+        if sidebar_filter_row(
+            ui,
+            "flt_all",
+            "All Wallpapers",
+            total_count,
+            self.view == ActiveView::Library && self.library_filter == LibraryFilter::All,
+            ACCENT_CYAN,
+        ) {
+            self.view = ActiveView::Library;
+            self.library_filter = LibraryFilter::All;
+        }
+        ui.add_space(3.0);
+        if sidebar_filter_row(
+            ui,
+            "flt_videos",
+            "My Videos",
+            custom_count,
+            self.view == ActiveView::Library && self.library_filter == LibraryFilter::MyVideos,
+            ACCENT_EMERALD,
+        ) {
+            self.view = ActiveView::Library;
+            self.library_filter = LibraryFilter::MyVideos;
+        }
+        ui.add_space(3.0);
+        if sidebar_filter_row(
+            ui,
+            "flt_shaders",
+            "Built-In Shaders",
+            shader_count,
+            self.view == ActiveView::Library && self.library_filter == LibraryFilter::Shaders,
+            ACCENT_INDIGO,
+        ) {
+            self.view = ActiveView::Library;
+            self.library_filter = LibraryFilter::Shaders;
+        }
+
+        // 4. Bottom-anchored Display Mode segmented switcher (`Per-Monitor` vs `Span All`)
+        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+            let mut layout_changed = false;
+            Frame::new()
+                .fill(Color32::from_rgb(13, 18, 29))
+                .corner_radius(CornerRadius::same(10))
+                .stroke(Stroke::new(1.0, BORDER_PANEL))
+                .inner_margin(Margin::same(4))
+                .show(ui, |ui| {
+                    let avail = ui.available_width();
+                    let btn_w = ((avail - 4.0) * 0.5).max(74.0);
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = 4.0;
+                        let per_sel =
+                            self.local_config.monitor_layout == MonitorLayout::PerMonitor;
+                        if sidebar_mode_segment(ui, "mode_per", "Per-Monitor", btn_w, per_sel)
+                            && !per_sel
+                        {
+                            self.local_config.monitor_layout = MonitorLayout::PerMonitor;
+                            layout_changed = true;
+                        }
+                        let span_sel = self.local_config.monitor_layout == MonitorLayout::SpanAll;
+                        if sidebar_mode_segment(ui, "mode_span", "Span All", btn_w, span_sel)
+                            && !span_sel
+                        {
+                            self.local_config.monitor_layout = MonitorLayout::SpanAll;
+                            self.selected_monitor = None;
+                            layout_changed = true;
+                        }
+                    });
+                });
+            if layout_changed {
+                self.push_config_async();
+            }
+
+            ui.add_space(6.0);
             ui.label(
-                RichText::new("Ultra-Light GPU Live Wallpaper Engine")
-                    .font(FontId::proportional(11.5))
+                RichText::new("DISPLAY MODE")
+                    .font(FontId::proportional(9.5))
+                    .strong()
                     .color(TEXT_MUTED),
             );
         });
 
-        ui.add_space(10.0);
-
-        let prev_tab = self.tab;
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 8.0;
-            animated_tab_button(ui, &mut self.tab, ActiveTab::Library, "Library");
-            animated_tab_button(ui, &mut self.tab, ActiveTab::AddWallpaper, "Add Wallpaper");
-            animated_tab_button(
-                ui,
-                &mut self.tab,
-                ActiveTab::Performance,
-                "Performance & Rules",
-            );
-        });
-
-        if self.tab != prev_tab {
+        if self.view != prev_view {
             self.confirm_delete_id = None;
-            if self.tab == ActiveTab::Library {
+            if self.view == ActiveView::Library {
                 self.request_async_poll(true);
             }
         }
     }
 
-    fn render_library_tab(&mut self, ui: &mut egui::Ui) {
-        let total_custom = self.local_config.custom_wallpapers.len();
-        let total_shaders = BUILTIN_SHADERS.len();
+    // =========================================================================
+    // PANE 2: RIGHT "ACTIVE WALLPAPER INSPECTOR" (300px, #0B0F18)
+    // =========================================================================
+    fn render_right_inspector(&mut self, ui: &mut egui::Ui) {
+        let active_id = self.current_active_wallpaper_id();
 
-        // Row 1: Sleek Library Toolbar — Filter Pills + Live Search + Target Display Selector
-        ui.horizontal(|ui| {
-            ui.spacing_mut().item_spacing.x = 6.0;
-
-            let videos_lbl = if total_custom > 0 {
-                format!("My Videos ({total_custom})")
+        let (active_title, active_sub, active_tag, active_tag_col) =
+            if let Some(cw) = self
+                .local_config
+                .custom_wallpapers
+                .iter()
+                .find(|w| w.id == active_id)
+            {
+                let col = match cw.kind {
+                    CustomWallpaperKind::YouTubeVideo => ACCENT_CYAN,
+                    CustomWallpaperKind::Video => ACCENT_EMERALD,
+                };
+                (cw.name.clone(), cw.description.clone(), "VIDEO", col)
+            } else if let Some(sh) = find_builtin(&active_id) {
+                (
+                    sh.name.to_string(),
+                    sh.subtitle.to_string(),
+                    "SHADER",
+                    ACCENT_INDIGO,
+                )
             } else {
-                "My Videos".to_string()
+                (
+                    "Aurora Veil".to_string(),
+                    "Built-in GPU showcase shader".to_string(),
+                    "SHADER",
+                    ACCENT_INDIGO,
+                )
             };
-            let shaders_lbl = format!("Shaders ({total_shaders})");
 
-            if animated_pill(
-                ui,
-                "lib_filter_all",
-                "All",
-                self.library_filter == LibraryFilter::All,
-                true,
-                ACCENT_CYAN,
-            )
-            .clicked()
-            {
-                self.library_filter = LibraryFilter::All;
-            }
-            if animated_pill(
-                ui,
-                "lib_filter_videos",
-                &videos_lbl,
-                self.library_filter == LibraryFilter::MyVideos,
-                true,
-                ACCENT_CYAN,
-            )
-            .clicked()
-            {
-                self.library_filter = LibraryFilter::MyVideos;
-            }
-            if animated_pill(
-                ui,
-                "lib_filter_shaders",
-                &shaders_lbl,
-                self.library_filter == LibraryFilter::Shaders,
-                true,
-                ACCENT_INDIGO,
-            )
-            .clicked()
-            {
-                self.library_filter = LibraryFilter::Shaders;
-            }
+        let target_label = if self.local_config.monitor_layout == MonitorLayout::SpanAll {
+            "Span All".to_string()
+        } else if let Some(ref dev) = self.selected_monitor {
+            self.known_monitors
+                .iter()
+                .find(|m| &m.device_name == dev)
+                .map(|m| format!("Display {}", m.index + 1))
+                .unwrap_or_else(|| "All Displays".to_string())
+        } else {
+            "All Displays".to_string()
+        };
 
-            ui.add_space(6.0);
+        egui::ScrollArea::vertical()
+            .id_salt("studio_right_inspector")
+            .auto_shrink([false, false])
+            .show(ui, |ui| {
+                // Header
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("ACTIVE WALLPAPER")
+                            .font(FontId::proportional(10.0))
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(129, 140, 248, 22))
+                            .corner_radius(CornerRadius::same(10))
+                            .stroke(Stroke::new(
+                                0.8,
+                                Color32::from_rgba_unmultiplied(129, 140, 248, 95),
+                            ))
+                            .inner_margin(Margin::symmetric(7, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(target_label)
+                                        .font(FontId::proportional(9.5))
+                                        .strong()
+                                        .color(ACCENT_INDIGO),
+                                );
+                            });
+                    });
+                });
 
-            // Compact live Search input with inline clear `×` button
-            Frame::new()
-                .fill(BG_SURFACE_ALT)
-                .corner_radius(CornerRadius::same(16))
-                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .inner_margin(Margin::symmetric(10, 4))
-                .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let search_w = if self.known_monitors.len() > 1 {
-                            175.0
-                        } else {
-                            220.0
-                        };
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.search_query)
-                                .hint_text("Search wallpapers...")
-                                .frame(Frame::NONE)
-                                .desired_width(search_w),
-                        );
-                        if !self.search_query.is_empty()
-                            && ui
-                                .add(
-                                    egui::Button::new(
-                                        RichText::new("×").size(13.0).color(TEXT_MUTED),
-                                    )
-                                    .frame(false),
-                                )
-                                .on_hover_text("Clear search")
-                                .clicked()
+                ui.add_space(8.0);
+
+                // 1. Live Active 16:9 Preview Card with glowing rim
+                let preview_w = ui.available_width().max(220.0);
+                let preview_h = (preview_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+                let (preview_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(preview_w, preview_h), Sense::hover());
+
+                let (g1, g2) = placeholder_gradient_colors(&active_id);
+                let thumb = self.thumbnails.get(&active_id);
+
+                // Subtle outer cyan glow
+                ui.painter().rect_stroke(
+                    preview_rect.expand(1.5),
+                    CornerRadius::same(11),
+                    Stroke::new(2.0, Color32::from_rgba_unmultiplied(56, 189, 248, 42)),
+                    StrokeKind::Outside,
+                );
+                paint_fullbleed_thumbnail(
+                    ui.painter(),
+                    preview_rect,
+                    thumb,
+                    g1,
+                    g2,
+                    "Loading preview...",
+                    CornerRadius::same(10),
+                );
+                ui.painter().rect_stroke(
+                    preview_rect,
+                    CornerRadius::same(10),
+                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(56, 189, 248, 175)),
+                    StrokeKind::Inside,
+                );
+                paint_active_badge(ui.painter(), preview_rect);
+                paint_kind_pill_bottom_left(ui.painter(), preview_rect, active_tag, active_tag_col);
+
+                ui.add_space(9.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&active_title)
+                            .font(FontId::proportional(15.0))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    )
+                    .truncate()
+                    .selectable(false),
+                )
+                .on_hover_text(&active_title);
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&active_sub)
+                            .font(FontId::proportional(11.2))
+                            .color(TEXT_MUTED),
+                    )
+                    .wrap()
+                    .selectable(false),
+                );
+
+                ui.add_space(14.0);
+                inspector_divider(ui);
+                ui.add_space(12.0);
+
+                // 2. Interactive Visual Monitor Selector
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("TARGET DISPLAY")
+                            .font(FontId::proportional(10.0))
+                            .strong()
+                            .color(TEXT_MUTED),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let all_active = self.local_config.monitor_layout
+                            == MonitorLayout::PerMonitor
+                            && self.selected_monitor.is_none();
+                        if compact_segment_pill(ui, "insp_all_disp", "All Displays", all_active)
+                            .clicked()
                         {
-                            self.search_query.clear();
+                            let mut changed = false;
+                            if self.local_config.monitor_layout != MonitorLayout::PerMonitor {
+                                self.local_config.monitor_layout = MonitorLayout::PerMonitor;
+                                changed = true;
+                            }
+                            self.selected_monitor = None;
+                            if changed {
+                                self.push_config_async();
+                            }
                         }
                     });
                 });
 
-            // Right-aligned Per-Monitor Target Display selector
-            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let current_display_label = if self.local_config.monitor_layout
-                    == MonitorLayout::SpanAll
-                {
-                    "Span All Displays".to_string()
-                } else if let Some(ref dev) = self.selected_monitor {
-                    self.known_monitors
-                        .iter()
-                        .find(|m| &m.device_name == dev)
-                        .map(|m| format!("Display {} · {}×{}", m.index + 1, m.width, m.height))
-                        .unwrap_or_else(|| "All Monitors".to_string())
-                } else {
-                    "All Monitors".to_string()
-                };
+                ui.add_space(8.0);
 
-                let mut layout_changed = false;
-                egui::ComboBox::from_id_salt("target_display_picker")
-                    .width(178.0)
-                    .selected_text(
-                        RichText::new(current_display_label)
-                            .size(12.0)
-                            .color(TEXT_PRIMARY),
-                    )
-                    .show_ui(ui, |ui| {
-                        let all_selected = self.local_config.monitor_layout
-                            == MonitorLayout::PerMonitor
-                            && self.selected_monitor.is_none();
-                        if ui.selectable_label(all_selected, "All Monitors").clicked() {
-                            if self.local_config.monitor_layout != MonitorLayout::PerMonitor {
-                                self.local_config.monitor_layout = MonitorLayout::PerMonitor;
-                                layout_changed = true;
-                            }
-                            self.selected_monitor = None;
-                        }
+                let monitors = self.known_monitors.clone();
+                let spacing = 8.0;
+                let cols = if monitors.len() >= 2 { 2 } else { 1 };
+                let mon_w = ((ui.available_width() - spacing * (cols as f32 - 1.0)) / cols as f32)
+                    .floor()
+                    .max(100.0);
+                let mut layout_dirty = false;
 
-                        for m in &self.known_monitors {
-                            let label = format!(
-                                "Display {} · {}×{}{}",
-                                m.index + 1,
-                                m.width,
-                                m.height,
-                                if m.is_primary { " ★" } else { "" }
-                            );
-                            let is_sel = self.local_config.monitor_layout
-                                == MonitorLayout::PerMonitor
-                                && self.selected_monitor.as_deref() == Some(m.device_name.as_str());
-                            if ui.selectable_label(is_sel, label).clicked() {
+                for row in monitors.chunks(cols) {
+                    ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = spacing;
+                        for m in row {
+                            let is_span = self.local_config.monitor_layout == MonitorLayout::SpanAll;
+                            let is_selected = is_span
+                                || self.selected_monitor.is_none()
+                                || self.selected_monitor.as_deref()
+                                    == Some(m.device_name.as_str());
+                            let is_explicit = !is_span
+                                && self.selected_monitor.as_deref()
+                                    == Some(m.device_name.as_str());
+                            if draw_visual_monitor_tile(ui, m, mon_w, is_selected, is_explicit) {
                                 if self.local_config.monitor_layout != MonitorLayout::PerMonitor {
                                     self.local_config.monitor_layout = MonitorLayout::PerMonitor;
-                                    layout_changed = true;
+                                    layout_dirty = true;
                                 }
-                                self.selected_monitor = Some(m.device_name.clone());
-                            }
-                        }
-
-                        if self.known_monitors.len() > 1 {
-                            ui.separator();
-                            let span_sel =
-                                self.local_config.monitor_layout == MonitorLayout::SpanAll;
-                            if ui
-                                .selectable_label(span_sel, "Span Single Canvas")
-                                .clicked()
-                                && !span_sel
-                            {
-                                self.local_config.monitor_layout = MonitorLayout::SpanAll;
-                                self.selected_monitor = None;
-                                layout_changed = true;
+                                if is_explicit {
+                                    self.selected_monitor = None;
+                                } else {
+                                    self.selected_monitor = Some(m.device_name.clone());
+                                }
                             }
                         }
                     });
-
-                if layout_changed {
+                    ui.add_space(6.0);
+                }
+                if layout_dirty {
                     self.push_config_async();
                 }
+
+                ui.add_space(8.0);
+                inspector_divider(ui);
+                ui.add_space(12.0);
+
+                // 3. Quick Properties (Live Sliders — ZERO audio controls)
+                ui.label(
+                    RichText::new("PROPERTIES")
+                        .font(FontId::proportional(10.0))
+                        .strong()
+                        .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0);
+
+                let mut live_changed = false;
+                let mut commit_immediate = false;
+
+                // Brightness (30% - 100%)
+                let mut bright_pct = (self.local_config.brightness * 100.0).round() as u32;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Brightness")
+                            .font(FontId::proportional(12.2))
+                            .strong()
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        ui.label(
+                            RichText::new(format!("{bright_pct}%"))
+                                .font(FontId::proportional(12.0))
+                                .strong()
+                                .color(ACCENT_CYAN),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = ui.available_width().max(180.0);
+                    let resp = ui.add(
+                        egui::Slider::new(
+                            &mut bright_pct,
+                            ((MIN_BRIGHTNESS * 100.0) as u32)..=((MAX_BRIGHTNESS * 100.0) as u32),
+                        )
+                        .show_value(false),
+                    );
+                    if resp.changed() {
+                        self.local_config.brightness =
+                            (bright_pct as f32 / 100.0).clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS);
+                        live_changed = true;
+                    }
+                    if resp.drag_stopped() {
+                        commit_immediate = true;
+                    }
+                });
+
+                ui.add_space(12.0);
+
+                // Playback Speed (0.25x - 2.00x) with 1.0x quick reset
+                let speed_modified = (self.local_config.playback_speed - 1.0).abs() > 0.01;
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Playback Speed")
+                            .font(FontId::proportional(12.2))
+                            .strong()
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        if speed_modified
+                            && compact_segment_pill(ui, "insp_reset_spd", "1.0×", true)
+                                .on_hover_text("Reset speed to 1.00×")
+                                .clicked()
+                        {
+                            self.local_config.playback_speed = 1.0;
+                            live_changed = true;
+                            commit_immediate = true;
+                        }
+                        ui.label(
+                            RichText::new(format!("{:.2}×", self.local_config.playback_speed))
+                                .font(FontId::proportional(12.0))
+                                .strong()
+                                .color(ACCENT_CYAN),
+                        );
+                    });
+                });
+                ui.add_space(2.0);
+                ui.scope(|ui| {
+                    ui.spacing_mut().slider_width = ui.available_width().max(180.0);
+                    let resp = ui.add(
+                        egui::Slider::new(
+                            &mut self.local_config.playback_speed,
+                            MIN_PLAYBACK_SPEED..=MAX_PLAYBACK_SPEED,
+                        )
+                        .step_by(0.05)
+                        .show_value(false),
+                    );
+                    if resp.changed() {
+                        live_changed = true;
+                    }
+                    if resp.drag_stopped() {
+                        commit_immediate = true;
+                    }
+                });
+
+                ui.add_space(14.0);
+
+                // Fit Mode segmented pills
+                ui.label(
+                    RichText::new("Fit Mode")
+                        .font(FontId::proportional(12.2))
+                        .strong()
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(5.0);
+                let fit_w = ((ui.available_width() - 10.0) / 3.0).floor().max(64.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for mode in [VideoScaling::Fill, VideoScaling::Fit, VideoScaling::Stretch] {
+                        let is_sel = self.local_config.video_scaling == mode;
+                        if fixed_width_pill(
+                            ui,
+                            ("insp_fit", mode.as_u32()),
+                            mode.short_label(),
+                            fit_w,
+                            is_sel,
+                            ACCENT_CYAN,
+                        ) && !is_sel
+                        {
+                            self.local_config.video_scaling = mode;
+                            live_changed = true;
+                            commit_immediate = true;
+                        }
+                    }
+                });
+
+                ui.add_space(14.0);
+
+                // Auto-Pause quick pills
+                ui.label(
+                    RichText::new("Auto-Pause")
+                        .font(FontId::proportional(12.2))
+                        .strong()
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(5.0);
+                let pause_w = ((ui.available_width() - 10.0) / 3.0).floor().max(64.0);
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 5.0;
+                    for (mode, lbl) in [
+                        (PauseMode::Fullscreen, "Fullscreen"),
+                        (PauseMode::Maximized, "Maximized"),
+                        (PauseMode::AlwaysRun, "Always Run"),
+                    ] {
+                        let is_sel = self.local_config.pause_mode == mode;
+                        if fixed_width_pill(
+                            ui,
+                            ("insp_pause", lbl),
+                            lbl,
+                            pause_w,
+                            is_sel,
+                            ACCENT_INDIGO,
+                        ) && !is_sel
+                        {
+                            self.local_config.pause_mode = mode;
+                            live_changed = true;
+                            commit_immediate = true;
+                        }
+                    }
+                });
+
+                if live_changed || commit_immediate {
+                    self.schedule_live_config_push(commit_immediate);
+                }
             });
-        });
+    }
 
-        ui.add_space(10.0);
-
-        // Row 2: Compact Live Active Wallpaper Quick-Tune Bar (Brightness · Speed · Fit)
-        self.render_quick_tune_bar(ui);
-
-        let active_id = self
-            .selected_monitor
-            .as_deref()
-            .and_then(|m| self.local_config.per_monitor_wallpapers.get(m))
-            .cloned()
-            .unwrap_or_else(|| self.local_config.active_wallpaper.clone());
-
+    // =========================================================================
+    // PANE 3: CENTER MAIN STAGE (#0D111B) — Library / Add Wallpaper / Settings
+    // =========================================================================
+    fn render_library_stage(&mut self, ui: &mut egui::Ui) {
         let query = self.search_query.trim().to_ascii_lowercase();
         let show_videos = matches!(
             self.library_filter,
@@ -1509,10 +1863,78 @@ impl ControlPanelApp {
             Vec::new()
         };
 
-        // Strict 3-column responsive grid inside ScrollArea with zero horizontal overflow.
-        let spacing = 12.0;
-        let avail_w = (ui.available_width() - 4.0).max(360.0);
-        let cols: usize = if avail_w >= 620.0 { 3 } else { 2 };
+        let total_shown = filtered_custom.len() + filtered_shaders.len();
+        let filter_heading = match self.library_filter {
+            LibraryFilter::All => "All Wallpapers",
+            LibraryFilter::MyVideos => "My Videos",
+            LibraryFilter::Shaders => "Built-In Shaders",
+        };
+
+        // Top Search & Filter Header Row
+        ui.horizontal(|ui| {
+            ui.vertical(|ui| {
+                ui.spacing_mut().item_spacing.y = 1.0;
+                ui.label(
+                    RichText::new(filter_heading)
+                        .font(FontId::proportional(19.0))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(format!(
+                        "{total_shown} {} · Click any wallpaper to apply instantly",
+                        if total_shown == 1 { "item" } else { "items" }
+                    ))
+                    .font(FontId::proportional(11.5))
+                    .color(TEXT_MUTED),
+                );
+            });
+
+            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                Frame::new()
+                    .fill(BG_INPUT)
+                    .corner_radius(CornerRadius::same(18))
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .inner_margin(Margin::symmetric(12, 6))
+                    .show(ui, |ui| {
+                        ui.horizontal(|ui| {
+                            let (mag_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            paint_search_icon(ui.painter(), mag_rect, TEXT_MUTED);
+                            ui.add_space(2.0);
+                            ui.add(
+                                egui::TextEdit::singleline(&mut self.search_query)
+                                    .id_salt("studio_library_search")
+                                    .hint_text("Search wallpapers by name...")
+                                    .frame(Frame::NONE)
+                                    .desired_width(210.0),
+                            );
+                            if !self.search_query.is_empty()
+                                && ui
+                                    .add(
+                                        egui::Button::new(
+                                            RichText::new("×").size(14.0).color(TEXT_MUTED),
+                                        )
+                                        .frame(false),
+                                    )
+                                    .on_hover_text("Clear search")
+                                    .clicked()
+                            {
+                                self.search_query.clear();
+                            }
+                        });
+                    });
+            });
+        });
+
+        ui.add_space(14.0);
+
+        let active_id = self.current_active_wallpaper_id();
+
+        // Responsive full-bleed 16:9 studio gallery: 2 lush cards at 1180px, 3 cards when widened
+        let spacing = 14.0;
+        let avail_w = (ui.available_width() - 4.0).max(400.0);
+        let cols: usize = if avail_w >= 820.0 { 3 } else { 2 };
         let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor();
 
         let mut clicked_apply: Option<String> = None;
@@ -1522,12 +1944,11 @@ impl ControlPanelApp {
 
         // Section 1 (AT THE VERY TOP): My Wallpapers (user-downloaded + folder-synced, newest first)
         if !filtered_custom.is_empty() {
-            ui.add_space(12.0);
             let folder_dir = self.local_config.resolved_wallpapers_dir();
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("My Wallpapers")
-                        .font(FontId::proportional(15.0))
+                        .font(FontId::proportional(14.0))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
@@ -1555,7 +1976,7 @@ impl ControlPanelApp {
                         let is_confirming =
                             self.confirm_delete_id.as_deref() == Some(cw.id.as_str());
                         let thumb = self.thumbnails.get(&cw.id);
-                        match draw_video_wallpaper_card(
+                        match draw_studio_video_card(
                             ui,
                             cw,
                             thumb,
@@ -1579,54 +2000,52 @@ impl ControlPanelApp {
                 });
                 ui.add_space(spacing);
             }
-            ui.add_space(2.0);
+            ui.add_space(6.0);
         } else if self.library_filter == LibraryFilter::MyVideos && query.is_empty() {
-            ui.add_space(18.0);
             Frame::new()
                 .fill(BG_CARD)
                 .corner_radius(CornerRadius::same(12))
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                .inner_margin(Margin::same(24))
+                .inner_margin(Margin::same(28))
                 .show(ui, |ui| {
-                    ui.set_min_width((ui.available_width() - 50.0).max(300.0));
+                    ui.set_min_width((ui.available_width() - 58.0).max(320.0));
                     ui.vertical_centered(|ui| {
                         ui.label(
-                            RichText::new("No custom video wallpapers yet")
-                                .font(FontId::proportional(14.5))
+                            RichText::new("No video wallpapers in your library yet")
+                                .font(FontId::proportional(15.0))
                                 .strong()
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(
-                                "Download a video from any URL or drop .mp4/.webm files into your Wallpapers folder.",
+                                "Paste a link from YouTube, X, Instagram, or TikTok — or drop .mp4/.webm files into your Wallpapers folder.",
                             )
                             .font(FontId::proportional(12.0))
                             .color(TEXT_MUTED),
                         );
-                        ui.add_space(12.0);
+                        ui.add_space(14.0);
                         let add_btn = egui::Button::new(
                             RichText::new("Add Video Wallpaper")
                                 .strong()
-                                .color(Color32::from_rgb(10, 14, 22)),
+                                .color(Color32::from_rgb(8, 12, 20)),
                         )
                         .fill(ACCENT_CYAN)
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(172.0, 34.0));
+                        .min_size(Vec2::new(178.0, 36.0));
                         if ui.add(add_btn).clicked() {
-                            self.tab = ActiveTab::AddWallpaper;
+                            self.view = ActiveView::AddWallpaper;
                         }
                     });
                 });
         }
 
-        // Section 2: Built-In Wallpapers (5 procedural GPU showcase shaders)
+        // Section 2: Built-In Shaders
         if !filtered_shaders.is_empty() {
-            ui.add_space(10.0);
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Built-In Wallpapers")
-                        .font(FontId::proportional(15.0))
+                    RichText::new("Built-In Shaders")
+                        .font(FontId::proportional(14.0))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
@@ -1644,7 +2063,7 @@ impl ControlPanelApp {
                     for shader in row {
                         let is_active = active_id == shader.id;
                         let thumb = self.thumbnails.get(shader.id);
-                        if draw_builtin_shader_card(ui, shader, thumb, card_w, is_active) {
+                        if draw_studio_shader_card(ui, shader, thumb, card_w, is_active) {
                             clicked_apply = Some(shader.id.to_string());
                         }
                     }
@@ -1655,14 +2074,14 @@ impl ControlPanelApp {
 
         // Empty search state
         if filtered_custom.is_empty() && filtered_shaders.is_empty() && !query.is_empty() {
-            ui.add_space(24.0);
+            ui.add_space(28.0);
             ui.vertical_centered(|ui| {
                 ui.label(
                     RichText::new(format!("No wallpapers match \"{}\"", self.search_query.trim()))
                         .font(FontId::proportional(14.0))
                         .color(TEXT_MUTED),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 if ui.button("Clear Search").clicked() {
                     self.search_query.clear();
                 }
@@ -1682,166 +2101,69 @@ impl ControlPanelApp {
         }
     }
 
-    /// Sleek compact Live Wallpaper Quick-Tune bar (Brightness · Speed · Video Fit)
-    /// wired directly over IPC into all WGSL shaders & Media Foundation `PtsPacer`.
-    fn render_quick_tune_bar(&mut self, ui: &mut egui::Ui) {
-        let mut live_changed = false;
-        let mut commit_immediate = false;
+    fn render_add_wallpaper_stage(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Add Wallpaper")
+                .font(FontId::proportional(19.0))
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(
+                "Import high-framerate live wallpapers from video links or local files.",
+            )
+            .font(FontId::proportional(12.0))
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(14.0);
 
-        Frame::new()
-            .fill(BG_CARD)
-            .corner_radius(CornerRadius::same(10))
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(Margin::symmetric(14, 9))
-            .show(ui, |ui| {
-                ui.set_min_width((ui.available_width() - 30.0).max(360.0));
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = 8.0;
-
-                    // 1. Brightness (30% - 100%)
-                    ui.label(
-                        RichText::new("Brightness")
-                            .size(12.0)
-                            .strong()
-                            .color(TEXT_MUTED),
-                    );
-                    let mut bright_pct = (self.local_config.brightness * 100.0).round() as u32;
-                    let bright_slider = ui.add(
-                        egui::Slider::new(
-                            &mut bright_pct,
-                            ((MIN_BRIGHTNESS * 100.0) as u32)..=((MAX_BRIGHTNESS * 100.0) as u32),
-                        )
-                        .suffix("%")
-                        .show_value(true),
-                    );
-                    if bright_slider.changed() {
-                        self.local_config.brightness =
-                            (bright_pct as f32 / 100.0).clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS);
-                        live_changed = true;
-                    }
-                    if bright_slider.drag_stopped() {
-                        commit_immediate = true;
-                    }
-
-                    ui.separator();
-
-                    // 2. Speed (0.25x - 2.00x) with instant 1.0x reset pill
-                    ui.label(
-                        RichText::new("Speed")
-                            .size(12.0)
-                            .strong()
-                            .color(TEXT_MUTED),
-                    );
-                    let speed_slider = ui.add(
-                        egui::Slider::new(
-                            &mut self.local_config.playback_speed,
-                            MIN_PLAYBACK_SPEED..=MAX_PLAYBACK_SPEED,
-                        )
-                        .step_by(0.05)
-                        .fixed_decimals(2)
-                        .suffix("×"),
-                    );
-                    if speed_slider.changed() {
-                        live_changed = true;
-                    }
-                    if speed_slider.drag_stopped() {
-                        commit_immediate = true;
-                    }
-                    let speed_modified = (self.local_config.playback_speed - 1.0).abs() > 0.01;
-                    let reset_speed = ui.add_enabled(
-                        speed_modified,
-                        egui::Button::new(
-                            RichText::new("1.0×").size(11.0).color(if speed_modified {
-                                ACCENT_CYAN
-                            } else {
-                                TEXT_MUTED
-                            }),
-                        )
-                        .fill(if speed_modified {
-                            Color32::from_rgba_unmultiplied(56, 189, 248, 28)
-                        } else {
-                            BG_SURFACE_ALT
-                        })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if speed_modified {
-                                ACCENT_CYAN
-                            } else {
-                                BORDER_SUBTLE
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(12))
-                        .min_size(Vec2::new(40.0, 22.0)),
-                    );
-                    if reset_speed.on_hover_text("Reset playback speed to 1.0×").clicked() {
-                        self.local_config.playback_speed = 1.0;
-                        live_changed = true;
-                        commit_immediate = true;
-                    }
-
-                    // 3. Video Fit quick segmented pills (right-aligned)
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        ui.spacing_mut().item_spacing.x = 4.0;
-                        for mode in [VideoScaling::Stretch, VideoScaling::Fit, VideoScaling::Fill] {
-                            let is_sel = self.local_config.video_scaling == mode;
-                            if compact_segment_pill(
-                                ui,
-                                ("qt_fit", mode.as_u32()),
-                                mode.short_label(),
-                                is_sel,
-                            )
-                            .clicked()
-                                && !is_sel
-                            {
-                                self.local_config.video_scaling = mode;
-                                live_changed = true;
-                                commit_immediate = true;
-                            }
-                        }
-                        ui.add_space(4.0);
-                        ui.label(
-                            RichText::new("Fit")
-                                .size(12.0)
-                                .strong()
-                                .color(TEXT_MUTED),
-                        );
-                    });
-                });
-            });
-
-        if live_changed || commit_immediate {
-            self.schedule_live_config_push(commit_immediate);
-        }
-    }
-
-    fn render_add_wallpaper_tab(&mut self, ui: &mut egui::Ui) {
         let mut trigger_probe = false;
         let mut trigger_download: Option<(VideoProbeInfo, String, QualityTier, u32)> = None;
         let mut trigger_reset = false;
         let save_dir = self.local_config.resolved_wallpapers_dir();
 
-        // Card 1: Two-Step Multi-Platform Video URL Quality & FPS Picker
+        // Card 1: Multi-Platform Video URL Importer (8x parallel connections + MB/s + ETA)
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
-                let inner_w = (ui.available_width() - 42.0).max(360.0);
+                let inner_w = (ui.available_width() - 42.0).max(320.0);
                 ui.set_width(inner_w);
 
-                ui.label(
-                    RichText::new("Import from Video URL")
-                        .font(FontId::proportional(16.0))
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Import from Video URL")
+                            .font(FontId::proportional(16.0))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 22))
+                            .corner_radius(CornerRadius::same(10))
+                            .stroke(Stroke::new(
+                                0.8,
+                                Color32::from_rgba_unmultiplied(56, 189, 248, 95),
+                            ))
+                            .inner_margin(Margin::symmetric(8, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new("Up to 4K · 60 FPS")
+                                        .font(FontId::proportional(10.5))
+                                        .strong()
+                                        .color(ACCENT_CYAN),
+                                );
+                            });
+                    });
+                });
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Supports YouTube, X, Instagram, TikTok & more — Up to 4K · 60 FPS",
+                        "Supports YouTube, X (Twitter), Instagram, TikTok, Reddit & more — accelerated multi-stream download.",
                     )
-                    .font(FontId::proportional(12.5))
+                    .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
                 );
                 ui.add_space(14.0);
@@ -1849,12 +2171,13 @@ impl ControlPanelApp {
                 match &mut self.url_flow {
                     VideoUrlFlowState::Idle => {
                         ui.horizontal(|ui| {
-                            let button_w = 128.0;
-                            let input_w = (inner_w - button_w - 12.0).max(240.0);
+                            let button_w = 148.0;
+                            let input_w = (inner_w - button_w - 10.0).max(200.0);
 
                             let enter_pressed = ui
                                 .add(
                                     egui::TextEdit::singleline(&mut self.video_url_input)
+                                        .id_salt("studio_url_input")
                                         .hint_text(
                                             "Paste link from YouTube, X (Twitter), Instagram, TikTok...",
                                         )
@@ -1865,9 +2188,9 @@ impl ControlPanelApp {
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
                             let btn = egui::Button::new(
-                                RichText::new("Download")
+                                RichText::new("Inspect / Download")
                                     .strong()
-                                    .color(Color32::from_rgb(10, 14, 22)),
+                                    .color(Color32::from_rgb(8, 12, 20)),
                             )
                             .fill(ACCENT_CYAN)
                             .corner_radius(CornerRadius::same(8))
@@ -1926,9 +2249,10 @@ impl ControlPanelApp {
                                     .size(12.5),
                             );
                             ui.add_space(6.0);
-                            let name_w = (inner_w - 64.0).max(240.0);
+                            let name_w = (inner_w - 64.0).max(200.0);
                             ui.add(
                                 egui::TextEdit::singleline(custom_name)
+                                    .id_salt("studio_name_select")
                                     .hint_text("Wallpaper display name")
                                     .desired_width(name_w)
                                     .margin(Margin::symmetric(10, 7)),
@@ -2015,7 +2339,7 @@ impl ControlPanelApp {
                             let dl_btn = egui::Button::new(
                                 RichText::new("Download & Apply")
                                     .strong()
-                                    .color(Color32::from_rgb(10, 14, 22)),
+                                    .color(Color32::from_rgb(8, 12, 20)),
                             )
                             .fill(ACCENT_CYAN)
                             .corner_radius(CornerRadius::same(8))
@@ -2059,7 +2383,8 @@ impl ControlPanelApp {
                             );
                             ui.add(
                                 egui::TextEdit::singleline(custom_name)
-                                    .desired_width((inner_w - 170.0).max(200.0))
+                                    .id_salt("studio_name_dl")
+                                    .desired_width((inner_w - 170.0).max(180.0))
                                     .margin(Margin::symmetric(8, 5)),
                             );
                             ui.label(
@@ -2069,6 +2394,7 @@ impl ControlPanelApp {
                                     selected_fps
                                 ))
                                 .font(FontId::proportional(11.5))
+                                .strong()
                                 .color(ACCENT_CYAN),
                             );
                         });
@@ -2138,7 +2464,7 @@ impl ControlPanelApp {
             self.url_error = None;
         }
 
-        ui.add_space(16.0);
+        ui.add_space(14.0);
 
         // Card 2: Import Local Video File
         Frame::new()
@@ -2147,7 +2473,7 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 42.0).max(360.0));
+                ui.set_width((ui.available_width() - 42.0).max(320.0));
 
                 ui.label(
                     RichText::new("Import Local Video File")
@@ -2158,10 +2484,9 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Select any local .mp4, .mkv, .webm, or .mov video file from your PC for smooth, \
-                         hardware-accelerated looping wallpaper playback.",
+                        "Select any local .mp4, .mkv, .webm, or .mov video file for smooth, hardware-accelerated looping playback.",
                     )
-                    .font(FontId::proportional(12.5))
+                    .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
                 );
                 ui.add_space(14.0);
@@ -2171,7 +2496,7 @@ impl ControlPanelApp {
                         .strong()
                         .color(TEXT_PRIMARY),
                 )
-                .min_size(Vec2::new(310.0, 36.0))
+                .min_size(Vec2::new(300.0, 36.0))
                 .corner_radius(CornerRadius::same(8));
 
                 if ui.add(pick_btn).clicked()
@@ -2196,7 +2521,7 @@ impl ControlPanelApp {
                     self.error_banner = None;
                     self.library_filter = LibraryFilter::All;
                     self.search_query.clear();
-                    self.tab = ActiveTab::Library;
+                    self.view = ActiveView::Library;
 
                     self.mutation_seq = self.mutation_seq.wrapping_add(1);
                     let _ = self.ipc_tx.send(UiIpcCmd::ImportVideo {
@@ -2211,28 +2536,42 @@ impl ControlPanelApp {
             });
     }
 
-    fn render_performance_tab(&mut self, ui: &mut egui::Ui) {
+    fn render_settings_stage(&mut self, ui: &mut egui::Ui) {
+        ui.label(
+            RichText::new("Settings")
+                .font(FontId::proportional(19.0))
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(
+                "Tune GPU performance, automatic game & battery pause rules, storage, and startup.",
+            )
+            .font(FontId::proportional(12.0))
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(14.0);
+
         let mut dirty = false;
 
-        // Card 1: Rendering & Frame Pacing (with 144 FPS preset!)
+        // Card 1: Performance & FPS Cap
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 38.0).max(360.0));
+                ui.set_width((ui.available_width() - 38.0).max(320.0));
                 ui.label(
-                    RichText::new("Rendering & Frame Pacing")
+                    RichText::new("Performance & FPS Cap")
                         .font(FontId::proportional(15.0))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 ui.add_space(10.0);
 
-                ui.horizontal(|ui| {
-                    ui.label(RichText::new("FPS Cap:").color(TEXT_MUTED).size(12.5));
-                    ui.add_space(4.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(RichText::new("Preset:").color(TEXT_MUTED).size(12.0));
                     for (cap, lbl) in [
                         (30, "30 FPS"),
                         (60, "60 FPS"),
@@ -2268,17 +2607,16 @@ impl ControlPanelApp {
                 }
 
                 ui.add_space(10.0);
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Video Scaling Mode:")
+                        RichText::new("Video Fit Mode:")
                             .color(TEXT_MUTED)
-                            .size(12.5),
+                            .size(12.0),
                     );
-                    ui.add_space(4.0);
                     for mode in [VideoScaling::Fill, VideoScaling::Fit, VideoScaling::Stretch] {
                         if animated_pill(
                             ui,
-                            ("perf_scaling", mode.as_u32()),
+                            ("settings_scaling", mode.as_u32()),
                             mode.label(),
                             self.local_config.video_scaling == mode,
                             true,
@@ -2295,16 +2633,16 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Card 2: Smart Fullscreen / Game Pause & Battery Power Saver
+        // Card 2: Smart Auto-Pause Rules (Fullscreen / Maximized / Battery / Always Run)
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 38.0).max(360.0));
+                ui.set_width((ui.available_width() - 38.0).max(320.0));
                 ui.label(
-                    RichText::new("Smart Fullscreen / Game Pause")
+                    RichText::new("Smart Auto-Pause Rules")
                         .font(FontId::proportional(15.0))
                         .strong()
                         .color(TEXT_PRIMARY),
@@ -2312,14 +2650,14 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Automatically pauses rendering and frees GPU video memory when games or fullscreen videos are active.",
+                        "Automatically pauses rendering (0% GPU) and releases VRAM when games, fullscreen videos, or power saver are active.",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
                 );
                 ui.add_space(10.0);
 
-                ui.horizontal(|ui| {
+                ui.horizontal_wrapped(|ui| {
                     for mode in [
                         PauseMode::Fullscreen,
                         PauseMode::Maximized,
@@ -2327,7 +2665,7 @@ impl ControlPanelApp {
                     ] {
                         if animated_pill(
                             ui,
-                            ("pause_mode", mode.label()),
+                            ("settings_pause_mode", mode.label()),
                             mode.label(),
                             self.local_config.pause_mode == mode,
                             true,
@@ -2355,14 +2693,14 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Card 3: Wallpaper Storage Folder with live storage usage badge
+        // Card 3: Wallpaper Storage Folder with live storage stats
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 38.0).max(360.0));
+                ui.set_width((ui.available_width() - 38.0).max(320.0));
                 let (vid_count, vid_bytes) = self.folder_stats;
                 let stats_text = format!(
                     "{vid_count} {} · {} used",
@@ -2433,14 +2771,14 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Card 4: Controls & Windows Startup (custom animated toggle switches; zero audio controls)
+        // Card 4: Controls & Startup (zero audio controls)
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 38.0).max(360.0));
+                ui.set_width((ui.available_width() - 38.0).max(320.0));
                 ui.label(
                     RichText::new("Controls & Startup")
                         .font(FontId::proportional(15.0))
@@ -2503,30 +2841,27 @@ impl ControlPanelApp {
                     st.rect = (left, top, right, bottom);
                     st.width = width;
                     st.height = height;
-                    st.header_width = self.last_header_rect.width();
-                    st.header_bottom = self.last_header_rect.bottom();
-                    st.content_top = self.last_content_top;
+                    st.left_rect = self.last_left_rect;
+                    st.center_rect = self.last_center_rect;
+                    st.right_rect = self.last_right_rect;
                     st.init_ms = self.init_ms;
                     st.thumbs_loaded = BUILTIN_SHADERS
                         .iter()
                         .filter(|s| self.thumbnails.contains_key(s.id))
                         .count();
 
-                    let header_full_width = st.header_width >= (DEFAULT_WIN_W - 24.0);
-                    let content_unclipped = st.content_top >= st.header_bottom - 1.0;
+                    let panes_valid = st.left_rect.width() >= (LEFT_RAIL_W - 10.0)
+                        && st.right_rect.width() >= (RIGHT_INSPECTOR_W - 10.0)
+                        && st.center_rect.width() >= 500.0
+                        && st.center_rect.left() >= st.left_rect.right() - 2.0
+                        && st.center_rect.right() <= st.right_rect.left() + 2.0;
 
-                    if visible
-                        && width >= 700
-                        && height >= 480
-                        && on_screen
-                        && header_full_width
-                        && content_unclipped
-                    {
+                    if visible && width >= 1100 && height >= 700 && on_screen && panes_valid {
                         st.verified = true;
                     } else if elapsed >= Duration::from_secs(2) {
                         st.error = Some(format!(
-                            "UI verification failed: visible={visible}, size={width}x{height}, on_screen={on_screen}, header_width={:.0}, header_bottom={:.0}, content_top={:.0}",
-                            st.header_width, st.header_bottom, st.content_top
+                            "3-pane UI check failed: visible={visible}, size={width}x{height}, on_screen={on_screen}, left={:?}, center={:?}, right={:?}",
+                            st.left_rect, st.center_rect, st.right_rect
                         ));
                     }
                 }
@@ -2558,13 +2893,13 @@ impl eframe::App for ControlPanelApp {
         self.poll_video_url_flow(ui.ctx());
         self.tick_smoke_test(ui.ctx());
 
-        let poll_interval = if self.tab == ActiveTab::Library {
+        let poll_interval = if self.view == ActiveView::Library {
             Duration::from_millis(1500)
         } else {
             Duration::from_millis(2000)
         };
         if self.last_poll.elapsed() >= poll_interval {
-            self.request_async_poll(self.tab == ActiveTab::Library);
+            self.request_async_poll(self.view == ActiveView::Library);
         }
 
         let repaint_ms = if self.is_url_busy()
@@ -2579,28 +2914,46 @@ impl eframe::App for ControlPanelApp {
         ui.ctx()
             .request_repaint_after(Duration::from_millis(repaint_ms));
 
-        let header_resp = egui::Panel::top("ourwallpaper_header")
+        // 1. Left Navigation Sidebar (210px, #080B11)
+        let left_resp = egui::Panel::left("ourwallpaper_left_rail")
+            .exact_size(LEFT_RAIL_W)
+            .resizable(false)
+            .show_separator_line(true)
             .frame(
                 Frame::new()
-                    .fill(BG_HEADER)
-                    .inner_margin(Margin::symmetric(20, 14))
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+                    .fill(BG_LEFT_RAIL)
+                    .inner_margin(Margin::symmetric(14, 16))
+                    .stroke(Stroke::NONE),
             )
             .show(ui, |ui| {
-                self.render_header(ui);
+                self.render_left_sidebar(ui);
             });
-        self.last_header_rect = header_resp.response.rect;
+        self.last_left_rect = left_resp.response.rect;
 
-        egui::CentralPanel::default()
+        // 2. Right "Active Wallpaper Inspector" Panel (300px, #0B0F18)
+        let right_resp = egui::Panel::right("ourwallpaper_right_inspector")
+            .exact_size(RIGHT_INSPECTOR_W)
+            .resizable(false)
+            .show_separator_line(true)
             .frame(
                 Frame::new()
-                    .fill(BG_CANVAS)
-                    .inner_margin(Margin::symmetric(20, 14)),
+                    .fill(BG_INSPECTOR)
+                    .inner_margin(Margin::symmetric(16, 16))
+                    .stroke(Stroke::NONE),
             )
             .show(ui, |ui| {
-                self.last_content_top = ui.cursor().top();
+                self.render_right_inspector(ui);
+            });
+        self.last_right_rect = right_resp.response.rect;
 
-                // Error-only banner (never cluttered with green success banners)
+        // 3. Center Main Stage (#0D111B) — Always added last
+        let center_resp = egui::CentralPanel::default()
+            .frame(
+                Frame::new()
+                    .fill(BG_STAGE)
+                    .inner_margin(Margin::symmetric(20, 16)),
+            )
+            .show(ui, |ui| {
                 let mut dismiss_error = false;
                 if let Some(ref err_msg) = self.error_banner {
                     Frame::new()
@@ -2629,23 +2982,20 @@ impl eframe::App for ControlPanelApp {
                 }
 
                 egui::ScrollArea::vertical()
-                    .id_salt(self.tab)
+                    .id_salt(self.view)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        ui.add_space(2.0);
-                        match self.tab {
-                            ActiveTab::Library => self.render_library_tab(ui),
-                            ActiveTab::AddWallpaper => self.render_add_wallpaper_tab(ui),
-                            ActiveTab::Performance => self.render_performance_tab(ui),
-                        }
+                    .show(ui, |ui| match self.view {
+                        ActiveView::Library => self.render_library_stage(ui),
+                        ActiveView::AddWallpaper => self.render_add_wallpaper_stage(ui),
+                        ActiveView::Settings => self.render_settings_stage(ui),
                     });
             });
+        self.last_center_rect = center_resp.response.rect;
     }
 }
 
 /// Send an IPC request to the running daemon; if the daemon isn't running yet, automatically
 /// spawn `ourwallpaper.exe --daemon`, wait briefly for IPC readiness, and retry the request.
-/// Always executed on the background `ourwallpaper-ui-ipc` worker thread (never on the GUI thread!).
 fn send_or_autostart_daemon(req: IpcRequest) -> Result<IpcResponse> {
     if let Ok(resp) = send_request(req.clone()) {
         return Ok(resp);
@@ -2677,24 +3027,109 @@ fn open_folder_in_explorer(path: &Path) {
     let _ = Command::new("explorer.exe").arg(path).spawn();
 }
 
-/// Smoothly animated top navigation tab with interpolated pill background and glowing bottom indicator.
-fn animated_tab_button(
-    ui: &mut egui::Ui,
-    current: &mut ActiveTab,
-    target: ActiveTab,
-    label: &str,
-) {
-    let selected = *current == target;
-    let id = ui.scope_id().with("nav_tab").with(target);
-    let sel_t = ui.ctx().animate_bool_with_time(id, selected, 0.14);
+// =============================================================================
+// CUSTOM VECTOR ICONS & STUDIO WIDGETS
+// =============================================================================
 
-    let text_galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        FontId::proportional(13.0),
-        TEXT_PRIMARY,
+#[derive(Clone, Copy)]
+enum NavIconKind {
+    LibraryGrid,
+    AddCloud,
+    Sliders,
+}
+
+fn paint_brand_prism_icon(painter: &egui::Painter, rect: Rect) {
+    // Glowing obsidian badge
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(14, 20, 34));
+    painter.rect_stroke(
+        rect,
+        CornerRadius::same(8),
+        Stroke::new(1.2, Color32::from_rgba_unmultiplied(56, 189, 248, 170)),
+        StrokeKind::Inside,
     );
-    let desired = Vec2::new(text_galley.size().x + 26.0, 30.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
+
+    // Stylized aurora ribbon wave inside the badge
+    let c = rect.center();
+    let w = rect.width() * 0.28;
+    let h = rect.height() * 0.22;
+    let p0 = pos2(c.x - w, c.y + h * 0.4);
+    let p1 = pos2(c.x - w * 0.25, c.y - h * 0.85);
+    let p2 = pos2(c.x + w * 0.35, c.y + h * 0.55);
+    let p3 = pos2(c.x + w, c.y - h * 0.55);
+    painter.line_segment([p0, p1], Stroke::new(2.2, ACCENT_EMERALD));
+    painter.line_segment([p1, p2], Stroke::new(2.2, ACCENT_CYAN));
+    painter.line_segment([p2, p3], Stroke::new(2.2, ACCENT_INDIGO));
+    painter.circle_filled(p1, 2.0, ACCENT_CYAN);
+    painter.circle_filled(p3, 2.0, ACCENT_INDIGO);
+}
+
+fn paint_nav_icon(painter: &egui::Painter, rect: Rect, kind: NavIconKind, color: Color32) {
+    let c = rect.center();
+    match kind {
+        NavIconKind::LibraryGrid => {
+            let s = 5.2;
+            let g = 2.0;
+            for dx in [-1.0, 1.0] {
+                for dy in [-1.0, 1.0] {
+                    let cell = Rect::from_center_size(
+                        pos2(c.x + dx * (s * 0.5 + g * 0.5), c.y + dy * (s * 0.5 + g * 0.5)),
+                        Vec2::splat(s),
+                    );
+                    painter.rect_stroke(
+                        cell,
+                        CornerRadius::same(1),
+                        Stroke::new(1.3, color),
+                        StrokeKind::Inside,
+                    );
+                }
+            }
+        }
+        NavIconKind::AddCloud => {
+            let r = 6.2;
+            painter.circle_stroke(c, r, Stroke::new(1.3, color));
+            painter.line_segment(
+                [pos2(c.x - 3.2, c.y), pos2(c.x + 3.2, c.y)],
+                Stroke::new(1.5, color),
+            );
+            painter.line_segment(
+                [pos2(c.x, c.y - 3.2), pos2(c.x, c.y + 3.2)],
+                Stroke::new(1.5, color),
+            );
+        }
+        NavIconKind::Sliders => {
+            let w = 6.2;
+            for (row_idx, knob_x) in [(-4.0, -1.8), (0.0, 2.2), (4.0, -0.5)] {
+                let y = c.y + row_idx;
+                painter.line_segment(
+                    [pos2(c.x - w, y), pos2(c.x + w, y)],
+                    Stroke::new(1.2, color),
+                );
+                painter.circle_filled(pos2(c.x + knob_x, y), 2.1, color);
+            }
+        }
+    }
+}
+
+fn paint_search_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
+    let c = pos2(rect.center().x - 1.2, rect.center().y - 1.2);
+    painter.circle_stroke(c, 4.4, Stroke::new(1.3, color));
+    painter.line_segment(
+        [pos2(c.x + 3.2, c.y + 3.2), pos2(c.x + 6.4, c.y + 6.4)],
+        Stroke::new(1.5, color),
+    );
+}
+
+fn sidebar_nav_item(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    icon: NavIconKind,
+    selected: bool,
+) -> bool {
+    let w = ui.available_width().max(150.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
+    let id = ui.scope_id().with(id_salt);
+    let sel_t = ui.ctx().animate_bool_with_time(id, selected, 0.14);
     let hov_t = ui
         .ctx()
         .animate_bool_with_time(id.with("hov"), resp.hovered() && !selected, 0.12);
@@ -2702,55 +3137,327 @@ fn animated_tab_button(
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
-    if resp.clicked() {
-        *current = target;
-    }
 
-    let base_fill = lerp_color(Color32::TRANSPARENT, BG_CARD_HOVER, hov_t);
-    let active_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 30);
+    let base_fill = lerp_color(
+        Color32::TRANSPARENT,
+        Color32::from_rgb(18, 24, 38),
+        hov_t,
+    );
+    let active_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 24);
     let fill = lerp_color(base_fill, active_fill, sel_t);
-
-    let border_col = lerp_color(
-        lerp_color(Color32::TRANSPARENT, BORDER_SUBTLE, hov_t),
-        Color32::from_rgba_unmultiplied(56, 189, 248, 165),
+    let border = lerp_color(
+        Color32::TRANSPARENT,
+        Color32::from_rgba_unmultiplied(56, 189, 248, 110),
         sel_t,
     );
-    let text_col = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), ACCENT_CYAN, sel_t);
+    let fg = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), ACCENT_CYAN, sel_t);
 
     ui.painter().rect_filled(rect, CornerRadius::same(8), fill);
-    if border_col.a() > 2 {
+    if border.a() > 2 {
         ui.painter().rect_stroke(
             rect,
             CornerRadius::same(8),
-            Stroke::new(1.0, border_col),
+            Stroke::new(1.0, border),
             StrokeKind::Inside,
         );
     }
 
-    // Subtle animated glowing underline accent
+    // Left vertical glowing indicator bar
     if sel_t > 0.02 {
-        let bar_w = (rect.width() - 18.0) * sel_t;
-        let bar_rect = Rect::from_center_size(
-            pos2(rect.center().x, rect.bottom() - 2.0),
-            Vec2::new(bar_w.max(4.0), 2.0),
+        let bar_h = 18.0 * sel_t;
+        let bar = Rect::from_center_size(
+            pos2(rect.left() + 3.0, rect.center().y),
+            Vec2::new(3.0, bar_h.max(4.0)),
         );
-        ui.painter().rect_filled(
-            bar_rect,
-            CornerRadius::same(2),
-            lerp_color(ACCENT_INDIGO, ACCENT_CYAN, sel_t),
-        );
+        ui.painter().rect_filled(bar, CornerRadius::same(2), ACCENT_CYAN);
     }
 
+    let icon_rect = Rect::from_center_size(
+        pos2(rect.left() + 20.0, rect.center().y),
+        Vec2::splat(16.0),
+    );
+    paint_nav_icon(ui.painter(), icon_rect, icon, fg);
+
+    ui.painter().text(
+        pos2(rect.left() + 36.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(13.0),
+        fg,
+    );
+
+    resp.clicked()
+}
+
+fn sidebar_filter_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    count: usize,
+    selected: bool,
+    accent: Color32,
+) -> bool {
+    let w = ui.available_width().max(150.0);
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 30.0), Sense::click());
+    let id = ui.scope_id().with(id_salt);
+    let sel_t = ui.ctx().animate_bool_with_time(id, selected, 0.14);
+    let hov_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hov"), resp.hovered() && !selected, 0.12);
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let fill = lerp_color(
+        lerp_color(Color32::TRANSPARENT, Color32::from_rgb(17, 23, 36), hov_t),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20),
+        sel_t,
+    );
+    let text_col = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), TEXT_PRIMARY, sel_t);
+    let dot_col = lerp_color(BORDER_SUBTLE, accent, sel_t.max(hov_t * 0.5));
+
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    ui.painter()
+        .circle_filled(pos2(rect.left() + 12.0, rect.center().y), 3.2, dot_col);
+    ui.painter().text(
+        pos2(rect.left() + 24.0, rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        FontId::proportional(12.2),
+        text_col,
+    );
+
+    // Count pill on right
+    let badge_rect = Rect::from_center_size(
+        pos2(rect.right() - 18.0, rect.center().y),
+        Vec2::new(26.0, 18.0),
+    );
+    let badge_fill = lerp_color(
+        Color32::from_rgb(16, 22, 34),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
+        sel_t,
+    );
+    let badge_text = lerp_color(TEXT_MUTED, accent, sel_t);
+    ui.painter()
+        .rect_filled(badge_rect, CornerRadius::same(9), badge_fill);
+    ui.painter().text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        count.to_string(),
+        FontId::proportional(10.5),
+        badge_text,
+    );
+
+    resp.clicked()
+}
+
+fn sidebar_mode_segment(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    width: f32,
+    selected: bool,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let id = ui.scope_id().with(id_salt);
+    let sel_t = ui.ctx().animate_bool_with_time(id, selected, 0.14);
+    let hov_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hov"), resp.hovered() && !selected, 0.12);
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let fill = lerp_color(
+        lerp_color(Color32::TRANSPARENT, Color32::from_rgb(22, 30, 46), hov_t),
+        Color32::from_rgba_unmultiplied(56, 189, 248, 36),
+        sel_t,
+    );
+    let border = lerp_color(Color32::TRANSPARENT, ACCENT_CYAN, sel_t);
+    let text_col = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), ACCENT_CYAN, sel_t);
+
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    if border.a() > 2 {
+        ui.painter().rect_stroke(
+            rect,
+            CornerRadius::same(7),
+            Stroke::new(1.0, border),
+            StrokeKind::Inside,
+        );
+    }
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(13.0),
+        FontId::proportional(11.0),
         text_col,
+    );
+    resp.clicked()
+}
+
+fn inspector_divider(ui: &mut egui::Ui) {
+    let (rect, _) = ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+    ui.painter().line_segment(
+        [pos2(rect.left(), rect.center().y), pos2(rect.right(), rect.center().y)],
+        Stroke::new(1.0, BORDER_PANEL),
     );
 }
 
-/// Smoothly animated pill selector with hover elevation and glowing active ring.
+/// Interactive mini-monitor visual tile in the right Inspector panel.
+fn draw_visual_monitor_tile(
+    ui: &mut egui::Ui,
+    mon: &MonitorDesc,
+    width: f32,
+    highlighted: bool,
+    explicitly_targeted: bool,
+) -> bool {
+    let height = 74.0;
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, height), Sense::click());
+    let id = ui.scope_id().with("vis_mon").with(&mon.device_name);
+    let sel_t = ui.ctx().animate_bool_with_time(id, highlighted, 0.14);
+    let hov_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hov"), resp.hovered(), 0.12);
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let bg = lerp_color(
+        lerp_color(Color32::from_rgb(15, 20, 32), BG_CARD_HOVER, hov_t),
+        Color32::from_rgb(19, 30, 50),
+        sel_t,
+    );
+    let border = if explicitly_targeted {
+        ACCENT_CYAN
+    } else {
+        lerp_color(
+            BORDER_SUBTLE,
+            Color32::from_rgba_unmultiplied(56, 189, 248, 130),
+            sel_t.max(hov_t * 0.6),
+        )
+    };
+
+    ui.painter().rect_filled(rect, CornerRadius::same(9), bg);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(if explicitly_targeted { 1.5 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+
+    // Paint stylized mini-monitor bezel + stand at top center
+    let screen_rect = Rect::from_center_size(
+        pos2(rect.center().x, rect.top() + 20.0),
+        Vec2::new(36.0, 21.0),
+    );
+    let screen_fill = lerp_color(
+        Color32::from_rgb(12, 16, 26),
+        Color32::from_rgba_unmultiplied(56, 189, 248, 38),
+        sel_t,
+    );
+    ui.painter()
+        .rect_filled(screen_rect, CornerRadius::same(3), screen_fill);
+    ui.painter().rect_stroke(
+        screen_rect,
+        CornerRadius::same(3),
+        Stroke::new(1.2, border),
+        StrokeKind::Inside,
+    );
+    // Display number inside mini bezel
+    ui.painter().text(
+        screen_rect.center(),
+        Align2::CENTER_CENTER,
+        format!("{}", mon.index + 1),
+        FontId::proportional(10.5),
+        lerp_color(TEXT_MUTED, ACCENT_CYAN, sel_t),
+    );
+    // Tiny monitor stand neck & foot
+    ui.painter().line_segment(
+        [
+            pos2(screen_rect.center().x, screen_rect.bottom()),
+            pos2(screen_rect.center().x, screen_rect.bottom() + 4.0),
+        ],
+        Stroke::new(1.3, border),
+    );
+    ui.painter().line_segment(
+        [
+            pos2(screen_rect.center().x - 7.0, screen_rect.bottom() + 4.0),
+            pos2(screen_rect.center().x + 7.0, screen_rect.bottom() + 4.0),
+        ],
+        Stroke::new(1.3, border),
+    );
+
+    // Label & resolution below
+    let title = if mon.is_primary {
+        format!("Display {} ★", mon.index + 1)
+    } else {
+        format!("Display {}", mon.index + 1)
+    };
+    ui.painter().text(
+        pos2(rect.center().x, rect.bottom() - 23.0),
+        Align2::CENTER_CENTER,
+        title,
+        FontId::proportional(11.2),
+        lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, sel_t),
+    );
+    ui.painter().text(
+        pos2(rect.center().x, rect.bottom() - 10.0),
+        Align2::CENTER_CENTER,
+        format!("{}×{}", mon.width, mon.height),
+        FontId::proportional(9.8),
+        TEXT_MUTED,
+    );
+
+    resp.clicked()
+}
+
+fn fixed_width_pill(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    width: f32,
+    selected: bool,
+    accent: Color32,
+) -> bool {
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 26.0), Sense::click());
+    let id = ui.scope_id().with("fw_pill").with(id_salt);
+    let sel_t = ui.ctx().animate_bool_with_time(id, selected, 0.14);
+    let hov_t = ui
+        .ctx()
+        .animate_bool_with_time(id.with("hov"), resp.hovered() && !selected, 0.12);
+
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+
+    let fill = lerp_color(
+        lerp_color(Color32::from_rgb(17, 23, 36), BG_CARD_HOVER, hov_t),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+        sel_t,
+    );
+    let border = lerp_color(BORDER_SUBTLE, accent, sel_t);
+    let text_col = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), accent, sel_t);
+
+    ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(7),
+        Stroke::new(if selected { 1.2 } else { 1.0 }, border),
+        StrokeKind::Inside,
+    );
+    ui.painter().text(
+        rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(11.0),
+        text_col,
+    );
+    resp.clicked()
+}
+
 fn animated_pill(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -2820,7 +3527,6 @@ fn animated_pill(
     resp
 }
 
-/// Compact animated pill for the Live Quick-Tune bar (`Fill` | `Fit` | `Stretch`).
 fn compact_segment_pill(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
@@ -2832,10 +3538,10 @@ fn compact_segment_pill(
 
     let galley = ui.painter().layout_no_wrap(
         label.to_string(),
-        FontId::proportional(11.5),
+        FontId::proportional(10.8),
         TEXT_PRIMARY,
     );
-    let desired = Vec2::new((galley.size().x + 16.0).max(42.0), 23.0);
+    let desired = Vec2::new((galley.size().x + 14.0).max(38.0), 21.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     let hov_t = ui
         .ctx()
@@ -2846,7 +3552,7 @@ fn compact_segment_pill(
     }
 
     let fill = lerp_color(
-        lerp_color(BG_SURFACE_ALT, BG_CARD_HOVER, hov_t),
+        lerp_color(BG_INPUT, BG_CARD_HOVER, hov_t),
         Color32::from_rgba_unmultiplied(56, 189, 248, 34),
         sel_t,
     );
@@ -2857,10 +3563,10 @@ fn compact_segment_pill(
         sel_t,
     );
 
-    ui.painter().rect_filled(rect, CornerRadius::same(11), fill);
+    ui.painter().rect_filled(rect, CornerRadius::same(10), fill);
     ui.painter().rect_stroke(
         rect,
-        CornerRadius::same(11),
+        CornerRadius::same(10),
         Stroke::new(1.0, border),
         StrokeKind::Inside,
     );
@@ -2868,13 +3574,12 @@ fn compact_segment_pill(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(11.5),
+        FontId::proportional(10.8),
         text,
     );
     resp
 }
 
-/// Custom-drawn animated toggle switch row replacing plain checkboxes across `Performance & Rules`.
 fn animated_toggle_row(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -2959,19 +3664,180 @@ fn placeholder_gradient_colors(id: &str) -> (Color32, Color32) {
     }
 }
 
-/// Strictly bounded click-to-apply built-in wallpaper card with smooth hover glow & `SHADER` badge.
-fn draw_builtin_shader_card(
+// =============================================================================
+// WALLPAPER ENGINE-STYLE FULL-BLEED 16:9 CARDS WITH BOTTOM GRADIENT SCRIM
+// =============================================================================
+
+/// Paint full-bleed 16:9 artwork edge-to-edge inside `rect`.
+fn paint_fullbleed_thumbnail(
+    painter: &egui::Painter,
+    rect: Rect,
+    thumb: Option<&TextureHandle>,
+    grad_a: Color32,
+    grad_b: Color32,
+    fallback_label: &str,
+    rounding: CornerRadius,
+) {
+    if let Some(tex) = thumb {
+        painter.image(
+            tex.id(),
+            rect,
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+            Color32::WHITE,
+        );
+    } else {
+        painter.rect_filled(rect, rounding, grad_a);
+        let right_half = Rect::from_min_max(pos2(rect.center().x, rect.top()), rect.max);
+        painter.rect_filled(right_half, rounding, grad_b.gamma_multiply(0.78));
+        painter.text(
+            pos2(rect.center().x, rect.center().y - 10.0),
+            Align2::CENTER_CENTER,
+            fallback_label,
+            FontId::proportional(11.0),
+            TEXT_MUTED,
+        );
+    }
+}
+
+/// Smooth multi-step obsidian bottom gradient scrim overlaid directly on full-bleed card art
+/// so titles and tags read crisply with zero bulky blank boxes below the image.
+fn paint_bottom_scrim(painter: &egui::Painter, rect: Rect) {
+    let steps = 8usize;
+    let scrim_top = rect.top() + rect.height() * 0.44;
+    let step_h = (rect.bottom() - scrim_top) / steps as f32;
+    for i in 0..steps {
+        let t = (i + 1) as f32 / steps as f32;
+        let alpha = (t * t * 228.0) as u8;
+        let y0 = scrim_top + i as f32 * step_h;
+        let y1 = if i + 1 == steps {
+            rect.bottom()
+        } else {
+            y0 + step_h + 0.5
+        };
+        let band = Rect::from_min_max(pos2(rect.left(), y0), pos2(rect.right(), y1));
+        let rounding = if i + 1 == steps {
+            CornerRadius {
+                nw: 0,
+                ne: 0,
+                sw: 10,
+                se: 10,
+            }
+        } else {
+            CornerRadius::ZERO
+        };
+        painter.rect_filled(band, rounding, Color32::from_rgba_unmultiplied(7, 10, 17, alpha));
+    }
+}
+
+fn paint_active_badge(painter: &egui::Painter, rect: Rect) {
+    let badge_rect = Rect::from_min_size(
+        pos2(rect.left() + 8.0, rect.top() + 8.0),
+        Vec2::new(56.0, 19.0),
+    );
+    painter.rect_filled(
+        badge_rect.expand(1.0),
+        CornerRadius::same(6),
+        Color32::from_rgba_unmultiplied(56, 189, 248, 48),
+    );
+    painter.rect_filled(
+        badge_rect,
+        CornerRadius::same(5),
+        Color32::from_rgba_unmultiplied(8, 16, 30, 232),
+    );
+    painter.rect_stroke(
+        badge_rect,
+        CornerRadius::same(5),
+        Stroke::new(1.1, ACCENT_CYAN),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        badge_rect.center(),
+        Align2::CENTER_CENTER,
+        "ACTIVE",
+        FontId::proportional(9.5),
+        ACCENT_CYAN,
+    );
+}
+
+fn paint_kind_pill_bottom_left(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    accent: Color32,
+) {
+    let tag_w = (label.len() as f32 * 6.4 + 12.0).max(44.0);
+    let tag_rect = Rect::from_min_size(
+        pos2(rect.left() + 8.0, rect.bottom() - 24.0),
+        Vec2::new(tag_w, 17.0),
+    );
+    painter.rect_filled(
+        tag_rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(8, 11, 19, 215),
+    );
+    painter.rect_stroke(
+        tag_rect,
+        CornerRadius::same(4),
+        Stroke::new(
+            0.8,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 125),
+        ),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        tag_rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(9.0),
+        accent,
+    );
+}
+
+fn paint_kind_pill_bottom_right(
+    painter: &egui::Painter,
+    rect: Rect,
+    label: &str,
+    accent: Color32,
+) {
+    let tag_w = (label.len() as f32 * 6.4 + 12.0).max(44.0);
+    let tag_rect = Rect::from_min_size(
+        pos2(rect.right() - tag_w - 8.0, rect.bottom() - 25.0),
+        Vec2::new(tag_w, 17.0),
+    );
+    painter.rect_filled(
+        tag_rect,
+        CornerRadius::same(4),
+        Color32::from_rgba_unmultiplied(8, 11, 19, 215),
+    );
+    painter.rect_stroke(
+        tag_rect,
+        CornerRadius::same(4),
+        Stroke::new(
+            0.8,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 125),
+        ),
+        StrokeKind::Inside,
+    );
+    painter.text(
+        tag_rect.center(),
+        Align2::CENTER_CENTER,
+        label,
+        FontId::proportional(9.0),
+        accent,
+    );
+}
+
+/// Full-bleed 16:9 Studio card for built-in shaders with bottom gradient scrim & smooth hover glow.
+fn draw_studio_shader_card(
     ui: &mut egui::Ui,
     shader: &BuiltinShader,
     thumb: Option<&TextureHandle>,
     card_w: f32,
     is_active: bool,
 ) -> bool {
-    let pad = 8.0;
-    let inner_w = (card_w - pad * 2.0 - 2.0).max(120.0);
-    let thumb_h = (inner_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
-    let card_h = thumb_h + 72.0;
+    let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
     let (g1, g2) = placeholder_gradient_colors(shader.id);
+    let rounding = CornerRadius::same(10);
 
     let mut clicked = false;
 
@@ -2989,90 +3855,84 @@ fn draw_builtin_shader_card(
                 clicked = true;
             }
 
-            let anim_id = ui.scope_id().with("shader_card").with(shader.id);
+            let anim_id = ui.scope_id().with("studio_shader_card").with(shader.id);
             let hov_t = ui.ctx().animate_bool_with_time(anim_id, hovered, 0.14);
             let act_t = ui
                 .ctx()
                 .animate_bool_with_time(anim_id.with("act"), is_active, 0.16);
 
-            // Subtle ambient glow ring on hover or active state
-            let glow_strength = (hov_t * 0.65).max(act_t);
-            if glow_strength > 0.02 {
+            let glow = (hov_t * 0.72).max(act_t);
+            if glow > 0.02 {
                 let glow_col = Color32::from_rgba_unmultiplied(
                     ACCENT_CYAN.r(),
                     ACCENT_CYAN.g(),
                     ACCENT_CYAN.b(),
-                    (glow_strength * 42.0) as u8,
+                    (glow * 52.0) as u8,
                 );
                 ui.painter().rect_stroke(
                     card_rect.expand(1.5),
-                    CornerRadius::same(13),
-                    Stroke::new(2.0, glow_col),
+                    CornerRadius::same(11),
+                    Stroke::new(2.2, glow_col),
                     StrokeKind::Outside,
                 );
             }
 
-            let fill = lerp_color(lerp_color(BG_CARD, BG_CARD_HOVER, hov_t), BG_CARD_ACTIVE, act_t);
-            let border = lerp_color(
-                lerp_color(BORDER_SUBTLE, ACCENT_INDIGO, hov_t),
-                ACCENT_CYAN,
-                act_t.max(hov_t * 0.6),
-            );
-            let stroke_w = 1.0 + act_t * 0.8 + hov_t * 0.25;
-
-            ui.painter()
-                .rect_filled(card_rect, CornerRadius::same(12), fill);
-            ui.painter().rect_stroke(
-                card_rect,
-                CornerRadius::same(12),
-                Stroke::new(stroke_w, border),
-                StrokeKind::Inside,
-            );
-
-            // 16:9 preview thumbnail with SHADER tag & glowing ACTIVE badge
-            let thumb_rect = Rect::from_min_size(
-                pos2(card_rect.left() + pad, card_rect.top() + pad),
-                Vec2::new(inner_w, thumb_h),
-            );
-            paint_thumbnail_image(
+            paint_fullbleed_thumbnail(
                 ui.painter(),
-                thumb_rect,
+                card_rect,
                 thumb,
                 g1,
                 g2,
                 "Loading preview...",
-                is_active,
-                Some(("SHADER", ACCENT_INDIGO)),
+                rounding,
+            );
+            paint_bottom_scrim(ui.painter(), card_rect);
+
+            let border = lerp_color(
+                lerp_color(BORDER_SUBTLE, ACCENT_INDIGO, hov_t),
+                ACCENT_CYAN,
+                act_t.max(hov_t * 0.65),
+            );
+            ui.painter().rect_stroke(
+                card_rect,
+                rounding,
+                Stroke::new(1.0 + act_t * 0.9 + hov_t * 0.35, border),
+                StrokeKind::Inside,
             );
 
-            let text_top = thumb_rect.bottom() + 8.0;
+            if is_active {
+                paint_active_badge(ui.painter(), card_rect);
+            }
+            paint_kind_pill_bottom_right(ui.painter(), card_rect, "SHADER", ACCENT_INDIGO);
+
+            // Overlay title + concise subtitle cleanly over bottom-left scrim
             let text_rect = Rect::from_min_max(
-                pos2(card_rect.left() + pad + 2.0, text_top),
-                pos2(card_rect.right() - pad - 2.0, card_rect.bottom() - pad),
+                pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
+                pos2(card_rect.right() - 62.0, card_rect.bottom() - 6.0),
             );
             let mut text_ui = ui.new_child(
                 egui::UiBuilder::new()
                     .max_rect(text_rect)
                     .layout(Layout::top_down(Align::Min)),
             );
+            text_ui.spacing_mut().item_spacing.y = 1.0;
             text_ui.add(
                 egui::Label::new(
                     RichText::new(shader.name)
                         .font(FontId::proportional(13.5))
                         .strong()
-                        .color(TEXT_PRIMARY),
+                        .color(Color32::WHITE),
                 )
                 .truncate()
                 .selectable(false),
             );
-            text_ui.add_space(2.0);
             text_ui.add(
                 egui::Label::new(
                     RichText::new(shader.subtitle)
-                        .font(FontId::proportional(11.0))
-                        .color(TEXT_MUTED),
+                        .font(FontId::proportional(10.5))
+                        .color(TEXT_SECONDARY),
                 )
-                .wrap()
+                .truncate()
                 .selectable(false),
             );
         },
@@ -3089,9 +3949,9 @@ enum VideoCardAction {
     CancelDelete,
 }
 
-/// Strictly bounded click-to-apply user video card with smooth hover glow, `VIDEO` badge,
+/// Full-bleed 16:9 Studio card for user videos with bottom scrim overlay, `VIDEO` badge,
 /// and crisp top-right `×` delete button revealing an inline `Confirm Delete` / `Cancel` overlay.
-fn draw_video_wallpaper_card(
+fn draw_studio_video_card(
     ui: &mut egui::Ui,
     cw: &CustomWallpaper,
     thumb: Option<&TextureHandle>,
@@ -3099,11 +3959,9 @@ fn draw_video_wallpaper_card(
     is_active: bool,
     is_confirming_delete: bool,
 ) -> VideoCardAction {
-    let pad = 8.0;
-    let inner_w = (card_w - pad * 2.0 - 2.0).max(120.0);
-    let thumb_h = (inner_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
-    let card_h = thumb_h + 62.0;
+    let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
     let (g1, g2) = placeholder_gradient_colors(&cw.id);
+    let rounding = CornerRadius::same(10);
 
     let mut action = VideoCardAction::None;
 
@@ -3114,14 +3972,9 @@ fn draw_video_wallpaper_card(
             let (card_rect, card_resp) =
                 ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
 
-            let thumb_rect = Rect::from_min_size(
-                pos2(card_rect.left() + pad, card_rect.top() + pad),
-                Vec2::new(inner_w, thumb_h),
-            );
-
             let del_size = 24.0;
             let del_rect = Rect::from_min_size(
-                pos2(thumb_rect.right() - del_size - 6.0, thumb_rect.top() + 6.0),
+                pos2(card_rect.right() - del_size - 8.0, card_rect.top() + 8.0),
                 Vec2::splat(del_size),
             );
             let del_resp = if !is_confirming_delete {
@@ -3149,7 +4002,7 @@ fn draw_video_wallpaper_card(
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
 
-            let anim_id = ui.scope_id().with("video_card").with(&cw.id);
+            let anim_id = ui.scope_id().with("studio_video_card").with(&cw.id);
             let hov_t = ui.ctx().animate_bool_with_time(anim_id, card_hovered, 0.14);
             let act_t = ui
                 .ctx()
@@ -3158,88 +4011,62 @@ fn draw_video_wallpaper_card(
                 .ctx()
                 .animate_bool_with_time(anim_id.with("del"), del_hovered, 0.12);
 
-            let glow_strength = (hov_t * 0.65).max(act_t);
-            if glow_strength > 0.02 && !is_confirming_delete {
+            let glow = (hov_t * 0.72).max(act_t);
+            if glow > 0.02 && !is_confirming_delete {
                 let glow_col = Color32::from_rgba_unmultiplied(
                     ACCENT_CYAN.r(),
                     ACCENT_CYAN.g(),
                     ACCENT_CYAN.b(),
-                    (glow_strength * 42.0) as u8,
+                    (glow * 52.0) as u8,
                 );
                 ui.painter().rect_stroke(
                     card_rect.expand(1.5),
-                    CornerRadius::same(13),
-                    Stroke::new(2.0, glow_col),
+                    CornerRadius::same(11),
+                    Stroke::new(2.2, glow_col),
                     StrokeKind::Outside,
                 );
             }
 
-            let fill = lerp_color(lerp_color(BG_CARD, BG_CARD_HOVER, hov_t), BG_CARD_ACTIVE, act_t);
-            let border = if is_confirming_delete {
-                ACCENT_ROSE
-            } else {
-                lerp_color(BORDER_SUBTLE, ACCENT_CYAN, act_t.max(hov_t * 0.8))
-            };
-            let stroke_w = if is_confirming_delete {
-                1.8
-            } else {
-                1.0 + act_t * 0.8 + hov_t * 0.25
-            };
-
-            ui.painter()
-                .rect_filled(card_rect, CornerRadius::same(12), fill);
-            ui.painter().rect_stroke(
-                card_rect,
-                CornerRadius::same(12),
-                Stroke::new(stroke_w, border),
-                StrokeKind::Inside,
-            );
-
-            let kind_tag = match cw.kind {
-                CustomWallpaperKind::YouTubeVideo => Some(("VIDEO", ACCENT_CYAN)),
-                CustomWallpaperKind::Video => Some(("VIDEO", ACCENT_EMERALD)),
-            };
-            paint_thumbnail_image(
+            paint_fullbleed_thumbnail(
                 ui.painter(),
-                thumb_rect,
+                card_rect,
                 thumb,
                 g1,
                 g2,
                 "Loading video frame...",
-                is_active && !is_confirming_delete,
-                if is_confirming_delete { None } else { kind_tag },
+                rounding,
             );
 
             if is_confirming_delete {
                 ui.painter().rect_filled(
-                    thumb_rect,
-                    CornerRadius::same(8),
-                    Color32::from_rgba_unmultiplied(10, 12, 20, 236),
+                    card_rect,
+                    rounding,
+                    Color32::from_rgba_unmultiplied(8, 11, 18, 238),
                 );
                 ui.painter().rect_stroke(
-                    thumb_rect,
-                    CornerRadius::same(8),
-                    Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.85)),
+                    card_rect,
+                    rounding,
+                    Stroke::new(1.6, ACCENT_ROSE),
                     StrokeKind::Inside,
                 );
 
-                let overlay_rect = thumb_rect.shrink(10.0);
+                let overlay_rect = card_rect.shrink(12.0);
                 let mut overlay_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(overlay_rect)
                         .layout(Layout::top_down(Align::Center)),
                 );
-                let top_pad = ((overlay_rect.height() - 56.0) * 0.5).max(4.0);
+                let top_pad = ((overlay_rect.height() - 62.0) * 0.5).max(8.0);
                 overlay_ui.add_space(top_pad);
                 overlay_ui.label(
                     RichText::new("Delete video from disk?")
-                        .font(FontId::proportional(12.5))
+                        .font(FontId::proportional(13.0))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                overlay_ui.add_space(10.0);
+                overlay_ui.add_space(12.0);
                 overlay_ui.horizontal(|ui| {
-                    let btns_w = 182.0;
+                    let btns_w = 186.0;
                     let left_pad = ((ui.available_width() - btns_w) * 0.5).max(0.0);
                     ui.add_space(left_pad);
 
@@ -3252,7 +4079,7 @@ fn draw_video_wallpaper_card(
                     .fill(ACCENT_ROSE)
                     .stroke(Stroke::NONE)
                     .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(108.0, 28.0));
+                    .min_size(Vec2::new(110.0, 28.0));
 
                     if ui.add(confirm_btn).clicked() {
                         action = VideoCardAction::ConfirmDelete;
@@ -3261,22 +4088,43 @@ fn draw_video_wallpaper_card(
                     let cancel_btn = egui::Button::new(
                         RichText::new("Cancel").size(11.5).color(TEXT_PRIMARY),
                     )
-                    .fill(Color32::from_rgb(32, 39, 58))
+                    .fill(Color32::from_rgb(30, 38, 56))
                     .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(66.0, 28.0));
+                    .min_size(Vec2::new(68.0, 28.0));
 
                     if ui.add(cancel_btn).clicked() {
                         action = VideoCardAction::CancelDelete;
                     }
                 });
             } else {
+                paint_bottom_scrim(ui.painter(), card_rect);
+
+                let border = lerp_color(BORDER_SUBTLE, ACCENT_CYAN, act_t.max(hov_t * 0.85));
+                ui.painter().rect_stroke(
+                    card_rect,
+                    rounding,
+                    Stroke::new(1.0 + act_t * 0.9 + hov_t * 0.35, border),
+                    StrokeKind::Inside,
+                );
+
+                if is_active {
+                    paint_active_badge(ui.painter(), card_rect);
+                }
+
+                let kind_col = match cw.kind {
+                    CustomWallpaperKind::YouTubeVideo => ACCENT_CYAN,
+                    CustomWallpaperKind::Video => ACCENT_EMERALD,
+                };
+                paint_kind_pill_bottom_right(ui.painter(), card_rect, "VIDEO", kind_col);
+
+                // Crisp top-right `×` delete button
                 let del_bg = lerp_color(
-                    Color32::from_rgba_unmultiplied(10, 12, 20, 195),
+                    Color32::from_rgba_unmultiplied(8, 11, 18, 200),
                     Color32::from_rgba_unmultiplied(244, 63, 94, 240),
                     del_hov_t,
                 );
                 let del_stroke = lerp_color(
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 38),
+                    Color32::from_rgba_unmultiplied(255, 255, 255, 42),
                     ACCENT_ROSE,
                     del_hov_t,
                 );
@@ -3298,144 +4146,42 @@ fn draw_video_wallpaper_card(
                 if let Some(r) = del_resp {
                     r.on_hover_text("Delete video wallpaper");
                 }
-            }
 
-            let text_top = thumb_rect.bottom() + 8.0;
-            let text_rect = Rect::from_min_max(
-                pos2(card_rect.left() + pad + 2.0, text_top),
-                pos2(card_rect.right() - pad - 2.0, card_rect.bottom() - pad),
-            );
-            let mut text_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(text_rect)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            text_ui
-                .add(
+                // Overlay title + source over bottom-left scrim
+                let text_rect = Rect::from_min_max(
+                    pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
+                    pos2(card_rect.right() - 58.0, card_rect.bottom() - 6.0),
+                );
+                let mut text_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(text_rect)
+                        .layout(Layout::top_down(Align::Min)),
+                );
+                text_ui.spacing_mut().item_spacing.y = 1.0;
+                text_ui
+                    .add(
+                        egui::Label::new(
+                            RichText::new(&cw.name)
+                                .font(FontId::proportional(13.2))
+                                .strong()
+                                .color(Color32::WHITE),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    )
+                    .on_hover_text(&cw.name);
+                text_ui.add(
                     egui::Label::new(
-                        RichText::new(&cw.name)
-                            .font(FontId::proportional(13.0))
-                            .strong()
-                            .color(TEXT_PRIMARY),
+                        RichText::new(&cw.description)
+                            .font(FontId::proportional(10.5))
+                            .color(TEXT_SECONDARY),
                     )
                     .truncate()
                     .selectable(false),
-                )
-                .on_hover_text(&cw.name);
-            text_ui.add_space(2.0);
-            text_ui.add(
-                egui::Label::new(
-                    RichText::new(&cw.description)
-                        .font(FontId::proportional(11.0))
-                        .color(TEXT_MUTED),
-                )
-                .truncate()
-                .selectable(false),
-            );
+                );
+            }
         },
     );
 
     action
-}
-
-#[allow(clippy::too_many_arguments)]
-fn paint_thumbnail_image(
-    painter: &egui::Painter,
-    rect: Rect,
-    thumb: Option<&TextureHandle>,
-    grad_a: Color32,
-    grad_b: Color32,
-    fallback_label: &str,
-    is_active: bool,
-    corner_tag: Option<(&str, Color32)>,
-) {
-    let rounding = CornerRadius::same(8);
-
-    if let Some(tex) = thumb {
-        painter.image(
-            tex.id(),
-            rect,
-            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-            Color32::WHITE,
-        );
-    } else {
-        painter.rect_filled(rect, rounding, grad_a);
-        let right_half = Rect::from_min_max(pos2(rect.center().x, rect.top()), rect.max);
-        painter.rect_filled(right_half, rounding, grad_b.gamma_multiply(0.75));
-        painter.text(
-            rect.center(),
-            Align2::CENTER_CENTER,
-            fallback_label,
-            FontId::proportional(11.0),
-            TEXT_MUTED,
-        );
-    }
-
-    painter.rect_stroke(
-        rect,
-        rounding,
-        Stroke::new(1.0, BORDER_SUBTLE),
-        StrokeKind::Inside,
-    );
-
-    // Glowing ACTIVE badge in top-left corner of thumbnail
-    if is_active {
-        let badge_rect = Rect::from_min_size(
-            pos2(rect.left() + 6.0, rect.top() + 6.0),
-            Vec2::new(56.0, 19.0),
-        );
-        painter.rect_filled(
-            badge_rect.expand(1.0),
-            CornerRadius::same(6),
-            Color32::from_rgba_unmultiplied(56, 189, 248, 45),
-        );
-        painter.rect_filled(
-            badge_rect,
-            CornerRadius::same(5),
-            Color32::from_rgba_unmultiplied(10, 18, 32, 232),
-        );
-        painter.rect_stroke(
-            badge_rect,
-            CornerRadius::same(5),
-            Stroke::new(1.1, ACCENT_CYAN),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            badge_rect.center(),
-            Align2::CENTER_CENTER,
-            "ACTIVE",
-            FontId::proportional(9.5),
-            ACCENT_CYAN,
-        );
-    }
-
-    // Crisp metadata tag (`VIDEO` / `SHADER`) in bottom-left corner of thumbnail
-    if let Some((label, accent)) = corner_tag {
-        let tag_w = (label.len() as f32 * 6.5 + 12.0).max(42.0);
-        let tag_rect = Rect::from_min_size(
-            pos2(rect.left() + 6.0, rect.bottom() - 22.0),
-            Vec2::new(tag_w, 16.0),
-        );
-        painter.rect_filled(
-            tag_rect,
-            CornerRadius::same(4),
-            Color32::from_rgba_unmultiplied(10, 13, 22, 212),
-        );
-        painter.rect_stroke(
-            tag_rect,
-            CornerRadius::same(4),
-            Stroke::new(
-                0.8,
-                Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 110),
-            ),
-            StrokeKind::Inside,
-        );
-        painter.text(
-            tag_rect.center(),
-            Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(9.0),
-            accent,
-        );
-    }
 }

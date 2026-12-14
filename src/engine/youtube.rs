@@ -267,6 +267,12 @@ pub fn build_download_args(
     vec![
         "-f".to_string(),
         format_sel.to_string(),
+        "--concurrent-fragments".to_string(),
+        "8".to_string(),
+        "--buffer-size".to_string(),
+        "16K".to_string(),
+        "--http-chunk-size".to_string(),
+        "10M".to_string(),
         "--no-playlist".to_string(),
         "--newline".to_string(),
         "--restrict-filenames".to_string(),
@@ -307,18 +313,78 @@ fn parse_size_to_mb(token: &str) -> Option<f64> {
     }
 }
 
-/// Parse a download progress line into `(fraction 0..1, clean user-facing MB + % message)`.
-/// Examples handled:
-/// - `[download]  24.5% of   42.10MiB at    6.12MiB/s ETA 00:05` -> `Downloading: 10.8 MB / 44.1 MB (25%)`
-/// - `[download]  24.5% of ~ 70.19MiB at ...` -> `Downloading: 18.0 MB / 73.6 MB (25%)`
-/// - `[download]  100% of   14.28MiB in 00:02` -> `Downloading: 15.0 MB / 15.0 MB (100%)`
-/// - `[download]   10.42MiB at    4.20MiB/s` -> `Downloading: 10.9 MB...`
+fn parse_speed_label(rest: &str) -> Option<String> {
+    let idx = rest.find(" at ")?;
+    let after = rest[idx + 4..].trim_start();
+    let tok = after.split_whitespace().next()?;
+    let rate_part = tok.strip_suffix("/s")?;
+    let mb_s = parse_size_to_mb(rate_part)?;
+    if mb_s >= 0.1 {
+        Some(format!("{mb_s:.1} MB/s"))
+    } else if mb_s > 0.0 {
+        Some(format!("{:.0} KB/s", mb_s * 1000.0))
+    } else {
+        None
+    }
+}
+
+fn parse_eta_label(rest: &str) -> Option<String> {
+    let idx = rest.find(" ETA ")?;
+    let after = rest[idx + 5..].trim_start();
+    let tok = after.split_whitespace().next()?;
+    let parts: Vec<u64> = tok
+        .split(':')
+        .map(|p| p.parse::<u64>().ok())
+        .collect::<Option<Vec<_>>>()?;
+    match parts.as_slice() {
+        [m, s] => {
+            if *m == 0 && *s == 0 {
+                None
+            } else if *m == 0 {
+                Some(format!("{s}s left"))
+            } else {
+                Some(format!("{m}m {s}s left"))
+            }
+        }
+        [h, m, s] => {
+            if *h == 0 && *m == 0 && *s == 0 {
+                None
+            } else if *h == 0 && *m == 0 {
+                Some(format!("{s}s left"))
+            } else if *h == 0 {
+                Some(format!("{m}m {s}s left"))
+            } else {
+                Some(format!("{h}h {m}m left"))
+            }
+        }
+        _ => None,
+    }
+}
+
+/// Parse a download progress line into `(fraction 0..1, rich user-facing MB + % + MB/s + ETA message)`.
+/// Example:
+/// `[download]   8.0% of  102.90MiB at   14.20MiB/s ETA 00:06`
+/// -> `Downloading: 8.6 MB / 107.9 MB (8%)  ·  14.9 MB/s  ·  6s left`
 pub fn parse_download_progress(line: &str) -> Option<(f32, String)> {
     let trimmed = line.trim();
     if !trimmed.starts_with("[download]") {
         return None;
     }
     let rest = trimmed.strip_prefix("[download]")?.trim();
+    let speed = parse_speed_label(rest);
+    let eta = parse_eta_label(rest);
+
+    let append_stats = |mut base: String| -> String {
+        if let Some(ref sp) = speed {
+            base.push_str("  ·  ");
+            base.push_str(sp);
+        }
+        if let Some(ref e) = eta {
+            base.push_str("  ·  ");
+            base.push_str(e);
+        }
+        base
+    };
 
     if let Some(pct_idx) = rest.find('%') {
         let num_str = rest[..pct_idx].trim();
@@ -336,22 +402,75 @@ pub fn parse_download_progress(line: &str) -> Option<(f32, String)> {
                 let done_mb = total_mb * fraction as f64;
                 return Some((
                     fraction,
-                    format!("Downloading: {done_mb:.1} MB / {total_mb:.1} MB ({rounded}%)"),
+                    append_stats(format!(
+                        "Downloading: {done_mb:.1} MB / {total_mb:.1} MB ({rounded}%)"
+                    )),
                 ));
             }
         }
 
-        return Some((fraction, format!("Downloading video ({rounded}%)...")));
+        return Some((
+            fraction,
+            append_stats(format!("Downloading video ({rounded}%)")),
+        ));
     }
 
-    // Fallback: progress line without percentage (e.g. `[download]   10.42MiB at ...`)
+    // Fallback: progress line without percentage (e.g. `[download]   10.42MiB at 4.20MiB/s`)
     if let Some(first_tok) = rest.split_whitespace().next()
         && let Some(done_mb) = parse_size_to_mb(first_tok)
     {
-        return Some((0.0, format!("Downloading: {done_mb:.1} MB...")));
+        return Some((0.0, append_stats(format!("Downloading: {done_mb:.1} MB"))));
     }
 
     None
+}
+
+/// Reject URL-like or generic placeholder strings (`https://...`, `www.`, `watch`, `NA`)
+/// so the editable `Name:` field NEVER gets pre-filled with a raw URL.
+pub fn is_url_or_placeholder_title(s: &str) -> bool {
+    let trimmed = s.trim();
+    if trimmed.is_empty()
+        || trimmed.eq_ignore_ascii_case("na")
+        || trimmed.eq_ignore_ascii_case("none")
+        || trimmed.eq_ignore_ascii_case("watch")
+        || trimmed.eq_ignore_ascii_case("video")
+    {
+        return true;
+    }
+    let lower = trimmed.to_ascii_lowercase();
+    lower.starts_with("http://")
+        || lower.starts_with("https://")
+        || lower.starts_with("www.")
+        || lower.contains("://")
+        || lower.contains("youtube.com/watch")
+        || lower.contains("youtu.be/")
+}
+
+pub fn sanitize_video_title(candidate: &str) -> String {
+    let trimmed = candidate.trim();
+    if is_url_or_placeholder_title(trimmed) {
+        "Imported Video".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn extract_clean_title(root: &serde_json::Value) -> String {
+    for key in [
+        "title",
+        "fulltitle",
+        "track",
+        "alt_title",
+        "webpage_url_basename",
+    ] {
+        if let Some(val) = root.get(key).and_then(|v| v.as_str()) {
+            let trimmed = val.trim();
+            if !is_url_or_placeholder_title(trimmed) {
+                return trimmed.to_string();
+            }
+        }
+    }
+    "Imported Video".to_string()
 }
 
 /// Parse video metadata JSON (`-J`) into available resolution tiers (`480p`..`4K`) and FPS capabilities.
@@ -361,13 +480,7 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
     let root: serde_json::Value =
         serde_json::from_str(json_str).context("Failed to read video quality information")?;
 
-    let title = root
-        .get("title")
-        .and_then(|v| v.as_str())
-        .map(str::trim)
-        .filter(|s| !s.is_empty())
-        .unwrap_or("Imported Video")
-        .to_string();
+    let title = extract_clean_title(&root);
 
     let mut video_streams: Vec<(u32, f64)> = Vec::new();
     if let Some(formats) = root.get("formats").and_then(|v| v.as_array()) {
@@ -931,13 +1044,16 @@ where
         .or_else(|| find_newest_video(out_dir, started_at))
         .context("Download finished, but the saved video file could not be located.")?;
 
-    let title = final_title.unwrap_or_else(|| {
-        resolved_path
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .unwrap_or("YouTube Wallpaper")
-            .replace('_', " ")
-    });
+    let title = final_title
+        .filter(|t| !is_url_or_placeholder_title(t))
+        .unwrap_or_else(|| {
+            let stem = resolved_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or("Imported Video")
+                .replace('_', " ");
+            sanitize_video_title(&stem)
+        });
 
     Ok(SingleDownloadOutcome::Downloaded {
         path: resolved_path,
@@ -1487,19 +1603,59 @@ mod tests {
     }
 
     #[test]
-    fn parses_download_progress_with_mb_and_no_jargon() {
-        let line = "[download]  25.0% of   40.00MiB at    6.12MiB/s ETA 00:05";
+    fn parses_download_progress_with_mb_speed_eta_and_no_jargon() {
+        let line = "[download]   8.0% of  102.90MiB at   14.20MiB/s ETA 00:06";
         let (frac, msg) = parse_download_progress(line).expect("should parse progress");
-        assert!((frac - 0.25).abs() < 0.001);
+        assert!((frac - 0.08).abs() < 0.001);
         assert!(msg.starts_with("Downloading: "));
         assert!(msg.contains("MB / "));
-        assert!(msg.contains("(25%)"));
+        assert!(msg.contains("(8%)"));
+        assert!(msg.contains("MB/s"));
+        assert!(msg.contains("6s left"));
         assert!(!msg.to_lowercase().contains("yt-dlp"));
 
-        let approx = "[download]  50.0% of ~ 60.00MB at 5.00MB/s";
+        let approx = "[download]  50.0% of ~ 60.00MB at 5.00MB/s ETA 01:25";
         let (frac2, msg2) = parse_download_progress(approx).expect("should parse approx size");
         assert!((frac2 - 0.5).abs() < 0.001);
-        assert_eq!(msg2, "Downloading: 30.0 MB / 60.0 MB (50%)");
+        assert_eq!(
+            msg2,
+            "Downloading: 30.0 MB / 60.0 MB (50%)  ·  5.0 MB/s  ·  1m 25s left"
+        );
+
+        let args = build_download_args(
+            "https://www.youtube.com/watch?v=k0VArOdAFOs",
+            Path::new("."),
+            "best",
+            None,
+        );
+        assert!(args.windows(2).any(|w| w == ["--concurrent-fragments", "8"]));
+        assert!(args.windows(2).any(|w| w == ["--buffer-size", "16K"]));
+        assert!(args.windows(2).any(|w| w == ["--http-chunk-size", "10M"]));
+    }
+
+    #[test]
+    fn rejects_raw_urls_as_video_title_and_falls_back_cleanly() {
+        let url_as_title = r#"{
+            "id": "k0VArOdAFOs",
+            "title": "https://www.youtube.com/watch?v=k0VArOdAFOs",
+            "fulltitle": "Fight Club x F1 - Powerhouse EDIT",
+            "formats": [{"vcodec": "avc1", "width": 1920, "height": 1080, "fps": 60}]
+        }"#;
+        let info =
+            parse_video_metadata_json("https://www.youtube.com/watch?v=k0VArOdAFOs", url_as_title)
+                .expect("should parse metadata");
+        assert_eq!(info.title, "Fight Club x F1 - Powerhouse EDIT");
+
+        let only_url = r#"{
+            "id": "k0VArOdAFOs",
+            "title": "https://www.youtube.com/watch?v=k0VArOdAFOs",
+            "webpage_url_basename": "watch",
+            "formats": [{"vcodec": "avc1", "width": 1920, "height": 1080, "fps": 60}]
+        }"#;
+        let info2 =
+            parse_video_metadata_json("https://www.youtube.com/watch?v=k0VArOdAFOs", only_url)
+                .expect("should fallback to Imported Video");
+        assert_eq!(info2.title, "Imported Video");
     }
 
     #[test]
