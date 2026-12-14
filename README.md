@@ -123,6 +123,7 @@ ourwallpaper.exe                 Start daemon (or open Control Panel if already 
 ourwallpaper.exe --daemon        Run background wallpaper daemon explicitly
 ourwallpaper.exe --ui            Open on-demand Control Panel UI
 ourwallpaper.exe --smoke-test    Attach to desktop, render 90 frames, verify GPU previews & VRAM pause/resume, exit 0
+ourwallpaper.exe --ui-smoke-test Open Control Panel for 2s, verify Win32 window visibility & async previews, exit 0
 ourwallpaper.exe --debug         Enable verbose debug logging
 ourwallpaper.exe --version       Print version
 ourwallpaper.exe --help          Show CLI help

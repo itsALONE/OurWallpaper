@@ -7,14 +7,16 @@ use crate::ipc::{DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, IpcSe
 use crate::monitor::activity::ActivityMonitor;
 use crate::platform::startup::{is_start_with_windows_enabled, set_start_with_windows};
 use crate::platform::win32_desktop::{
-    cleanup_desktop_and_restore_wallpaper, current_process_ram_mb, discover_desktop_host,
-    pump_win32_messages, request_shutdown, shutdown_requested, trim_working_set,
+    bring_window_to_foreground, cleanup_desktop_and_restore_wallpaper, current_process_ram_mb,
+    discover_desktop_host, pump_win32_messages, request_shutdown, shutdown_requested,
+    trim_working_set,
 };
 use crate::tray::{SystemTray, TrayAction};
+use crate::ui::CONTROL_PANEL_TITLE;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
 use std::os::windows::process::CommandExt;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -25,13 +27,22 @@ struct VideoSlot {
     scratch: Vec<u8>,
 }
 
-/// Launch the on-demand `--ui` Control Panel process without opening a console window.
-pub fn spawn_ui_process(existing: &mut Option<Child>) {
+/// Launch the on-demand `--ui` Control Panel process without opening a console window,
+/// or bring an already-open Control Panel window to the foreground.
+///
+/// Explicitly sets `Stdio::null()` on stdin/stdout/stderr so spawning after `FreeConsole()`
+/// never hits Windows `ERROR_NOT_SUPPORTED (os error 50)`.
+pub fn spawn_ui_process(existing: &mut Option<Child>) -> Result<()> {
+    if bring_window_to_foreground(CONTROL_PANEL_TITLE) {
+        log::info!("Brought existing OurWallpaper Control Panel window to foreground");
+        return Ok(());
+    }
+
     if let Some(child) = existing.as_mut() {
         match child.try_wait() {
             Ok(None) => {
-                // Control Panel UI is already open.
-                return;
+                // Process is still initializing its window; avoid spawning a duplicate.
+                return Ok(());
             }
             _ => {
                 *existing = None;
@@ -39,20 +50,22 @@ pub fn spawn_ui_process(existing: &mut Option<Child>) {
         }
     }
 
-    if let Ok(exe) = std::env::current_exe() {
-        match Command::new(exe)
-            .arg("--ui")
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-        {
-            Ok(child) => {
-                *existing = Some(child);
-            }
-            Err(err) => {
-                log::error!("Failed to spawn OurWallpaper Control Panel UI: {err}");
-            }
-        }
-    }
+    let exe = std::env::current_exe().context("Failed to locate ourwallpaper.exe")?;
+    let child = Command::new(&exe)
+        .arg("--ui")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+        .with_context(|| format!("Failed to spawn Control Panel UI ({})", exe.display()))?;
+
+    log::info!(
+        "Spawned OurWallpaper Control Panel UI (PID={})",
+        child.id()
+    );
+    *existing = Some(child);
+    Ok(())
 }
 
 pub fn run_daemon() -> Result<()> {
@@ -106,7 +119,12 @@ pub fn run_daemon() -> Result<()> {
         if let Some(ref tray_icon) = tray {
             for action in tray_icon.poll_actions() {
                 match action {
-                    TrayAction::OpenUi => spawn_ui_process(&mut ui_child),
+                    TrayAction::OpenUi => {
+                        if let Err(err) = spawn_ui_process(&mut ui_child) {
+                            log::error!("{err:#}");
+                            last_error = Some(err.to_string());
+                        }
+                    }
                     TrayAction::TogglePause => {
                         manual_paused = !manual_paused;
                         tray_icon.set_paused_label(manual_paused);
@@ -147,10 +165,14 @@ pub fn run_daemon() -> Result<()> {
         while let Ok(cmd) = ipc.rx.try_recv() {
             let reply = match cmd.request {
                 IpcRequest::Ping => IpcResponse::Ok,
-                IpcRequest::OpenUi => {
-                    spawn_ui_process(&mut ui_child);
-                    IpcResponse::Ok
-                }
+                IpcRequest::OpenUi => match spawn_ui_process(&mut ui_child) {
+                    Ok(()) => IpcResponse::Ok,
+                    Err(err) => {
+                        let msg = format!("{err:#}");
+                        log::error!("{msg}");
+                        IpcResponse::Error { message: msg }
+                    }
+                },
                 IpcRequest::GetStatus => {
                     for slot in video_slots.values() {
                         if let Some(err) = slot.decoder.last_error() {

@@ -17,7 +17,8 @@ use windows::Win32::Graphics::Gdi::{
     RedrawWindow, ScreenToClient,
 };
 use windows::Win32::System::Console::{
-    FreeConsole, GetConsoleProcessList, GetConsoleWindow, SetConsoleCtrlHandler,
+    FreeConsole, GetConsoleProcessList, GetConsoleWindow, STD_ERROR_HANDLE, STD_INPUT_HANDLE,
+    STD_OUTPUT_HANDLE, SetConsoleCtrlHandler, SetStdHandle,
 };
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{
@@ -30,15 +31,15 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
-    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, HWND_BOTTOM, LWA_ALPHA, MSG, PM_REMOVE,
-    PeekMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
-    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
-    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetLayeredWindowAttributes,
-    SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
-    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WNDCLASSEXW, WS_CHILD,
-    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
-    WS_POPUP, WS_VISIBLE,
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
+    IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
+    SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER,
+    SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
+    SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS,
+    SendMessageTimeoutW, SetForegroundWindow, SetLayeredWindowAttributes, SetParent,
+    SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW, TranslateMessage,
+    WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -155,18 +156,77 @@ pub fn enable_dpi_awareness() {
 
 /// Detach an auto-created console window when launched by double-click or Windows Startup
 /// (only if this process is the sole owner of the console; preserves parent terminal for CLI runs).
-pub fn detach_console_if_owned() {
+///
+/// Critical Windows fix: After `FreeConsole()`, we MUST clear the PEB standard handles via
+/// `SetStdHandle(..., NULL)`. Otherwise Windows leaves stale ConDrv handles in the PEB, which
+/// causes two nasty bugs:
+/// 1. `std::process::Command::spawn()` fails with `ERROR_NOT_SUPPORTED (os error 50)` when
+///    attempting to duplicate inherited handles.
+/// 2. Subsequent file opens (like `ourwallpaper.log`) can reuse the freed stderr handle index.
+///
+/// Returns `true` if the console was detached (so logging should not echo to stderr).
+pub fn detach_console_if_owned() -> bool {
     unsafe {
         let console = GetConsoleWindow();
         if console.is_invalid() {
-            return;
+            return false;
         }
         let mut pids = [0u32; 4];
         let count = GetConsoleProcessList(&mut pids);
         if count == 1 {
             let _ = ShowWindow(console, SW_HIDE);
             let _ = FreeConsole();
+            let null_handle = HANDLE::default();
+            let _ = SetStdHandle(STD_INPUT_HANDLE, null_handle);
+            let _ = SetStdHandle(STD_OUTPUT_HANDLE, null_handle);
+            let _ = SetStdHandle(STD_ERROR_HANDLE, null_handle);
+            return true;
         }
+        false
+    }
+}
+
+/// Find an existing OurWallpaper Control Panel window and bring it cleanly to the foreground.
+pub fn bring_window_to_foreground(title: &str) -> bool {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr()))
+            && !hwnd.is_invalid()
+        {
+            let _ = ShowWindow(hwnd, SW_RESTORE);
+            let _ = SetForegroundWindow(hwnd);
+            return true;
+        }
+        false
+    }
+}
+
+/// Inspect a top-level window by exact title: returns `Some((hwnd_raw, is_visible, left, top, right, bottom))`.
+pub fn inspect_window_by_title(title: &str) -> Option<(isize, bool, i32, i32, i32, i32)> {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let hwnd = FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr())).ok()?;
+        if hwnd.is_invalid() {
+            return None;
+        }
+        let visible = IsWindowVisible(hwnd).as_bool();
+        let mut rc = RECT::default();
+        GetWindowRect(hwnd, &mut rc).ok()?;
+        Some((hwnd.0 as isize, visible, rc.left, rc.top, rc.right, rc.bottom))
+    }
+}
+
+/// Return the primary monitor bounds `(x, y, width, height)` for centering UI windows on-screen.
+pub fn primary_monitor_bounds() -> (i32, i32, u32, u32) {
+    let monitors = enumerate_monitors();
+    let primary = monitors
+        .iter()
+        .find(|m| m.is_primary)
+        .or_else(|| monitors.first());
+    if let Some(m) = primary {
+        (m.x, m.y, m.width, m.height)
+    } else {
+        (0, 0, 1920, 1080)
     }
 }
 

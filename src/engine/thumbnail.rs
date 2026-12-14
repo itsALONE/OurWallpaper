@@ -14,6 +14,22 @@ pub fn render_builtin_shader_thumbnails(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
 ) -> Result<HashMap<String, Vec<u8>>> {
+    let mut results = HashMap::with_capacity(BUILTIN_SHADERS.len());
+    render_builtin_shader_thumbnails_streaming(device, queue, |id, rgba| {
+        results.insert(id, rgba);
+    })?;
+    Ok(results)
+}
+
+/// Stream offscreen `240x135` RGBA snapshots one by one to a callback (ideal for async UI background threads).
+pub fn render_builtin_shader_thumbnails_streaming<F>(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    mut on_ready: F,
+) -> Result<()>
+where
+    F: FnMut(String, Vec<u8>),
+{
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let unpadded_row = THUMB_WIDTH * 4; // 960 bytes
     let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT; // 256 bytes
@@ -62,8 +78,6 @@ pub fn render_builtin_shader_thumbnails(
         immediate_size: 0,
     });
 
-    let mut results = HashMap::with_capacity(BUILTIN_SHADERS.len());
-
     for shader in BUILTIN_SHADERS {
         let rgba = render_single_shader_thumb(
             device,
@@ -78,10 +92,10 @@ pub fn render_builtin_shader_thumbnails(
             unpadded_row,
             padded_row,
         )?;
-        results.insert(shader.id.to_string(), rgba);
+        on_ready(shader.id.to_string(), rgba);
     }
 
-    Ok(results)
+    Ok(())
 }
 
 /// Fallback helper that creates a temporary headless `wgpu` device if no shared device is available.
@@ -377,5 +391,31 @@ mod tests {
                 non_zero_rgb
             );
         }
+
+        // Verify aurora_veil has smooth vertical transitions across the sky (no abrupt horizontal seam).
+        let aurora = thumbs.get("aurora_veil").expect("aurora_veil thumb");
+        let w = THUMB_WIDTH as usize;
+        let row_luma = |y: usize| -> f32 {
+            let mut sum = 0.0f32;
+            for x in 0..w {
+                let i = (y * w + x) * 4;
+                sum += 0.299 * aurora[i] as f32
+                    + 0.587 * aurora[i + 1] as f32
+                    + 0.114 * aurora[i + 2] as f32;
+            }
+            sum / w as f32
+        };
+
+        let mut max_sky_row_delta = 0.0f32;
+        for y in 12..(THUMB_HEIGHT as usize - 28) {
+            let delta = (row_luma(y) - row_luma(y - 1)).abs();
+            if delta > max_sky_row_delta {
+                max_sky_row_delta = delta;
+            }
+        }
+        assert!(
+            max_sky_row_delta < 12.0,
+            "Detected sharp horizontal seam in aurora_veil sky (max row luma jump = {max_sky_row_delta:.2})"
+        );
     }
 }

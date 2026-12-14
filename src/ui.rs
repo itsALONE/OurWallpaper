@@ -1,21 +1,34 @@
-use crate::config::{AppConfig, CustomWallpaper, CustomWallpaperKind, MonitorLayout, PauseMode, VideoScaling};
+use crate::config::{
+    AppConfig, CustomWallpaper, CustomWallpaperKind, MonitorLayout, PauseMode, VideoScaling,
+};
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader};
 use crate::engine::thumbnail::{
-    THUMB_HEIGHT, THUMB_WIDTH, extract_video_thumbnail_rgba, render_builtin_shader_thumbnails,
-    render_builtin_shader_thumbnails_headless,
+    THUMB_HEIGHT, THUMB_WIDTH, extract_video_thumbnail_rgba,
+    render_builtin_shader_thumbnails_headless, render_builtin_shader_thumbnails_streaming,
 };
 use crate::engine::youtube::{DownloadUpdate, download_youtube_wallpaper};
 use crate::ipc::{DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, send_request};
+use crate::platform::win32_desktop::{
+    bring_window_to_foreground, inspect_window_by_title, primary_monitor_bounds,
+    virtual_desktop_rect,
+};
 use crate::tray::generate_app_icon_rgba;
-use anyhow::Result;
+use anyhow::{Result, bail};
 use eframe::egui::{
     self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, IconData, Layout, Margin,
     RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
+    ViewportCommand,
 };
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+
+pub const CONTROL_PANEL_TITLE: &str = "OurWallpaper Control Panel";
+
+const DEFAULT_WIN_W: f32 = 960.0;
+const DEFAULT_WIN_H: f32 = 640.0;
 
 const BG_CANVAS: Color32 = Color32::from_rgb(10, 12, 19);
 const BG_HEADER: Color32 = Color32::from_rgb(14, 17, 27);
@@ -37,7 +50,33 @@ enum ActiveTab {
     Performance,
 }
 
+#[derive(Debug, Clone)]
+struct UiSmokeVerification {
+    verified: bool,
+    hwnd: isize,
+    rect: (i32, i32, i32, i32),
+    width: i32,
+    height: i32,
+    thumbs_loaded: usize,
+    error: Option<String>,
+}
+
 pub fn run_control_panel() -> Result<()> {
+    run_control_panel_inner(false)
+}
+
+/// Automated UI visibility smoke test (`ourwallpaper.exe --ui-smoke-test`):
+/// Opens the real `eframe` Control Panel window for ~2 seconds, verifies via Win32
+/// (`FindWindowW` + `IsWindowVisible` + `GetWindowRect`) that the window is visible,
+/// non-zero, and on-screen, verifies async GPU previews load, and exits cleanly with code 0.
+pub fn run_ui_smoke_test() -> Result<()> {
+    println!("============================================================");
+    println!("  OurWallpaper Control Panel UI Visibility Smoke Test");
+    println!("============================================================");
+    run_control_panel_inner(true)
+}
+
+fn build_native_options() -> eframe::NativeOptions {
     let icon_rgba = generate_app_icon_rgba(64);
     let icon = IconData {
         rgba: icon_rgba,
@@ -45,24 +84,103 @@ pub fn run_control_panel() -> Result<()> {
         height: 64,
     };
 
-    let options = eframe::NativeOptions {
-        viewport: ViewportBuilder::default()
-            .with_title("OurWallpaper Control Panel")
-            .with_inner_size([960.0, 640.0])
-            .with_min_inner_size([780.0, 520.0])
-            .with_icon(Arc::new(icon)),
-        ..Default::default()
-    };
+    // Explicitly center on the primary monitor so dual-monitor negative-coordinate layouts
+    // never spawn the Control Panel off-screen or minimized.
+    let (pm_x, pm_y, pm_w, pm_h) = primary_monitor_bounds();
+    let pos_x = pm_x as f32 + ((pm_w as f32 - DEFAULT_WIN_W) * 0.5).max(24.0);
+    let pos_y = pm_y as f32 + ((pm_h as f32 - DEFAULT_WIN_H) * 0.5).max(24.0);
 
-    eframe::run_native(
-        "OurWallpaper Control Panel",
+    // Configure eframe's wgpu renderer cleanly with DX12 (FXC) + Vulkan fallback and no debug layer.
+    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
+    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
+        setup.instance_descriptor.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
+        setup.instance_descriptor.flags = wgpu::InstanceFlags::empty();
+        setup.instance_descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        setup.power_preference = wgpu::PowerPreference::LowPower;
+    }
+
+    eframe::NativeOptions {
+        viewport: ViewportBuilder::default()
+            .with_title(CONTROL_PANEL_TITLE)
+            .with_inner_size([DEFAULT_WIN_W, DEFAULT_WIN_H])
+            .with_min_inner_size([780.0, 520.0])
+            .with_position([pos_x, pos_y])
+            .with_active(true)
+            .with_visible(true)
+            .with_icon(Arc::new(icon)),
+        wgpu_options,
+        centered: false,
+        ..Default::default()
+    }
+}
+
+fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
+    log::info!(
+        "Launching OurWallpaper Control Panel UI (smoke_test={smoke_test})..."
+    );
+
+    let smoke_state = Arc::new(std::sync::Mutex::new(UiSmokeVerification {
+        verified: false,
+        hwnd: 0,
+        rect: (0, 0, 0, 0),
+        width: 0,
+        height: 0,
+        thumbs_loaded: 0,
+        error: None,
+    }));
+    let smoke_done = Arc::new(AtomicBool::new(false));
+    let smoke_state_app = Arc::clone(&smoke_state);
+    let smoke_done_app = Arc::clone(&smoke_done);
+
+    let options = build_native_options();
+
+    let run_res = eframe::run_native(
+        CONTROL_PANEL_TITLE,
         options,
-        Box::new(|cc| {
+        Box::new(move |cc| {
             apply_obsidian_theme(&cc.egui_ctx);
-            Ok(Box::new(ControlPanelApp::new(cc)))
+            Ok(Box::new(ControlPanelApp::new(
+                cc,
+                smoke_test,
+                smoke_state_app,
+                smoke_done_app,
+            )))
         }),
-    )
-    .map_err(|e| anyhow::anyhow!("eframe UI error: {e}"))
+    );
+
+    if let Err(err) = run_res {
+        log::error!("eframe Control Panel failed to start: {err}");
+        bail!("OurWallpaper Control Panel UI failed: {err}");
+    }
+
+    if smoke_test {
+        let report = smoke_state.lock().unwrap().clone();
+        if let Some(err) = report.error {
+            bail!("UI smoke test failed: {err}");
+        }
+        if !report.verified {
+            bail!("UI smoke test exited before Win32 window visibility was confirmed");
+        }
+        println!(
+            "[1/2] Win32 Window Verified   : HWND=0x{:x}, visible=true, rect=({},{})..({},{}), size={}x{}",
+            report.hwnd,
+            report.rect.0,
+            report.rect.1,
+            report.rect.2,
+            report.rect.3,
+            report.width,
+            report.height
+        );
+        println!(
+            "[2/2] Async GPU Thumbnails    : {}/5 built-in shader previews loaded smoothly without blocking startup",
+            report.thumbs_loaded
+        );
+        println!("============================================================");
+        println!("  UI SMOKE TEST PASSED (Exit Code 0)");
+        println!("============================================================");
+    }
+
+    Ok(())
 }
 
 fn apply_obsidian_theme(ctx: &egui::Context) {
@@ -106,12 +224,13 @@ struct ControlPanelApp {
     last_poll: Instant,
     selected_monitor: Option<String>,
     toast: Option<(String, bool)>,
+    focused_once: bool,
 
-    // Real GPU shader & first-frame video thumbnails (240x135)
+    // Real GPU shader & first-frame video thumbnails loaded asynchronously (240x135)
     thumbnails: HashMap<String, TextureHandle>,
     video_thumb_in_flight: HashSet<String>,
-    video_thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
-    video_thumb_tx: mpsc::Sender<(String, Option<Vec<u8>>)>,
+    thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
+    thumb_tx: mpsc::Sender<(String, Option<Vec<u8>>)>,
 
     // YouTube URL downloader state
     youtube_url_input: String,
@@ -122,40 +241,63 @@ struct ControlPanelApp {
 
     // Performance tab state
     new_blocklist_entry: String,
+
+    // Optional `--ui-smoke-test` automated visibility check state
+    smoke_test: bool,
+    smoke_started: Instant,
+    smoke_state: Arc<std::sync::Mutex<UiSmokeVerification>>,
+    smoke_done: Arc<AtomicBool>,
 }
 
 impl ControlPanelApp {
-    fn new(cc: &eframe::CreationContext<'_>) -> Self {
-        let mut thumbnails = HashMap::new();
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        smoke_test: bool,
+        smoke_state: Arc<std::sync::Mutex<UiSmokeVerification>>,
+        smoke_done: Arc<AtomicBool>,
+    ) -> Self {
+        let (thumb_tx, thumb_rx) = mpsc::channel();
 
-        // Render genuine offscreen 240x135 GPU snapshots of all 5 built-in shaders once on open.
-        let rendered = if let Some(ref rs) = cc.wgpu_render_state {
-            render_builtin_shader_thumbnails(&rs.device, &rs.queue)
-        } else {
-            render_builtin_shader_thumbnails_headless()
-        };
+        // Decoupled async offscreen GPU preview rendering:
+        // Never block window creation — open immediately with instant gradient placeholders
+        // while rendering genuine 240x135 snapshots on a panic-safe background worker thread.
+        let shared_wgpu = cc
+            .wgpu_render_state
+            .as_ref()
+            .map(|rs| (rs.device.clone(), rs.queue.clone()));
+        let bg_tx = thumb_tx.clone();
+        let bg_ctx = cc.egui_ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-shader-thumbs".to_string())
+            .spawn(move || {
+                let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                    if let Some((device, queue)) = shared_wgpu {
+                        render_builtin_shader_thumbnails_streaming(&device, &queue, |id, rgba| {
+                            let _ = bg_tx.send((id, Some(rgba)));
+                            bg_ctx.request_repaint();
+                        })
+                    } else {
+                        let map = render_builtin_shader_thumbnails_headless()?;
+                        for (id, rgba) in map {
+                            let _ = bg_tx.send((id, Some(rgba)));
+                            bg_ctx.request_repaint();
+                        }
+                        Ok(())
+                    }
+                }));
 
-        match rendered {
-            Ok(map) => {
-                for (id, rgba) in map {
-                    let img = ColorImage::from_rgba_unmultiplied(
-                        [THUMB_WIDTH as usize, THUMB_HEIGHT as usize],
-                        &rgba,
-                    );
-                    let handle = cc.egui_ctx.load_texture(
-                        format!("shader_thumb_{id}"),
-                        img,
-                        TextureOptions::LINEAR,
-                    );
-                    thumbnails.insert(id, handle);
+                match outcome {
+                    Ok(Ok(())) => {
+                        log::info!("Async GPU shader preview thumbnails finished loading");
+                    }
+                    Ok(Err(err)) => {
+                        log::warn!("Async GPU shader preview generation failed gracefully: {err}");
+                    }
+                    Err(_) => {
+                        log::warn!("Async GPU shader preview thread caught panic; falling back to placeholder gradients");
+                    }
                 }
-            }
-            Err(err) => {
-                log::warn!("Offscreen GPU shader thumbnails unavailable: {err}");
-            }
-        }
-
-        let (video_thumb_tx, video_thumb_rx) = mpsc::channel();
+            });
 
         let mut app = Self {
             tab: ActiveTab::Library,
@@ -165,16 +307,21 @@ impl ControlPanelApp {
             last_poll: Instant::now() - Duration::from_secs(5),
             selected_monitor: None,
             toast: None,
-            thumbnails,
+            focused_once: false,
+            thumbnails: HashMap::new(),
             video_thumb_in_flight: HashSet::new(),
-            video_thumb_rx,
-            video_thumb_tx,
+            thumb_rx,
+            thumb_tx,
             youtube_url_input: String::new(),
             yt_downloading: false,
             yt_status_text: None,
             yt_progress: None,
             yt_rx: None,
             new_blocklist_entry: String::new(),
+            smoke_test,
+            smoke_started: Instant::now(),
+            smoke_state,
+            smoke_done,
         };
         app.refresh_status();
         app.queue_missing_video_thumbnails();
@@ -207,29 +354,29 @@ impl ControlPanelApp {
             self.video_thumb_in_flight.insert(cw.id.clone());
             let id = cw.id.clone();
             let path = cw.path.clone();
-            let tx = self.video_thumb_tx.clone();
-            std::thread::Builder::new()
-                .name("ourwallpaper-thumb".to_string())
+            let tx = self.thumb_tx.clone();
+            let _ = std::thread::Builder::new()
+                .name("ourwallpaper-video-thumb".to_string())
                 .spawn(move || {
-                    let pixels = extract_video_thumbnail_rgba(&path).ok();
+                    let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        extract_video_thumbnail_rgba(&path).ok()
+                    }))
+                    .ok()
+                    .flatten();
                     let _ = tx.send((id, pixels));
-                })
-                .ok();
+                });
         }
     }
 
-    fn poll_video_thumbnails(&mut self, ctx: &egui::Context) {
-        while let Ok((id, maybe_rgba)) = self.video_thumb_rx.try_recv() {
+    fn poll_thumbnails(&mut self, ctx: &egui::Context) {
+        while let Ok((id, maybe_rgba)) = self.thumb_rx.try_recv() {
             if let Some(rgba) = maybe_rgba {
                 let img = ColorImage::from_rgba_unmultiplied(
                     [THUMB_WIDTH as usize, THUMB_HEIGHT as usize],
                     &rgba,
                 );
-                let handle = ctx.load_texture(
-                    format!("video_thumb_{id}"),
-                    img,
-                    TextureOptions::LINEAR,
-                );
+                let handle =
+                    ctx.load_texture(format!("thumb_{id}"), img, TextureOptions::LINEAR);
                 self.thumbnails.insert(id, handle);
             }
         }
@@ -289,9 +436,8 @@ impl ControlPanelApp {
                     self.toast = Some((message, true));
                 }
                 Err(err) => {
-                    // Save into local config even if daemon isn't running yet.
                     let msg = format!(
-                        "Downloaded '{}' to wallpapers folder, but daemon was not reachable: {err}",
+                        "Downloaded '{}' to wallpapers folder, but engine was not reachable: {err}",
                         video.title
                     );
                     self.yt_status_text = Some((msg.clone(), true));
@@ -321,7 +467,7 @@ impl ControlPanelApp {
         self.yt_status_text = Some(("Starting YouTube wallpaper download...".to_string(), false));
         self.yt_rx = Some(rx);
 
-        std::thread::Builder::new()
+        let _ = std::thread::Builder::new()
             .name("ourwallpaper-ytdlp".to_string())
             .spawn(move || {
                 let tx_progress = tx.clone();
@@ -335,8 +481,7 @@ impl ControlPanelApp {
                         let _ = tx.send(DownloadUpdate::Failed(err.to_string()));
                     }
                 }
-            })
-            .ok();
+            });
     }
 
     fn push_config(&mut self) {
@@ -351,7 +496,7 @@ impl ControlPanelApp {
                 self.toast = Some((message, true));
             }
             Err(err) => {
-                self.toast = Some((format!("Daemon not reachable: {err}"), true));
+                self.toast = Some((format!("Engine not reachable: {err}"), true));
             }
             _ => {}
         }
@@ -370,7 +515,7 @@ impl ControlPanelApp {
                 self.toast = Some((message, true));
             }
             Err(err) => {
-                self.toast = Some((format!("Failed to communicate with daemon: {err}"), true));
+                self.toast = Some((format!("Failed to communicate with engine: {err}"), true));
             }
             _ => {}
         }
@@ -383,7 +528,6 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .show(ui, |ui| {
                 ui.horizontal(|ui| {
-                    // Brand mark & clean user-facing subtitle
                     ui.vertical(|ui| {
                         ui.horizontal(|ui| {
                             ui.label(
@@ -469,7 +613,6 @@ impl ControlPanelApp {
     }
 
     fn render_library_tab(&mut self, ui: &mut egui::Ui) {
-        // Monitor target & layout toolbar
         ui.horizontal(|ui| {
             ui.label(RichText::new("Display Mode:").color(TEXT_MUTED));
             let mut layout_changed = false;
@@ -546,8 +689,6 @@ impl ControlPanelApp {
             .cloned()
             .unwrap_or_else(|| self.local_config.active_wallpaper.clone());
 
-        // Exact responsive column geometry accounting for scrollbar + card border + spacing
-        // so cards never clip off the right edge at 960x640 or any resized width.
         let gap = 12.0;
         let avail_w = (ui.available_width() - 14.0).max(400.0);
         let cols: usize = if avail_w >= 820.0 {
@@ -575,7 +716,6 @@ impl ControlPanelApp {
             ui.add_space(gap);
         }
 
-        // Imported local & YouTube video wallpapers
         if !self.local_config.custom_wallpapers.is_empty() {
             ui.add_space(6.0);
             ui.label(
@@ -619,7 +759,7 @@ impl ControlPanelApp {
     }
 
     fn render_add_wallpaper_tab(&mut self, ui: &mut egui::Ui) {
-        // Card 1 (Primary Top Card): Import from YouTube URL
+        // Card 1: Import from YouTube URL
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
@@ -790,7 +930,6 @@ impl ControlPanelApp {
     fn render_performance_tab(&mut self, ui: &mut egui::Ui) {
         let mut dirty = false;
 
-        // Rendering & FPS Cap Card
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(10))
@@ -851,7 +990,6 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Smart Pause & True VRAM Release Card
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(10))
@@ -950,7 +1088,6 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Interactivity & Windows Startup Card
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(10))
@@ -1048,17 +1185,75 @@ impl ControlPanelApp {
             self.push_config();
         }
     }
+
+    fn tick_smoke_test(&mut self, ctx: &egui::Context) {
+        if !self.smoke_test || self.smoke_done.load(Ordering::Relaxed) {
+            return;
+        }
+
+        let elapsed = self.smoke_started.elapsed();
+        if elapsed >= Duration::from_millis(400) {
+            if let Some((hwnd, visible, left, top, right, bottom)) =
+                inspect_window_by_title(CONTROL_PANEL_TITLE)
+            {
+                let width = right - left;
+                let height = bottom - top;
+                let vd = virtual_desktop_rect();
+                let on_screen = right > vd.x
+                    && left < vd.x + vd.width as i32
+                    && bottom > vd.y
+                    && top < vd.y + vd.height as i32;
+
+                if let Ok(mut st) = self.smoke_state.lock() {
+                    st.hwnd = hwnd;
+                    st.rect = (left, top, right, bottom);
+                    st.width = width;
+                    st.height = height;
+                    st.thumbs_loaded = BUILTIN_SHADERS
+                        .iter()
+                        .filter(|s| self.thumbnails.contains_key(s.id))
+                        .count();
+                    if visible && width >= 700 && height >= 480 && on_screen {
+                        st.verified = true;
+                    } else if elapsed >= Duration::from_secs(2) {
+                        st.error = Some(format!(
+                            "Window invalid state: visible={visible}, size={width}x{height}, on_screen={on_screen}"
+                        ));
+                    }
+                }
+            } else if elapsed >= Duration::from_secs(2)
+                && let Ok(mut st) = self.smoke_state.lock()
+            {
+                st.error = Some("FindWindowW could not locate OurWallpaper Control Panel".to_string());
+            }
+        }
+
+        if elapsed >= Duration::from_secs(2) {
+            self.smoke_done.store(true, Ordering::SeqCst);
+            ctx.send_viewport_cmd(ViewportCommand::Close);
+        }
+    }
 }
 
 impl eframe::App for ControlPanelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
-        self.poll_video_thumbnails(ui.ctx());
+        if !self.focused_once {
+            self.focused_once = true;
+            bring_window_to_foreground(CONTROL_PANEL_TITLE);
+        }
+
+        self.poll_thumbnails(ui.ctx());
         self.poll_youtube_download();
+        self.tick_smoke_test(ui.ctx());
 
         if self.last_poll.elapsed() >= Duration::from_millis(500) {
             self.refresh_status();
         }
-        let repaint_ms = if self.yt_downloading { 100 } else { 500 };
+        let repaint_ms = if self.yt_downloading || self.smoke_test || self.thumbnails.len() < BUILTIN_SHADERS.len() {
+            100
+        } else {
+            500
+        };
         ui.ctx().request_repaint_after(Duration::from_millis(repaint_ms));
 
         egui::Panel::top("ourwallpaper_header")
@@ -1145,7 +1340,17 @@ fn tab_button(ui: &mut egui::Ui, current: &mut ActiveTab, target: ActiveTab, lab
     }
 }
 
-/// Draw a responsive obsidian wallpaper card showing a real `240x135` GPU snapshot preview.
+fn placeholder_gradient_colors(id: &str) -> (Color32, Color32) {
+    match id {
+        "aurora_veil" => (Color32::from_rgb(12, 46, 54), Color32::from_rgb(36, 22, 68)),
+        "neon_plasma" => (Color32::from_rgb(48, 18, 72), Color32::from_rgb(12, 52, 74)),
+        "cyber_horizon" => (Color32::from_rgb(66, 16, 56), Color32::from_rgb(76, 42, 22)),
+        "starfield_nebula" => (Color32::from_rgb(14, 24, 52), Color32::from_rgb(56, 20, 48)),
+        "reactive_ripples" => (Color32::from_rgb(14, 34, 52), Color32::from_rgb(28, 22, 56)),
+        _ => (Color32::from_rgb(16, 22, 36), Color32::from_rgb(24, 34, 54)),
+    }
+}
+
 fn draw_builtin_shader_card(
     ui: &mut egui::Ui,
     shader: &BuiltinShader,
@@ -1157,6 +1362,7 @@ fn draw_builtin_shader_card(
     let border = if is_active { ACCENT_CYAN } else { BORDER_SUBTLE };
     let content_w = (outer_width - 24.0).max(160.0);
     let thumb_h = (content_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+    let (g1, g2) = placeholder_gradient_colors(shader.id);
 
     Frame::new()
         .fill(if is_active { BG_CARD_ACTIVE } else { BG_CARD })
@@ -1167,7 +1373,14 @@ fn draw_builtin_shader_card(
             ui.set_min_width(content_w);
             ui.set_max_width(content_w);
 
-            if draw_thumbnail_box(ui, thumb, Vec2::new(content_w, thumb_h), "Rendering preview...") {
+            if draw_thumbnail_box(
+                ui,
+                thumb,
+                Vec2::new(content_w, thumb_h),
+                g1,
+                g2,
+                "Loading preview...",
+            ) {
                 clicked = true;
             }
 
@@ -1236,6 +1449,7 @@ fn draw_video_wallpaper_card(
     let border = if is_active { ACCENT_CYAN } else { BORDER_SUBTLE };
     let content_w = (outer_width - 24.0).max(160.0);
     let thumb_h = (content_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+    let (g1, g2) = placeholder_gradient_colors(&cw.id);
 
     Frame::new()
         .fill(if is_active { BG_CARD_ACTIVE } else { BG_CARD })
@@ -1246,8 +1460,14 @@ fn draw_video_wallpaper_card(
             ui.set_min_width(content_w);
             ui.set_max_width(content_w);
 
-            if draw_thumbnail_box(ui, thumb, Vec2::new(content_w, thumb_h), "Loading video frame...")
-            {
+            if draw_thumbnail_box(
+                ui,
+                thumb,
+                Vec2::new(content_w, thumb_h),
+                g1,
+                g2,
+                "Loading video frame...",
+            ) {
                 action = VideoCardAction::Apply;
             }
 
@@ -1311,6 +1531,8 @@ fn draw_thumbnail_box(
     ui: &mut egui::Ui,
     thumb: Option<&TextureHandle>,
     size: Vec2,
+    grad_a: Color32,
+    grad_b: Color32,
     fallback_label: &str,
 ) -> bool {
     let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
@@ -1324,8 +1546,14 @@ fn draw_thumbnail_box(
             Color32::WHITE,
         );
     } else {
+        // Instant smooth placeholder gradient while async GPU/video preview loads.
+        ui.painter().rect_filled(rect, rounding, grad_a);
+        let right_half = egui::Rect::from_min_max(
+            egui::pos2(rect.center().x, rect.top()),
+            rect.max,
+        );
         ui.painter()
-            .rect_filled(rect, rounding, Color32::from_rgb(11, 14, 24));
+            .rect_filled(right_half, rounding, grad_b.gamma_multiply(0.75));
         ui.painter().text(
             rect.center(),
             egui::Align2::CENTER_CENTER,

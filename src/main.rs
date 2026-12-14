@@ -13,8 +13,8 @@ mod ui;
 use anyhow::Result;
 use platform::single_instance::{InstanceCheck, SingleInstanceGuard};
 use platform::win32_desktop::{
-    cleanup_desktop_and_restore_wallpaper, detach_console_if_owned, enable_dpi_awareness,
-    install_safety_hooks,
+    bring_window_to_foreground, cleanup_desktop_and_restore_wallpaper, detach_console_if_owned,
+    enable_dpi_awareness, install_safety_hooks,
 };
 
 fn print_usage() {
@@ -26,10 +26,19 @@ fn print_usage() {
            ourwallpaper.exe --daemon        Run background wallpaper daemon explicitly\n\
            ourwallpaper.exe --ui            Open on-demand Control Panel UI\n\
            ourwallpaper.exe --smoke-test    Run automated desktop attachment, GPU render & VRAM check\n\
+           ourwallpaper.exe --ui-smoke-test Launch Control Panel for 2s & verify Win32 window visibility\n\
            ourwallpaper.exe --version       Print version information\n\
            ourwallpaper.exe --help          Show this help message",
         env!("CARGO_PKG_VERSION")
     );
+}
+
+fn install_ui_panic_hook() {
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("OurWallpaper Control Panel UI panic: {info}");
+        prev(info);
+    }));
 }
 
 fn main() -> Result<()> {
@@ -48,7 +57,7 @@ fn main() -> Result<()> {
 
     let debug_logs = args.iter().any(|a| a == "--debug");
 
-    // Automated smoke test runs with console stdout/stderr intact.
+    // Automated desktop engine smoke test (keeps console stdout/stderr intact).
     if args.iter().any(|a| a == "--smoke-test") {
         logging::init(true, debug_logs);
         install_safety_hooks();
@@ -59,26 +68,48 @@ fn main() -> Result<()> {
         return res;
     }
 
+    // Automated Control Panel UI window visibility smoke test.
+    if args.iter().any(|a| a == "--ui-smoke-test") {
+        logging::init(true, debug_logs);
+        install_ui_panic_hook();
+        return ui::run_ui_smoke_test();
+    }
+
     // On-demand Control Panel UI mode (`--ui`): terminates completely on close so daemon RAM stays minimal.
+    // Always initialize file logger + panic hook BEFORE launching eframe so any startup issue is logged.
     if args.iter().any(|a| a == "--ui") {
-        detach_console_if_owned();
-        logging::init(false, debug_logs);
-        return ui::run_control_panel();
+        let detached = detach_console_if_owned();
+        logging::init(!detached, debug_logs);
+        install_ui_panic_hook();
+        let res = ui::run_control_panel();
+        if let Err(ref err) = res {
+            log::error!("Control Panel UI exited with error: {err:#}");
+        }
+        return res;
     }
 
     // Default / `--daemon` mode:
     // Detach auto-created console window when double-clicked from Explorer or launched at Windows login,
-    // while keeping stdout/stderr intact if invoked from an existing terminal.
-    detach_console_if_owned();
-    logging::init(true, debug_logs);
+    // clearing PEB standard handles so child spawns never hit ERROR_NOT_SUPPORTED (os error 50).
+    let detached = detach_console_if_owned();
+    logging::init(!detached, debug_logs);
     install_safety_hooks();
 
     match SingleInstanceGuard::acquire()? {
         InstanceCheck::AlreadyRunning => {
-            // Signal the running daemon to open the Control Panel UI (fallback: launch --ui directly).
-            if ipc::send_request(ipc::IpcRequest::OpenUi).is_err() {
+            if bring_window_to_foreground(ui::CONTROL_PANEL_TITLE) {
+                return Ok(());
+            }
+            let ipc_ok = matches!(
+                ipc::send_request(ipc::IpcRequest::OpenUi),
+                Ok(ipc::IpcResponse::Ok)
+            );
+            if !ipc_ok {
                 let mut child = None;
-                daemon::spawn_ui_process(&mut child);
+                if let Err(err) = daemon::spawn_ui_process(&mut child) {
+                    log::error!("Fallback UI spawn failed: {err:#}");
+                    return Err(err);
+                }
             }
             Ok(())
         }
