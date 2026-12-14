@@ -358,7 +358,7 @@ pub fn run_daemon() -> Result<()> {
                                 },
                                 path: path.clone(),
                                 description: if from_youtube {
-                                    "Downloaded from YouTube (H.264 MP4)".to_string()
+                                    "Downloaded from YouTube".to_string()
                                 } else {
                                     "Local hardware-accelerated video".to_string()
                                 },

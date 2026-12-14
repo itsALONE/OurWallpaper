@@ -6,7 +6,10 @@ use crate::engine::thumbnail::{
     THUMB_HEIGHT, THUMB_WIDTH, extract_video_thumbnail_rgba,
     render_builtin_shader_thumbnails_headless, render_builtin_shader_thumbnails_streaming,
 };
-use crate::engine::youtube::{DownloadUpdate, download_youtube_wallpaper};
+use crate::engine::youtube::{
+    DownloadUpdate, ProbeUpdate, QualityTier, VideoProbeInfo, download_youtube_wallpaper,
+    probe_video_qualities,
+};
 use crate::ipc::{DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, send_request};
 use crate::platform::win32_desktop::{
     bring_window_to_foreground, inspect_window_by_title, primary_monitor_bounds,
@@ -216,6 +219,30 @@ fn apply_obsidian_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
+enum YouTubeFlowState {
+    Idle,
+    Probing {
+        cancel: Arc<AtomicBool>,
+        rx: Receiver<ProbeUpdate>,
+        status: String,
+        progress: Option<f32>,
+    },
+    Selecting {
+        info: VideoProbeInfo,
+        selected_tier: QualityTier,
+        selected_fps: u32,
+    },
+    Downloading {
+        info: VideoProbeInfo,
+        selected_tier: QualityTier,
+        selected_fps: u32,
+        cancel: Arc<AtomicBool>,
+        rx: Receiver<DownloadUpdate>,
+        status: String,
+        progress: f32,
+    },
+}
+
 struct ControlPanelApp {
     tab: ActiveTab,
     telemetry: Option<DaemonTelemetry>,
@@ -232,12 +259,10 @@ struct ControlPanelApp {
     thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
     thumb_tx: mpsc::Sender<(String, Option<Vec<u8>>)>,
 
-    // YouTube URL downloader state
+    // Two-step YouTube URL Quality & FPS picker state
     youtube_url_input: String,
-    yt_downloading: bool,
-    yt_status_text: Option<(String, bool)>,
-    yt_progress: Option<f32>,
-    yt_rx: Option<Receiver<DownloadUpdate>>,
+    yt_flow: YouTubeFlowState,
+    yt_feedback: Option<(String, bool)>,
 
     // Performance tab state
     new_blocklist_entry: String,
@@ -313,10 +338,8 @@ impl ControlPanelApp {
             thumb_rx,
             thumb_tx,
             youtube_url_input: String::new(),
-            yt_downloading: false,
-            yt_status_text: None,
-            yt_progress: None,
-            yt_rx: None,
+            yt_flow: YouTubeFlowState::Idle,
+            yt_feedback: None,
             new_blocklist_entry: String::new(),
             smoke_test,
             smoke_started: Instant::now(),
@@ -382,38 +405,127 @@ impl ControlPanelApp {
         }
     }
 
-    fn poll_youtube_download(&mut self) {
-        let mut done = false;
+    fn is_yt_busy(&self) -> bool {
+        matches!(
+            self.yt_flow,
+            YouTubeFlowState::Probing { .. } | YouTubeFlowState::Downloading { .. }
+        )
+    }
+
+    fn poll_youtube_flow(&mut self) {
+        let mut next_state: Option<YouTubeFlowState> = None;
         let mut completed_video = None;
 
-        if let Some(ref rx) = self.yt_rx {
-            while let Ok(update) = rx.try_recv() {
-                match update {
-                    DownloadUpdate::Status(msg) => {
-                        self.yt_status_text = Some((msg, false));
+        match &mut self.yt_flow {
+            YouTubeFlowState::Probing {
+                rx,
+                status,
+                progress,
+                ..
+            } => loop {
+                match rx.try_recv() {
+                    Ok(ProbeUpdate::Status(msg)) => {
+                        *status = msg;
+                        *progress = None;
                     }
-                    DownloadUpdate::Progress { fraction, message } => {
-                        self.yt_progress = Some(fraction);
-                        self.yt_status_text = Some((message, false));
+                    Ok(ProbeUpdate::Progress { fraction, message }) => {
+                        *status = message;
+                        *progress = Some(fraction);
                     }
-                    DownloadUpdate::Completed(video) => {
-                        self.yt_progress = Some(1.0);
-                        completed_video = Some(video);
-                        done = true;
+                    Ok(ProbeUpdate::Ready(info)) => {
+                        let tier = info.default_tier;
+                        let fps = info.default_fps;
+                        self.yt_feedback = None;
+                        next_state = Some(YouTubeFlowState::Selecting {
+                            info,
+                            selected_tier: tier,
+                            selected_fps: fps,
+                        });
+                        break;
                     }
-                    DownloadUpdate::Failed(err) => {
-                        self.yt_progress = None;
-                        self.yt_status_text = Some((err.clone(), true));
-                        self.toast = Some((err, true));
-                        done = true;
+                    Ok(ProbeUpdate::Cancelled) => {
+                        self.yt_feedback = Some(("Cancelled.".to_string(), false));
+                        next_state = Some(YouTubeFlowState::Idle);
+                        break;
+                    }
+                    Ok(ProbeUpdate::Failed(err)) => {
+                        self.yt_feedback = Some((err.clone(), true));
+                        next_state = Some(YouTubeFlowState::Idle);
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        self.yt_feedback = Some((
+                            "Quality check ended unexpectedly. Please try again.".to_string(),
+                            true,
+                        ));
+                        next_state = Some(YouTubeFlowState::Idle);
+                        break;
                     }
                 }
-            }
+            },
+            YouTubeFlowState::Downloading {
+                info,
+                selected_tier,
+                selected_fps,
+                rx,
+                status,
+                progress,
+                ..
+            } => loop {
+                match rx.try_recv() {
+                    Ok(DownloadUpdate::Status(msg)) => {
+                        *status = msg;
+                    }
+                    Ok(DownloadUpdate::Progress { fraction, message }) => {
+                        *progress = fraction;
+                        *status = message;
+                    }
+                    Ok(DownloadUpdate::Completed(video)) => {
+                        *progress = 1.0;
+                        *status = "Applying wallpaper...".to_string();
+                        completed_video = Some(video);
+                        next_state = Some(YouTubeFlowState::Idle);
+                        break;
+                    }
+                    Ok(DownloadUpdate::Cancelled) => {
+                        self.yt_feedback = Some(("Download cancelled.".to_string(), false));
+                        next_state = Some(YouTubeFlowState::Selecting {
+                            info: info.clone(),
+                            selected_tier: *selected_tier,
+                            selected_fps: *selected_fps,
+                        });
+                        break;
+                    }
+                    Ok(DownloadUpdate::Failed(err)) => {
+                        self.yt_feedback = Some((err.clone(), true));
+                        self.toast = Some((err, true));
+                        next_state = Some(YouTubeFlowState::Selecting {
+                            info: info.clone(),
+                            selected_tier: *selected_tier,
+                            selected_fps: *selected_fps,
+                        });
+                        break;
+                    }
+                    Err(mpsc::TryRecvError::Empty) => break,
+                    Err(mpsc::TryRecvError::Disconnected) => {
+                        let msg = "Download ended unexpectedly. Please try again.".to_string();
+                        self.yt_feedback = Some((msg.clone(), true));
+                        self.toast = Some((msg, true));
+                        next_state = Some(YouTubeFlowState::Selecting {
+                            info: info.clone(),
+                            selected_tier: *selected_tier,
+                            selected_fps: *selected_fps,
+                        });
+                        break;
+                    }
+                }
+            },
+            _ => {}
         }
 
-        if done {
-            self.yt_downloading = false;
-            self.yt_rx = None;
+        if let Some(st) = next_state {
+            self.yt_flow = st;
         }
 
         if let Some(video) = completed_video {
@@ -425,22 +537,25 @@ impl ControlPanelApp {
                 apply: true,
             }) {
                 Ok(IpcResponse::Imported { message, .. }) => {
-                    self.yt_status_text = Some((message.clone(), false));
+                    self.yt_feedback = Some((
+                        format!("{} ({})", message, video.quality_label),
+                        false,
+                    ));
                     self.toast = Some((message, false));
                     self.youtube_url_input.clear();
                     self.refresh_status();
                     self.tab = ActiveTab::Library;
                 }
                 Ok(IpcResponse::Error { message }) => {
-                    self.yt_status_text = Some((message.clone(), true));
+                    self.yt_feedback = Some((message.clone(), true));
                     self.toast = Some((message, true));
                 }
                 Err(err) => {
                     let msg = format!(
-                        "Downloaded '{}' to wallpapers folder, but engine was not reachable: {err}",
+                        "Saved '{}' to your wallpapers folder, but the background engine was offline: {err}",
                         video.title
                     );
-                    self.yt_status_text = Some((msg.clone(), true));
+                    self.yt_feedback = Some((msg.clone(), true));
                     self.toast = Some((msg, true));
                 }
                 _ => {}
@@ -448,37 +563,98 @@ impl ControlPanelApp {
         }
     }
 
-    fn start_youtube_download(&mut self) {
-        if self.yt_downloading {
+    fn start_youtube_probe(&mut self) {
+        if self.is_yt_busy() {
             return;
         }
         let url = self.youtube_url_input.trim().to_string();
         if url.is_empty() {
-            self.yt_status_text = Some((
-                "Please paste a YouTube link before downloading.".to_string(),
+            self.yt_feedback = Some((
+                "Please paste a YouTube link first.".to_string(),
                 true,
             ));
             return;
         }
 
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
-        self.yt_downloading = true;
-        self.yt_progress = Some(0.0);
-        self.yt_status_text = Some(("Starting YouTube wallpaper download...".to_string(), false));
-        self.yt_rx = Some(rx);
+
+        self.yt_feedback = None;
+        self.yt_flow = YouTubeFlowState::Probing {
+            cancel,
+            rx,
+            status: "Checking available qualities...".to_string(),
+            progress: None,
+        };
 
         let _ = std::thread::Builder::new()
-            .name("ourwallpaper-ytdlp".to_string())
+            .name("ourwallpaper-video-probe".to_string())
             .spawn(move || {
-                let tx_progress = tx.clone();
-                match download_youtube_wallpaper(&url, move |u| {
-                    let _ = tx_progress.send(u);
-                }) {
-                    Ok(video) => {
-                        let _ = tx.send(DownloadUpdate::Completed(video));
+                let tx_u = tx.clone();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    probe_video_qualities(&url, cancel_bg, move |u| {
+                        let _ = tx_u.send(u);
+                    })
+                }));
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        let _ = tx.send(ProbeUpdate::Failed(err.to_string()));
                     }
-                    Err(err) => {
+                    Err(_) => {
+                        let _ = tx.send(ProbeUpdate::Failed(
+                            "Unexpected error while checking video qualities.".to_string(),
+                        ));
+                    }
+                }
+            });
+    }
+
+    fn start_youtube_download(
+        &mut self,
+        info: VideoProbeInfo,
+        selected_tier: QualityTier,
+        selected_fps: u32,
+    ) {
+        if self.is_yt_busy() {
+            return;
+        }
+
+        let url = info.url.clone();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+
+        self.yt_feedback = None;
+        self.yt_flow = YouTubeFlowState::Downloading {
+            info,
+            selected_tier,
+            selected_fps,
+            cancel,
+            rx,
+            status: "Downloading video (0%)...".to_string(),
+            progress: 0.0,
+        };
+
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-video-dl".to_string())
+            .spawn(move || {
+                let tx_u = tx.clone();
+                let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+                    download_youtube_wallpaper(&url, selected_tier, selected_fps, cancel_bg, move |u| {
+                        let _ = tx_u.send(u);
+                    })
+                }));
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
                         let _ = tx.send(DownloadUpdate::Failed(err.to_string()));
+                    }
+                    Err(_) => {
+                        let _ = tx.send(DownloadUpdate::Failed(
+                            "Unexpected error while downloading video.".to_string(),
+                        ));
                     }
                 }
             });
@@ -759,7 +935,11 @@ impl ControlPanelApp {
     }
 
     fn render_add_wallpaper_tab(&mut self, ui: &mut egui::Ui) {
-        // Card 1: Import from YouTube URL
+        let mut trigger_probe = false;
+        let mut trigger_download: Option<(VideoProbeInfo, QualityTier, u32)> = None;
+        let mut trigger_reset = false;
+
+        // Card 1: Two-Step YouTube URL Quality & FPS Picker
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
@@ -776,7 +956,7 @@ impl ControlPanelApp {
                             .color(TEXT_PRIMARY),
                     );
                     ui.label(
-                        RichText::new("H.264 MP4 · Hardware Decoded")
+                        RichText::new("Up to 4K · 60 FPS")
                             .font(FontId::proportional(11.0))
                             .color(ACCENT_CYAN),
                     );
@@ -784,67 +964,247 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Paste any YouTube video link to download and apply it directly as a looping live wallpaper. \
-                         Saved automatically to your local library.",
+                        "Paste any YouTube link to inspect available qualities and download it as a smooth looping wallpaper.",
                     )
                     .font(FontId::proportional(12.5))
                     .color(TEXT_MUTED),
                 );
                 ui.add_space(14.0);
 
-                ui.horizontal(|ui| {
-                    let button_w = 152.0;
-                    let input_w = (ui.available_width() - button_w - 12.0).max(240.0);
+                match &mut self.yt_flow {
+                    YouTubeFlowState::Idle => {
+                        ui.horizontal(|ui| {
+                            let button_w = 128.0;
+                            let input_w = (ui.available_width() - button_w - 12.0).max(240.0);
 
-                    let enter_pressed = ui
-                        .add_enabled(
-                            !self.yt_downloading,
-                            egui::TextEdit::singleline(&mut self.youtube_url_input)
-                                .hint_text(
-                                    "Paste YouTube link (e.g. https://www.youtube.com/watch?v=...)",
+                            let enter_pressed = ui
+                                .add(
+                                    egui::TextEdit::singleline(&mut self.youtube_url_input)
+                                        .hint_text(
+                                            "Paste YouTube link (e.g. https://www.youtube.com/watch?v=...)",
+                                        )
+                                        .desired_width(input_w)
+                                        .margin(Margin::symmetric(10, 8)),
                                 )
-                                .desired_width(input_w)
-                                .margin(Margin::symmetric(10, 8)),
-                        )
-                        .lost_focus()
-                        && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                                .lost_focus()
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
 
-                    let btn = egui::Button::new(
-                        RichText::new(if self.yt_downloading {
-                            "Downloading..."
-                        } else {
-                            "Download & Apply"
-                        })
-                        .strong()
-                        .color(Color32::from_rgb(10, 14, 22)),
-                    )
-                    .fill(if self.yt_downloading {
-                        TEXT_MUTED
-                    } else {
-                        ACCENT_CYAN
-                    })
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(button_w, 34.0));
-
-                    if (ui.add_enabled(!self.yt_downloading, btn).clicked() || enter_pressed)
-                        && !self.yt_downloading
-                    {
-                        self.start_youtube_download();
-                    }
-                });
-
-                if let Some(frac) = self.yt_progress {
-                    ui.add_space(12.0);
-                    ui.add(
-                        egui::ProgressBar::new(frac)
-                            .desired_height(8.0)
+                            let btn = egui::Button::new(
+                                RichText::new("Download")
+                                    .strong()
+                                    .color(Color32::from_rgb(10, 14, 22)),
+                            )
                             .fill(ACCENT_CYAN)
-                            .animate(self.yt_downloading),
-                    );
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(button_w, 34.0));
+
+                            if ui.add(btn).clicked() || enter_pressed {
+                                trigger_probe = true;
+                            }
+                        });
+                    }
+                    YouTubeFlowState::Probing {
+                        cancel,
+                        status,
+                        progress,
+                        ..
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(status.as_str())
+                                    .font(FontId::proportional(13.0))
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let cancel_btn = egui::Button::new(
+                                    RichText::new("Cancel").color(ACCENT_ROSE).strong(),
+                                )
+                                .corner_radius(CornerRadius::same(8));
+                                if ui.add(cancel_btn).clicked() {
+                                    cancel.store(true, Ordering::SeqCst);
+                                }
+                            });
+                        });
+                        if let Some(frac) = *progress {
+                            ui.add_space(10.0);
+                            ui.add(
+                                egui::ProgressBar::new(frac)
+                                    .desired_height(8.0)
+                                    .fill(ACCENT_CYAN)
+                                    .animate(true),
+                            );
+                        }
+                    }
+                    YouTubeFlowState::Selecting {
+                        info,
+                        selected_tier,
+                        selected_fps,
+                    } => {
+                        // Video title header
+                        Frame::new()
+                            .fill(Color32::from_rgb(14, 18, 30))
+                            .corner_radius(CornerRadius::same(8))
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .inner_margin(Margin::symmetric(12, 8))
+                            .show(ui, |ui| {
+                                ui.set_width((ui.available_width() - 26.0).max(260.0));
+                                ui.label(
+                                    RichText::new(&info.title)
+                                        .font(FontId::proportional(13.5))
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                            });
+
+                        ui.add_space(12.0);
+
+                        // Row 1 — Quality pills (480p | 720p | 1080p | 2K | 4K)
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Quality:")
+                                    .strong()
+                                    .color(TEXT_MUTED)
+                                    .size(12.5),
+                            );
+                            ui.add_space(6.0);
+                            for t_info in info.tiers {
+                                let is_sel = *selected_tier == t_info.tier;
+                                let pill_resp = selectable_pill(
+                                    ui,
+                                    t_info.tier.label(),
+                                    is_sel,
+                                    t_info.available,
+                                );
+                                if t_info.available && pill_resp.clicked() {
+                                    *selected_tier = t_info.tier;
+                                    *selected_fps = if t_info.has_60fps { 60 } else { 30 };
+                                } else if !t_info.available {
+                                    pill_resp.on_disabled_hover_text("Not available for this video");
+                                }
+                            }
+                        });
+
+                        ui.add_space(8.0);
+
+                        // Row 2 — Frame Rate pills (30 FPS | 60 FPS)
+                        let cur_tier_info = info.tier_info(*selected_tier);
+                        if !cur_tier_info.has_60fps && *selected_fps > 30 {
+                            *selected_fps = 30;
+                        }
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Frame Rate:")
+                                    .strong()
+                                    .color(TEXT_MUTED)
+                                    .size(12.5),
+                            );
+                            ui.add_space(6.0);
+                            if selectable_pill(ui, "30 FPS", *selected_fps == 30, true).clicked() {
+                                *selected_fps = 30;
+                            }
+                            let p60 = selectable_pill(
+                                ui,
+                                "60 FPS",
+                                *selected_fps == 60,
+                                cur_tier_info.has_60fps,
+                            );
+                            if cur_tier_info.has_60fps && p60.clicked() {
+                                *selected_fps = 60;
+                            } else if !cur_tier_info.has_60fps {
+                                p60.on_disabled_hover_text(
+                                    "60 FPS is not available at this resolution",
+                                );
+                            }
+                        });
+
+                        ui.add_space(14.0);
+
+                        // Action buttons: Download & Apply + Reset / Change Link
+                        ui.horizontal(|ui| {
+                            let dl_btn = egui::Button::new(
+                                RichText::new("Download & Apply")
+                                    .strong()
+                                    .color(Color32::from_rgb(10, 14, 22)),
+                            )
+                            .fill(ACCENT_CYAN)
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(164.0, 36.0));
+                            if ui.add(dl_btn).clicked() {
+                                trigger_download =
+                                    Some((info.clone(), *selected_tier, *selected_fps));
+                            }
+
+                            ui.add_space(6.0);
+
+                            let reset_btn = egui::Button::new(
+                                RichText::new("Reset / Change Link").color(TEXT_MUTED),
+                            )
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(146.0, 36.0));
+                            if ui.add(reset_btn).clicked() {
+                                trigger_reset = true;
+                            }
+                        });
+                    }
+                    YouTubeFlowState::Downloading {
+                        info,
+                        selected_tier,
+                        selected_fps,
+                        cancel,
+                        status,
+                        progress,
+                        ..
+                    } => {
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new(&info.title)
+                                    .font(FontId::proportional(13.5))
+                                    .strong()
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.label(
+                                RichText::new(format!(
+                                    "{} · {} FPS",
+                                    selected_tier.label(),
+                                    selected_fps
+                                ))
+                                .font(FontId::proportional(11.5))
+                                .color(ACCENT_CYAN),
+                            );
+                        });
+                        ui.add_space(10.0);
+                        ui.horizontal(|ui| {
+                            ui.spinner();
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(status.as_str())
+                                    .font(FontId::proportional(12.5))
+                                    .color(TEXT_PRIMARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                let cancel_btn = egui::Button::new(
+                                    RichText::new("Cancel").color(ACCENT_ROSE).strong(),
+                                )
+                                .corner_radius(CornerRadius::same(8));
+                                if ui.add(cancel_btn).clicked() {
+                                    cancel.store(true, Ordering::SeqCst);
+                                }
+                            });
+                        });
+                        ui.add_space(10.0);
+                        ui.add(
+                            egui::ProgressBar::new(*progress)
+                                .desired_height(9.0)
+                                .fill(ACCENT_CYAN)
+                                .animate(true),
+                        );
+                    }
                 }
 
-                if let Some((ref status, is_err)) = self.yt_status_text {
-                    ui.add_space(10.0);
+                if let Some((ref status, is_err)) = self.yt_feedback {
+                    ui.add_space(12.0);
                     let color = if is_err { ACCENT_ROSE } else { ACCENT_EMERALD };
                     Frame::new()
                         .fill(Color32::from_rgb(13, 16, 26))
@@ -856,6 +1216,15 @@ impl ControlPanelApp {
                         });
                 }
             });
+
+        if trigger_probe {
+            self.start_youtube_probe();
+        } else if let Some((info, tier, fps)) = trigger_download {
+            self.start_youtube_download(info, tier, fps);
+        } else if trigger_reset {
+            self.yt_flow = YouTubeFlowState::Idle;
+            self.yt_feedback = None;
+        }
 
         ui.add_space(16.0);
 
@@ -1243,13 +1612,16 @@ impl eframe::App for ControlPanelApp {
         }
 
         self.poll_thumbnails(ui.ctx());
-        self.poll_youtube_download();
+        self.poll_youtube_flow();
         self.tick_smoke_test(ui.ctx());
 
         if self.last_poll.elapsed() >= Duration::from_millis(500) {
             self.refresh_status();
         }
-        let repaint_ms = if self.yt_downloading || self.smoke_test || self.thumbnails.len() < BUILTIN_SHADERS.len() {
+        let repaint_ms = if self.is_yt_busy()
+            || self.smoke_test
+            || self.thumbnails.len() < BUILTIN_SHADERS.len()
+        {
             100
         } else {
             500
@@ -1317,6 +1689,36 @@ fn telemetry_pill(ui: &mut egui::Ui, accent: Color32, text: &str) {
                     .color(accent),
             );
         });
+}
+
+fn selectable_pill(ui: &mut egui::Ui, label: &str, selected: bool, enabled: bool) -> egui::Response {
+    let (fill, stroke, text_color) = if !enabled {
+        (
+            Color32::from_rgb(15, 18, 28),
+            Stroke::new(1.0, Color32::from_rgb(28, 34, 50)),
+            Color32::from_rgb(76, 85, 108),
+        )
+    } else if selected {
+        (
+            Color32::from_rgba_unmultiplied(34, 211, 238, 38),
+            Stroke::new(1.4, ACCENT_CYAN),
+            ACCENT_CYAN,
+        )
+    } else {
+        (
+            Color32::from_rgb(24, 30, 48),
+            Stroke::new(1.0, BORDER_SUBTLE),
+            TEXT_PRIMARY,
+        )
+    };
+
+    let btn = egui::Button::new(RichText::new(label).strong().size(12.0).color(text_color))
+        .fill(fill)
+        .stroke(stroke)
+        .corner_radius(CornerRadius::same(16))
+        .min_size(Vec2::new(62.0, 28.0));
+
+    ui.add_enabled(enabled, btn)
 }
 
 fn tab_button(ui: &mut egui::Ui, current: &mut ActiveTab, target: ActiveTab, label: &str) {

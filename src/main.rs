@@ -75,6 +75,45 @@ fn main() -> Result<()> {
         return ui::run_ui_smoke_test();
     }
 
+    // CLI helper to verify video quality/FPS metadata discovery cleanly without hanging.
+    if let Some(pos) = args.iter().position(|a| a == "--probe-url")
+        && let Some(url) = args.get(pos + 1)
+    {
+        logging::init(true, debug_logs);
+        let cancel = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let t0 = std::time::Instant::now();
+        let mut probed: Option<engine::youtube::VideoProbeInfo> = None;
+        engine::youtube::probe_video_qualities(url, cancel, |upd| match upd {
+            engine::youtube::ProbeUpdate::Status(s) => println!("  [status] {s}"),
+            engine::youtube::ProbeUpdate::Progress { fraction, message } => {
+                println!("  [{:>3}%] {message}", (fraction * 100.0).round() as u32);
+            }
+            engine::youtube::ProbeUpdate::Ready(info) => {
+                probed = Some(info);
+            }
+            engine::youtube::ProbeUpdate::Cancelled => println!("  [cancelled]"),
+            engine::youtube::ProbeUpdate::Failed(e) => eprintln!("  [error] {e}"),
+        })?;
+        if let Some(info) = probed {
+            println!(
+                "Probed '{}' in {:.2}s | Default: {} @ {} FPS",
+                info.title,
+                t0.elapsed().as_secs_f64(),
+                info.default_tier.label(),
+                info.default_fps
+            );
+            for t in info.tiers {
+                println!(
+                    "  - {:<5}: available={}, 60fps={}",
+                    t.tier.label(),
+                    t.available,
+                    t.has_60fps
+                );
+            }
+        }
+        return Ok(());
+    }
+
     // On-demand Control Panel UI mode (`--ui`): terminates completely on close so daemon RAM stays minimal.
     // Always initialize file logger + panic hook BEFORE launching eframe so any startup issue is logged.
     if args.iter().any(|a| a == "--ui") {
