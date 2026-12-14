@@ -839,6 +839,22 @@ where
     Ok(BackendOutcome::Ready(dest))
 }
 
+/// Terminate a spawned Windows child process AND its entire child process tree (`/T /F`).
+/// Critical for `yt-dlp.exe` (PyInstaller OneFile bootloader spawns a child Python `yt-dlp.exe`
+/// that survives a plain `child.kill()`, holding stdout pipes open and finishing the download!).
+fn kill_process_tree(child: &mut std::process::Child) {
+    let pid = child.id();
+    let _ = Command::new("taskkill")
+        .args(["/PID", &pid.to_string(), "/T", "/F"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .status();
+    let _ = child.kill();
+    let _ = child.wait();
+}
+
 /// Step 1: Probe available resolutions (`480p`..`4K`) and FPS (`30`/`60`) for a video URL,
 /// or fetch Steam Workshop item details directly via Steam's public Web API.
 pub fn probe_video_qualities<F>(
@@ -945,16 +961,14 @@ where
     let start = Instant::now();
     let exit_status = loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
             on_update(ProbeUpdate::Cancelled);
             return Ok(());
         }
         if start.elapsed() >= PROBE_TIMEOUT {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
             bail!("Timed out while checking video qualities (20s). Check the link and try again.");
@@ -1060,10 +1074,12 @@ where
         }
 
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
             let _ = out_handle.join();
             let _ = err_handle.join();
+            // Brief retry allows Windows to release handles from the terminated yt-dlp child tree.
+            cleanup_partial_downloads(out_dir, started_at);
+            std::thread::sleep(Duration::from_millis(60));
             cleanup_partial_downloads(out_dir, started_at);
             return Ok(SingleDownloadOutcome::Cancelled);
         }
@@ -1212,8 +1228,7 @@ fn run_ffmpeg_job(ffmpeg: &Path, args: &[&str], cancel: &AtomicBool) -> bool {
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            let _ = child.kill();
-            let _ = child.wait();
+            kill_process_tree(&mut child);
             return false;
         }
         match child.try_wait() {

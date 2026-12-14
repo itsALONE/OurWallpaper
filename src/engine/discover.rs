@@ -8,7 +8,7 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -342,11 +342,34 @@ fn extract_inner_span_text<'a>(block: &'a str, class_name: &str) -> Option<&'a s
     None
 }
 
+fn is_motionbgs_no_results_page(html: &str) -> bool {
+    let Some(main_pos) = html.find("<main") else {
+        return false;
+    };
+    // Only inspect the page heading region so a wallpaper literally titled "No Results" can't trip it.
+    let head_end = (main_pos + 600).min(html.len());
+    let mut end = head_end;
+    while end > main_pos && !html.is_char_boundary(end) {
+        end -= 1;
+    }
+    let head = html[main_pos..end].to_ascii_lowercase();
+    head.contains("<h1>no results found")
+}
+
 /// Parse a `motionbgs.com` listing/category/search HTML page into structured wallpaper items
 /// and an optional `next_page_url` for seamless pagination.
 pub fn parse_motionbgs_listing_html(html: &str) -> DiscoverPage {
     let mut items = Vec::new();
     let mut seen_ids = HashSet::new();
+
+    // A search with zero matches still renders a "Popular wallpapers" grid below the
+    // `No Results Found` heading; never present those unrelated suggestions as search results.
+    if is_motionbgs_no_results_page(html) {
+        return DiscoverPage {
+            items,
+            next_page_url: None,
+        };
+    }
 
     // Locate card grid container `<div class=tmb>` (or `<div class="tmb">`), falling back to `<main>`.
     let grid_start = html
@@ -931,12 +954,23 @@ fn purge_legacy_lowres_discover_cache(cache_dir: &Path) {
 /// Fetch a page of live wallpapers from `motionbgs.com` (category, search, or explicit `next_page_url`).
 pub fn fetch_discover_page(url: &str) -> Result<DiscoverPage> {
     let agent = build_http_agent(20);
-    let mut resp = agent
+    let mut resp = match agent
         .get(url)
         .header("User-Agent", USER_AGENT)
         .header("Accept", "text/html,application/xhtml+xml")
         .call()
-        .with_context(|| format!("Unable to reach Discover catalog ({url})"))?;
+    {
+        Ok(r) => r,
+        Err(ureq::Error::StatusCode(404)) if url.contains("/search") => {
+            return Ok(DiscoverPage {
+                items: Vec::new(),
+                next_page_url: None,
+            });
+        }
+        Err(err) => {
+            return Err(err).with_context(|| format!("Unable to reach Discover catalog ({url})"));
+        }
+    };
     let html = resp
         .body_mut()
         .read_to_string()
@@ -1054,6 +1088,27 @@ fn sanitize_filename_stem(raw: &str, fallback: &str) -> String {
     crate::config::sanitize_windows_filename(raw, fallback, 56)
 }
 
+/// Return the first non-existing ` (N)` sibling of `path` (e.g. `Name [discover_1] (2).mp4`).
+fn unique_sibling_path(path: &Path) -> PathBuf {
+    let parent = path.parent().unwrap_or(Path::new("."));
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("wallpaper");
+    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
+    for n in 2..1000u32 {
+        let cand = parent.join(format!("{stem} ({n}).{ext}"));
+        if !cand.exists() {
+            return cand;
+        }
+    }
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    parent.join(format!("{stem} ({nanos:x}).{ext}"))
+}
+
 fn format_dl_progress(done: u64, total: u64, bytes_per_sec: f64) -> (f32, String) {
     let done_mb = done as f64 / (1024.0 * 1024.0);
     let mb_s = bytes_per_sec / (1024.0 * 1024.0);
@@ -1100,6 +1155,57 @@ fn probe_mp4_endpoint(url: &str, referer: &str) -> Result<(u64, bool)> {
     Ok((content_len, supports_ranges))
 }
 
+/// Cancel-responsive read helper using short 1s per-read socket timeouts so mid-stream
+/// cancellation exits promptly (< 1s) even on stalled TCP servers, while allowing slow CDNs
+/// up to `max_timeouts` consecutive 1s pauses.
+fn read_chunk_cancellable<R: Read>(
+    reader: &mut R,
+    buf: &mut [u8],
+    cancel: &AtomicBool,
+    failed: Option<&AtomicBool>,
+    max_timeouts: u32,
+) -> std::io::Result<usize> {
+    let mut timeouts = 0u32;
+    loop {
+        if cancel.load(Ordering::Relaxed) || failed.is_some_and(|f| f.load(Ordering::Relaxed)) {
+            return Ok(0);
+        }
+        match reader.read(buf) {
+            Ok(n) => return Ok(n),
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if cancel.load(Ordering::Relaxed)
+                    || failed.is_some_and(|f| f.load(Ordering::Relaxed))
+                {
+                    return Ok(0);
+                }
+                timeouts += 1;
+                if timeouts >= max_timeouts {
+                    return Err(err);
+                }
+            }
+            Err(err) => return Err(err),
+        }
+    }
+}
+
+/// RAII cleanup guard ensuring temporary `.part` files are always deleted on cancel or error.
+struct PartFileCleanupGuard<'a>(&'a Path);
+
+impl Drop for PartFileCleanupGuard<'_> {
+    fn drop(&mut self) {
+        if self.0.exists() {
+            let _ = std::fs::remove_file(self.0);
+        }
+    }
+}
+
 /// Download a direct `.mp4` using 4 parallel HTTP Range connections when supported,
 /// falling back cleanly to single-stream `ureq` download. Returns `Ok(true)` if complete,
 /// `Ok(false)` if cancelled.
@@ -1113,20 +1219,30 @@ fn download_mp4_fast<F>(
 where
     F: FnMut(DownloadUpdate),
 {
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
     let (total_bytes, supports_ranges) = probe_mp4_endpoint(url, referer).unwrap_or((0, false));
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(false);
+    }
 
     if supports_ranges && total_bytes >= MIN_PARALLEL_BYTES {
         match download_mp4_parallel(url, referer, dest_part, total_bytes, cancel, on_update) {
             Ok(done) => return Ok(done),
             Err(err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    let _ = std::fs::remove_file(dest_part);
+                    return Ok(false);
+                }
                 log::warn!("Parallel Range download fallback to single-stream ({err})");
                 let _ = std::fs::remove_file(dest_part);
             }
         }
     }
 
-    // Single-stream fallback
-    let agent = build_http_agent(60);
+    // Single-stream fallback (1s per-read timeout with retry keeps cancel latency <= 1s)
+    let agent = build_http_agent(1);
     let mut resp = agent
         .get(url)
         .header("User-Agent", USER_AGENT)
@@ -1144,7 +1260,7 @@ where
 
     let mut reader = resp.body_mut().as_reader();
     let mut file = std::fs::File::create(dest_part)?;
-    let mut buf = [0u8; 64 * 1024];
+    let mut buf = [0u8; 32 * 1024];
     let mut done = 0u64;
     let started = Instant::now();
     let mut last_emit = Instant::now() - Duration::from_secs(1);
@@ -1155,7 +1271,12 @@ where
             let _ = std::fs::remove_file(dest_part);
             return Ok(false);
         }
-        let n = reader.read(&mut buf)?;
+        let n = read_chunk_cancellable(&mut reader, &mut buf, cancel, None, 20)?;
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            let _ = std::fs::remove_file(dest_part);
+            return Ok(false);
+        }
         if n == 0 {
             break;
         }
@@ -1202,7 +1323,15 @@ where
     let chunk_size = total_bytes.div_ceil(PARALLEL_WORKERS as u64);
     let downloaded = Arc::new(AtomicU64::new(0));
     let failed = Arc::new(AtomicBool::new(false));
+    let open_writers = Arc::new(AtomicUsize::new(0));
     let mut handles = Vec::with_capacity(PARALLEL_WORKERS);
+
+    struct WriterGuard(Arc<AtomicUsize>);
+    impl Drop for WriterGuard {
+        fn drop(&mut self) {
+            self.0.fetch_sub(1, Ordering::Release);
+        }
+    }
 
     for idx in 0..PARALLEL_WORKERS {
         let start = idx as u64 * chunk_size;
@@ -1216,26 +1345,37 @@ where
         let dl_c = Arc::clone(&downloaded);
         let cancel_c = Arc::clone(cancel);
         let fail_c = Arc::clone(&failed);
+        let writers_c = Arc::clone(&open_writers);
 
         handles.push(std::thread::spawn(move || -> Result<()> {
             let res: Result<()> = (|| {
                 if cancel_c.load(Ordering::Relaxed) || fail_c.load(Ordering::Relaxed) {
                     return Ok(());
                 }
-                let agent = build_http_agent(15);
+                let agent = build_http_agent(1);
                 let mut resp = agent
                     .get(&url_c)
                     .header("User-Agent", USER_AGENT)
                     .header("Referer", &ref_c)
                     .header("Range", &format!("bytes={start}-{end}"))
                     .call()?;
+                // Re-check cancel BEFORE opening `dest_part` so a CDN-throttled worker whose
+                // headers arrive after cancellation never touches or locks the deleted `.part` file.
+                if cancel_c.load(Ordering::Relaxed) || fail_c.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 if resp.status().as_u16() != 206 {
                     bail!("Server did not honor byte range request");
                 }
                 let mut reader = resp.body_mut().as_reader();
+                writers_c.fetch_add(1, Ordering::AcqRel);
+                let _writer_guard = WriterGuard(Arc::clone(&writers_c));
+                if cancel_c.load(Ordering::Relaxed) || fail_c.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 let mut file = std::fs::OpenOptions::new().write(true).open(&path_c)?;
                 file.seek(SeekFrom::Start(start))?;
-                let mut buf = [0u8; 64 * 1024];
+                let mut buf = [0u8; 32 * 1024];
                 let mut written = 0u64;
                 let expected = end - start + 1;
 
@@ -1244,7 +1384,13 @@ where
                         return Ok(());
                     }
                     let to_read = (expected - written).min(buf.len() as u64) as usize;
-                    let n = reader.read(&mut buf[..to_read])?;
+                    let n = read_chunk_cancellable(
+                        &mut reader,
+                        &mut buf[..to_read],
+                        &cancel_c,
+                        Some(&fail_c),
+                        15,
+                    )?;
                     if n == 0 {
                         break;
                     }
@@ -1268,10 +1414,13 @@ where
     let started = Instant::now();
     loop {
         if cancel.load(Ordering::Relaxed) {
-            for h in handles {
-                let _ = h.join();
+            // Wait only for workers that actually hold an open write handle on `dest_part`
+            // (typically <50ms), never blocking on sibling workers still awaiting CDN response headers.
+            let wait_deadline = Instant::now() + Duration::from_millis(1200);
+            while open_writers.load(Ordering::Acquire) > 0 && Instant::now() < wait_deadline {
+                std::thread::sleep(Duration::from_millis(15));
             }
-            let _ = std::fs::remove_file(dest_part);
+            let _ = crate::config::remove_path_with_retry(dest_part, false);
             return Ok(false);
         }
 
@@ -1342,9 +1491,10 @@ where
         .with_context(|| format!("Failed to create {}", out_dir.display()))?;
 
     let stem = sanitize_filename_stem(&item.title, "Live_Wallpaper");
-    let dest_path = out_dir.join(format!("{stem} [discover_{}].mp4", item.id));
+    let mut dest_path = out_dir.join(format!("{stem} [discover_{}].mp4", item.id));
     let part_path = out_dir.join(format!(".{stem}_discover_{}.part", item.id));
     let _ = std::fs::remove_file(&part_path);
+    let _part_cleanup = PartFileCleanupGuard(&part_path);
 
     // Fetch the detail page briefly (~0.25s) to inspect all downloadable `.mp4` variants,
     // excluding preview loops and selecting the largest/highest-bitrate master for `BestTrue4k`.
@@ -1395,9 +1545,14 @@ where
             }
         }
 
-        // Rename temporarily to `.mp4` so Media Foundation inspects container cleanly
+        // Rename temporarily to `.mp4` so Media Foundation inspects container cleanly.
+        // If an older copy is locked (e.g. it is the wallpaper currently playing on the desktop),
+        // never fail the whole download: save next to it under a unique ` (2)`, ` (3)`... name.
         if dest_path.exists() {
             let _ = crate::config::remove_path_with_retry(&dest_path, false);
+        }
+        if dest_path.exists() {
+            dest_path = unique_sibling_path(&dest_path);
         }
         std::fs::rename(&part_path, &dest_path)
             .with_context(|| format!("Failed to save {}", dest_path.display()))?;
@@ -1615,6 +1770,22 @@ pub fn run_discover_live_test() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn no_results_search_page_never_shows_unrelated_suggestions() {
+        let no_results_html = r#"
+        <html><body><main class=search><div><h1>No Results Found for 'zxqjklmnop9999'</h1>
+        <p>Try a different search</p></div>
+        <section class=mb-24><div class=tmb>
+          <a title="Popular" href=/columbina-moongoddess><figure><picture>
+            <img alt="c" src=/i/c/364x205/media/10478/columbina-moongoddess.3840x2160.jpg width=364>
+          </picture></figure><span class=ttl>Columbina</span><span class=frm> 4K </span></a>
+        </div></section></main></body></html>
+        "#;
+        let page = parse_motionbgs_listing_html(no_results_html);
+        assert!(page.items.is_empty(), "suggestion grid must not be shown as search results");
+        assert!(page.next_page_url.is_none());
+    }
 
     #[test]
     fn parses_motionbgs_listing_html_items_and_pagination() {

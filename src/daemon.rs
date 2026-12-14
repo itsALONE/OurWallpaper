@@ -1,12 +1,14 @@
 use crate::config::{
     AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID,
     deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path, normalize_path_key,
+    sanitize_fps_cap,
 };
 use crate::engine::renderer::Renderer;
-use crate::engine::scene3d::verify_gltf_loads;
+use crate::engine::scene3d::{ParallaxManifest, verify_gltf_loads};
 use crate::engine::shaders::{builtin_ids, find_builtin};
 use crate::engine::video::{
-    HighResSleeper, VideoDecoder, VideoFrameBuffer, probe_video_specs, verify_video_decodes,
+    HighResSleeper, VideoDecoder, VideoFrameBuffer, VideoSpecs, probe_video_specs,
+    verify_video_decodes,
 };
 use crate::ipc::{
     DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, IpcServer, current_build_id,
@@ -139,6 +141,53 @@ fn sanitize_startup_wallpapers(config: &mut AppConfig) {
     }
 }
 
+/// Validate a wallpaper asset before it is registered in the library. Returns decoded video specs
+/// for videos (so the caller does not have to probe twice) and a user-friendly error otherwise.
+pub fn validate_wallpaper_asset(
+    path: &std::path::Path,
+    kind: &CustomWallpaperKind,
+) -> std::result::Result<Option<VideoSpecs>, String> {
+    if !path.is_file() {
+        return Err(format!("Wallpaper file not found: {}", path.display()));
+    }
+    let path_str = path.to_string_lossy();
+    match kind {
+        CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => probe_video_specs(&path_str)
+            .map(Some)
+            .map_err(|e| format!("This video file can't be played (corrupt or unsupported): {e}")),
+        CustomWallpaperKind::Scene3D => verify_gltf_loads(&path_str)
+            .map(|_| None)
+            .map_err(|e| format!("This 3D model can't be loaded (corrupt or unsupported): {e}")),
+        CustomWallpaperKind::Web3D => {
+            let is_html = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm"));
+            if is_html {
+                Ok(None)
+            } else {
+                Err("3D Web wallpapers must point to an .html entry file".to_string())
+            }
+        }
+        CustomWallpaperKind::Parallax3D => {
+            let raw = std::fs::read_to_string(path)
+                .map_err(|e| format!("Can't read parallax scene manifest: {e}"))?;
+            let manifest: ParallaxManifest = serde_json::from_str(&raw)
+                .map_err(|e| format!("Invalid parallax scene manifest: {e}"))?;
+            let base = path.parent().unwrap_or(std::path::Path::new("."));
+            let any_layer = manifest
+                .layers
+                .iter()
+                .any(|l| base.join(&l.path).is_file());
+            if any_layer {
+                Ok(None)
+            } else {
+                Err("Parallax scene has no readable image layers".to_string())
+            }
+        }
+    }
+}
+
 fn ensure_desktop_attached(
     host: &mut DesktopHost,
     renderer: &mut Renderer,
@@ -249,6 +298,8 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 TrayAction::SelectWallpaper(wp_id) => {
+                    let prev_active = config.active_wallpaper.clone();
+                    let prev_per_mon = config.per_monitor_wallpapers.clone();
                     manual_paused = false;
                     if let Some(ref t) = tray {
                         t.set_paused_label(false);
@@ -258,6 +309,8 @@ pub fn run_daemon() -> Result<()> {
                     ensure_desktop_attached(&mut host, &mut renderer, &config, &mut video_slots);
                     let _ = renderer.resume_from_pause();
                     if let Err(err) = renderer.apply_wallpaper(None, &wp_id, &config) {
+                        config.active_wallpaper = prev_active;
+                        config.per_monitor_wallpapers = prev_per_mon;
                         last_error = Some(err.to_string());
                     } else {
                         last_error = None;
@@ -282,6 +335,8 @@ pub fn run_daemon() -> Result<()> {
                             .position(|x| x == &config.active_wallpaper)
                             .unwrap_or(0);
                         let next = ids[(cur + 1) % ids.len()].clone();
+                        let prev_active = config.active_wallpaper.clone();
+                        let prev_per_mon = config.per_monitor_wallpapers.clone();
                         manual_paused = false;
                         if let Some(ref t) = tray {
                             t.set_paused_label(false);
@@ -296,6 +351,8 @@ pub fn run_daemon() -> Result<()> {
                         );
                         let _ = renderer.resume_from_pause();
                         if let Err(err) = renderer.apply_wallpaper(None, &next, &config) {
+                            config.active_wallpaper = prev_active;
+                            config.per_monitor_wallpapers = prev_per_mon;
                             last_error = Some(err.to_string());
                         } else {
                             last_error = None;
@@ -422,6 +479,8 @@ pub fn run_daemon() -> Result<()> {
                     monitor,
                     wallpaper_id,
                 } => {
+                    let prev_active = config.active_wallpaper.clone();
+                    let prev_per_mon = config.per_monitor_wallpapers.clone();
                     manual_paused = false;
                     if let Some(ref t) = tray {
                         t.set_paused_label(false);
@@ -460,6 +519,9 @@ pub fn run_daemon() -> Result<()> {
                             IpcResponse::Ok
                         }
                         Err(err) => {
+                            // Roll back config so a failed switch never corrupts saved/active selection.
+                            config.active_wallpaper = prev_active;
+                            config.per_monitor_wallpapers = prev_per_mon;
                             let msg = err.to_string();
                             last_error = Some(msg.clone());
                             IpcResponse::Error { message: msg }
@@ -478,6 +540,8 @@ pub fn run_daemon() -> Result<()> {
                             .unwrap_or(0);
                         Some(ids[(cur + 1) % ids.len()].clone())
                     } {
+                        let prev_active = config.active_wallpaper.clone();
+                        let prev_per_mon = config.per_monitor_wallpapers.clone();
                         manual_paused = false;
                         if let Some(ref t) = tray {
                             t.set_paused_label(false);
@@ -514,6 +578,8 @@ pub fn run_daemon() -> Result<()> {
                                 IpcResponse::Ok
                             }
                             Err(err) => {
+                                config.active_wallpaper = prev_active;
+                                config.per_monitor_wallpapers = prev_per_mon;
                                 let msg = err.to_string();
                                 last_error = Some(msg.clone());
                                 IpcResponse::Error { message: msg }
@@ -603,15 +669,20 @@ pub fn run_daemon() -> Result<()> {
                     kind,
                     monitor,
                     apply,
-                } => {
+                } => 'import: {
                     let path_ref = std::path::Path::new(&path);
-                    if !path_ref.exists() {
-                        IpcResponse::Error {
-                            message: format!("Wallpaper file not found: {path}"),
+                    let resolved_kind = kind
+                        .unwrap_or_else(|| infer_wallpaper_kind_from_path(path_ref, from_youtube));
+                    // Validate BEFORE registering so corrupt / truncated / fake assets never land in the
+                    // library, never become the active wallpaper, and never trigger a black-screen fallback.
+                    let probed_specs = match validate_wallpaper_asset(path_ref, &resolved_kind) {
+                        Ok(specs) => specs,
+                        Err(message) => {
+                            log::warn!("Rejected wallpaper import '{path}': {message}");
+                            break 'import IpcResponse::Error { message };
                         }
-                    } else {
-                        let resolved_kind = kind
-                            .unwrap_or_else(|| infer_wallpaper_kind_from_path(path_ref, from_youtube));
+                    };
+                    {
                         let clean_name = if name.trim().is_empty() {
                             path_ref
                                 .file_stem()
@@ -632,22 +703,13 @@ pub fn run_daemon() -> Result<()> {
                             });
 
                         let (video_width, video_height, video_fps, file_size_bytes) =
-                            if resolved_kind.is_video() {
-                                if let Ok(specs) = probe_video_specs(&path) {
-                                    (
-                                        Some(specs.width),
-                                        Some(specs.height),
-                                        Some(specs.fps),
-                                        Some(specs.file_size_bytes),
-                                    )
-                                } else {
-                                    (
-                                        None,
-                                        None,
-                                        None,
-                                        std::fs::metadata(path_ref).ok().map(|m| m.len()),
-                                    )
-                                }
+                            if let Some(specs) = probed_specs {
+                                (
+                                    Some(specs.width),
+                                    Some(specs.height),
+                                    Some(specs.fps),
+                                    Some(specs.file_size_bytes),
+                                )
                             } else {
                                 (
                                     None,
@@ -933,13 +995,26 @@ pub fn run_daemon() -> Result<()> {
                 video_slots.remove(&key);
             }
             for idx in fallback_indices {
-                if let Some(mon_name) = renderer.surfaces.get(idx).map(|s| s.monitor_name.clone()) {
-                    config.per_monitor_wallpapers.remove(&mon_name);
-                    if config.active_wallpaper != DEFAULT_WALLPAPER_ID {
+                if let Some((mon_name, failed_wp)) = renderer
+                    .surfaces
+                    .get(idx)
+                    .map(|s| (s.monitor_name.clone(), s.wallpaper_id.clone()))
+                {
+                    if config.per_monitor_wallpapers.get(&mon_name).map(String::as_str)
+                        == Some(failed_wp.as_str())
+                    {
+                        config.per_monitor_wallpapers.remove(&mon_name);
+                    }
+                    // Only reset global active_wallpaper when it was actually the failing wallpaper.
+                    if config.active_wallpaper == failed_wp {
                         config.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
                     }
-                    let _ = renderer.apply_wallpaper(Some(&mon_name), DEFAULT_WALLPAPER_ID, &config);
+                    let fallback_id = config.wallpaper_for_monitor(&mon_name).to_string();
+                    let _ = renderer.apply_wallpaper(Some(&mon_name), &fallback_id, &config);
                 }
+            }
+            if let Some(ref mut t) = tray {
+                t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
             }
             let _ = config.save();
         }
@@ -964,11 +1039,13 @@ pub fn run_daemon() -> Result<()> {
             fps_window_start = Instant::now();
         }
 
-        if config.fps_cap > 0 {
-            let target = Duration::from_secs_f64(1.0 / config.fps_cap as f64);
+        let effective_fps_cap = sanitize_fps_cap(config.fps_cap);
+        if effective_fps_cap > 0 {
+            let target = Duration::from_secs_f64(1.0 / effective_fps_cap as f64);
             let spent = frame_start.elapsed();
             if target > spent {
-                sleeper.sleep(target - spent);
+                // Cap any single wait slice to <= 33ms so Win32 messages, tray, and IPC stay instant.
+                sleeper.sleep((target - spent).min(Duration::from_millis(33)));
             }
         }
     }
@@ -1015,5 +1092,45 @@ fn sync_video_decoders(
                 },
             );
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn validate_wallpaper_asset_rejects_corrupt_and_missing_files() {
+        let tmp = std::env::temp_dir().join(format!("ourwallpaper_val_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let zero = tmp.join("zero.mp4");
+        let fake = tmp.join("fake.mp4");
+        let bad_glb = tmp.join("bad.glb");
+        let bad_web = tmp.join("notes.txt");
+        let bad_par = tmp.join("ourwallpaper_parallax.json");
+        std::fs::write(&zero, b"").unwrap();
+        std::fs::write(&fake, b"plain text pretending to be mp4").unwrap();
+        std::fs::write(&bad_glb, b"glTF_broken").unwrap();
+        std::fs::write(&bad_web, b"not html").unwrap();
+        std::fs::write(&bad_par, r#"{"layers":[{"path":"missing.png","depth":0.5,"scale":1.0}]}"#)
+            .unwrap();
+
+        assert!(validate_wallpaper_asset(&zero, &CustomWallpaperKind::Video).is_err());
+        assert!(validate_wallpaper_asset(&fake, &CustomWallpaperKind::Video).is_err());
+        assert!(validate_wallpaper_asset(&bad_glb, &CustomWallpaperKind::Scene3D).is_err());
+        assert!(validate_wallpaper_asset(&bad_web, &CustomWallpaperKind::Web3D).is_err());
+        assert!(validate_wallpaper_asset(&bad_par, &CustomWallpaperKind::Parallax3D).is_err());
+        assert!(
+            validate_wallpaper_asset(&tmp.join("does_not_exist.html"), &CustomWallpaperKind::Web3D)
+                .is_err()
+        );
+
+        let ok_html = tmp.join("index.html");
+        std::fs::write(&ok_html, "<!doctype html>").unwrap();
+        assert!(validate_wallpaper_asset(&ok_html, &CustomWallpaperKind::Web3D).is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }

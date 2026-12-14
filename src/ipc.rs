@@ -5,6 +5,8 @@ use serde::{Deserialize, Serialize};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
@@ -173,69 +175,127 @@ impl IpcServer {
         let json = serde_json::to_string_pretty(&endpoint)?;
         crate::config::atomic_write_text(&endpoint_path, &json)?;
 
+        let rx = spawn_ipc_listener(listener, token)?;
+        log::info!("IPC listener bound on 127.0.0.1:{port}");
+        Ok(Self { rx, endpoint_path })
+    }
+}
+
+fn spawn_ipc_listener(listener: TcpListener, token: String) -> Result<Receiver<InboundIpcCommand>> {
+    {
         let (tx, rx) = mpsc::channel::<InboundIpcCommand>();
+        let token = Arc::new(token);
+        let active = Arc::new(AtomicUsize::new(0));
 
         std::thread::Builder::new()
             .name("ourwallpaper-ipc".to_string())
             .spawn(move || {
+                // Each connection is served on its own short-lived thread so a stalled, half-open,
+                // or deliberately slow client can never head-of-line block the UI / tray / CLI.
                 for incoming in listener.incoming() {
-                    let Ok(mut stream) = incoming else {
+                    let Ok(stream) = incoming else {
                         continue;
                     };
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
-                    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
-
-                    let mut line = String::new();
-                    let read_ok = {
-                        let limited = (&stream).take(MAX_IPC_LINE_BYTES);
-                        let mut reader = BufReader::new(limited);
-                        reader.read_line(&mut line).is_ok()
-                    };
-                    if !read_ok || line.trim().is_empty() || line.len() as u64 >= MAX_IPC_LINE_BYTES
-                    {
+                    if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_IPC_CONNECTIONS {
+                        active.fetch_sub(1, Ordering::AcqRel);
+                        reject_busy(stream);
                         continue;
                     }
-
-                    let response = match serde_json::from_str::<Envelope>(&line) {
-                        Ok(env) if env.token == token => {
-                            let (reply_tx, reply_rx) = mpsc::channel();
-                            if tx
-                                .send(InboundIpcCommand {
-                                    request: env.request,
-                                    reply_tx,
-                                })
-                                .is_ok()
-                            {
-                                reply_rx
-                                    .recv_timeout(Duration::from_secs(7))
-                                    .unwrap_or_else(|_| IpcResponse::Error {
-                                        message: "Daemon timed out handling IPC request".to_string(),
-                                    })
-                            } else {
-                                break;
-                            }
-                        }
-                        Ok(_) => IpcResponse::Error {
-                            message: "Invalid IPC auth token".to_string(),
-                        },
-                        Err(err) => IpcResponse::Error {
-                            message: format!("Malformed IPC request: {err}"),
-                        },
-                    };
-
-                    if let Ok(encoded) = serde_json::to_string(&response) {
-                        let _ = stream.write_all(encoded.as_bytes());
-                        let _ = stream.write_all(b"\n");
-                        let _ = stream.flush();
+                    let tx_c = tx.clone();
+                    let token_c = Arc::clone(&token);
+                    let active_c = Arc::clone(&active);
+                    let spawned = std::thread::Builder::new()
+                        .name("ourwallpaper-ipc-conn".to_string())
+                        .spawn(move || {
+                            handle_ipc_connection(stream, &token_c, &tx_c);
+                            active_c.fetch_sub(1, Ordering::AcqRel);
+                        });
+                    if spawned.is_err() {
+                        active.fetch_sub(1, Ordering::AcqRel);
                     }
                 }
             })
             .context("Failed to spawn IPC listener thread")?;
 
-        log::info!("IPC listener bound on 127.0.0.1:{port}");
-
-        Ok(Self { rx, endpoint_path })
+        Ok(rx)
     }
+}
+
+const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 16;
+
+fn reject_busy(mut stream: TcpStream) {
+    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    if let Ok(encoded) = serde_json::to_string(&IpcResponse::Error {
+        message: "Daemon IPC is busy; please retry".to_string(),
+    }) {
+        let _ = stream.write_all(encoded.as_bytes());
+        let _ = stream.write_all(b"\n");
+    }
+}
+
+fn handle_ipc_connection(
+    mut stream: TcpStream,
+    token: &str,
+    tx: &Sender<InboundIpcCommand>,
+) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+    let mut raw = Vec::new();
+    let read_ok = {
+        let limited = (&stream).take(MAX_IPC_LINE_BYTES);
+        let mut reader = BufReader::new(limited);
+        reader.read_until(b'\n', &mut raw).is_ok()
+    };
+    if !read_ok || raw.is_empty() || raw.len() as u64 >= MAX_IPC_LINE_BYTES {
+        return;
+    }
+
+    let response = match std::str::from_utf8(&raw) {
+        Err(_) => IpcResponse::Error {
+            message: "Malformed IPC request: payload is not valid UTF-8".to_string(),
+        },
+        Ok(line) if line.trim().is_empty() => return,
+        Ok(line) => match serde_json::from_str::<Envelope>(line) {
+            Ok(env) if constant_time_eq(env.token.as_bytes(), token.as_bytes()) => {
+                let (reply_tx, reply_rx) = mpsc::channel();
+                if tx
+                    .send(InboundIpcCommand {
+                        request: env.request,
+                        reply_tx,
+                    })
+                    .is_err()
+                {
+                    return;
+                }
+                reply_rx
+                    .recv_timeout(Duration::from_secs(7))
+                    .unwrap_or_else(|_| IpcResponse::Error {
+                        message: "Daemon timed out handling IPC request".to_string(),
+                    })
+            }
+            Ok(_) => IpcResponse::Error {
+                message: "Invalid IPC auth token".to_string(),
+            },
+            Err(err) => IpcResponse::Error {
+                message: format!("Malformed IPC request: {err}"),
+            },
+        },
+    };
+
+    if let Ok(encoded) = serde_json::to_string(&response) {
+        let _ = stream.write_all(encoded.as_bytes());
+        let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
+    }
+}
+
+/// Compare auth tokens without early-exit timing differences.
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    a.iter().zip(b).fold(0u8, |acc, (x, y)| acc | (x ^ y)) == 0
 }
 
 impl Drop for IpcServer {
@@ -287,4 +347,68 @@ pub fn send_request(request: IpcRequest) -> Result<IpcResponse> {
     let response: IpcResponse =
         serde_json::from_str(&reply_line).context("Failed to decode daemon IPC response")?;
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn send_raw(port: u16, payload: &[u8]) -> Option<String> {
+        let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;
+        let _ = s.set_read_timeout(Some(Duration::from_secs(4)));
+        s.write_all(payload).ok()?;
+        let mut line = String::new();
+        BufReader::new(&s).read_line(&mut line).ok()?;
+        Some(line)
+    }
+
+    #[test]
+    fn stalled_half_open_clients_never_block_valid_ipc_requests() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let rx = spawn_ipc_listener(listener, "tok".to_string()).unwrap();
+
+        // Fake daemon loop answering every request with Ok.
+        std::thread::spawn(move || {
+            while let Ok(cmd) = rx.recv() {
+                let _ = cmd.reply_tx.send(IpcResponse::Ok);
+            }
+        });
+
+        // 4 hostile clients that send partial bytes and then hang forever (never '\n').
+        let mut stallers = Vec::new();
+        for _ in 0..4 {
+            let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            s.write_all(b"{\"token\":\"slow").unwrap();
+            stallers.push(s);
+        }
+
+        let t0 = std::time::Instant::now();
+        for _ in 0..10 {
+            let reply = send_raw(port, b"{\"token\":\"tok\",\"request\":{\"type\":\"ping\"}}\n")
+                .expect("valid ping must get a reply");
+            assert!(reply.contains("\"ok\""), "unexpected reply: {reply}");
+        }
+        assert!(
+            t0.elapsed() < Duration::from_millis(1500),
+            "valid requests were head-of-line blocked by stalled sockets: {:?}",
+            t0.elapsed()
+        );
+
+        // Garbage, non-UTF-8, and wrong-token payloads get clean error replies (no panic / hang).
+        let garbage = send_raw(port, b"{not json\n").unwrap();
+        assert!(garbage.contains("Malformed"));
+        let non_utf8 = send_raw(port, &[0xFF, 0xFE, 0x00, b'\n']).unwrap();
+        assert!(non_utf8.contains("UTF-8"));
+        let wrong = send_raw(port, b"{\"token\":\"nope\",\"request\":{\"type\":\"ping\"}}\n").unwrap();
+        assert!(wrong.contains("Invalid IPC auth token"));
+        drop(stallers);
+    }
+
+    #[test]
+    fn constant_time_token_compare_is_exact() {
+        assert!(constant_time_eq(b"abc", b"abc"));
+        assert!(!constant_time_eq(b"abc", b"abd"));
+        assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
 }

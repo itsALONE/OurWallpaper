@@ -9,7 +9,8 @@ use std::num::NonZeroIsize;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{
-    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+    COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, STILL_ACTIVE,
+    WPARAM,
 };
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect, MONITORINFO,
@@ -24,15 +25,19 @@ use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
-use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::System::Threading::{
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetExitCodeProcess, GetGuiResources,
+    GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+};
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
-    GetClientRect, GetCursorPos, GetParent, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect,
-    HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
+    DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW,
+    GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetCursorPos, GetParent,
+    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_BOTTOM, IsIconic,
+    IsWindow, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
     RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
     SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
@@ -953,6 +958,103 @@ pub fn current_process_memory_stats() -> ProcessMemoryStats {
 /// Measure current process working set RAM in megabytes via `GetProcessMemoryInfo`.
 pub fn current_process_ram_mb() -> f64 {
     current_process_memory_stats().working_set_mb
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessResourceSnapshot {
+    pub handle_count: u32,
+    pub gdi_objects: u32,
+    pub user_objects: u32,
+    pub working_set_mb: f64,
+    pub private_mb: f64,
+}
+
+/// Capture live Windows kernel handles, GDI objects, USER objects, and RAM for a target PID.
+pub fn process_resource_snapshot(pid: u32) -> Option<ProcessResourceSnapshot> {
+    if pid == 0 {
+        return None;
+    }
+    unsafe {
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return None;
+        };
+        let mut handle_count = 0u32;
+        let _ = GetProcessHandleCount(proc, &mut handle_count);
+        let gdi_objects = GetGuiResources(proc, GR_GDIOBJECTS);
+        let user_objects = GetGuiResources(proc, GR_USEROBJECTS);
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX {
+            cb: std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32,
+            ..Default::default()
+        };
+        let (working_set_mb, private_mb) = if GetProcessMemoryInfo(
+            proc,
+            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
+            counters.cb,
+        )
+        .is_ok()
+        {
+            (
+                counters.WorkingSetSize as f64 / (1024.0 * 1024.0),
+                counters.PrivateUsage as f64 / (1024.0 * 1024.0),
+            )
+        } else {
+            (0.0, 0.0)
+        };
+        let _ = CloseHandle(proc);
+        Some(ProcessResourceSnapshot {
+            handle_count,
+            gdi_objects,
+            user_objects,
+            working_set_mb,
+            private_mb,
+        })
+    }
+}
+
+/// Returns `true` if `pid` corresponds to a currently running Windows process.
+pub fn is_process_alive(pid: u32) -> bool {
+    if pid == 0 {
+        return false;
+    }
+    unsafe {
+        let Ok(proc) = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) else {
+            return false;
+        };
+        let mut code = 0u32;
+        let alive = GetExitCodeProcess(proc, &mut code).is_ok() && code == STILL_ACTIVE.0 as u32;
+        let _ = CloseHandle(proc);
+        alive
+    }
+}
+
+/// Count how many visible top-level windows currently match `title` exactly.
+pub fn count_windows_by_title(title: &str) -> usize {
+    struct Ctx {
+        target: Vec<u16>,
+        count: usize,
+    }
+    unsafe extern "system" fn enum_cb(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        unsafe {
+            let ctx = &mut *(lparam.0 as *mut Ctx);
+            if !IsWindowVisible(hwnd).as_bool() {
+                return BOOL(1);
+            }
+            let mut buf = [0u16; 256];
+            let len = GetWindowTextW(hwnd, &mut buf);
+            if len > 0 && &buf[..len as usize] == ctx.target.as_slice() {
+                ctx.count += 1;
+            }
+            BOOL(1)
+        }
+    }
+    let mut ctx = Ctx {
+        target: title.encode_utf16().collect(),
+        count: 0,
+    };
+    unsafe {
+        let _ = EnumWindows(Some(enum_cb), LPARAM(&mut ctx as *mut Ctx as isize));
+    }
+    ctx.count
 }
 
 /// Hint Windows memory manager to trim cold initialization / shader-compiler pages when entering pause.

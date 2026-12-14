@@ -37,6 +37,17 @@ pub const MIN_BRIGHTNESS: f32 = 0.30;
 pub const MAX_BRIGHTNESS: f32 = 1.00;
 pub const MIN_PLAYBACK_SPEED: f32 = 0.25;
 pub const MAX_PLAYBACK_SPEED: f32 = 2.00;
+pub const MIN_FPS_CAP: u32 = 15;
+pub const MAX_FPS_CAP: u32 = 240;
+
+/// `0` stays Unlimited; any other value is clamped into `MIN_FPS_CAP..=MAX_FPS_CAP`.
+pub fn sanitize_fps_cap(fps: u32) -> u32 {
+    if fps == 0 {
+        0
+    } else {
+        fps.clamp(MIN_FPS_CAP, MAX_FPS_CAP)
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -350,7 +361,7 @@ impl AppConfig {
         } else {
             1.0
         };
-        if (clean_brightness - self.brightness).abs() > f32::EPSILON {
+        if self.brightness.is_nan() || (clean_brightness - self.brightness).abs() > f32::EPSILON {
             self.brightness = clean_brightness;
             migrated = true;
         }
@@ -361,13 +372,23 @@ impl AppConfig {
         } else {
             1.0
         };
-        if (clean_speed - self.playback_speed).abs() > f32::EPSILON {
+        if self.playback_speed.is_nan() || (clean_speed - self.playback_speed).abs() > f32::EPSILON {
             self.playback_speed = clean_speed;
             migrated = true;
         }
 
-        // Migrate retired built-in shader/showcase selections seamlessly to `starfield_nebula`.
-        if RETIRED_BUILTIN_IDS.contains(&self.active_wallpaper.as_str()) {
+        // FPS cap: `0` = Unlimited, otherwise clamp to a sane 15..=240 window. Hostile values like
+        // `fps_cap = 1` would otherwise stall the daemon's IPC/tray loop for a full second per frame.
+        let clean_fps = sanitize_fps_cap(self.fps_cap);
+        if clean_fps != self.fps_cap {
+            self.fps_cap = clean_fps;
+            migrated = true;
+        }
+
+        // Migrate retired or blank wallpaper selections seamlessly to `starfield_nebula`.
+        if self.active_wallpaper.trim().is_empty()
+            || RETIRED_BUILTIN_IDS.contains(&self.active_wallpaper.as_str())
+        {
             self.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
             migrated = true;
         }
@@ -386,13 +407,16 @@ impl AppConfig {
     }
 
     pub fn load() -> Self {
-        let path = config_file_path();
+        Self::load_from_path(&config_file_path())
+    }
+
+    pub fn load_from_path(path: &Path) -> Self {
         if !path.exists() {
             let cfg = Self::default();
-            let _ = cfg.save();
+            let _ = cfg.save_to_path(path);
             return cfg;
         }
-        match std::fs::read_to_string(&path) {
+        match std::fs::read_to_string(path) {
             Ok(text) => match toml::from_str::<Self>(&text) {
                 Ok(mut cfg) => {
                     // Notice: `#[serde(default)]` sets `config_version = 2` if missing in a legacy file;
@@ -404,26 +428,37 @@ impl AppConfig {
                         cfg.config_version = 1;
                     }
                     if cfg.sanitize_and_migrate() {
-                        let _ = cfg.save();
+                        let _ = cfg.save_to_path(path);
                     }
                     cfg
                 }
                 Err(err) => {
-                    log::warn!("Failed to parse {}: {err}; using defaults", path.display());
+                    log::warn!(
+                        "Failed to parse {}: {err}; backing up corrupt config and using defaults",
+                        path.display()
+                    );
+                    backup_corrupt_config(path);
                     Self::default()
                 }
             },
             Err(err) => {
-                log::warn!("Failed to read {}: {err}; using defaults", path.display());
+                log::warn!(
+                    "Failed to read {}: {err}; backing up corrupt config and using defaults",
+                    path.display()
+                );
+                backup_corrupt_config(path);
                 Self::default()
             }
         }
     }
 
     pub fn save(&self) -> Result<()> {
-        let path = config_file_path();
+        self.save_to_path(&config_file_path())
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
         let body = toml::to_string_pretty(self).context("serializing config.toml")?;
-        atomic_write_text(&path, &body)
+        atomic_write_text(path, &body)
     }
 
     /// Resolve the active wallpaper storage folder (user-chosen custom path or default `%APPDATA%\OurWallpaper\wallpapers`).
@@ -874,6 +909,12 @@ fn friendly_name_from_path(path: &Path) -> String {
     }
 }
 
+/// Preserve a corrupted `config.toml` as `<name>.corrupt.bak` before falling back to defaults.
+fn backup_corrupt_config(path: &Path) {
+    let bak = path.with_extension("toml.corrupt.bak");
+    let _ = std::fs::copy(path, &bak);
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -966,6 +1007,39 @@ mod tests {
         legacy.fps_cap = 30;
         assert!(!legacy.sanitize_and_migrate());
         assert_eq!(legacy.fps_cap, 30);
+    }
+
+    #[test]
+    fn sanitizes_nan_inf_extreme_fps_and_backs_up_corrupt_config_files() {
+        let hostile_toml = "config_version = 2\nactive_wallpaper = \"  \"\nbrightness = nan\nplayback_speed = inf\nfps_cap = 99999\n";
+        let mut parsed: AppConfig = toml::from_str(hostile_toml).expect("valid TOML");
+        assert!(parsed.sanitize_and_migrate());
+        assert_eq!(parsed.active_wallpaper, DEFAULT_WALLPAPER_ID);
+        assert!((parsed.brightness - 1.0).abs() < 1e-4);
+        assert!((parsed.playback_speed - 1.0).abs() < 1e-4);
+        assert_eq!(parsed.fps_cap, MAX_FPS_CAP);
+
+        parsed.fps_cap = 1;
+        assert!(parsed.sanitize_and_migrate());
+        assert_eq!(parsed.fps_cap, MIN_FPS_CAP);
+
+        parsed.fps_cap = 0; // Unlimited stays Unlimited
+        assert!(!parsed.sanitize_and_migrate());
+        assert_eq!(parsed.fps_cap, 0);
+
+        // Invalid UTF-8 & truncated TOML recover cleanly with .corrupt.bak preserved
+        let tmp = std::env::temp_dir().join(format!(
+            "ourwallpaper_corrupt_cfg_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let bad_path = tmp.join("config.toml");
+        std::fs::write(&bad_path, [0xFFu8, 0xFE, 0x00, 0x80]).unwrap();
+        let recovered = AppConfig::load_from_path(&bad_path);
+        assert_eq!(recovered.active_wallpaper, DEFAULT_WALLPAPER_ID);
+        assert!(tmp.join("config.toml.corrupt.bak").is_file());
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 
     #[test]

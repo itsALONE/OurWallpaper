@@ -286,12 +286,23 @@ fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
 
     let mut request_line = String::new();
     {
-        let limited = (&stream).take(MAX_HTTP_REQ_LINE_BYTES);
+        let limited = (&stream).take(MAX_HTTP_REQ_LINE_BYTES * 2);
         let mut reader = BufReader::new(limited);
         if reader.read_line(&mut request_line).is_err()
             || request_line.len() as u64 >= MAX_HTTP_REQ_LINE_BYTES
         {
             return;
+        }
+        // Drain remaining HTTP request headers up to the blank CRLF separator so Winsock
+        // never sends a TCP RST (WSAECONNABORTED 10053) on unread receive-buffer bytes at close.
+        let mut hdr = String::new();
+        for _ in 0..64 {
+            hdr.clear();
+            match reader.read_line(&mut hdr) {
+                Ok(0) | Err(_) => break,
+                Ok(_) if hdr == "\r\n" || hdr == "\n" => break,
+                Ok(_) => {}
+            }
         }
     }
 
@@ -342,6 +353,7 @@ fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
         let _ = std::io::copy(&mut file, &mut stream);
     }
     let _ = stream.flush();
+    let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
 /// Borderless Windows 11 Edge WebView2 host attached strictly behind `SHELLDLL_DefView`

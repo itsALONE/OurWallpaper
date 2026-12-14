@@ -1,3 +1,4 @@
+mod chaos_test;
 mod config;
 mod daemon;
 mod engine;
@@ -13,7 +14,7 @@ use anyhow::Result;
 use platform::single_instance::{InstanceCheck, SingleInstanceGuard};
 use platform::win32_desktop::{
     bring_window_to_foreground, cleanup_desktop_and_restore_wallpaper, detach_console_if_owned,
-    enable_dpi_awareness, install_safety_hooks,
+    enable_dpi_awareness, install_safety_hooks, is_process_alive,
 };
 
 fn print_usage() {
@@ -76,6 +77,24 @@ fn main() -> Result<()> {
         logging::init(true, debug_logs);
         install_ui_panic_hook();
         return ui::run_ui_smoke_test();
+    }
+
+    // Automated multi-size (960x640, 1180x740, Maximized) x 4-tab UI geometry stress test.
+    if args.iter().any(|a| a == "--ui-stress-test") {
+        logging::init(true, debug_logs);
+        install_ui_panic_hook();
+        return ui::run_ui_stress_test();
+    }
+
+    // Adversarial Round 2 chaos, leak soak, fuzzing, cancellation, race & UI torture suite.
+    if args.iter().any(|a| a == "--chaos-test") {
+        logging::init(true, debug_logs);
+        install_safety_hooks();
+        let res = chaos_test::run_chaos_torture_suite();
+        if res.is_err() {
+            cleanup_desktop_and_restore_wallpaper();
+        }
+        return res;
     }
 
     // Full live end-to-end integration test (live daemon + 2K 60fps video + shader switch + UI check).
@@ -183,11 +202,12 @@ fn main() -> Result<()> {
 
     match SingleInstanceGuard::acquire()? {
         InstanceCheck::AlreadyRunning => {
-            // Check build_id handshake: if an older build of ourwallpaper.exe is still running,
-            // shut it down cleanly and take over with this newly built binary.
+            // Check build_id handshake: only treat ipc.json as an outdated live daemon if its PID
+            // is actually still alive (prevents a stale crashed ipc.json from delaying fresh launches).
             let my_build = ipc::current_build_id();
-            let running_stale = ipc::read_running_endpoint()
-                .is_some_and(|ep| !ep.build_id.is_empty() && ep.build_id != my_build);
+            let running_stale = ipc::read_running_endpoint().is_some_and(|ep| {
+                !ep.build_id.is_empty() && ep.build_id != my_build && is_process_alive(ep.pid)
+            });
 
             if running_stale {
                 log::info!("Detected outdated background daemon; replacing with newer build...");
@@ -203,14 +223,28 @@ fn main() -> Result<()> {
                 }
             }
 
-            if bring_window_to_foreground(ui::CONTROL_PANEL_TITLE) {
-                return Ok(());
+            // Wait briefly for either an existing Control Panel window OR a freshly launched primary
+            // daemon finishing its DX12/IPC startup so simultaneous double-clicks never race.
+            let ipc_deadline =
+                std::time::Instant::now() + std::time::Duration::from_millis(1800);
+            let mut ipc_ok = false;
+            loop {
+                if bring_window_to_foreground(ui::CONTROL_PANEL_TITLE) {
+                    return Ok(());
+                }
+                if matches!(
+                    ipc::send_request(ipc::IpcRequest::OpenUi),
+                    Ok(ipc::IpcResponse::Ok)
+                ) {
+                    ipc_ok = true;
+                    break;
+                }
+                if std::time::Instant::now() >= ipc_deadline {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(120));
             }
-            let ipc_ok = matches!(
-                ipc::send_request(ipc::IpcRequest::OpenUi),
-                Ok(ipc::IpcResponse::Ok)
-            );
-            if !ipc_ok {
+            if !ipc_ok && !bring_window_to_foreground(ui::CONTROL_PANEL_TITLE) {
                 let mut child = None;
                 if let Err(err) = daemon::spawn_ui_process(&mut child) {
                     log::error!("Fallback UI spawn failed: {err:#}");

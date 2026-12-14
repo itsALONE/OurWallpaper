@@ -1621,4 +1621,48 @@ mod tests {
         assert_eq!(frame.uv_width, 4);
         assert_eq!(frame.uv_height, 3);
     }
+
+    #[test]
+    fn vertical_9_16_scaling_uv_math_stays_finite_across_fill_fit_stretch() {
+        // Mirror shaders/video_blit.wgsl scaling math across extreme vertical 9:16 (1080x1920)
+        // on 16:9 (2560x1440), ultrawide (3440x1440), and degenerate 0x0 surfaces.
+        let compute_uv = |screen: (f32, f32), video: (f32, f32), mode: u32, inp: (f32, f32)| {
+            let sa = screen.0.max(1.0) / screen.1.max(1.0);
+            let va = video.0.max(1.0) / video.1.max(1.0);
+            let mut u = inp.0;
+            let mut v = inp.1;
+            if mode == 0 {
+                if sa > va {
+                    v = (v - 0.5) * (va / sa) + 0.5;
+                } else {
+                    u = (u - 0.5) * (sa / va) + 0.5;
+                }
+            } else if mode == 1 {
+                if sa > va {
+                    u = (u - 0.5) * (sa / va) + 0.5;
+                } else {
+                    v = (v - 0.5) * (va / sa) + 0.5;
+                }
+            }
+            (u, v)
+        };
+
+        for screen in [(2560.0, 1440.0), (3440.0, 1440.0), (0.0, 0.0)] {
+            for mode in 0..=2u32 {
+                for &pt in &[(0.0, 0.0), (0.5, 0.5), (1.0, 1.0)] {
+                    let (u, v) = compute_uv(screen, (1080.0, 1920.0), mode, pt);
+                    assert!(u.is_finite() && v.is_finite(), "non-finite UV for mode={mode}");
+                }
+            }
+        }
+        // Fill on 16:9 screen + 9:16 video crops vertically while filling horizontally [0..1]
+        let (u0, v0) = compute_uv((2560.0, 1440.0), (1080.0, 1920.0), 0, (0.0, 0.0));
+        let (u1, v1) = compute_uv((2560.0, 1440.0), (1080.0, 1920.0), 0, (1.0, 1.0));
+        assert!((u0 - 0.0).abs() < 1e-5 && (u1 - 1.0).abs() < 1e-5);
+        assert!(v0 > 0.3 && v1 < 0.7, "vertical Fill should center-crop Y");
+
+        // Fit on 16:9 screen + 9:16 video pillarboxes horizontally (out-of-range X -> black bars)
+        let (fu0, fv0) = compute_uv((2560.0, 1440.0), (1080.0, 1920.0), 1, (0.0, 0.0));
+        assert!(fu0 < 0.0 && (fv0 - 0.0).abs() < 1e-5);
+    }
 }

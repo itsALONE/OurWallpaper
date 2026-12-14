@@ -15,9 +15,18 @@ pub enum InstanceCheck {
 
 impl SingleInstanceGuard {
     pub fn acquire() -> Result<InstanceCheck> {
+        Self::acquire_named(w!("Local\\OurWallpaper_Daemon_SingleInstance_v1"))
+    }
+
+    /// Single-instance mutex for the Control Panel UI (`--ui`) so simultaneous double-clicks
+    /// or tray bursts can never spawn duplicate Control Panel windows.
+    pub fn acquire_ui() -> Result<InstanceCheck> {
+        Self::acquire_named(w!("Local\\OurWallpaper_UI_SingleInstance_v1"))
+    }
+
+    fn acquire_named(name: windows::core::PCWSTR) -> Result<InstanceCheck> {
         unsafe {
-            let handle = CreateMutexW(None, false, w!("Local\\OurWallpaper_Daemon_SingleInstance_v1"))
-                .context("CreateMutexW failed")?;
+            let handle = CreateMutexW(None, false, name).context("CreateMutexW failed")?;
 
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(handle);

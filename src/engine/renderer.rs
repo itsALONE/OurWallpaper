@@ -336,14 +336,27 @@ impl Renderer {
             let wp_id = config.wallpaper_for_monitor(&name).to_string();
             let resolved = resolve_wallpaper(&wp_id, config)
                 .or_else(|_| resolve_wallpaper(crate::config::DEFAULT_WALLPAPER_ID, config))?;
-            let content = renderer.build_surface_content(&resolved, &win, &name)?;
+            let (final_id, content) = match renderer.build_surface_content(&resolved, &win, &name) {
+                Ok(c) => (resolved.id, c),
+                Err(err) => {
+                    log::warn!(
+                        "Failed to build surface content '{}' for '{}' ({err}); falling back to {}",
+                        resolved.id,
+                        name,
+                        crate::config::DEFAULT_WALLPAPER_ID
+                    );
+                    let fallback = resolve_wallpaper(crate::config::DEFAULT_WALLPAPER_ID, config)?;
+                    let c = renderer.build_surface_content(&fallback, &win, &name)?;
+                    (fallback.id, c)
+                }
+            };
             let is_web = matches!(content, SurfaceContent::Web3D(_));
             win.set_visible(!is_web);
 
             renderer.surfaces.push(RenderSurface {
                 window: win,
                 monitor_name: name,
-                wallpaper_id: resolved.id,
+                wallpaper_id: final_id,
                 surface,
                 config: surf_config,
                 content,
@@ -417,11 +430,27 @@ impl Renderer {
         for idx in indices {
             let win = Arc::clone(&self.surfaces[idx].window);
             let mon_name = self.surfaces[idx].monitor_name.clone();
+            let was_web = matches!(self.surfaces[idx].content, SurfaceContent::Web3D(_));
+
+            // If replacing an active WebView2 host with another WebView2 host, tear down the old
+            // WebView2 controller first and pump COM STA messages so two child WebViews never fight.
+            if was_web
+                && matches!(resolved.source, WallpaperSource::Web3D { .. })
+                && let Ok(fallback) = resolve_wallpaper(crate::config::DEFAULT_WALLPAPER_ID, config)
+                && let Ok(placeholder) = self.build_surface_content(&fallback, &win, &mon_name)
+            {
+                self.surfaces[idx].content = placeholder;
+                crate::platform::win32_desktop::pump_win32_messages();
+            }
+
             let content = self.build_surface_content(&resolved, &win, &mon_name)?;
             let is_web = matches!(content, SurfaceContent::Web3D(_));
             // Drop any previous WebView2 host BEFORE showing the wgpu window (zero flicker / zombie WebView2).
             self.surfaces[idx].content = content;
             self.surfaces[idx].wallpaper_id = resolved.id.clone();
+            if was_web && !is_web {
+                crate::platform::win32_desktop::pump_win32_messages();
+            }
             if is_web {
                 win.set_visible(false);
             } else {
