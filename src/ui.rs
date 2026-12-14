@@ -31,7 +31,7 @@ use crate::platform::win32_desktop::{
     MonitorDesc, apply_dark_titlebar_to_window, bring_window_to_foreground, enumerate_monitors,
     inspect_window_by_title, primary_monitor_bounds, virtual_desktop_rect,
 };
-use crate::tray::generate_app_icon_rgba;
+use crate::tray::load_app_icon_rgba;
 use crate::ui_studio::{
     STUDIO_AMBER, StudioIcon, ToastKind, ToastQueue, classify_dropped_wallpaper_paths,
     compute_monitor_topology_rects, font_semibold, font_tabular, fuzzy_score_command,
@@ -149,11 +149,11 @@ pub fn run_ui_stress_test() -> Result<()> {
 }
 
 fn build_native_options() -> eframe::NativeOptions {
-    let icon_rgba = generate_app_icon_rgba(64);
+    let (icon_rgba, icon_w, icon_h) = load_app_icon_rgba();
     let icon = IconData {
         rgba: icon_rgba,
-        width: 64,
-        height: 64,
+        width: icon_w,
+        height: icon_h,
     };
 
     let (pm_x, pm_y, pm_w, pm_h) = primary_monitor_bounds();
@@ -1152,6 +1152,9 @@ struct ControlPanelApp {
     poll_in_flight: bool,
     last_poll: Instant,
 
+    // Unified flagship brand icon texture rendered in Left Sidebar (matches .exe, taskbar & tray)
+    brand_icon_tex: Option<TextureHandle>,
+
     // Crisp 640x360 GPU shader, 3D model & first-frame video thumbnails loaded asynchronously
     thumbnails: HashMap<String, TextureHandle>,
     video_thumb_in_flight: HashSet<String>,
@@ -1305,6 +1308,7 @@ impl ControlPanelApp {
             mutation_seq: 0,
             poll_in_flight: false,
             last_poll: Instant::now() - Duration::from_secs(5),
+            brand_icon_tex: None,
             thumbnails: HashMap::new(),
             video_thumb_in_flight: HashSet::new(),
             thumb_rx,
@@ -2586,10 +2590,26 @@ impl ControlPanelApp {
     fn render_left_sidebar(&mut self, ui: &mut egui::Ui) {
         let prev_view = self.view;
 
-        // 1. Brand Header with custom-painted glowing prism emblem
+        // 1. Brand Header with unified flagship OurWallpaper emblem (identical across .exe, taskbar, tray & sidebar)
+        if self.brand_icon_tex.is_none() {
+            let (rgba, bw, bh) = load_app_icon_rgba();
+            let img = egui::ColorImage::from_rgba_unmultiplied([bw as usize, bh as usize], &rgba);
+            self.brand_icon_tex = Some(ui.ctx().load_texture(
+                "ourwallpaper_brand_emblem",
+                img,
+                egui::TextureOptions::LINEAR,
+            ));
+        }
         ui.horizontal(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(30.0), Sense::hover());
-            paint_brand_prism_icon(ui.painter(), icon_rect);
+            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
+            if let Some(ref tex) = self.brand_icon_tex {
+                ui.painter().image(
+                    tex.id(),
+                    icon_rect,
+                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
+                    Color32::WHITE,
+                );
+            }
             ui.add_space(4.0);
             ui.vertical(|ui| {
                 ui.spacing_mut().item_spacing.y = 1.0;
@@ -7437,31 +7457,6 @@ enum NavIconKind {
     DiscoverCompass,
     AddCloud,
     Sliders,
-}
-
-fn paint_brand_prism_icon(painter: &egui::Painter, rect: Rect) {
-    // Glowing obsidian badge
-    painter.rect_filled(rect, CornerRadius::same(8), Color32::from_rgb(14, 20, 34));
-    painter.rect_stroke(
-        rect,
-        CornerRadius::same(8),
-        Stroke::new(1.2, Color32::from_rgba_unmultiplied(56, 189, 248, 170)),
-        StrokeKind::Inside,
-    );
-
-    // Stylized aurora ribbon wave inside the badge
-    let c = rect.center();
-    let w = rect.width() * 0.28;
-    let h = rect.height() * 0.22;
-    let p0 = pos2(c.x - w, c.y + h * 0.4);
-    let p1 = pos2(c.x - w * 0.25, c.y - h * 0.85);
-    let p2 = pos2(c.x + w * 0.35, c.y + h * 0.55);
-    let p3 = pos2(c.x + w, c.y - h * 0.55);
-    painter.line_segment([p0, p1], Stroke::new(2.2, ACCENT_EMERALD));
-    painter.line_segment([p1, p2], Stroke::new(2.2, ACCENT_CYAN));
-    painter.line_segment([p2, p3], Stroke::new(2.2, ACCENT_INDIGO));
-    painter.circle_filled(p1, 2.0, ACCENT_CYAN);
-    painter.circle_filled(p3, 2.0, ACCENT_INDIGO);
 }
 
 fn paint_nav_icon(painter: &egui::Painter, rect: Rect, kind: NavIconKind, color: Color32) {

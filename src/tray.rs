@@ -17,66 +17,35 @@ pub enum TrayAction {
     Exit,
 }
 
-/// Generate a crisp RGBA OurWallpaper prism/aurora emblem programmatically
-/// so the binary never depends on external `.ico` or `.png` files on disk.
-pub fn generate_app_icon_rgba(size: u32) -> Vec<u8> {
-    let mut rgba = vec![0u8; (size * size * 4) as usize];
-    let s = size as f32;
+/// Compact embedded flagship PNG icon tuned for Windows 11 dark & light system trays (32×32).
+const EMBEDDED_TRAY_ICON_PNG: &[u8] = include_bytes!("../assets/icon_32.png");
+/// Compact embedded flagship PNG icon for Control Panel titlebar/taskbar & Left Sidebar badge (128×128).
+const EMBEDDED_APP_ICON_PNG: &[u8] = include_bytes!("../assets/icon_128.png");
 
-    for y in 0..size {
-        for x in 0..size {
-            let u = (x as f32 + 0.5) / s;
-            let v = (y as f32 + 0.5) / s;
-            let cx = (u - 0.5) * 2.0;
-            let cy = (v - 0.5) * 2.0;
-
-            // Smooth rounded-square obsidian badge SDF
-            let qx = cx.abs() - 0.68;
-            let qy = cy.abs() - 0.68;
-            let sdf = (qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0)) - 0.24;
-            let alpha = ((-sdf * s * 0.45) + 0.5).clamp(0.0, 1.0);
-
-            if alpha <= 0.001 {
-                continue;
-            }
-
-            // Deep obsidian slate interior
-            let mut r = 13.0f32;
-            let mut g = 17.0f32;
-            let mut b = 28.0f32;
-
-            // Luminous cyan-to-violet flowing aurora ribbon across the center
-            let wave = (cx * 2.6).sin() * 0.22 - cy * 0.85;
-            let ribbon = (-wave * wave * 18.0).exp();
-            let glow = (-wave * wave * 4.5).exp() * 0.45;
-
-            let t = ((cx + 1.0) * 0.5).clamp(0.0, 1.0);
-            let ar = 22.0 * (1.0 - t) + 158.0 * t;
-            let ag = 232.0 * (1.0 - t) + 64.0 * t;
-            let ab = 205.0 * (1.0 - t) + 250.0 * t;
-
-            let intensity = (ribbon * 1.05 + glow).clamp(0.0, 1.15);
-            r = (r + ar * intensity).min(255.0);
-            g = (g + ag * intensity).min(255.0);
-            b = (b + ab * intensity).min(255.0);
-
-            // Subtle luminous top border rim
-            if sdf > -0.10 && sdf < 0.02 {
-                let rim = (1.0 - (sdf + 0.04).abs() * 14.0).clamp(0.0, 1.0) * 0.55;
-                r = (r + 80.0 * rim).min(255.0);
-                g = (g + 205.0 * rim).min(255.0);
-                b = (b + 245.0 * rim).min(255.0);
-            }
-
-            let idx = ((y * size + x) * 4) as usize;
-            rgba[idx] = r as u8;
-            rgba[idx + 1] = g as u8;
-            rgba[idx + 2] = b as u8;
-            rgba[idx + 3] = (alpha * 255.0) as u8;
+fn decode_embedded_icon_png(png_bytes: &[u8], fallback_size: u32) -> (Vec<u8>, u32, u32) {
+    if let Ok(img) = image::load_from_memory_with_format(png_bytes, image::ImageFormat::Png) {
+        let rgba = img.to_rgba8();
+        let (w, h) = rgba.dimensions();
+        if w > 0 && h > 0 {
+            return (rgba.into_raw(), w, h);
         }
     }
+    (
+        vec![0u8; (fallback_size * fallback_size * 4) as usize],
+        fallback_size,
+        fallback_size,
+    )
+}
 
-    rgba
+/// Decode the unified flagship 32×32 RGBA OurWallpaper icon for the Windows System Tray.
+pub fn load_tray_icon_rgba() -> (Vec<u8>, u32, u32) {
+    decode_embedded_icon_png(EMBEDDED_TRAY_ICON_PNG, 32)
+}
+
+/// Decode the unified flagship 128×128 RGBA OurWallpaper icon for the Control Panel titlebar,
+/// taskbar, Alt+Tab switcher, and Left Sidebar studio brand mark.
+pub fn load_app_icon_rgba() -> (Vec<u8>, u32, u32) {
+    decode_embedded_icon_png(EMBEDDED_APP_ICON_PNG, 128)
 }
 
 pub struct SystemTray {
@@ -103,8 +72,8 @@ impl SystemTray {
         custom_wallpapers: &[CustomWallpaper],
         active_wallpaper_id: &str,
     ) -> Result<Self> {
-        let icon_rgba = generate_app_icon_rgba(32);
-        let icon = Icon::from_rgba(icon_rgba, 32, 32).context("Failed to create tray icon")?;
+        let (icon_rgba, iw, ih) = load_tray_icon_rgba();
+        let icon = Icon::from_rgba(icon_rgba, iw, ih).context("Failed to create tray icon")?;
 
         let item_open = MenuItem::new("Open OurWallpaper", true, None);
         let item_pause = MenuItem::new("Pause Wallpaper", true, None);
@@ -279,5 +248,39 @@ fn truncate_menu_label(name: &str, max_chars: usize) -> String {
     } else {
         let prefix: String = trimmed.chars().take(max_chars.saturating_sub(1)).collect();
         format!("{prefix}…")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_brand_icons_and_ico_resource_are_valid_and_crisp() {
+        let (tray_rgba, tw, th) = load_tray_icon_rgba();
+        assert_eq!(tw, 32);
+        assert_eq!(th, 32);
+        assert_eq!(tray_rgba.len(), (tw * th * 4) as usize);
+        // Transparent rounded corners & opaque luminous center play prism
+        assert_eq!(tray_rgba[3], 0, "Top-left squircle corner must be transparent");
+        let center_idx = ((th / 2) * tw + (tw / 2)) as usize * 4;
+        assert!(tray_rgba[center_idx + 3] >= 250, "Center emblem pixel must be opaque");
+
+        let (app_rgba, aw, ah) = load_app_icon_rgba();
+        assert_eq!(aw, 128);
+        assert_eq!(ah, 128);
+        assert_eq!(app_rgba.len(), (aw * ah * 4) as usize);
+        assert_eq!(app_rgba[3], 0, "Top-left 128px squircle corner must be transparent");
+        let app_center = ((ah / 2) * aw + (aw / 2)) as usize * 4;
+        assert!(app_rgba[app_center + 3] >= 250, "128px center emblem pixel must be opaque");
+
+        // Verify multi-resolution Windows ICO resource exists on disk with valid ICONDIR header
+        let ico_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon.ico");
+        let ico_bytes = std::fs::read(&ico_path).expect("assets/icon.ico must exist");
+        assert!(ico_bytes.len() > 1024, "assets/icon.ico must not be empty");
+        assert_eq!(u16::from_le_bytes([ico_bytes[0], ico_bytes[1]]), 0);
+        assert_eq!(u16::from_le_bytes([ico_bytes[2], ico_bytes[3]]), 1); // type = ICO
+        let entry_count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]);
+        assert_eq!(entry_count, 7, "Expected 7 resolutions (16..256) in assets/icon.ico");
     }
 }
