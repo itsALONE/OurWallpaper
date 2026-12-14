@@ -2200,28 +2200,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d15f86d12da44cd8d4ec3c73984537eb7f4cadcb9776a575a0a8a05ca11005c"
 
 [[package]]
-name = "lumenwall"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "bytemuck",
- "eframe",
- "log",
- "naga",
- "pollster",
- "raw-window-handle",
- "rfd",
- "rustfft",
- "serde",
- "serde_json",
- "toml",
- "tray-icon",
- "ureq",
- "wgpu",
- "windows 0.101.0",
-]
-
-[[package]]
 name = "memchr"
 version = "2.8.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2317,7 +2295,6 @@ dependencies = [
  "naga-types",
  "num-traits",
  "once_cell",
- "pp-rs",
  "rustc-hash 1.1.0",
  "spirv",
  "thiserror 2.0.21",
@@ -2876,6 +2853,28 @@ dependencies = [
 ]
 
 [[package]]
+name = "ourwallpaper"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "bytemuck",
+ "eframe",
+ "log",
+ "naga",
+ "pollster",
+ "raw-window-handle",
+ "rfd",
+ "rustfft",
+ "serde",
+ "serde_json",
+ "toml",
+ "tray-icon",
+ "ureq",
+ "wgpu",
+ "windows 0.101.0",
+]
+
+[[package]]
 name = "owned_ttf_parser"
 version = "0.25.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3147,15 +3146,6 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d83eb9bc6d8e5cf568e7a1101d60ee05e81ed50ea106026f3d18deeb046d7661"
 dependencies = [
  "zerovec",
-]
-
-[[package]]
-name = "pp-rs"
-version = "0.2.1"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bb458bb7f6e250e6eb79d5026badc10a3ebb8f9a15d1fff0f13d17c71f4d6dee"
-dependencies = [
- "unicode-xid",
 ]
 
 [[package]]
@@ -4116,12 +4106,6 @@ name = "unicode-width"
 version = "0.2.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ca718471876992059f251e33aafc334346ada08042b7661dd1fe313a9bced557"
-
-[[package]]
-name = "unicode-xid"
-version = "0.2.6"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "ebc1c04c71510c7f702b52b7c350734c9ff1295c464a03335b00bb84fc54f853"
 
 [[package]]
 name = "ureq"

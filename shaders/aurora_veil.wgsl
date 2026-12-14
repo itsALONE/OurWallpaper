@@ -1,4 +1,4 @@
-// LumenWall Built-In Showcase Shader #1: Aurora Veil
+// OurWallpaper Built-In Showcase Shader #1: Aurora Veil
 // Flowing volumetric northern lights over a deep obsidian arctic night sky.
 
 struct Uniforms {

@@ -79,9 +79,8 @@ impl VideoScaling {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomWallpaperKind {
-    WgslShader,
-    GlslShadertoy,
     Video,
+    YouTubeVideo,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -89,7 +88,7 @@ pub struct CustomWallpaper {
     pub id: String,
     pub name: String,
     pub kind: CustomWallpaperKind,
-    /// Path on disk (video file or saved shader file in %APPDATA%\LumenWall\wallpapers\).
+    /// Path on disk to the video file.
     pub path: String,
     #[serde(default)]
     pub description: String,
@@ -112,7 +111,6 @@ pub struct AppConfig {
     pub video_scaling: VideoScaling,
     pub process_blocklist: Vec<String>,
     pub custom_wallpapers: Vec<CustomWallpaper>,
-    pub shadertoy_api_key: String,
 }
 
 impl Default for AppConfig {
@@ -130,21 +128,20 @@ impl Default for AppConfig {
             video_scaling: VideoScaling::Fill,
             process_blocklist: vec!["blender.exe".to_string(), "obs64.exe".to_string()],
             custom_wallpapers: Vec::new(),
-            shadertoy_api_key: String::new(),
         }
     }
 }
 
 pub fn app_data_dir() -> PathBuf {
     if let Some(appdata) = std::env::var_os("APPDATA") {
-        PathBuf::from(appdata).join("LumenWall")
+        PathBuf::from(appdata).join("OurWallpaper")
     } else if let Some(profile) = std::env::var_os("USERPROFILE") {
         PathBuf::from(profile)
             .join("AppData")
             .join("Roaming")
-            .join("LumenWall")
+            .join("OurWallpaper")
     } else {
-        PathBuf::from(".lumenwall")
+        PathBuf::from(".ourwallpaper")
     }
 }
 
@@ -152,8 +149,12 @@ pub fn config_file_path() -> PathBuf {
     app_data_dir().join("config.toml")
 }
 
-pub fn custom_wallpapers_dir() -> PathBuf {
+pub fn wallpapers_dir() -> PathBuf {
     app_data_dir().join("wallpapers")
+}
+
+pub fn bin_dir() -> PathBuf {
+    app_data_dir().join("bin")
 }
 
 impl AppConfig {
@@ -225,11 +226,11 @@ mod tests {
         cfg.per_monitor_wallpapers
             .insert(r"\\.\DISPLAY1".to_string(), "cyber_horizon".to_string());
         cfg.custom_wallpapers.push(CustomWallpaper {
-            id: "custom_1".to_string(),
-            name: "My Shader".to_string(),
-            kind: CustomWallpaperKind::GlslShadertoy,
-            path: r"C:\shaders\demo.glsl".to_string(),
-            description: "Test shader".to_string(),
+            id: "yt_1".to_string(),
+            name: "Neon Rain Loop".to_string(),
+            kind: CustomWallpaperKind::YouTubeVideo,
+            path: r"C:\wallpapers\neon_rain.mp4".to_string(),
+            description: "Imported from YouTube".to_string(),
         });
 
         let encoded = toml::to_string_pretty(&cfg).expect("serialize config");
@@ -243,6 +244,10 @@ mod tests {
             "cyber_horizon"
         );
         assert_eq!(decoded.custom_wallpapers.len(), 1);
-        assert_eq!(decoded.custom_wallpapers[0].id, "custom_1");
+        assert_eq!(decoded.custom_wallpapers[0].id, "yt_1");
+        assert_eq!(
+            decoded.custom_wallpapers[0].kind,
+            CustomWallpaperKind::YouTubeVideo
+        );
     }
 }

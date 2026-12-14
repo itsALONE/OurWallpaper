@@ -1,4 +1,4 @@
-// LumenWall Hardware Video Presentation Shader
+// OurWallpaper Hardware Video Presentation Shader
 // Supports Fill/Crop (0), Fit/Letterbox (1), and Stretch (2) aspect scaling modes.
 
 struct VideoParams {

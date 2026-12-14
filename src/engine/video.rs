@@ -62,7 +62,7 @@ impl VideoDecoder {
         let thread_path = path.clone();
 
         let handle = std::thread::Builder::new()
-            .name("lumenwall-video".to_string())
+            .name("ourwallpaper-video".to_string())
             .spawn(move || {
                 video_worker_loop(&thread_path, &thread_shared);
             })
@@ -393,4 +393,75 @@ fn set_video_error(shared: &SharedVideoState, msg: String) {
     if let Ok(mut g) = shared.last_error.lock() {
         *g = Some(msg);
     }
+}
+
+/// Extract a single preview frame (BGRA pixels) from a local/downloaded video using Media Foundation.
+/// Seeks ~1.0s in to skip black intro frames, falling back to the very first frame for short clips.
+pub fn extract_first_frame_bgra(path: &str) -> Result<(u32, u32, Vec<u8>)> {
+    let _guard = ComMfGuard::init()?;
+    let (reader, width, height, stride, _) = open_mf_reader(path)?;
+    let stream_index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let mut dst = vec![0u8; (width as usize) * (height as usize) * 4];
+
+    // Try seeking ~1 second in first to avoid black fade-in frames.
+    let seek_1s = PROPVARIANT {
+        Anonymous: PROPVARIANT_0 {
+            Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                vt: VT_I8,
+                wReserved1: 0,
+                wReserved2: 0,
+                wReserved3: 0,
+                Anonymous: PROPVARIANT_0_0_0 { hVal: 10_000_000 },
+            }),
+        },
+    };
+    unsafe {
+        let _ = reader.SetCurrentPosition(&GUID::zeroed(), &seek_1s);
+    }
+
+    for attempt in 0..2 {
+        if attempt == 1 {
+            let zero_pos = PROPVARIANT {
+                Anonymous: PROPVARIANT_0 {
+                    Anonymous: std::mem::ManuallyDrop::new(PROPVARIANT_0_0 {
+                        vt: VT_I8,
+                        wReserved1: 0,
+                        wReserved2: 0,
+                        wReserved3: 0,
+                        Anonymous: PROPVARIANT_0_0_0 { hVal: 0 },
+                    }),
+                },
+            };
+            unsafe {
+                let _ = reader.SetCurrentPosition(&GUID::zeroed(), &zero_pos);
+            }
+        }
+
+        // Read up to a few samples in case the first packet is a stream tick without frame data.
+        for _ in 0..8 {
+            let mut flags: u32 = 0;
+            let mut ts: i64 = 0;
+            let mut sample_opt: Option<IMFSample> = None;
+            let res = unsafe {
+                reader.ReadSample(
+                    stream_index,
+                    0,
+                    None,
+                    Some(&mut flags),
+                    Some(&mut ts),
+                    Some(&mut sample_opt),
+                )
+            };
+            if res.is_err() || (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
+                break;
+            }
+            if let Some(sample) = sample_opt
+                && extract_bgra_frame(&sample, width, height, stride, &mut dst).is_ok()
+            {
+                return Ok((width, height, dst));
+            }
+        }
+    }
+
+    bail!("No decodable video frames found in '{path}'")
 }

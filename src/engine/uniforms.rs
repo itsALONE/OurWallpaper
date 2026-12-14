@@ -1,6 +1,6 @@
 use bytemuck::{Pod, Zeroable};
 
-/// Std140-aligned uniform buffer shared across all built-in WGSL shaders and transpiled GLSL Shadertoy shaders.
+/// Std140-aligned uniform buffer shared across all built-in WGSL showcase shaders.
 /// Total size: 16*4 + 16*16 = 320 bytes (strictly 16-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]

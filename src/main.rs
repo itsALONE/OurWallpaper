@@ -19,15 +19,15 @@ use platform::win32_desktop::{
 
 fn print_usage() {
     println!(
-        "LumenWall v{} — Ultra-Light Windows Live Wallpaper Engine\n\
+        "OurWallpaper v{} — Ultra-Light GPU Live Wallpaper Engine for Windows\n\
          \n\
          USAGE:\n\
-           lumenwall.exe                 Start daemon (or open Control Panel if already running)\n\
-           lumenwall.exe --daemon        Run background wallpaper daemon explicitly\n\
-           lumenwall.exe --ui            Open on-demand egui Control Panel UI\n\
-           lumenwall.exe --smoke-test    Run automated desktop attachment, GPU render & VRAM check\n\
-           lumenwall.exe --version       Print version information\n\
-           lumenwall.exe --help          Show this help message",
+           ourwallpaper.exe                 Start daemon (or open Control Panel if already running)\n\
+           ourwallpaper.exe --daemon        Run background wallpaper daemon explicitly\n\
+           ourwallpaper.exe --ui            Open on-demand Control Panel UI\n\
+           ourwallpaper.exe --smoke-test    Run automated desktop attachment, GPU render & VRAM check\n\
+           ourwallpaper.exe --version       Print version information\n\
+           ourwallpaper.exe --help          Show this help message",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -42,7 +42,7 @@ fn main() -> Result<()> {
         return Ok(());
     }
     if args.iter().any(|a| a == "--version" || a == "-V") {
-        println!("lumenwall {}", env!("CARGO_PKG_VERSION"));
+        println!("ourwallpaper {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
     }
 

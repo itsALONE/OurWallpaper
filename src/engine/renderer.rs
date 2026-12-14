@@ -1,6 +1,5 @@
 use crate::config::{AppConfig, CustomWallpaperKind, MonitorLayout, VideoScaling};
-use crate::engine::shaders::{FULLSCREEN_TRIANGLE_VS_WGSL, VIDEO_BLIT_WGSL, find_builtin};
-use crate::engine::transpiler::{CompiledShaderProgram, transpile_shadertoy_glsl, validate_wgsl};
+use crate::engine::shaders::{VIDEO_BLIT_WGSL, ValidatedWgslProgram, find_builtin, validate_wgsl};
 use crate::engine::uniforms::{ShaderUniforms, VideoUniforms};
 use crate::platform::win32_desktop::{
     DesktopAttachMode, DesktopHost, MonitorDesc, WallpaperWindow, create_wallpaper_window,
@@ -14,7 +13,6 @@ use wgpu::util::DeviceExt;
 #[derive(Debug, Clone)]
 pub enum WallpaperSource {
     Wgsl(String),
-    GlslShadertoy(String),
     Video { path: String },
 }
 
@@ -24,7 +22,7 @@ pub struct ResolvedWallpaper {
 }
 
 struct ShaderSurfaceState {
-    compiled: CompiledShaderProgram,
+    compiled: ValidatedWgslProgram,
     pipeline: Option<wgpu::RenderPipeline>,
     uniform_buffer: wgpu::Buffer,
     bind_group: wgpu::BindGroup,
@@ -61,7 +59,6 @@ pub struct Renderer {
     surface_format: wgpu::TextureFormat,
     shader_bgl: wgpu::BindGroupLayout,
     shader_pipeline_layout: wgpu::PipelineLayout,
-    shared_vs_module: wgpu::ShaderModule,
     video_bgl: wgpu::BindGroupLayout,
     video_pipeline: wgpu::RenderPipeline,
     video_sampler: wgpu::Sampler,
@@ -114,7 +111,7 @@ impl Renderer {
         }
 
         if windows.is_empty() {
-            bail!("No desktop monitors available to attach LumenWall surfaces");
+            bail!("No desktop monitors available to attach OurWallpaper surfaces");
         }
 
         let (instance, raw_surfaces, adapter) = init_instance_and_adapter(&windows)?;
@@ -128,7 +125,7 @@ impl Renderer {
         );
 
         let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("LumenWall Device"),
+            label: Some("OurWallpaper Device"),
             required_features: wgpu::Features::empty(),
             required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
             memory_hints: wgpu::MemoryHints::MemoryUsage,
@@ -137,7 +134,7 @@ impl Renderer {
         .context("Failed to create wgpu logical device")?;
 
         let caps = raw_surfaces[0].2.get_capabilities(&adapter);
-        // Prefer non-sRGB BGRA8/RGBA8 so Shadertoy GLSL & Media Foundation video frames
+        // Prefer non-sRGB BGRA8/RGBA8 so Media Foundation video frames and built-in shaders
         // display with true native gamma without double-gamma washout.
         let surface_format = caps
             .formats
@@ -179,11 +176,6 @@ impl Renderer {
                 bind_group_layouts: &[Some(&shader_bgl)],
                 immediate_size: 0,
             });
-
-        let shared_vs_module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
-            label: Some("LumenWall Fullscreen Triangle VS"),
-            source: wgpu::ShaderSource::Wgsl(FULLSCREEN_TRIANGLE_VS_WGSL.into()),
-        });
 
         let video_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("Video Blit BGL"),
@@ -273,7 +265,6 @@ impl Renderer {
             surface_format,
             shader_bgl,
             shader_pipeline_layout,
-            shared_vs_module,
             video_bgl,
             video_pipeline,
             video_sampler,
@@ -398,7 +389,7 @@ impl Renderer {
 
         if need_alloc {
             let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("LumenWall Video Frame Texture"),
+                label: Some("OurWallpaper Video Frame Texture"),
                 size: wgpu::Extent3d {
                     width,
                     height,
@@ -466,19 +457,6 @@ impl Renderer {
                 .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
             vs.has_frame = true;
         }
-    }
-
-    /// Live-apply an inline Shadertoy GLSL snippet directly onto all surfaces (used by smoke tests).
-    pub fn apply_inline_shadertoy(&mut self, glsl_source: &str) -> Result<usize> {
-        let compiled = transpile_shadertoy_glsl(glsl_source)?;
-        let wgsl_bytes = compiled.wgsl_source.len();
-        for idx in 0..self.surfaces.len() {
-            let content = self.create_shader_surface_state(compiled.clone())?;
-            self.surfaces[idx].content = content;
-            self.surfaces[idx].wallpaper_id = "inline_shadertoy".to_string();
-        }
-        self.vram_released = false;
-        Ok(wgsl_bytes)
     }
 
     /// Release heavy video textures and compiled shader pipelines when entering paused state,
@@ -588,7 +566,7 @@ impl Renderer {
             let mut encoder = self
                 .device
                 .create_command_encoder(&wgpu::CommandEncoderDescriptor {
-                    label: Some("LumenWall Frame Encoder"),
+                    label: Some("OurWallpaper Frame Encoder"),
                 });
 
             match &mut surf.content {
@@ -624,7 +602,7 @@ impl Renderer {
 
                     if let Some(ref pipeline) = ss.pipeline {
                         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                            label: Some("LumenWall Shader Pass"),
+                            label: Some("OurWallpaper Shader Pass"),
                             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                                 view: &view,
                                 resolve_target: None,
@@ -663,7 +641,7 @@ impl Renderer {
                         .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
 
                     let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-                        label: Some("LumenWall Video Pass"),
+                        label: Some("OurWallpaper Video Pass"),
                         color_attachments: &[Some(wgpu::RenderPassColorAttachment {
                             view: &view,
                             resolve_target: None,
@@ -712,10 +690,6 @@ impl Renderer {
                 let compiled = validate_wgsl(src)?;
                 self.create_shader_surface_state(compiled)
             }
-            WallpaperSource::GlslShadertoy(src) => {
-                let compiled = transpile_shadertoy_glsl(src)?;
-                self.create_shader_surface_state(compiled)
-            }
             WallpaperSource::Video { path } => {
                 let vu = VideoUniforms {
                     screen_size: [width.max(1) as f32, height.max(1) as f32],
@@ -745,7 +719,7 @@ impl Renderer {
 
     fn create_shader_surface_state(
         &self,
-        compiled: CompiledShaderProgram,
+        compiled: ValidatedWgslProgram,
     ) -> Result<SurfaceContent> {
         let pipeline = self.compile_shader_pipeline(&compiled)?;
         let init_uniforms = ShaderUniforms::default();
@@ -775,33 +749,28 @@ impl Renderer {
 
     fn compile_shader_pipeline(
         &self,
-        compiled: &CompiledShaderProgram,
+        compiled: &ValidatedWgslProgram,
     ) -> Result<wgpu::RenderPipeline> {
-        let frag_module = self
+        let shader_module = self
             .device
             .create_shader_module(wgpu::ShaderModuleDescriptor {
-                label: Some("LumenWall Wallpaper Shader"),
+                label: Some("OurWallpaper Shader"),
                 source: wgpu::ShaderSource::Wgsl(compiled.wgsl_source.as_str().into()),
             });
-
-        let (vs_module, vs_entry) = match &compiled.vertex_entry {
-            Some(entry) => (&frag_module, entry.as_str()),
-            None => (&self.shared_vs_module, "vs_main"),
-        };
 
         let pipeline = self
             .device
             .create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-                label: Some("LumenWall Shader Pipeline"),
+                label: Some("OurWallpaper Shader Pipeline"),
                 layout: Some(&self.shader_pipeline_layout),
                 vertex: wgpu::VertexState {
-                    module: vs_module,
-                    entry_point: Some(vs_entry),
+                    module: &shader_module,
+                    entry_point: Some(compiled.vertex_entry.as_str()),
                     buffers: &[],
                     compilation_options: Default::default(),
                 },
                 fragment: Some(wgpu::FragmentState {
-                    module: &frag_module,
+                    module: &shader_module,
                     entry_point: Some(compiled.fragment_entry.as_str()),
                     targets: &[Some(wgpu::ColorTargetState {
                         format: self.surface_format,
@@ -833,7 +802,7 @@ fn init_instance_and_adapter(
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
         desc.backends = backend;
         desc.flags = wgpu::InstanceFlags::empty();
-        // Use FXC shader compiler for DX12 if available to avoid loading heavy external dxcompiler.dll (~30MB).
+        // Use FXC shader compiler for DX12 to avoid loading heavy external dxcompiler.dll (~30MB).
         desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
         let instance = wgpu::Instance::new(desc);
 
@@ -899,7 +868,7 @@ fn pick_present_mode(modes: &[wgpu::PresentMode], fps_cap: u32) -> wgpu::Present
     }
 }
 
-/// Resolve a wallpaper ID to either one of the 5 built-in showcase shaders or a custom user entry.
+/// Resolve a wallpaper ID to either one of the 5 built-in showcase shaders or a custom video entry.
 pub fn resolve_wallpaper(id: &str, config: &AppConfig) -> Result<ResolvedWallpaper> {
     if let Some(builtin) = find_builtin(id) {
         return Ok(ResolvedWallpaper {
@@ -910,25 +879,7 @@ pub fn resolve_wallpaper(id: &str, config: &AppConfig) -> Result<ResolvedWallpap
 
     if let Some(custom) = config.custom_wallpapers.iter().find(|w| w.id == id) {
         match custom.kind {
-            CustomWallpaperKind::WgslShader => {
-                let src = std::fs::read_to_string(&custom.path).with_context(|| {
-                    format!("Failed to read custom WGSL shader '{}'", custom.path)
-                })?;
-                return Ok(ResolvedWallpaper {
-                    id: custom.id.clone(),
-                    source: WallpaperSource::Wgsl(src),
-                });
-            }
-            CustomWallpaperKind::GlslShadertoy => {
-                let src = std::fs::read_to_string(&custom.path).with_context(|| {
-                    format!("Failed to read custom GLSL shader '{}'", custom.path)
-                })?;
-                return Ok(ResolvedWallpaper {
-                    id: custom.id.clone(),
-                    source: WallpaperSource::GlslShadertoy(src),
-                });
-            }
-            CustomWallpaperKind::Video => {
+            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => {
                 return Ok(ResolvedWallpaper {
                     id: custom.id.clone(),
                     source: WallpaperSource::Video {

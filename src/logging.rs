@@ -69,12 +69,12 @@ impl Log for DualLogger {
 static LOGGER_INIT: OnceLock<()> = OnceLock::new();
 
 pub fn log_file_path() -> PathBuf {
-    crate::config::app_data_dir().join("lumenwall.log")
+    crate::config::app_data_dir().join("ourwallpaper.log")
 }
 
 pub fn init(echo_stderr: bool, debug: bool) {
     LOGGER_INIT.get_or_init(|| {
-        let level = if debug || std::env::var("LUMENWALL_LOG").ok().as_deref() == Some("debug") {
+        let level = if debug || std::env::var("OURWALLPAPER_LOG").ok().as_deref() == Some("debug") {
             LevelFilter::Debug
         } else {
             LevelFilter::Info

@@ -1,4 +1,4 @@
-// LumenWall Built-In Showcase Shader #3: Cyber Horizon
+// OurWallpaper Built-In Showcase Shader #3: Cyber Horizon
 // Synthwave perspective grid with glowing retro sun and audio-reactive horizon peaks.
 
 struct Uniforms {

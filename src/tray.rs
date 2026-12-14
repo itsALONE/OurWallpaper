@@ -11,9 +11,9 @@ pub enum TrayAction {
     Exit,
 }
 
-/// Generate a crisp 32x32 RGBA LumenWall prism/aurora emblem programmatically
+/// Generate a crisp RGBA OurWallpaper prism/aurora emblem programmatically
 /// so the binary never depends on external `.ico` or `.png` files on disk.
-pub fn generate_lumenwall_icon_rgba(size: u32) -> Vec<u8> {
+pub fn generate_app_icon_rgba(size: u32) -> Vec<u8> {
     let mut rgba = vec![0u8; (size * size * 4) as usize];
     let s = size as f32;
 
@@ -86,10 +86,10 @@ pub struct SystemTray {
 
 impl SystemTray {
     pub fn new(start_with_windows: bool) -> Result<Self> {
-        let icon_rgba = generate_lumenwall_icon_rgba(32);
+        let icon_rgba = generate_app_icon_rgba(32);
         let icon = Icon::from_rgba(icon_rgba, 32, 32).context("Failed to create tray icon")?;
 
-        let item_open = MenuItem::new("Open LumenWall", true, None);
+        let item_open = MenuItem::new("Open OurWallpaper", true, None);
         let item_pause = MenuItem::new("Pause Wallpaper", true, None);
         let item_next = MenuItem::new("Next Wallpaper", true, None);
         let item_startup = CheckMenuItem::new("Start with Windows", true, start_with_windows, None);
@@ -106,7 +106,7 @@ impl SystemTray {
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
-            .with_tooltip("LumenWall — Live Wallpaper Engine")
+            .with_tooltip("OurWallpaper — Live Wallpaper Engine")
             .with_icon(icon)
             .build()
             .context("Failed to initialize Windows system tray icon")?;

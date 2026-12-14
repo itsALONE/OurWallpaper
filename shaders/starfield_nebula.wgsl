@@ -1,4 +1,4 @@
-// LumenWall Built-In Showcase Shader #4: Starfield Nebula
+// OurWallpaper Built-In Showcase Shader #4: Starfield Nebula
 // Multi-layer deep parallax cosmic starfield with drifting volumetric nebula clouds.
 
 struct Uniforms {

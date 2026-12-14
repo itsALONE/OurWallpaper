@@ -68,15 +68,10 @@ pub enum IpcRequest {
     SetStartWithWindows {
         enabled: bool,
     },
-    ImportShader {
-        name: String,
-        source: String,
-        is_glsl: bool,
-        apply: bool,
-    },
     ImportVideo {
         name: String,
         path: String,
+        from_youtube: bool,
         apply: bool,
     },
     RemoveCustomWallpaper {
@@ -118,7 +113,7 @@ fn generate_token() -> String {
     format!("{:016x}-{:08x}", nanos, pid)
 }
 
-/// Start the daemon's local TCP IPC server on `127.0.0.1:0` and write discovery metadata to `%APPDATA%\LumenWall\ipc.json`.
+/// Start the daemon's local TCP IPC server on `127.0.0.1:0` and write discovery metadata to `%APPDATA%\OurWallpaper\ipc.json`.
 pub struct IpcServer {
     pub rx: Receiver<InboundIpcCommand>,
     endpoint_path: PathBuf,
@@ -146,7 +141,7 @@ impl IpcServer {
         let (tx, rx) = mpsc::channel::<InboundIpcCommand>();
 
         std::thread::Builder::new()
-            .name("lumenwall-ipc".to_string())
+            .name("ourwallpaper-ipc".to_string())
             .spawn(move || {
                 for incoming in listener.incoming() {
                     let Ok(mut stream) = incoming else {
@@ -216,13 +211,13 @@ impl Drop for IpcServer {
 pub fn send_request(request: IpcRequest) -> Result<IpcResponse> {
     let path = endpoint_file_path();
     let raw = std::fs::read_to_string(&path)
-        .with_context(|| format!("LumenWall daemon is not reachable ({})", path.display()))?;
+        .with_context(|| format!("OurWallpaper daemon is not reachable ({})", path.display()))?;
     let endpoint: IpcEndpoint =
         serde_json::from_str(&raw).context("Corrupted ipc.json endpoint file")?;
 
     let addr: SocketAddr = format!("127.0.0.1:{}", endpoint.port).parse()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
-        .context("Failed to connect to LumenWall daemon IPC port")?;
+        .context("Failed to connect to OurWallpaper daemon IPC port")?;
     let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
 

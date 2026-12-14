@@ -1,5 +1,5 @@
 [package]
-name = "lumenwall"
+name = "ourwallpaper"
 version = "0.1.0"
 edition = "2024"
 description = "Ultra-lightweight open-source Windows live wallpaper engine written in pure Rust & wgpu"
@@ -21,7 +21,7 @@ anyhow = "1.0.105"
 bytemuck = { version = "1.25.2", features = ["derive"] }
 eframe = "0.38.0"
 log = "0.4.35"
-naga = { version = "30.0.2", features = ["glsl-in", "wgsl-out", "wgsl-in"] }
+naga = { version = "30.0.2", features = ["wgsl-in"] }
 pollster = "1.0.3"
 raw-window-handle = "0.6.2"
 rfd = "0.18.0"

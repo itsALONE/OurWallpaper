@@ -1,5 +1,6 @@
 use crate::config::AppConfig;
 use crate::engine::renderer::Renderer;
+use crate::engine::thumbnail::{THUMB_HEIGHT, THUMB_WIDTH, render_builtin_shader_thumbnails_headless};
 use crate::platform::win32_desktop::{
     cleanup_desktop_and_restore_wallpaper, current_process_memory_stats, discover_desktop_host,
     pump_win32_messages, trim_working_set,
@@ -7,28 +8,20 @@ use crate::platform::win32_desktop::{
 use anyhow::{Context, Result};
 use std::time::{Duration, Instant};
 
-const SMOKE_SHADERTOY_GLSL: &str = r#"
-void mainImage(out vec4 fragColor, in vec2 fragCoord) {
-    vec2 uv = fragCoord / iResolution.xy;
-    vec3 col = 0.5 + 0.5 * cos(iTime * 1.5 + uv.xyx + vec3(0.0, 2.0, 4.0));
-    fragColor = vec4(col, 1.0);
-}
-"#;
-
-/// Automated end-to-end verification (`lumenwall.exe --smoke-test`):
+/// Automated end-to-end verification (`ourwallpaper.exe --smoke-test`):
 /// 1. Discovers Windows desktop host (Classic WorkerW vs Windows 11 24H2+ Raised Desktop).
 /// 2. Attaches real wgpu surface(s) behind desktop icons.
 /// 3. Renders 90 frames on `aurora_veil`, measuring real FPS and RAM usage.
-/// 4. Hot-switches shaders (`neon_plasma`, `cyber_horizon`) and verifies live GLSL/Shadertoy transpilation.
+/// 4. Hot-switches across all 5 built-in shaders and verifies offscreen 240x135 GPU thumbnails.
 /// 5. Simulates a full Pause + True VRAM Release cycle, then Resumes and renders cleanly.
 /// 6. Cleanly detaches windows, restores native Windows wallpaper, and exits with status 0.
 pub fn run_smoke_test() -> Result<()> {
     println!("============================================================");
-    println!("  LumenWall Automated End-to-End Smoke Test");
+    println!("  OurWallpaper Automated End-to-End Smoke Test");
     println!("============================================================");
 
     let mut config = AppConfig::default();
-    config.fps_cap = 0; // Uncapped during smoke test to measure real rendering throughput cleanly
+    config.fps_cap = 0; // Uncapped during smoke test to measure raw GPU throughput cleanly
     config.release_vram_on_pause = true;
 
     // Step 1: Real Windows desktop host discovery
@@ -75,23 +68,26 @@ pub fn run_smoke_test() -> Result<()> {
         elapsed_90, fps_90, mem_active.working_set_mb, mem_active.private_mb
     );
 
-    // Step 4: Live shader hot-switching + live Shadertoy GLSL rendering on GPU
-    for shader_id in ["neon_plasma", "cyber_horizon", "starfield_nebula", "reactive_ripples"] {
+    // Step 4: Live shader hot-switching across all 5 built-in showcase shaders + offscreen 240x135 preview verification
+    for shader_id in [
+        "neon_plasma",
+        "cyber_horizon",
+        "starfield_nebula",
+        "reactive_ripples",
+    ] {
         renderer.apply_wallpaper(None, shader_id, &config)?;
         for _ in 0..10 {
             pump_win32_messages();
             renderer.render_frame(&zero_audio, 0.35, 0.25, 0.15, &config)?;
         }
     }
-    let wgsl_bytes = renderer
-        .apply_inline_shadertoy(SMOKE_SHADERTOY_GLSL)
-        .context("Smoke-test live Shadertoy GLSL compilation failed")?;
-    for _ in 0..10 {
-        pump_win32_messages();
-        renderer.render_frame(&zero_audio, 0.2, 0.2, 0.2, &config)?;
-    }
+    let thumbs = render_builtin_shader_thumbnails_headless()
+        .context("Offscreen 240x135 GPU thumbnail generation failed")?;
     println!(
-        "[4/6] Hot Shader Switching    : Passed all 5 built-in shaders + live Shadertoy GLSL render ({wgsl_bytes} bytes WGSL)"
+        "[4/6] Shaders & GPU Previews  : Switched all 5 shaders + rendered {} offscreen {}x{} GPU thumbnails",
+        thumbs.len(),
+        THUMB_WIDTH,
+        THUMB_HEIGHT
     );
 
     // Step 5: Simulated Pause + True VRAM Release -> Resume cycle

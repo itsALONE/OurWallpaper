@@ -1,4 +1,4 @@
-// LumenWall Built-In Showcase Shader #2: Neon Plasma
+// OurWallpaper Built-In Showcase Shader #2: Neon Plasma
 // Smooth liquid violet/cyan iridescence with recursive organic domain warping.
 
 struct Uniforms {

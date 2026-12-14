@@ -1,15 +1,14 @@
 use crate::audio::loopback::{AudioSnapshot, WasapiLoopbackCapture};
-use crate::config::{AppConfig, CustomWallpaper, CustomWallpaperKind, custom_wallpapers_dir};
+use crate::config::{AppConfig, CustomWallpaper, CustomWallpaperKind};
 use crate::engine::renderer::Renderer;
 use crate::engine::shaders::builtin_ids;
-use crate::engine::transpiler::{transpile_shadertoy_glsl, validate_wgsl};
 use crate::engine::video::VideoDecoder;
 use crate::ipc::{DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, IpcServer};
 use crate::monitor::activity::ActivityMonitor;
 use crate::platform::startup::{is_start_with_windows_enabled, set_start_with_windows};
 use crate::platform::win32_desktop::{
     cleanup_desktop_and_restore_wallpaper, current_process_ram_mb, discover_desktop_host,
-    pump_win32_messages, request_shutdown, shutdown_requested,
+    pump_win32_messages, request_shutdown, shutdown_requested, trim_working_set,
 };
 use crate::tray::{SystemTray, TrayAction};
 use anyhow::{Context, Result};
@@ -50,7 +49,7 @@ pub fn spawn_ui_process(existing: &mut Option<Child>) {
                 *existing = Some(child);
             }
             Err(err) => {
-                log::error!("Failed to spawn LumenWall Control Panel UI: {err}");
+                log::error!("Failed to spawn OurWallpaper Control Panel UI: {err}");
             }
         }
     }
@@ -59,8 +58,9 @@ pub fn spawn_ui_process(existing: &mut Option<Child>) {
 pub fn run_daemon() -> Result<()> {
     let mut config = AppConfig::load();
     let host = discover_desktop_host().context("Desktop attachment discovery failed")?;
-    let mut renderer = Renderer::new(&host, &config).context("wgpu renderer initialization failed")?;
-    crate::platform::win32_desktop::trim_working_set();
+    let mut renderer =
+        Renderer::new(&host, &config).context("wgpu renderer initialization failed")?;
+    trim_working_set();
     let ipc = IpcServer::start().context("IPC server initialization failed")?;
 
     let tray = match SystemTray::new(is_start_with_windows_enabled()) {
@@ -89,7 +89,7 @@ pub fn run_daemon() -> Result<()> {
     let mut fps_window_start = Instant::now();
 
     log::info!(
-        "LumenWall daemon active [mode: {} | monitors: {} | wallpaper: {} | RAM: {:.1} MB]",
+        "OurWallpaper daemon active [mode: {} | monitors: {} | wallpaper: {} | RAM: {:.1} MB]",
         renderer.attach_mode.label(),
         renderer.monitors.len(),
         config.active_wallpaper,
@@ -152,7 +152,6 @@ pub fn run_daemon() -> Result<()> {
                     IpcResponse::Ok
                 }
                 IpcRequest::GetStatus => {
-                    // Check video decoder errors if any.
                     for slot in video_slots.values() {
                         if let Some(err) = slot.decoder.last_error() {
                             last_error = Some(err);
@@ -295,59 +294,56 @@ pub fn run_daemon() -> Result<()> {
                         IpcResponse::Ok
                     }
                 }
-                IpcRequest::ImportShader {
+                IpcRequest::ImportVideo {
                     name,
-                    source,
-                    is_glsl,
+                    path,
+                    from_youtube,
                     apply,
                 } => {
-                    match import_shader_entry(&mut config, &name, &source, is_glsl) {
-                        Ok(id) => {
-                            let mut msg = format!("Imported shader '{name}' successfully.");
-                            if apply {
-                                config.active_wallpaper = id.clone();
-                                config.per_monitor_wallpapers.clear();
-                                if let Err(err) = renderer.apply_wallpaper(None, &id, &config) {
-                                    last_error = Some(err.to_string());
-                                    msg = format!("Imported shader, but apply failed: {err}");
-                                } else {
-                                    last_error = None;
-                                    sync_video_decoders(&renderer, &mut video_slots);
-                                }
-                            }
-                            let _ = config.save();
-                            IpcResponse::Imported { id, message: msg }
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            last_error = Some(msg.clone());
-                            IpcResponse::Error { message: msg }
-                        }
-                    }
-                }
-                IpcRequest::ImportVideo { name, path, apply } => {
                     if !std::path::Path::new(&path).exists() {
                         IpcResponse::Error {
                             message: format!("Video file not found: {path}"),
                         }
                     } else {
-                        let id = unique_custom_id("video");
+                        // Reuse existing entry if this exact video path was already imported.
+                        let existing_id = config
+                            .custom_wallpapers
+                            .iter()
+                            .find(|w| w.path.eq_ignore_ascii_case(&path))
+                            .map(|w| w.id.clone());
+
                         let clean_name = if name.trim().is_empty() {
                             std::path::Path::new(&path)
                                 .file_stem()
                                 .and_then(|s| s.to_str())
-                                .unwrap_or("Local Video")
+                                .unwrap_or("Video Wallpaper")
                                 .to_string()
                         } else {
                             name.trim().to_string()
                         };
-                        config.custom_wallpapers.push(CustomWallpaper {
-                            id: id.clone(),
-                            name: clean_name.clone(),
-                            kind: CustomWallpaperKind::Video,
-                            path: path.clone(),
-                            description: "Hardware-accelerated Media Foundation video".to_string(),
-                        });
+
+                        let id = if let Some(eid) = existing_id {
+                            eid
+                        } else {
+                            let new_id = unique_custom_id(if from_youtube { "yt" } else { "video" });
+                            config.custom_wallpapers.push(CustomWallpaper {
+                                id: new_id.clone(),
+                                name: clean_name.clone(),
+                                kind: if from_youtube {
+                                    CustomWallpaperKind::YouTubeVideo
+                                } else {
+                                    CustomWallpaperKind::Video
+                                },
+                                path: path.clone(),
+                                description: if from_youtube {
+                                    "Downloaded from YouTube (H.264 MP4)".to_string()
+                                } else {
+                                    "Local hardware-accelerated video".to_string()
+                                },
+                            });
+                            new_id
+                        };
+
                         if apply {
                             config.active_wallpaper = id.clone();
                             config.per_monitor_wallpapers.clear();
@@ -361,7 +357,7 @@ pub fn run_daemon() -> Result<()> {
                         let _ = config.save();
                         IpcResponse::Imported {
                             id,
-                            message: format!("Added video '{clean_name}'."),
+                            message: format!("Applied video wallpaper '{clean_name}'."),
                         }
                     }
                 }
@@ -403,7 +399,7 @@ pub fn run_daemon() -> Result<()> {
             pause_reason = next_reason;
 
             if effective_paused {
-                log::info!("Pausing LumenWall ({pause_reason})");
+                log::info!("Pausing OurWallpaper ({pause_reason})");
                 audio.set_paused(true);
                 for slot in video_slots.values() {
                     slot.decoder.set_paused(true);
@@ -415,7 +411,7 @@ pub fn run_daemon() -> Result<()> {
                 fps_frames = 0;
                 fps_window_start = Instant::now();
             } else {
-                log::info!("Resuming LumenWall");
+                log::info!("Resuming OurWallpaper");
                 if let Err(err) = renderer.resume_from_pause() {
                     log::error!("Failed to resume renderer: {err}");
                     last_error = Some(err.to_string());
@@ -488,7 +484,7 @@ pub fn run_daemon() -> Result<()> {
         }
     }
 
-    log::info!("Shutting down LumenWall daemon and restoring native Windows desktop...");
+    log::info!("Shutting down OurWallpaper daemon and restoring native Windows desktop...");
     video_slots.clear();
     drop(audio);
     drop(renderer);
@@ -526,53 +522,4 @@ fn unique_custom_id(prefix: &str) -> String {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     format!("{prefix}_{ms:x}")
-}
-
-fn import_shader_entry(
-    config: &mut AppConfig,
-    name: &str,
-    source: &str,
-    is_glsl: bool,
-) -> Result<String> {
-    if is_glsl {
-        transpile_shadertoy_glsl(source)?;
-    } else {
-        validate_wgsl(source)?;
-    }
-
-    let dir = custom_wallpapers_dir();
-    std::fs::create_dir_all(&dir)?;
-
-    let id = unique_custom_id(if is_glsl { "shadertoy" } else { "wgsl" });
-    let ext = if is_glsl { "glsl" } else { "wgsl" };
-    let file_path = dir.join(format!("{id}.{ext}"));
-    std::fs::write(&file_path, source)?;
-
-    let clean_name = if name.trim().is_empty() {
-        if is_glsl {
-            "Imported Shadertoy".to_string()
-        } else {
-            "Custom WGSL Shader".to_string()
-        }
-    } else {
-        name.trim().to_string()
-    };
-
-    config.custom_wallpapers.push(CustomWallpaper {
-        id: id.clone(),
-        name: clean_name,
-        kind: if is_glsl {
-            CustomWallpaperKind::GlslShadertoy
-        } else {
-            CustomWallpaperKind::WgslShader
-        },
-        path: file_path.to_string_lossy().to_string(),
-        description: if is_glsl {
-            "Transpiled Shadertoy GLSL shader".to_string()
-        } else {
-            "Custom native WGSL shader".to_string()
-        },
-    });
-
-    Ok(id)
 }

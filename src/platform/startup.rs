@@ -6,9 +6,9 @@ use windows::Win32::System::Registry::{
 use windows::core::w;
 
 const RUN_SUBKEY: windows::core::PCWSTR = w!("Software\\Microsoft\\Windows\\CurrentVersion\\Run");
-const VALUE_NAME: windows::core::PCWSTR = w!("LumenWall");
+const VALUE_NAME: windows::core::PCWSTR = w!("OurWallpaper");
 
-/// Check whether LumenWall is configured to launch automatically at Windows login.
+/// Check whether OurWallpaper is configured to launch automatically at Windows login.
 pub fn is_start_with_windows_enabled() -> bool {
     unsafe {
         let mut hkey = HKEY::default();
@@ -31,14 +31,14 @@ pub fn set_start_with_windows(enable: bool) -> Result<()> {
             .context("Failed to open HKCU Run registry key")?;
 
         let result = if enable {
-            let exe = std::env::current_exe().context("Failed to locate lumenwall.exe path")?;
+            let exe = std::env::current_exe().context("Failed to locate ourwallpaper.exe path")?;
             let command = format!("\"{}\" --daemon", exe.display());
             let mut wide: Vec<u16> = command.encode_utf16().collect();
             wide.push(0);
             let bytes = std::slice::from_raw_parts(wide.as_ptr() as *const u8, wide.len() * 2);
             RegSetValueExW(hkey, VALUE_NAME, Some(0), REG_SZ, Some(bytes))
                 .ok()
-                .context("Failed to write LumenWall startup registry value")
+                .context("Failed to write OurWallpaper startup registry value")
         } else {
             match RegDeleteValueW(hkey, VALUE_NAME).ok() {
                 Ok(()) => Ok(()),

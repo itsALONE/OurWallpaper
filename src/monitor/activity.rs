@@ -182,16 +182,16 @@ unsafe fn is_ignored_window(hwnd: HWND, self_pid: u32) -> bool {
                     | "Shell_SecondaryTrayWnd"
                     | "NotifyIconOverflowWindow"
                     | "Windows.UI.Core.CoreWindow"
-                    | "LumenWallSurfaceHost"
+                    | "OurWallpaperSurfaceHost"
             ) {
                 return true;
             }
         }
 
-        // Also ignore LumenWall's separate `--ui` Control Panel process so adjusting settings
+        // Also ignore OurWallpaper's separate `--ui` Control Panel process so adjusting settings
         // doesn't immediately pause the wallpaper preview!
         if let Some(exe) = process_exe_name_for_pid(pid)
-            && exe.eq_ignore_ascii_case("lumenwall.exe")
+            && exe.eq_ignore_ascii_case("ourwallpaper.exe")
         {
             return true;
         }

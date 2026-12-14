@@ -246,7 +246,7 @@ impl WasapiLoopbackCapture {
 
         let thread_shared = Arc::clone(&shared);
         let handle = std::thread::Builder::new()
-            .name("lumenwall-wasapi".to_string())
+            .name("ourwallpaper-wasapi".to_string())
             .spawn(move || {
                 wasapi_worker_loop(&thread_shared);
             })

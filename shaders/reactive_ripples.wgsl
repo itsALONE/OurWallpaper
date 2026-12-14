@@ -1,4 +1,4 @@
-// LumenWall Built-In Showcase Shader #5: Reactive Ripples
+// OurWallpaper Built-In Showcase Shader #5: Reactive Ripples
 // Minimalist obsidian dark metallic fluid reacting to desktop cursor movement and audio bass beats.
 
 struct Uniforms {

@@ -42,7 +42,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
 };
 use windows::core::{BOOL, PCWSTR, w};
 
-const WINDOW_CLASS_NAME: PCWSTR = w!("LumenWallSurfaceHost");
+const WINDOW_CLASS_NAME: PCWSTR = w!("OurWallpaperSurfaceHost");
 const WM_SPAWN_WORKERW: u32 = 0x052C;
 
 static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
@@ -190,7 +190,7 @@ pub fn install_safety_hooks() {
     }
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        log::error!("LumenWall panic detected: {info}. Cleaning up desktop windows...");
+        log::error!("OurWallpaper panic detected: {info}. Cleaning up desktop windows...");
         cleanup_desktop_and_restore_wallpaper();
         prev(info);
     }));
@@ -586,7 +586,7 @@ pub fn create_wallpaper_window(
         let hwnd = CreateWindowExW(
             ex_style,
             WINDOW_CLASS_NAME,
-            w!("LumenWall Surface"),
+            w!("OurWallpaper Surface"),
             initial_style,
             origin.x,
             origin.y,

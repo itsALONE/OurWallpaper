@@ -3,7 +3,7 @@ use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
 
-/// Guards single-instance execution of the LumenWall daemon using a Windows Named Mutex.
+/// Guards single-instance execution of the OurWallpaper daemon using a Windows Named Mutex.
 pub struct SingleInstanceGuard {
     handle: HANDLE,
 }
@@ -16,7 +16,7 @@ pub enum InstanceCheck {
 impl SingleInstanceGuard {
     pub fn acquire() -> Result<InstanceCheck> {
         unsafe {
-            let handle = CreateMutexW(None, false, w!("Local\\LumenWall_Daemon_SingleInstance_v1"))
+            let handle = CreateMutexW(None, false, w!("Local\\OurWallpaper_Daemon_SingleInstance_v1"))
                 .context("CreateMutexW failed")?;
 
             if GetLastError() == ERROR_ALREADY_EXISTS {
