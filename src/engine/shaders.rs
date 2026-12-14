@@ -22,43 +22,13 @@ pub struct ValidatedWgslProgram {
 
 pub const VIDEO_BLIT_WGSL: &str = include_str!("../../shaders/video_blit.wgsl");
 
-pub const BUILTIN_SHADERS: &[BuiltinShader] = &[
-    BuiltinShader {
-        id: "aurora_veil",
-        name: "Aurora Veil",
-        subtitle: "Volumetric northern lights over an obsidian arctic sky",
-        wgsl_source: include_str!("../../shaders/aurora_veil.wgsl"),
-        preview_time: 6.4,
-    },
-    BuiltinShader {
-        id: "neon_plasma",
-        name: "Neon Plasma",
-        subtitle: "Liquid violet & cyan iridescence with domain warping",
-        wgsl_source: include_str!("../../shaders/neon_plasma.wgsl"),
-        preview_time: 5.2,
-    },
-    BuiltinShader {
-        id: "cyber_horizon",
-        name: "Cyber Horizon",
-        subtitle: "Synthwave perspective grid with reactive sunset horizon",
-        wgsl_source: include_str!("../../shaders/cyber_horizon.wgsl"),
-        preview_time: 3.8,
-    },
-    BuiltinShader {
-        id: "starfield_nebula",
-        name: "Starfield Nebula",
-        subtitle: "Deep parallax starfield with volumetric nebula clouds",
-        wgsl_source: include_str!("../../shaders/starfield_nebula.wgsl"),
-        preview_time: 7.5,
-    },
-    BuiltinShader {
-        id: "reactive_ripples",
-        name: "Reactive Ripples",
-        subtitle: "Dark obsidian metallic fluid reacting to cursor & bass",
-        wgsl_source: include_str!("../../shaders/reactive_ripples.wgsl"),
-        preview_time: 4.1,
-    },
-];
+pub const BUILTIN_SHADERS: &[BuiltinShader] = &[BuiltinShader {
+    id: "starfield_nebula",
+    name: "Starfield Nebula",
+    subtitle: "Deep parallax starfield with volumetric nebula clouds",
+    wgsl_source: include_str!("../../shaders/starfield_nebula.wgsl"),
+    preview_time: 7.5,
+}];
 
 pub fn find_builtin(id: &str) -> Option<&'static BuiltinShader> {
     BUILTIN_SHADERS.iter().find(|s| s.id == id)
@@ -107,7 +77,8 @@ mod tests {
     fn all_builtin_wgsl_shaders_validate_cleanly() {
         validate_wgsl(VIDEO_BLIT_WGSL).expect("video_blit.wgsl must validate");
 
-        assert_eq!(BUILTIN_SHADERS.len(), 5);
+        assert_eq!(BUILTIN_SHADERS.len(), 1);
+        assert_eq!(BUILTIN_SHADERS[0].id, "starfield_nebula");
         for shader in BUILTIN_SHADERS {
             let compiled = validate_wgsl(shader.wgsl_source)
                 .unwrap_or_else(|e| panic!("Built-in shader `{}` failed: {e}", shader.id));

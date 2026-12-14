@@ -1,6 +1,6 @@
 use crate::config::{CustomWallpaperKind, app_data_dir};
 use crate::engine::thumbnail::{THUMB_HEIGHT, THUMB_WIDTH, resize_rgba_cover};
-use crate::engine::video::verify_video_decodes;
+use crate::engine::video::probe_video_specs;
 use crate::engine::youtube::{
     DownloadUpdate, DownloadedVideo, find_ffmpeg_on_path, try_remux_or_transcode_with_ffmpeg,
 };
@@ -8,20 +8,24 @@ use anyhow::{Context, Result, bail};
 use std::collections::HashSet;
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
 const MOTIONBGS_BASE: &str = "https://motionbgs.com";
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const PARALLEL_WORKERS: usize = 4;
 const MIN_PARALLEL_BYTES: u64 = 4 * 1024 * 1024;
+const THUMB_CACHE_PREFIX: &str = "v2_";
+
+static CACHE_PURGED_ONCE: OnceLock<()> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiscoverCategory {
     Trending,
     Anime,
     Gaming,
+    MoviesTv,
     SciFiCyberpunk,
     Cars,
     Nature,
@@ -29,10 +33,11 @@ pub enum DiscoverCategory {
 }
 
 impl DiscoverCategory {
-    pub const ALL: [DiscoverCategory; 7] = [
+    pub const ALL: [DiscoverCategory; 8] = [
         Self::Trending,
         Self::Anime,
         Self::Gaming,
+        Self::MoviesTv,
         Self::SciFiCyberpunk,
         Self::Cars,
         Self::Nature,
@@ -44,6 +49,7 @@ impl DiscoverCategory {
             Self::Trending => "Trending",
             Self::Anime => "Anime",
             Self::Gaming => "Gaming",
+            Self::MoviesTv => "Movies & TV",
             Self::SciFiCyberpunk => "Sci-Fi & Cyberpunk",
             Self::Cars => "Cars",
             Self::Nature => "Nature",
@@ -52,10 +58,22 @@ impl DiscoverCategory {
     }
 
     pub fn page_url(self, page: u32) -> String {
+        self.page_url_for_resolution(page, DiscoverResolution::All)
+    }
+
+    /// Build the catalog URL for a category, using `motionbgs.com/4k/` directly when
+    /// browsing `Trending` with the `4K` resolution filter active.
+    pub fn page_url_for_resolution(self, page: u32, res: DiscoverResolution) -> String {
         let p = page.max(1);
         match self {
             Self::Trending => {
-                if p == 1 {
+                if res == DiscoverResolution::Uhd4k {
+                    if p == 1 {
+                        format!("{MOTIONBGS_BASE}/4k/")
+                    } else {
+                        format!("{MOTIONBGS_BASE}/4k/{p}/")
+                    }
+                } else if p == 1 {
                     format!("{MOTIONBGS_BASE}/")
                 } else {
                     format!("{MOTIONBGS_BASE}/{p}/")
@@ -63,10 +81,48 @@ impl DiscoverCategory {
             }
             Self::Anime => category_tag_url("anime", p),
             Self::Gaming => category_tag_url("games", p),
+            Self::MoviesTv => category_tag_url("tv", p),
             Self::SciFiCyberpunk => category_tag_url("sci-fi", p),
             Self::Cars => category_tag_url("car", p),
             Self::Nature => category_tag_url("nature", p),
             Self::Abstract => category_tag_url("abstract", p),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DiscoverResolution {
+    #[default]
+    All,
+    Uhd4k,
+    Qhd2k,
+    Fhd1080p,
+}
+
+impl DiscoverResolution {
+    pub const ALL: [DiscoverResolution; 4] = [
+        Self::All,
+        Self::Uhd4k,
+        Self::Qhd2k,
+        Self::Fhd1080p,
+    ];
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::All => "All",
+            Self::Uhd4k => "4K",
+            Self::Qhd2k => "2K",
+            Self::Fhd1080p => "1080p",
+        }
+    }
+
+    /// True if a Discover listing offers the requested resolution tier (or higher crisp source for 2K).
+    pub fn matches_item(self, item: &DiscoverItem) -> bool {
+        match self {
+            Self::All => true,
+            Self::Uhd4k => item.has_4k,
+            Self::Qhd2k => item.has_2k || item.has_4k,
+            Self::Fhd1080p => item.has_1080p,
         }
     }
 }
@@ -104,10 +160,15 @@ fn url_encode_query(s: &str) -> String {
 pub struct DiscoverItem {
     pub id: String,
     pub title: String,
+    /// Honest highest advertised resolution tier on the listing (`4K`, `2K`, or `1080p`).
     pub quality_badge: String,
+    pub has_4k: bool,
+    pub has_2k: bool,
+    pub has_1080p: bool,
     pub page_url: String,
     pub thumb_url: String,
     pub download_url_4k: Option<String>,
+    pub download_url_2k: Option<String>,
     pub download_url_hd: String,
 }
 
@@ -116,6 +177,16 @@ impl DiscoverItem {
     pub fn file_id_tag(&self) -> String {
         format!("[discover_{}]", self.id)
     }
+}
+
+/// A real `.mp4` download option extracted from a `motionbgs.com` wallpaper detail page `<div class=download>`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DetailDownloadOption {
+    pub tier_label: String,
+    pub width: u32,
+    pub height: u32,
+    pub advertised_size: Option<String>,
+    pub url: String,
 }
 
 #[derive(Debug, Clone)]
@@ -360,28 +431,52 @@ pub fn parse_motionbgs_listing_html(html: &str) -> DiscoverPage {
             continue;
         }
 
-        let raw_frm = extract_inner_span_text(block, "frm").unwrap_or("HD");
-        let quality_badge = if raw_frm.eq_ignore_ascii_case("4k") || raw_thumb.contains("3840x2160")
-        {
+        let raw_frm = extract_inner_span_text(block, "frm").unwrap_or("");
+        let frm_lower = raw_frm.trim().to_ascii_lowercase();
+        let thumb_lower = raw_thumb.to_ascii_lowercase();
+
+        let has_4k = frm_lower == "4k"
+            || frm_lower.contains("2160")
+            || thumb_lower.contains("3840x2160")
+            || thumb_lower.contains("4096x2160");
+        let has_2k = frm_lower == "2k"
+            || frm_lower.contains("1440")
+            || thumb_lower.contains("2560x1440");
+        // Every motionbgs wallpaper provides an HD (1920x1080) download stream.
+        let has_1080p = true;
+
+        let quality_badge = if has_4k {
             "4K".to_string()
+        } else if has_2k {
+            "2K".to_string()
         } else {
-            "HD".to_string()
+            "1080p".to_string()
         };
 
-        let download_url_4k = if quality_badge == "4K" {
+        let download_url_4k = if has_4k {
             Some(format!("{MOTIONBGS_BASE}/dl/4k/{media_id}/"))
         } else {
             None
         };
+        let download_url_2k = if has_2k {
+            Some(format!("{MOTIONBGS_BASE}/dl/2k/{media_id}/"))
+        } else {
+            None
+        };
         let download_url_hd = format!("{MOTIONBGS_BASE}/dl/hd/{media_id}/");
+        let resolved_thumb = upgrade_motionbgs_thumb_url(&resolve_motionbgs_url(raw_thumb), "960x540");
 
         items.push(DiscoverItem {
             id: media_id,
             title,
             quality_badge,
+            has_4k,
+            has_2k,
+            has_1080p,
             page_url: resolve_motionbgs_url(raw_href),
-            thumb_url: resolve_motionbgs_url(raw_thumb),
+            thumb_url: resolved_thumb,
             download_url_4k,
+            download_url_2k,
             download_url_hd,
         });
     }
@@ -442,26 +537,217 @@ fn extract_next_page_url(html: &str) -> Option<String> {
     None
 }
 
-/// Extract direct `/dl/4k/<id>` and `/dl/hd/<id>` download URLs from a `motionbgs.com` detail page
-/// (used as a safety fallback if a listing ever omits `/media/<id>/` in its thumbnail).
-pub fn extract_detail_download_urls(html: &str) -> (Option<String>, Option<String>) {
-    let mut url_4k = None;
-    let mut url_hd = None;
-    for prefix in ["/dl/4k/", "/dl/hd/"] {
-        if let Some(pos) = html.find(prefix) {
-            let after = &html[pos + prefix.len()..];
-            let id: String = after.chars().take_while(|c| c.is_ascii_digit()).collect();
-            if !id.is_empty() {
-                let full = format!("{MOTIONBGS_BASE}{prefix}{id}/");
-                if prefix == "/dl/4k/" {
-                    url_4k = Some(full);
-                } else {
-                    url_hd = Some(full);
-                }
-            }
+/// Upgrade a `motionbgs.com/i/c/<WxH>/media/...` thumbnail URL to a crisp high-res preset
+/// (`960x540` or `640x360`) so maximized 4-column studio cards stay razor-sharp.
+pub fn upgrade_motionbgs_thumb_url(url: &str, target_size: &str) -> String {
+    if let Some(ic_pos) = url.find("/i/c/") {
+        let after = &url[ic_pos + 5..];
+        if let Some(slash_pos) = after.find('/') {
+            let prefix = &url[..ic_pos + 5];
+            let suffix = &after[slash_pos..];
+            return format!("{prefix}{target_size}{suffix}");
         }
     }
-    (url_4k, url_hd)
+    url.to_string()
+}
+
+fn parse_dims_from_text(text: &str) -> Option<(u32, u32)> {
+    let bytes = text.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start_w = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            if i < bytes.len() && (bytes[i] == b'x' || bytes[i] == b'X') {
+                let w_str = &text[start_w..i];
+                i += 1;
+                let start_h = i;
+                while i < bytes.len() && bytes[i].is_ascii_digit() {
+                    i += 1;
+                }
+                let h_str = &text[start_h..i];
+                if let (Ok(w), Ok(h)) = (w_str.parse::<u32>(), h_str.parse::<u32>())
+                    && w >= 640
+                    && h >= 360
+                {
+                    return Some((w, h));
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+    None
+}
+
+fn parse_size_paren_from_text(text: &str) -> Option<String> {
+    let mut cursor = 0;
+    while let Some(open_rel) = text[cursor..].find('(') {
+        let open = cursor + open_rel;
+        let Some(close_rel) = text[open..].find(')') else {
+            break;
+        };
+        let inside = text[open + 1..open + close_rel].trim();
+        let lower = inside.to_ascii_lowercase();
+        if lower.ends_with("mb") || lower.ends_with("gb") || lower.ends_with("kb") {
+            return Some(inside.to_string());
+        }
+        cursor = open + close_rel + 1;
+    }
+    None
+}
+
+/// Extract every real `.mp4` download link from a `motionbgs.com` wallpaper detail page
+/// (`<div class=download>`), strictly ignoring `<source src=/media/...960x540.mp4>` preview loops.
+pub fn extract_detail_download_links(html: &str) -> Vec<DetailDownloadOption> {
+    let section = if let Some(dl_pos) = html
+        .find("<div class=download>")
+        .or_else(|| html.find("<div class=\"download\">"))
+    {
+        &html[dl_pos..]
+    } else {
+        html
+    };
+
+    let mut out = Vec::new();
+    let mut seen = HashSet::new();
+    let mut pos = 0usize;
+
+    while let Some(a_rel) = section[pos..].find("<a ") {
+        let a_start = pos + a_rel;
+        let Some(a_end_rel) = section[a_start..].find("</a>") else {
+            break;
+        };
+        let a_block = &section[a_start..a_start + a_end_rel + 4];
+        pos = a_start + a_end_rel + 4;
+
+        let Some(gt) = a_block.find('>') else {
+            continue;
+        };
+        let Some(href) = extract_html_attr(&a_block[..=gt], "href") else {
+            continue;
+        };
+        if !href.starts_with("/dl/") {
+            continue;
+        }
+        let full_url = resolve_motionbgs_url(href);
+        if !seen.insert(full_url.clone()) {
+            continue;
+        }
+
+        let href_lower = href.to_ascii_lowercase();
+        let (default_w, default_h, default_tier) = if href_lower.starts_with("/dl/4k/") {
+            (3840, 2160, "4K")
+        } else if href_lower.starts_with("/dl/2k/") {
+            (2560, 1440, "2K")
+        } else {
+            (1920, 1080, "1080p")
+        };
+
+        let (width, height) = parse_dims_from_text(a_block).unwrap_or((default_w, default_h));
+        let tier_label = if width >= 3840 || height >= 2160 {
+            "4K".to_string()
+        } else if width >= 2560 || height >= 1440 {
+            "2K".to_string()
+        } else if width >= 1920 || height >= 1080 {
+            "1080p".to_string()
+        } else {
+            default_tier.to_string()
+        };
+        let advertised_size = parse_size_paren_from_text(a_block);
+
+        out.push(DetailDownloadOption {
+            tier_label,
+            width,
+            height,
+            advertised_size,
+            url: full_url,
+        });
+    }
+
+    // Sort highest resolution first by default.
+    out.sort_by_key(|o| std::cmp::Reverse(u64::from(o.width) * u64::from(o.height)));
+    out
+}
+
+/// Select ordered candidate `(tier_label, url)` streams for a given `DiscoverResolution` preference.
+pub fn order_download_candidates(
+    detail_links: &[DetailDownloadOption],
+    item: &DiscoverItem,
+    preferred: DiscoverResolution,
+) -> Vec<(String, String)> {
+    let mut candidates: Vec<(String, u32, String)> = if !detail_links.is_empty() {
+        detail_links
+            .iter()
+            .map(|d| (d.tier_label.clone(), d.height.max(d.width * 9 / 16), d.url.clone()))
+            .collect()
+    } else {
+        let mut fallback = Vec::new();
+        if let Some(ref u4k) = item.download_url_4k
+            && !u4k.is_empty()
+        {
+            fallback.push(("4K".to_string(), 2160, u4k.clone()));
+        }
+        if let Some(ref u2k) = item.download_url_2k
+            && !u2k.is_empty()
+        {
+            fallback.push(("2K".to_string(), 1440, u2k.clone()));
+        }
+        if !item.download_url_hd.is_empty() {
+            fallback.push(("1080p".to_string(), 1080, item.download_url_hd.clone()));
+        }
+        fallback
+    };
+
+    match preferred {
+        DiscoverResolution::All | DiscoverResolution::Uhd4k => {
+            // Highest true resolution first (4K -> 2K -> 1080p)
+            candidates.sort_by_key(|(_, h, _)| std::cmp::Reverse(*h));
+        }
+        DiscoverResolution::Qhd2k => {
+            // Exact 2K (1440p) first, then crisp 4K (2160p), then 1080p
+            candidates.sort_by_key(|(_, h, _)| match *h {
+                1400..=1600 => 0u8,
+                2000.. => 1u8,
+                _ => 2u8,
+            });
+        }
+        DiscoverResolution::Fhd1080p => {
+            // Exact 1080p first, then 2K, then 4K
+            candidates.sort_by_key(|(_, h, _)| match *h {
+                900..=1200 => 0u8,
+                1400..=1600 => 1u8,
+                _ => 2u8,
+            });
+        }
+    }
+
+    let mut seen = HashSet::new();
+    candidates
+        .into_iter()
+        .filter(|(_, _, u)| seen.insert(u.clone()))
+        .map(|(lbl, _, u)| (lbl, u))
+        .collect()
+}
+
+/// Remove old low-res (`240×135`) cached thumbnails once when upgrading to crisp `v2_` `640×360` cache.
+fn purge_legacy_lowres_discover_cache(cache_dir: &Path) {
+    CACHE_PURGED_ONCE.get_or_init(|| {
+        let Ok(entries) = std::fs::read_dir(cache_dir) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let p = entry.path();
+            if p.is_file()
+                && let Some(name) = p.file_name().and_then(|n| n.to_str())
+                && !name.starts_with(THUMB_CACHE_PREFIX)
+            {
+                let _ = std::fs::remove_file(&p);
+            }
+        }
+    });
 }
 
 /// Fetch a page of live wallpapers from `motionbgs.com` (category, search, or explicit `next_page_url`).
@@ -481,14 +767,17 @@ pub fn fetch_discover_page(url: &str) -> Result<DiscoverPage> {
     Ok(page)
 }
 
-/// Load a `240×135` RGBA thumbnail from `%APPDATA%\OurWallpaper\cache\discover` or fetch & cache it.
+/// Load a crisp `640×360` RGBA thumbnail from `%APPDATA%\OurWallpaper\cache\discover` (`v2_` cache)
+/// or fetch the highest-res `960×540` preview from `motionbgs.com` and downscale with `Lanczos3`.
 pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Result<Vec<u8>> {
     let cache_dir = discover_cache_dir();
+    purge_legacy_lowres_discover_cache(&cache_dir);
+
     let safe_id: String = id
         .chars()
         .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
         .collect();
-    let cache_path = cache_dir.join(format!("{safe_id}.jpg"));
+    let cache_path = cache_dir.join(format!("{THUMB_CACHE_PREFIX}{safe_id}.jpg"));
 
     let raw_bytes = if cache_path.is_file() {
         std::fs::read(&cache_path).ok()
@@ -497,19 +786,51 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
     };
 
     let bytes = match raw_bytes {
-        Some(b) if b.len() >= 256 => b,
+        Some(b) if b.len() >= 1024 => b,
         _ => {
+            // Try crisp 960x540 poster first, falling back to 640x360 and then the original URL.
+            let mut candidates = Vec::with_capacity(3);
+            let url_960 = upgrade_motionbgs_thumb_url(thumb_url, "960x540");
+            let url_640 = upgrade_motionbgs_thumb_url(thumb_url, "640x360");
+            candidates.push(url_960);
+            if !candidates.contains(&url_640) {
+                candidates.push(url_640);
+            }
+            if !candidates.iter().any(|u| u == thumb_url) {
+                candidates.push(thumb_url.to_string());
+            }
+
             let agent = build_http_agent(15);
-            let mut resp = agent
-                .get(thumb_url)
-                .header("User-Agent", USER_AGENT)
-                .header("Referer", MOTIONBGS_BASE)
-                .call()
-                .with_context(|| format!("Failed to fetch preview thumbnail ({thumb_url})"))?;
-            let mut buf = Vec::with_capacity(32 * 1024);
-            resp.body_mut().as_reader().read_to_end(&mut buf)?;
-            if buf.len() >= 256 && std::fs::create_dir_all(&cache_dir).is_ok() {
-                let part = cache_dir.join(format!("{safe_id}.part"));
+            let mut fetched = None;
+            let mut last_err = String::new();
+            for cand in candidates {
+                match agent
+                    .get(&cand)
+                    .header("User-Agent", USER_AGENT)
+                    .header("Referer", MOTIONBGS_BASE)
+                    .call()
+                {
+                    Ok(mut resp) => {
+                        let mut buf = Vec::with_capacity(64 * 1024);
+                        if resp.body_mut().as_reader().read_to_end(&mut buf).is_ok()
+                            && buf.len() >= 512
+                        {
+                            fetched = Some(buf);
+                            break;
+                        }
+                    }
+                    Err(e) => {
+                        last_err = e.to_string();
+                    }
+                }
+            }
+
+            let buf = fetched.with_context(|| {
+                format!("Failed to fetch high-res preview thumbnail ({thumb_url}): {last_err}")
+            })?;
+
+            if std::fs::create_dir_all(&cache_dir).is_ok() {
+                let part = cache_dir.join(format!("{THUMB_CACHE_PREFIX}{safe_id}.part"));
                 if std::fs::write(&part, &buf).is_ok() {
                     let _ = std::fs::rename(&part, &cache_path);
                 }
@@ -813,11 +1134,13 @@ where
     Ok(true)
 }
 
-/// Download a `Discover` live wallpaper directly into `out_dir`, verify Windows Media Foundation
-/// playback on frame 0, and emit `DownloadUpdate::Completed`.
+/// Download a `Discover` live wallpaper directly into `out_dir`, auditing the detail page for the
+/// highest-bitrate `.mp4` link matching `preferred_res`, verifying exact pixel dimensions & FPS
+/// via Windows Media Foundation, and emitting `DownloadUpdate::Completed`.
 pub fn download_discover_wallpaper<F>(
     item: &DiscoverItem,
     out_dir: &Path,
+    preferred_res: DiscoverResolution,
     cancel: Arc<AtomicBool>,
     mut on_update: F,
 ) -> Result<()>
@@ -837,30 +1160,25 @@ where
     let part_path = out_dir.join(format!(".{stem}_discover_{}.part", item.id));
     let _ = std::fs::remove_file(&part_path);
 
-    // Try 4K first when available, automatically falling back to HD if needed.
-    let mut urls: Vec<(&str, String)> = Vec::new();
-    if let Some(ref u4k) = item.download_url_4k
-        && !u4k.is_empty()
-    {
-        urls.push(("4K", u4k.clone()));
-    }
-    if !item.download_url_hd.is_empty() {
-        urls.push(("HD", item.download_url_hd.clone()));
-    }
-    if urls.is_empty()
-        && let Ok(mut resp) = build_http_agent(15)
-            .get(&item.page_url)
-            .header("User-Agent", USER_AGENT)
-            .call()
-        && let Ok(html) = resp.body_mut().read_to_string()
-    {
-        let (u4k, uhd) = extract_detail_download_urls(&html);
-        if let Some(u) = u4k {
-            urls.push(("4K", u));
-        }
-        if let Some(u) = uhd {
-            urls.push(("HD", u));
-        }
+    // Fetch the detail page briefly (~0.25s) to guarantee we select the genuine highest-bitrate
+    // `/dl/4k/` / `/dl/2k/` / `/dl/hd/` MP4 matching `preferred_res` (never a 960x540 preview loop).
+    on_update(DownloadUpdate::Progress {
+        fraction: 0.0,
+        message: "Selecting best stream...".to_string(),
+    });
+    let detail_links = build_http_agent(12)
+        .get(&item.page_url)
+        .header("User-Agent", USER_AGENT)
+        .header("Accept", "text/html,application/xhtml+xml")
+        .call()
+        .ok()
+        .and_then(|mut r| r.body_mut().read_to_string().ok())
+        .map(|html| extract_detail_download_links(&html))
+        .unwrap_or_default();
+
+    let urls = order_download_candidates(&detail_links, item, preferred_res);
+    if urls.is_empty() {
+        bail!("No downloadable video stream found for '{}'", item.title);
     }
 
     let mut last_err = String::new();
@@ -892,37 +1210,40 @@ where
             .with_context(|| format!("Failed to save {}", dest_path.display()))?;
 
         on_update(DownloadUpdate::Status("Verifying playback...".to_string()));
-        let mut decode_res = verify_video_decodes(&dest_path.to_string_lossy());
-        if decode_res.is_err()
+        let mut specs_res = probe_video_specs(&dest_path.to_string_lossy());
+        if specs_res.is_err()
             && find_ffmpeg_on_path().is_some()
             && let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&dest_path, &cancel)
         {
-            let check = verify_video_decodes(&fixed.to_string_lossy());
+            let check = probe_video_specs(&fixed.to_string_lossy());
             if check.is_ok() {
                 let _ = std::fs::remove_file(&dest_path);
                 let _ = std::fs::rename(&fixed, &dest_path);
-                decode_res = check;
+                specs_res = check;
             } else {
                 let _ = std::fs::remove_file(&fixed);
             }
         }
 
-        match decode_res {
-            Ok((w, h, desc)) => {
+        match specs_res {
+            Ok(specs) => {
                 log::info!(
-                    "Downloaded Discover wallpaper '{}' ({}x{} via {}) -> {}",
+                    "Downloaded Discover wallpaper '{}' ({}x{} @ {} FPS, {:.1} MB, {:.1} Mbps via {}) -> {}",
                     item.title,
-                    w,
-                    h,
-                    desc,
+                    specs.width,
+                    specs.height,
+                    specs.fps,
+                    specs.file_size_bytes as f64 / (1024.0 * 1024.0),
+                    specs.bitrate_mbps,
+                    specs.decoder_desc,
                     dest_path.display()
                 );
                 on_update(DownloadUpdate::Status("Applying wallpaper...".to_string()));
                 on_update(DownloadUpdate::Completed(DownloadedVideo {
                     title: item.title.clone(),
                     path: dest_path,
-                    quality_label: format!("{w}×{h}"),
-                    source_label: format!("{tier_label} Live · Discover"),
+                    quality_label: specs.formatted_badge(),
+                    source_label: format!("{} · Discover", specs.formatted_badge()),
                     kind: CustomWallpaperKind::YouTubeVideo,
                 }));
                 return Ok(());
@@ -948,73 +1269,95 @@ impl Drop for TempDirGuard {
 }
 
 /// Automated CLI live verification (`ourwallpaper.exe --test-discover`):
-/// 1. Fetches real listings across multiple Discover categories (`Trending`, `Anime`, `Sci-Fi & Cyberpunk`, `Nature`),
-///    confirming >= 10 wallpapers per category and pagination URLs.
-/// 2. Verifies real thumbnail download & RGBA decode.
-/// 3. Downloads 1 live `.mp4` wallpaper into a temp dir, verifies Media Foundation frame-0 decode,
-///    and cleans up all temporary files.
+/// 1. Fetches real listings across Discover categories (`Trending`, `Anime`, `Movies & TV`,
+///    `Sci-Fi & Cyberpunk`, `Nature`, and `4K` filter), confirming >= 10 wallpapers each.
+/// 2. Verifies crisp `640×360` Lanczos3 high-res thumbnail fetch & decode (`v2_` cache).
+/// 3. Audits detail pages (`Ruiner Cyberpunk` & `Goku Mastered Ultra Instinct`) for true 4K links.
+/// 4. Downloads 1 live 4K `.mp4` into a temp dir, reads REAL Media Foundation decoded pixel
+///    dimensions, FPS, duration, file size, and bitrate (Mbps), and cleans up all temp files.
 pub fn run_discover_live_test() -> Result<()> {
     println!("==========================================================================");
-    println!("  OurWallpaper Live Discover Catalog & 4K Download Verification");
+    println!("  OurWallpaper Live Discover Catalog & True 4K Download Verification");
     println!("==========================================================================");
 
-    let test_cats = [
-        DiscoverCategory::Trending,
-        DiscoverCategory::Anime,
-        DiscoverCategory::SciFiCyberpunk,
-        DiscoverCategory::Nature,
+    let test_routes = [
+        ("Trending", DiscoverCategory::Trending.page_url_for_resolution(1, DiscoverResolution::All)),
+        ("4K Filter (/4k/)", DiscoverCategory::Trending.page_url_for_resolution(1, DiscoverResolution::Uhd4k)),
+        ("Anime", DiscoverCategory::Anime.page_url(1)),
+        ("Movies & TV", DiscoverCategory::MoviesTv.page_url(1)),
+        ("Sci-Fi & Cyberpunk", DiscoverCategory::SciFiCyberpunk.page_url(1)),
+        ("Nature", DiscoverCategory::Nature.page_url(1)),
     ];
 
-    let mut first_item: Option<DiscoverItem> = None;
-    for (idx, cat) in test_cats.iter().enumerate() {
+    let mut first_4k_item: Option<DiscoverItem> = None;
+    for (idx, (label, url)) in test_routes.iter().enumerate() {
         let t0 = Instant::now();
-        let url = cat.page_url(1);
-        let page = fetch_discover_page(&url)?;
+        let page = fetch_discover_page(url)?;
         if page.items.len() < 10 {
             bail!(
-                "Discover category '{}' returned only {} items (expected >= 10)",
-                cat.label(),
+                "Discover category '{label}' returned only {} items (expected >= 10)",
                 page.items.len()
             );
         }
         println!(
-            "[{}/4] {:<20} : {} items in {:.2}s | sample='{}' ({}) | next_page={}",
+            "[{}/{}] {:<20} : {} items in {:.2}s | sample='{}' ({}) | next_page={}",
             idx + 1,
-            cat.label(),
+            test_routes.len(),
+            label,
             page.items.len(),
             t0.elapsed().as_secs_f64(),
             page.items[0].title,
             page.items[0].quality_badge,
             page.next_page_url.is_some()
         );
-        if first_item.is_none() {
-            // Prefer an HD or 4K item for quick live download verification
-            first_item = page
-                .items
-                .iter()
-                .find(|i| i.quality_badge == "4K")
-                .or_else(|| page.items.first())
-                .cloned();
+        if first_4k_item.is_none() {
+            first_4k_item = page.items.iter().find(|i| i.has_4k).cloned();
         }
     }
 
-    let sample = first_item.context("No Discover item available to test")?;
+    // Audit real detail pages (`Ruiner Cyberpunk` & `Goku Mastered Ultra Instinct`)
+    for slug in ["/ruiner-cyberpunk", "/goku-mastered-ultra-instinct"] {
+        let url = format!("{MOTIONBGS_BASE}{slug}");
+        if let Ok(mut resp) = build_http_agent(12)
+            .get(&url)
+            .header("User-Agent", USER_AGENT)
+            .call()
+            && let Ok(html) = resp.body_mut().read_to_string()
+        {
+            let opts = extract_detail_download_links(&html);
+            let summary: Vec<String> = opts
+                .iter()
+                .map(|o| {
+                    format!(
+                        "{} {}x{} ({})",
+                        o.tier_label,
+                        o.width,
+                        o.height,
+                        o.advertised_size.as_deref().unwrap_or("?")
+                    )
+                })
+                .collect();
+            println!("[Audit] {slug:<32} -> {}", summary.join(" | "));
+        }
+    }
 
-    // Verify thumbnail fetch + decode
+    let sample = first_4k_item.context("No 4K Discover item available to test")?;
+
+    // Verify high-res 640x360 Lanczos3 thumbnail fetch + decode
     let t_thumb = Instant::now();
     let thumb_rgba = load_or_fetch_discover_thumbnail_rgba(&sample.id, &sample.thumb_url)?;
     if thumb_rgba.len() != (THUMB_WIDTH * THUMB_HEIGHT * 4) as usize {
         bail!("Unexpected Discover thumbnail byte length: {}", thumb_rgba.len());
     }
     println!(
-        "[Thumb] Decoded {}x{} preview for '{}' in {:.2}s",
+        "[Thumb] Decoded crisp {}x{} (Lanczos3) preview for '{}' in {:.2}s",
         THUMB_WIDTH,
         THUMB_HEIGHT,
         sample.title,
         t_thumb.elapsed().as_secs_f64()
     );
 
-    // Live download + Media Foundation decode into temp dir (auto-cleaned)
+    // Live 4K download + real Media Foundation specs verification into temp dir (auto-cleaned)
     let temp_dir = std::env::temp_dir().join(format!(
         "ourwallpaper_discover_test_{}",
         std::process::id()
@@ -1026,26 +1369,44 @@ pub fn run_discover_live_test() -> Result<()> {
     let mut completed = None;
     let mut last_msg = String::new();
     let t_dl = Instant::now();
-    download_discover_wallpaper(&sample, &temp_dir, cancel, |upd| match upd {
-        DownloadUpdate::Progress { message, .. } => last_msg = message,
-        DownloadUpdate::Status(s) => last_msg = s,
-        DownloadUpdate::Completed(v) => completed = Some(v),
-        _ => {}
-    })?;
+    download_discover_wallpaper(
+        &sample,
+        &temp_dir,
+        DiscoverResolution::Uhd4k,
+        cancel,
+        |upd| match upd {
+            DownloadUpdate::Progress { message, .. } => last_msg = message,
+            DownloadUpdate::Status(s) => last_msg = s,
+            DownloadUpdate::Completed(v) => completed = Some(v),
+            _ => {}
+        },
+    )?;
 
     let vid = completed.with_context(|| format!("Download finished without video ({last_msg})"))?;
-    let size_mb = std::fs::metadata(&vid.path)
-        .map(|m| m.len() as f64 / (1024.0 * 1024.0))
-        .unwrap_or(0.0);
+    let specs = probe_video_specs(&vid.path.to_string_lossy())?;
+    let size_mb = specs.file_size_bytes as f64 / (1024.0 * 1024.0);
     let secs = t_dl.elapsed().as_secs_f64().max(0.05);
     println!(
-        "[Live MP4] PASS in {:.2}s ({:.1} MB @ {:.1} MB/s) | '{}' ({}) [temp cleaned]",
+        "[Live 4K MP4] PASS in {:.2}s ({:.1} MB @ {:.1} MB/s) | '{}' | Verified: {}x{} @ {} FPS | {:.1}s | {:.1} Mbps ({}) [temp cleaned]",
         secs,
         size_mb,
         size_mb / secs,
         vid.title,
-        vid.quality_label
+        specs.width,
+        specs.height,
+        specs.fps,
+        specs.duration_secs,
+        specs.bitrate_mbps,
+        specs.decoder_desc
     );
+    if specs.width < 3840 || specs.height < 2160 {
+        bail!(
+            "Expected genuine 3840x2160 4K stream for '{}', got {}x{}",
+            vid.title,
+            specs.width,
+            specs.height
+        );
+    }
     let _ = std::fs::remove_file(&vid.path);
 
     println!("==========================================================================");
@@ -1078,7 +1439,7 @@ mod tests {
             <span class="frm"> HD </span>
           </a>
         </div>
-        <section class=pag><a href=/tag:anime/2/> Next </a></section>
+        <section class=pag><a href=/tag:tv/2/> Next </a></section>
         </section></main>
         "#;
 
@@ -1088,44 +1449,91 @@ mod tests {
         assert_eq!(page.items[0].id, "10478");
         assert_eq!(page.items[0].title, "Columbina & Moon");
         assert_eq!(page.items[0].quality_badge, "4K");
+        assert!(page.items[0].has_4k);
+        assert!(page.items[0].has_1080p);
         assert_eq!(
             page.items[0].download_url_4k.as_deref(),
             Some("https://motionbgs.com/dl/4k/10478/")
         );
         assert_eq!(
-            page.items[0].download_url_hd,
-            "https://motionbgs.com/dl/hd/10478/"
-        );
-        assert_eq!(
             page.items[0].thumb_url,
-            "https://motionbgs.com/i/c/364x205/media/10478/columbina-moongoddess.3840x2160.jpg"
+            "https://motionbgs.com/i/c/960x540/media/10478/columbina-moongoddess.3840x2160.jpg"
         );
 
         assert_eq!(page.items[1].id, "9021");
         assert_eq!(page.items[1].title, "Neon's Drift");
-        assert_eq!(page.items[1].quality_badge, "HD");
+        assert_eq!(page.items[1].quality_badge, "1080p");
+        assert!(!page.items[1].has_4k);
+        assert!(page.items[1].has_1080p);
         assert_eq!(page.items[1].download_url_4k, None);
+
+        assert!(DiscoverResolution::Uhd4k.matches_item(&page.items[0]));
+        assert!(!DiscoverResolution::Uhd4k.matches_item(&page.items[1]));
+        assert!(DiscoverResolution::Fhd1080p.matches_item(&page.items[1]));
 
         assert_eq!(
             page.next_page_url.as_deref(),
-            Some("https://motionbgs.com/tag:anime/2/")
+            Some("https://motionbgs.com/tag:tv/2/")
         );
     }
 
     #[test]
-    fn extracts_detail_page_mp4_download_urls() {
-        let html = r#"<a href=/dl/4k/10478>4K</a> <a href="/dl/hd/10478">HD</a>"#;
-        let (u4k, uhd) = extract_detail_download_urls(html);
-        assert_eq!(u4k.as_deref(), Some("https://motionbgs.com/dl/4k/10478/"));
-        assert_eq!(uhd.as_deref(), Some("https://motionbgs.com/dl/hd/10478/"));
+    fn extracts_detail_page_download_links_and_orders_by_resolution_preference() {
+        let html = r#"
+        <video><source src=/media/972/ruiner-cyberpunk.960x540.mp4 type=video/mp4></video>
+        <div class=download>
+          <div><a href=/dl/4k/972 rel=nofollow><div>4K Wallpaper (36.2Mb)</div><div>3840x2160 mp4 file</div></a></div>
+          <div><a href=/dl/hd/972 rel=nofollow><div>HD Wallpaper (9.2Mb)</div><div>1920x1080 mp4 file</div></a></div>
+        </div>
+        "#;
+        let links = extract_detail_download_links(html);
+        assert_eq!(links.len(), 2);
+        assert_eq!(links[0].tier_label, "4K");
+        assert_eq!(links[0].width, 3840);
+        assert_eq!(links[0].height, 2160);
+        assert_eq!(links[0].advertised_size.as_deref(), Some("36.2Mb"));
+        assert_eq!(links[0].url, "https://motionbgs.com/dl/4k/972");
+        assert_eq!(links[1].tier_label, "1080p");
+        assert_eq!(links[1].width, 1920);
+        assert_eq!(links[1].height, 1080);
+
+        let dummy_item = DiscoverItem {
+            id: "972".into(),
+            title: "Ruiner Cyberpunk".into(),
+            quality_badge: "4K".into(),
+            has_4k: true,
+            has_2k: false,
+            has_1080p: true,
+            page_url: "https://motionbgs.com/ruiner-cyberpunk".into(),
+            thumb_url: String::new(),
+            download_url_4k: Some("https://motionbgs.com/dl/4k/972/".into()),
+            download_url_2k: None,
+            download_url_hd: "https://motionbgs.com/dl/hd/972/".into(),
+        };
+
+        let ordered_4k = order_download_candidates(&links, &dummy_item, DiscoverResolution::Uhd4k);
+        assert_eq!(ordered_4k[0].0, "4K");
+        assert_eq!(ordered_4k[0].1, "https://motionbgs.com/dl/4k/972");
+
+        let ordered_1080 =
+            order_download_candidates(&links, &dummy_item, DiscoverResolution::Fhd1080p);
+        assert_eq!(ordered_1080[0].0, "1080p");
+        assert_eq!(ordered_1080[0].1, "https://motionbgs.com/dl/hd/972");
     }
 
     #[test]
-    fn builds_category_and_search_urls_cleanly() {
+    fn builds_category_movies_tv_and_4k_filter_urls_cleanly() {
         assert_eq!(DiscoverCategory::Trending.page_url(1), "https://motionbgs.com/");
-        assert_eq!(DiscoverCategory::Trending.page_url(2), "https://motionbgs.com/2/");
-        assert_eq!(DiscoverCategory::Anime.page_url(1), "https://motionbgs.com/tag:anime/");
-        assert_eq!(DiscoverCategory::Anime.page_url(3), "https://motionbgs.com/tag:anime/3/");
+        assert_eq!(
+            DiscoverCategory::Trending.page_url_for_resolution(1, DiscoverResolution::Uhd4k),
+            "https://motionbgs.com/4k/"
+        );
+        assert_eq!(
+            DiscoverCategory::Trending.page_url_for_resolution(2, DiscoverResolution::Uhd4k),
+            "https://motionbgs.com/4k/2/"
+        );
+        assert_eq!(DiscoverCategory::MoviesTv.page_url(1), "https://motionbgs.com/tag:tv/");
+        assert_eq!(DiscoverCategory::MoviesTv.page_url(2), "https://motionbgs.com/tag:tv/2/");
         assert_eq!(search_url("cyberpunk city"), "https://motionbgs.com/search?q=cyberpunk+city");
     }
 }

@@ -5,8 +5,33 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-pub const DEFAULT_WALLPAPER_ID: &str = "aurora_veil";
+pub const DEFAULT_WALLPAPER_ID: &str = "starfield_nebula";
 pub const CURRENT_CONFIG_VERSION: u32 = 2;
+
+const RETIRED_BUILTIN_IDS: &[&str] = &[
+    "aurora_veil",
+    "neon_plasma",
+    "cyber_horizon",
+    "reactive_ripples",
+    "obsidian_crystal_3d",
+];
+
+/// Honest resolution tier derived strictly from decoded physical pixel dimensions.
+pub fn resolution_tier_from_dims(width: u32, height: u32) -> &'static str {
+    let long = width.max(height);
+    let short = width.min(height);
+    if long >= 3840 || short >= 2160 {
+        "4K"
+    } else if long >= 2560 || short >= 1440 {
+        "2K"
+    } else if long >= 1920 || short >= 1080 {
+        "1080p"
+    } else if long >= 1280 || short >= 720 {
+        "720p"
+    } else {
+        "SD"
+    }
+}
 
 pub const MIN_BRIGHTNESS: f32 = 0.30;
 pub const MAX_BRIGHTNESS: f32 = 1.00;
@@ -134,10 +159,58 @@ pub struct CustomWallpaper {
     pub id: String,
     pub name: String,
     pub kind: CustomWallpaperKind,
-    /// Path on disk to the video file.
+    /// Path on disk to the video file or 3D scene entry.
     pub path: String,
     #[serde(default)]
     pub description: String,
+    /// Verified decoded pixel width read directly from Windows Media Foundation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_width: Option<u32>,
+    /// Verified decoded pixel height read directly from Windows Media Foundation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_height: Option<u32>,
+    /// Verified frame rate (rounded FPS) read directly from Windows Media Foundation.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub video_fps: Option<u32>,
+    /// File size on disk in bytes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub file_size_bytes: Option<u64>,
+}
+
+impl CustomWallpaper {
+    /// Short resolution tier badge (`4K`, `2K`, `1080p`, `720p`) strictly from real decoded dimensions.
+    pub fn verified_tier_tag(&self) -> Option<&'static str> {
+        let (w, h) = (self.video_width?, self.video_height?);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        Some(resolution_tier_from_dims(w, h))
+    }
+
+    /// Ground-truth resolution + FPS badge, e.g. `4K · 3840×2160 · 60 FPS` or `1080p · 1920×1080 · 30 FPS`.
+    pub fn verified_specs_badge(&self) -> Option<String> {
+        let (w, h) = (self.video_width?, self.video_height?);
+        if w == 0 || h == 0 {
+            return None;
+        }
+        let tier = resolution_tier_from_dims(w, h);
+        if let Some(fps) = self.video_fps.filter(|&f| f > 0) {
+            Some(format!("{tier} · {w}×{h} · {fps} FPS"))
+        } else {
+            Some(format!("{tier} · {w}×{h}"))
+        }
+    }
+
+    /// Full specs summary including file size (when known) for the Right Active Wallpaper Inspector.
+    pub fn verified_specs_with_size(&self) -> Option<String> {
+        let base = self.verified_specs_badge()?;
+        if let Some(bytes) = self.file_size_bytes.filter(|&b| b > 0) {
+            let mb = bytes as f64 / (1024.0 * 1024.0);
+            Some(format!("{base} · {mb:.1} MB"))
+        } else {
+            Some(base)
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -290,6 +363,22 @@ impl AppConfig {
             migrated = true;
         }
 
+        // Migrate retired built-in shader/showcase selections seamlessly to `starfield_nebula`.
+        if RETIRED_BUILTIN_IDS.contains(&self.active_wallpaper.as_str()) {
+            self.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
+            migrated = true;
+        }
+        let retired_mons: Vec<String> = self
+            .per_monitor_wallpapers
+            .iter()
+            .filter(|(_, v)| RETIRED_BUILTIN_IDS.contains(&v.as_str()))
+            .map(|(k, _)| k.clone())
+            .collect();
+        for mon in retired_mons {
+            self.per_monitor_wallpapers.remove(&mon);
+            migrated = true;
+        }
+
         migrated
     }
 
@@ -372,7 +461,7 @@ impl AppConfig {
 
     /// Synchronize `custom_wallpapers` directly with the user's `wallpapers` folder on disk:
     /// - Automatically prunes any custom wallpaper whose file no longer exists on disk
-    ///   (resetting `active_wallpaper` to `aurora_veil` if the active video was deleted).
+    ///   (resetting `active_wallpaper` to `starfield_nebula` if the active video was deleted).
     /// - Automatically registers any untracked `.mp4` / `.webm` / `.mkv` / `.mov` files
     ///   present in `resolved_wallpapers_dir()`, newest first.
     ///
@@ -493,6 +582,7 @@ impl AppConfig {
                 let mut new_entries =
                     Vec::with_capacity(discovered.len() + self.custom_wallpapers.len());
                 for (_, path, kind, name, description) in discovered {
+                    let file_size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
                     let path_str = path.to_string_lossy().to_string();
                     new_entries.push(CustomWallpaper {
                         id: deterministic_file_wallpaper_id(&path_str),
@@ -500,6 +590,10 @@ impl AppConfig {
                         kind,
                         path: path_str,
                         description,
+                        video_width: None,
+                        video_height: None,
+                        video_fps: None,
+                        file_size_bytes,
                     });
                 }
                 new_entries.append(&mut self.custom_wallpapers);
@@ -508,6 +602,33 @@ impl AppConfig {
             }
         }
 
+        changed
+    }
+
+    /// Lazily probe real Media Foundation video dimensions, FPS, and file size for up to
+    /// `max_per_call` video entries that do not yet have verified specs cached in `config.toml`.
+    pub fn enrich_missing_video_specs(&mut self, max_per_call: usize) -> bool {
+        let mut probed = 0usize;
+        let mut changed = false;
+        for cw in &mut self.custom_wallpapers {
+            if probed >= max_per_call {
+                break;
+            }
+            if !cw.kind.is_video() || (cw.video_width.is_some() && cw.video_height.is_some()) {
+                continue;
+            }
+            if !Path::new(&cw.path).is_file() {
+                continue;
+            }
+            probed += 1;
+            if let Ok(specs) = crate::engine::video::probe_video_specs(&cw.path) {
+                cw.video_width = Some(specs.width);
+                cw.video_height = Some(specs.height);
+                cw.video_fps = Some(specs.fps);
+                cw.file_size_bytes = Some(specs.file_size_bytes);
+                changed = true;
+            }
+        }
         changed
     }
 }
@@ -654,13 +775,17 @@ mod tests {
             ..Default::default()
         };
         cfg.per_monitor_wallpapers
-            .insert(r"\\.\DISPLAY1".to_string(), "cyber_horizon".to_string());
+            .insert(r"\\.\DISPLAY1".to_string(), "starfield_nebula".to_string());
         cfg.custom_wallpapers.push(CustomWallpaper {
             id: "yt_1".to_string(),
             name: "Neon Rain Loop".to_string(),
             kind: CustomWallpaperKind::YouTubeVideo,
             path: r"D:\Wallpapers\neon_rain.mp4".to_string(),
             description: "Imported from YouTube".to_string(),
+            video_width: Some(3840),
+            video_height: Some(2160),
+            video_fps: Some(60),
+            file_size_bytes: Some(54 * 1024 * 1024),
         });
 
         let encoded = toml::to_string_pretty(&cfg).expect("serialize config");
@@ -678,23 +803,37 @@ mod tests {
         );
         assert_eq!(
             decoded.wallpaper_for_monitor(r"\\.\DISPLAY1"),
-            "cyber_horizon"
+            "starfield_nebula"
         );
         assert_eq!(decoded.custom_wallpapers.len(), 1);
         assert_eq!(decoded.custom_wallpapers[0].id, "yt_1");
+        assert_eq!(
+            decoded.custom_wallpapers[0].verified_specs_badge().as_deref(),
+            Some("4K · 3840×2160 · 60 FPS")
+        );
+        assert_eq!(
+            decoded.custom_wallpapers[0].verified_tier_tag(),
+            Some("4K")
+        );
     }
 
     #[test]
     fn migrates_legacy_30fps_config_to_60fps_and_clamps_tuning() {
         let mut legacy = AppConfig {
             config_version: 1,
+            active_wallpaper: "aurora_veil".to_string(),
             fps_cap: 30,
             brightness: 0.05,
             playback_speed: 5.0,
             ..Default::default()
         };
+        legacy
+            .per_monitor_wallpapers
+            .insert(r"\\.\DISPLAY2".to_string(), "obsidian_crystal_3d".to_string());
         assert!(legacy.sanitize_and_migrate());
         assert_eq!(legacy.config_version, CURRENT_CONFIG_VERSION);
+        assert_eq!(legacy.active_wallpaper, DEFAULT_WALLPAPER_ID);
+        assert!(legacy.per_monitor_wallpapers.is_empty());
         assert_eq!(legacy.fps_cap, 60);
         assert!((legacy.brightness - MIN_BRIGHTNESS).abs() < 0.001);
         assert!((legacy.playback_speed - MAX_PLAYBACK_SPEED).abs() < 0.001);

@@ -1,5 +1,4 @@
 use crate::config::CustomWallpaper;
-use crate::engine::scene3d::BUILTIN_3D_SCENES;
 use crate::engine::shaders::BUILTIN_SHADERS;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -179,22 +178,7 @@ impl SystemTray {
                     .append(&PredefinedMenuItem::separator());
             }
 
-            // 2. Built-in 3D showcase scenes
-            for s3d in BUILTIN_3D_SCENES {
-                let item = CheckMenuItem::new(
-                    format!("{} (3D)", s3d.name),
-                    true,
-                    s3d.id == active_id,
-                    None,
-                );
-                if self.switch_submenu.append(&item).is_ok() {
-                    self.wp_menu_to_id
-                        .insert(item.id().clone(), s3d.id.to_string());
-                    self.wp_id_to_item.insert(s3d.id.to_string(), item);
-                }
-            }
-
-            // 3. Built-in showcase shaders
+            // 2. Built-in fallback shader (`Starfield Nebula`)
             for sh in BUILTIN_SHADERS {
                 let item = CheckMenuItem::new(sh.name, true, sh.id == active_id, None);
                 if self.switch_submenu.append(&item).is_ok() {

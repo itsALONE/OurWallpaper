@@ -7,11 +7,12 @@ use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_DEFAULT_STRIDE,
     MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
-    MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_MT_SUBTYPE, MF_PD_DURATION, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
     MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
-    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
-    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
-    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoFormat_NV12, MFVideoFormat_RGB32,
+    MF_SOURCE_READER_MEDIASOURCE, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
+    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
+    MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
+    MFVideoFormat_NV12, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
@@ -1189,12 +1190,64 @@ fn refresh_reader_metrics(opened: &mut OpenedReader, stream_index: u32) {
     }
 }
 
-/// Verify that a video file decodes cleanly to valid GPU planes on this Windows system,
-/// returning `(width, height, decoder_description)`.
-pub fn verify_video_decodes(path: &str) -> Result<(u32, u32, String)> {
+/// Ground-truth decoded video properties read directly from Windows Media Foundation.
+#[derive(Debug, Clone)]
+pub struct VideoSpecs {
+    pub width: u32,
+    pub height: u32,
+    pub fps: u32,
+    pub duration_secs: f64,
+    pub file_size_bytes: u64,
+    pub bitrate_mbps: f64,
+    pub decoder_desc: String,
+}
+
+impl VideoSpecs {
+    /// Honest human-readable resolution tier (`4K`, `2K`, `1080p`, `720p`, `SD`).
+    pub fn tier_label(&self) -> &'static str {
+        crate::config::resolution_tier_from_dims(self.width, self.height)
+    }
+
+    pub fn formatted_badge(&self) -> String {
+        if self.fps > 0 {
+            format!(
+                "{} · {}×{} · {} FPS",
+                self.tier_label(),
+                self.width,
+                self.height,
+                self.fps
+            )
+        } else {
+            format!("{} · {}×{}", self.tier_label(), self.width, self.height)
+        }
+    }
+}
+
+fn read_reader_duration_secs(reader: &IMFSourceReader) -> f64 {
+    unsafe {
+        let Ok(pv) = reader.GetPresentationAttribute(
+            MF_SOURCE_READER_MEDIASOURCE.0 as u32,
+            &MF_PD_DURATION,
+        ) else {
+            return 0.0;
+        };
+        let raw_100ns = pv.Anonymous.Anonymous.Anonymous.uhVal;
+        if raw_100ns > 0 {
+            raw_100ns as f64 / 10_000_000.0
+        } else {
+            0.0
+        }
+    }
+}
+
+/// Probe a video file with Windows Media Foundation, decoding at least one real frame to confirm
+/// playability and returning exact ground-truth pixel dimensions, FPS, duration, file size & bitrate.
+pub fn probe_video_specs(path: &str) -> Result<VideoSpecs> {
     let _guard = ComMfGuard::init()?;
     let mut opened = open_mf_reader(path)?;
     let stream_index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
+    let duration_secs = read_reader_duration_secs(&opened.reader);
+    let file_size_bytes = std::fs::metadata(path).map(|m| m.len()).unwrap_or(0);
     let mut frame_buf = VideoFrameBuffer::default();
 
     for _ in 0..24 {
@@ -1223,12 +1276,34 @@ pub fn verify_video_decodes(path: &str) -> Result<(u32, u32, String)> {
 
         if let Some(sample) = sample_opt {
             extract_sample_to_aligned_planes(&sample, &opened, &mut frame_buf)?;
-            let desc = format!("{} [{}]", opened.pixel_format.label(), opened.mode_label);
-            return Ok((opened.width, opened.height, desc));
+            let fps_f = (1.0 / opened.frame_duration.as_secs_f64().max(0.001)).clamp(1.0, 240.0);
+            let fps = fps_f.round() as u32;
+            let bitrate_mbps = if duration_secs > 0.1 && file_size_bytes > 0 {
+                (file_size_bytes as f64 * 8.0) / duration_secs / 1_000_000.0
+            } else {
+                0.0
+            };
+            let decoder_desc = format!("{} [{}]", opened.pixel_format.label(), opened.mode_label);
+            return Ok(VideoSpecs {
+                width: opened.width,
+                height: opened.height,
+                fps,
+                duration_secs,
+                file_size_bytes,
+                bitrate_mbps,
+                decoder_desc,
+            });
         }
     }
 
     bail!("No decodable video frames found in '{path}'")
+}
+
+/// Verify that a video file decodes cleanly to valid GPU planes on this Windows system,
+/// returning `(width, height, decoder_description)`.
+pub fn verify_video_decodes(path: &str) -> Result<(u32, u32, String)> {
+    let specs = probe_video_specs(path)?;
+    Ok((specs.width, specs.height, specs.decoder_desc))
 }
 
 fn extract_frame_bgra_with_seek(path: &str, seek_past_intro: bool) -> Result<(u32, u32, Vec<u8>)> {

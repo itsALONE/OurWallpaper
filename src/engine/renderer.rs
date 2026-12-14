@@ -1,7 +1,6 @@
 use crate::config::{AppConfig, CustomWallpaperKind, MonitorLayout, VideoScaling};
 use crate::engine::scene3d::{
     GpuParallaxSceneState, GpuScene3DState, ParallaxPipelines, Scene3DPipelines, Scene3DSource,
-    find_builtin_3d,
 };
 use crate::engine::shaders::{VIDEO_BLIT_WGSL, ValidatedWgslProgram, find_builtin, validate_wgsl};
 use crate::engine::uniforms::{ShaderUniforms, VideoUniforms};
@@ -1271,19 +1270,12 @@ impl HeadlessVideoUploader {
     }
 }
 
-/// Resolve a wallpaper ID to a built-in shader, built-in 3D showcase, or custom video/3D/Web/Parallax entry.
+/// Resolve a wallpaper ID to the built-in fallback shader or a custom video/3D/Web/Parallax entry.
 pub fn resolve_wallpaper(id: &str, config: &AppConfig) -> Result<ResolvedWallpaper> {
     if let Some(builtin) = find_builtin(id) {
         return Ok(ResolvedWallpaper {
             id: builtin.id.to_string(),
             source: WallpaperSource::Wgsl(builtin.wgsl_source.to_string()),
-        });
-    }
-
-    if let Some(builtin3d) = find_builtin_3d(id) {
-        return Ok(ResolvedWallpaper {
-            id: builtin3d.id.to_string(),
-            source: WallpaperSource::Scene3D(Scene3DSource::BuiltinObsidianCrystal),
         });
     }
 

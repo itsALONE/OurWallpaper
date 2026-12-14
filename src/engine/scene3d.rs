@@ -7,31 +7,6 @@ use wgpu::util::DeviceExt;
 pub const SCENE3D_WGSL: &str = include_str!("shaders/scene3d.wgsl");
 pub const PARALLAX_SCENE_WGSL: &str = include_str!("shaders/parallax_scene.wgsl");
 
-pub const BUILTIN_3D_OBSIDIAN_CRYSTAL_ID: &str = "obsidian_crystal_3d";
-
-#[derive(Debug, Clone, Copy)]
-pub struct Builtin3DScene {
-    pub id: &'static str,
-    pub name: &'static str,
-    pub subtitle: &'static str,
-    pub preview_time: f32,
-}
-
-pub const BUILTIN_3D_SCENES: &[Builtin3DScene] = &[Builtin3DScene {
-    id: BUILTIN_3D_OBSIDIAN_CRYSTAL_ID,
-    name: "Obsidian Crystal",
-    subtitle: "Interactive 3D iridescent obsidian prism with orbital rings & cursor parallax",
-    preview_time: 2.35,
-}];
-
-pub fn find_builtin_3d(id: &str) -> Option<&'static Builtin3DScene> {
-    BUILTIN_3D_SCENES.iter().find(|s| s.id == id)
-}
-
-pub fn builtin_3d_ids() -> Vec<&'static str> {
-    BUILTIN_3D_SCENES.iter().map(|s| s.id).collect()
-}
-
 // =========================================================================
 // GPU Vertex & Uniform Definitions (strict 16-byte WGSL alignment)
 // =========================================================================
@@ -202,6 +177,7 @@ fn mat4_rot_x(rad: f32) -> [[f32; 4]; 4] {
     ]
 }
 
+#[cfg(test)]
 fn mat4_rot_z(rad: f32) -> [[f32; 4]; 4] {
     let (s, c) = rad.sin_cos();
     [
@@ -324,6 +300,7 @@ impl CpuScene3D {
 /// - 3 beveled metallic orbital gyroscope rings
 /// - 14 floating faceted crystal shards
 /// - Subtle obsidian studio pedestal ring
+#[cfg(test)]
 pub fn build_obsidian_crystal_scene() -> CpuScene3D {
     let mut primitives = Vec::new();
 
@@ -560,6 +537,7 @@ pub fn build_obsidian_crystal_scene() -> CpuScene3D {
     }
 }
 
+#[cfg(test)]
 fn append_crystal_octahedron(
     verts: &mut Vec<Vertex3D>,
     inds: &mut Vec<u32>,
@@ -602,6 +580,7 @@ fn append_crystal_octahedron(
     }
 }
 
+#[cfg(test)]
 #[allow(clippy::too_many_arguments)]
 fn append_torus(
     verts: &mut Vec<Vertex3D>,
@@ -1100,7 +1079,6 @@ struct GpuMeshPrimitive {
 
 #[derive(Debug, Clone)]
 pub enum Scene3DSource {
-    BuiltinObsidianCrystal,
     GltfPath(PathBuf),
 }
 
@@ -1128,7 +1106,6 @@ impl GpuScene3DState {
         height: u32,
     ) -> Result<Self> {
         let cpu = match &source {
-            Scene3DSource::BuiltinObsidianCrystal => build_obsidian_crystal_scene(),
             Scene3DSource::GltfPath(p) => load_gltf_scene(p)?,
         };
         Ok(Self::upload_cpu_scene(

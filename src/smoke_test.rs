@@ -1,6 +1,5 @@
 use crate::config::{AppConfig, CustomWallpaperKind, DEFAULT_WALLPAPER_ID};
 use crate::engine::renderer::Renderer;
-use crate::engine::scene3d::BUILTIN_3D_OBSIDIAN_CRYSTAL_ID;
 use crate::engine::thumbnail::{
     BUILTIN_THUMB_COUNT, THUMB_HEIGHT, THUMB_WIDTH, render_builtin_shader_thumbnails_headless,
 };
@@ -24,8 +23,8 @@ const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 /// Automated end-to-end verification (`ourwallpaper.exe --smoke-test`):
 /// 1. Discovers Windows desktop host (Classic WorkerW vs Windows 11 24H2+ Raised Desktop).
 /// 2. Attaches real wgpu surface(s) behind desktop icons.
-/// 3. Renders 90 frames on `aurora_veil`, measuring real FPS and RAM usage.
-/// 4. Hot-switches across all 5 built-in shaders and verifies offscreen 240x135 GPU thumbnails.
+/// 3. Renders 90 frames on `starfield_nebula`, measuring real FPS and RAM usage.
+/// 4. Verifies crisp offscreen `640×360` GPU thumbnail generation.
 /// 5. Simulates a full Pause + True VRAM Release cycle, then Resumes and renders cleanly.
 /// 6. Cleanly detaches windows, restores native Windows wallpaper, and exits with status 0.
 pub fn run_smoke_test() -> Result<()> {
@@ -68,7 +67,7 @@ pub fn run_smoke_test() -> Result<()> {
     // Trim cold one-time shader compiler pages after initial pipeline creation.
     trim_working_set();
 
-    // Step 3: Render 90 real frames across `aurora_veil`
+    // Step 3: Render 90 real frames across `starfield_nebula`
     let t_start = Instant::now();
     for _ in 0..90 {
         pump_win32_messages();
@@ -78,28 +77,21 @@ pub fn run_smoke_test() -> Result<()> {
     let fps_90 = 90.0 / elapsed_90.max(0.001);
     let mem_active = current_process_memory_stats();
     println!(
-        "[3/6] Rendered 90 Frames      : aurora_veil in {:.2}s ({:.1} FPS) | RAM: {:.2} MB working set ({:.2} MB private)",
-        elapsed_90, fps_90, mem_active.working_set_mb, mem_active.private_mb
+        "[3/6] Rendered 90 Frames      : {} in {:.2}s ({:.1} FPS) | RAM: {:.2} MB working set ({:.2} MB private)",
+        DEFAULT_WALLPAPER_ID, elapsed_90, fps_90, mem_active.working_set_mb, mem_active.private_mb
     );
 
-    // Step 4: Live hot-switching across all 5 built-in shaders + built-in 3D Obsidian Crystal + offscreen previews
-    for wp_id in [
-        "neon_plasma",
-        "cyber_horizon",
-        "starfield_nebula",
-        "reactive_ripples",
-        BUILTIN_3D_OBSIDIAN_CRYSTAL_ID,
-    ] {
-        renderer.apply_wallpaper(None, wp_id, &config)?;
-        for _ in 0..10 {
-            pump_win32_messages();
-            renderer.render_frame(&config, &no_paused)?;
-        }
+    // Step 4: Live reload + crisp 640x360 offscreen GPU preview verification
+    renderer.apply_wallpaper(None, DEFAULT_WALLPAPER_ID, &config)?;
+    for _ in 0..10 {
+        pump_win32_messages();
+        renderer.render_frame(&config, &no_paused)?;
     }
     let thumbs = render_builtin_shader_thumbnails_headless()
-        .context("Offscreen 240x135 GPU thumbnail generation failed")?;
+        .context("Offscreen 640x360 GPU thumbnail generation failed")?;
     println!(
-        "[4/6] 3D, Shaders & Previews  : Switched 5 shaders + 3D Obsidian Crystal & rendered {}/{} offscreen {}x{} GPU thumbnails",
+        "[4/6] Built-In & GPU Preview  : Verified '{}' & rendered {}/{} crisp {}x{} GPU thumbnails",
+        DEFAULT_WALLPAPER_ID,
         thumbs.len(),
         BUILTIN_THUMB_COUNT,
         THUMB_WIDTH,
@@ -158,10 +150,10 @@ impl Drop for E2eTempDir {
 /// 1. Spawns the real `ourwallpaper.exe --daemon` attached to the live Windows 11 desktop.
 /// 2. Downloads a 2K 60fps YouTube video into a temporary folder and applies it over real IPC.
 /// 3. Verifies the live daemon actually decodes and renders >= 30 real 2K video frames on the desktop.
-/// 4. Switches over real IPC to `reactive_ripples` and verifies >= 30 live shader frames rendered.
-/// 5. Launches `--ui-smoke-test` against the live daemon and confirms full-width header, unclipped
-///    top content, visible window, and 5/5 async GPU thumbnails.
-/// 6. Cleans up temp files, restores `aurora_veil`, shuts down the daemon cleanly (restoring native wallpaper).
+/// 4. Switches over real IPC to `starfield_nebula` and verifies >= 30 live shader frames rendered.
+/// 5. Launches `--ui-smoke-test` against the live daemon and confirms 3-pane layout, visible window,
+///    and crisp 640x360 async GPU preview.
+/// 6. Cleans up temp files, restores `starfield_nebula`, shuts down the daemon cleanly (restoring native wallpaper).
 pub fn run_e2e_live_test(url: &str) -> Result<()> {
     println!("============================================================");
     println!("  OurWallpaper Full End-to-End Live Verification");
@@ -299,14 +291,14 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         "[3/6] Live Desktop 2K Video   : Rendered {vid_frames} real video frames on desktop ({vid_fps:.1} FPS, RAM={vid_ram:.1} MB, state={vid_state:?})"
     );
 
-    // Step 4: Switch live via IPC to `reactive_ripples` and verify >= 30 real shader frames rendered
+    // Step 4: Switch live via IPC to `starfield_nebula` and verify >= 30 real shader frames rendered
     let before_shader = match send_request(IpcRequest::GetStatus)? {
         IpcResponse::Status { telemetry } => telemetry.shader_frames_rendered,
         _ => 0,
     };
     match send_request(IpcRequest::SetWallpaper {
         monitor: None,
-        wallpaper_id: "reactive_ripples".to_string(),
+        wallpaper_id: DEFAULT_WALLPAPER_ID.to_string(),
     })? {
         IpcResponse::Ok => {}
         other => {
@@ -315,7 +307,7 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
                 delete_file: true,
             });
             let _ = send_request(IpcRequest::Shutdown);
-            bail!("SetWallpaper(reactive_ripples) failed: {other:?}");
+            bail!("SetWallpaper({DEFAULT_WALLPAPER_ID}) failed: {other:?}");
         }
     }
 
@@ -338,13 +330,13 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
             delete_file: true,
         });
         let _ = send_request(IpcRequest::Shutdown);
-        bail!("Live desktop rendered only {sh_delta} reactive_ripples frames (< 30)");
+        bail!("Live desktop rendered only {sh_delta} {DEFAULT_WALLPAPER_ID} frames (< 30)");
     }
     println!(
-        "[4/6] Live Shader Switch      : Switched to 'reactive_ripples' via IPC and rendered {sh_delta} live frames ({sh_fps:.1} FPS)"
+        "[4/6] Live Shader Switch      : Switched to '{DEFAULT_WALLPAPER_ID}' via IPC and rendered {sh_delta} live frames ({sh_fps:.1} FPS)"
     );
 
-    // Clean temporary custom wallpaper from config & restore default `aurora_veil`
+    // Clean temporary custom wallpaper from config & restore default `starfield_nebula`
     let _ = send_request(IpcRequest::RemoveCustomWallpaper {
         id: imported_id,
         delete_file: true,

@@ -1,20 +1,21 @@
 use crate::engine::scene3d::{
-    BUILTIN_3D_SCENES, GpuParallaxSceneState, GpuScene3DState, ParallaxPipelines, Scene3DPipelines,
-    Scene3DSource,
+    GpuParallaxSceneState, GpuScene3DState, ParallaxPipelines, Scene3DPipelines, Scene3DSource,
 };
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader};
 use crate::engine::uniforms::ShaderUniforms;
 use crate::engine::video::extract_first_frame_bgra;
 use anyhow::{Context, Result};
+use image::imageops::{FilterType, crop_imm, resize};
+use image::{ImageBuffer, Rgba};
 use std::collections::HashMap;
 use std::path::Path;
 use wgpu::util::DeviceExt;
 
-pub const THUMB_WIDTH: u32 = 240;
-pub const THUMB_HEIGHT: u32 = 135;
-pub const BUILTIN_THUMB_COUNT: usize = BUILTIN_SHADERS.len() + BUILTIN_3D_SCENES.len();
+pub const THUMB_WIDTH: u32 = 640;
+pub const THUMB_HEIGHT: u32 = 360;
+pub const BUILTIN_THUMB_COUNT: usize = BUILTIN_SHADERS.len();
 
-/// Render real offscreen `240x135` RGBA snapshots of all built-in WGSL shaders + built-in 3D showcase
+/// Render crisp offscreen `640×360` RGBA snapshots of the built-in shader (`Starfield Nebula`)
 /// using the provided `wgpu` device & queue (zero extra GPU devices created when shared with eframe).
 pub fn render_builtin_shader_thumbnails(
     device: &wgpu::Device,
@@ -99,24 +100,6 @@ where
             padded_row,
         )?;
         on_ready(shader.id.to_string(), rgba);
-    }
-
-    // Also render real offscreen 240x135 GPU snapshots for all built-in 3D showcase scenes.
-    let s3d_pipes = Scene3DPipelines::new(device, queue, format);
-    for scene3d in BUILTIN_3D_SCENES {
-        let rgba = render_scene3d_thumb_into(
-            device,
-            queue,
-            &s3d_pipes,
-            Scene3DSource::BuiltinObsidianCrystal,
-            scene3d.preview_time,
-            &target_tex,
-            &target_view,
-            &readback_buf,
-            unpadded_row,
-            padded_row,
-        )?;
-        on_ready(scene3d.id.to_string(), rgba);
     }
 
     Ok(())
@@ -627,8 +610,8 @@ fn render_single_shader_thumb(
     Ok(rgba)
 }
 
-/// Extract a real first-frame thumbnail from a local or YouTube-downloaded video file
-/// and center-crop/downsample it to crisp `240x135` RGBA pixels.
+/// Extract a real first-frame thumbnail from a local or downloaded video file
+/// and center-crop/downsample it with `Lanczos3` to crisp `640×360` RGBA pixels.
 pub fn extract_video_thumbnail_rgba(path: &str) -> Result<Vec<u8>> {
     let (src_w, src_h, bgra) = extract_first_frame_bgra(path)?;
     Ok(resize_bgra_cover_to_rgba(
@@ -640,72 +623,7 @@ pub fn extract_video_thumbnail_rgba(path: &str) -> Result<Vec<u8>> {
     ))
 }
 
-/// Center-crop ("cover") and bilinearly downsample BGRA pixels to tightly packed RGBA.
-fn resize_bgra_cover_to_rgba(
-    src_bgra: &[u8],
-    src_w: u32,
-    src_h: u32,
-    dst_w: u32,
-    dst_h: u32,
-) -> Vec<u8> {
-    let mut out = vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
-    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 {
-        return out;
-    }
-
-    let src_aspect = src_w as f32 / src_h as f32;
-    let dst_aspect = dst_w as f32 / dst_h as f32;
-
-    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
-        let cw = src_h as f32 * dst_aspect;
-        ((src_w as f32 - cw) * 0.5, 0.0, cw, src_h as f32)
-    } else {
-        let ch = src_w as f32 / dst_aspect;
-        (0.0, (src_h as f32 - ch) * 0.5, src_w as f32, ch)
-    };
-
-    let sw = src_w as usize;
-    let sh = src_h as usize;
-
-    for dy in 0..dst_h as usize {
-        let sy_f = crop_y + ((dy as f32 + 0.5) / dst_h as f32) * crop_h - 0.5;
-        let y0 = (sy_f.floor() as isize).clamp(0, sh as isize - 1) as usize;
-        let y1 = (y0 + 1).min(sh - 1);
-        let fy = (sy_f - y0 as f32).clamp(0.0, 1.0);
-
-        for dx in 0..dst_w as usize {
-            let sx_f = crop_x + ((dx as f32 + 0.5) / dst_w as f32) * crop_w - 0.5;
-            let x0 = (sx_f.floor() as isize).clamp(0, sw as isize - 1) as usize;
-            let x1 = (x0 + 1).min(sw - 1);
-            let fx = (sx_f - x0 as f32).clamp(0.0, 1.0);
-
-            let i00 = (y0 * sw + x0) * 4;
-            let i10 = (y0 * sw + x1) * 4;
-            let i01 = (y1 * sw + x0) * 4;
-            let i11 = (y1 * sw + x1) * 4;
-
-            let sample_ch = |ch: usize| -> u8 {
-                let c00 = src_bgra[i00 + ch] as f32;
-                let c10 = src_bgra[i10 + ch] as f32;
-                let c01 = src_bgra[i01 + ch] as f32;
-                let c11 = src_bgra[i11 + ch] as f32;
-                let top = c00 + (c10 - c00) * fx;
-                let bot = c01 + (c11 - c01) * fx;
-                (top + (bot - top) * fy).round().clamp(0.0, 255.0) as u8
-            };
-
-            let dst_i = (dy * dst_w as usize + dx) * 4;
-            // Swizzle BGRA -> RGBA with opaque alpha
-            out[dst_i] = sample_ch(2);
-            out[dst_i + 1] = sample_ch(1);
-            out[dst_i + 2] = sample_ch(0);
-            out[dst_i + 3] = 255;
-        }
-    }
-
-    out
-}
-
+/// Center-crop ("cover") and resample RGBA pixels using high-quality `FilterType::Lanczos3`.
 pub(crate) fn resize_rgba_cover(
     src_rgba: &[u8],
     src_w: u32,
@@ -713,12 +631,67 @@ pub(crate) fn resize_rgba_cover(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    let mut out = resize_bgra_cover_to_rgba(src_rgba, src_w, src_h, dst_w, dst_h);
-    // Undo BGRA->RGBA swap so R and B channels stay in original RGBA order.
-    for px in out.as_chunks_mut::<4>().0 {
-        px.swap(0, 2);
+    if src_w == 0
+        || src_h == 0
+        || dst_w == 0
+        || dst_h == 0
+        || src_rgba.len() < (src_w as usize) * (src_h as usize) * 4
+    {
+        return vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
     }
-    out
+
+    let Some(img) = ImageBuffer::<Rgba<u8>, _>::from_raw(
+        src_w,
+        src_h,
+        src_rgba[..(src_w as usize) * (src_h as usize) * 4].to_vec(),
+    ) else {
+        return vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    };
+
+    let src_aspect = src_w as f64 / src_h as f64;
+    let dst_aspect = dst_w as f64 / dst_h as f64;
+
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+        let cw = ((src_h as f64 * dst_aspect).round() as u32).clamp(1, src_w);
+        ((src_w - cw) / 2, 0, cw, src_h)
+    } else {
+        let ch = ((src_w as f64 / dst_aspect).round() as u32).clamp(1, src_h);
+        (0, (src_h - ch) / 2, src_w, ch)
+    };
+
+    if crop_x == 0 && crop_y == 0 && crop_w == dst_w && crop_h == dst_h {
+        return img.into_raw();
+    }
+
+    let cropped = crop_imm(&img, crop_x, crop_y, crop_w, crop_h).to_image();
+    resize(&cropped, dst_w, dst_h, FilterType::Lanczos3).into_raw()
+}
+
+/// Center-crop ("cover") and resample BGRA pixels with `Lanczos3` to tightly packed opaque RGBA.
+fn resize_bgra_cover_to_rgba(
+    src_bgra: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+) -> Vec<u8> {
+    let px_count = (src_w as usize) * (src_h as usize);
+    if px_count == 0 || src_bgra.len() < px_count * 4 {
+        return vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    }
+    let mut rgba = vec![0u8; px_count * 4];
+    for (src_px, dst_px) in src_bgra[..px_count * 4]
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(rgba.as_chunks_mut::<4>().0.iter_mut())
+    {
+        dst_px[0] = src_px[2];
+        dst_px[1] = src_px[1];
+        dst_px[2] = src_px[0];
+        dst_px[3] = 255;
+    }
+    resize_rgba_cover(&rgba, src_w, src_h, dst_w, dst_h)
 }
 
 #[cfg(test)]
@@ -726,72 +699,28 @@ mod tests {
     use super::*;
 
     #[test]
-    fn offscreen_wgpu_renders_all_builtin_shader_and_3d_thumbnails() {
+    fn offscreen_wgpu_renders_crisp_640x360_builtin_thumbnail() {
+        assert_eq!(THUMB_WIDTH, 640);
+        assert_eq!(THUMB_HEIGHT, 360);
+        assert_eq!(BUILTIN_THUMB_COUNT, 1);
+
         let thumbs = render_builtin_shader_thumbnails_headless()
             .expect("Offscreen GPU thumbnail rendering must succeed");
         assert_eq!(thumbs.len(), BUILTIN_THUMB_COUNT);
-        for shader in BUILTIN_SHADERS {
-            let bytes = thumbs
-                .get(shader.id)
-                .unwrap_or_else(|| panic!("Missing thumbnail for {}", shader.id));
-            assert_eq!(bytes.len(), (THUMB_WIDTH * THUMB_HEIGHT * 4) as usize);
-            let non_zero_rgb = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
-                .count();
-            assert!(
-                non_zero_rgb > 1000,
-                "Expected visible rendered content in thumbnail for {}, got only {} lit pixels",
-                shader.id,
-                non_zero_rgb
-            );
-        }
 
-        // Verify built-in 3D showcase (`Obsidian Crystal`) rendered real non-flat 3D lighting
-        for s3d in BUILTIN_3D_SCENES {
-            let bytes = thumbs
-                .get(s3d.id)
-                .unwrap_or_else(|| panic!("Missing 3D thumbnail for {}", s3d.id));
-            assert_eq!(bytes.len(), (THUMB_WIDTH * THUMB_HEIGHT * 4) as usize);
-            let bright_px = bytes
-                .as_chunks::<4>()
-                .0
-                .iter()
-                .filter(|px| px[0] > 35 || px[1] > 45 || px[2] > 60)
-                .count();
-            assert!(
-                bright_px > 500,
-                "Expected lit 3D Obsidian Crystal geometry in thumbnail, got only {} lit pixels",
-                bright_px
-            );
-        }
-
-        // Verify aurora_veil has smooth vertical transitions across the sky (no abrupt horizontal seam).
-        let aurora = thumbs.get("aurora_veil").expect("aurora_veil thumb");
-        let w = THUMB_WIDTH as usize;
-        let row_luma = |y: usize| -> f32 {
-            let mut sum = 0.0f32;
-            for x in 0..w {
-                let i = (y * w + x) * 4;
-                sum += 0.299 * aurora[i] as f32
-                    + 0.587 * aurora[i + 1] as f32
-                    + 0.114 * aurora[i + 2] as f32;
-            }
-            sum / w as f32
-        };
-
-        let mut max_sky_row_delta = 0.0f32;
-        for y in 12..(THUMB_HEIGHT as usize - 28) {
-            let delta = (row_luma(y) - row_luma(y - 1)).abs();
-            if delta > max_sky_row_delta {
-                max_sky_row_delta = delta;
-            }
-        }
+        let bytes = thumbs
+            .get("starfield_nebula")
+            .expect("Missing thumbnail for starfield_nebula");
+        assert_eq!(bytes.len(), (THUMB_WIDTH * THUMB_HEIGHT * 4) as usize);
+        let non_zero_rgb = bytes
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .filter(|px| px[0] > 8 || px[1] > 8 || px[2] > 8)
+            .count();
         assert!(
-            max_sky_row_delta < 12.0,
-            "Detected sharp horizontal seam in aurora_veil sky (max row luma jump = {max_sky_row_delta:.2})"
+            non_zero_rgb > 5000,
+            "Expected visible cosmic nebula & stars in 640x360 thumbnail, got only {non_zero_rgb} lit pixels"
         );
     }
 }

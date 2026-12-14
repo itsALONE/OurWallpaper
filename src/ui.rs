@@ -5,10 +5,9 @@ use crate::config::{
     normalize_path_key,
 };
 use crate::engine::discover::{
-    DiscoverCategory, DiscoverItem, DiscoverPage, download_discover_wallpaper, fetch_discover_page,
-    load_or_fetch_discover_thumbnail_rgba, search_url,
+    DiscoverCategory, DiscoverItem, DiscoverPage, DiscoverResolution, download_discover_wallpaper,
+    fetch_discover_page, load_or_fetch_discover_thumbnail_rgba, search_url,
 };
-use crate::engine::scene3d::{BUILTIN_3D_SCENES, Builtin3DScene, find_builtin_3d};
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
 use crate::engine::steam_workshop::{
     LocalSteamWorkshopItem, WorkshopItemType, download_steam_workshop_wallpaper,
@@ -221,8 +220,8 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
             report.right_rect.width()
         );
         println!(
-            "[3/3] Async GPU Thumbnails    : {}/{} built-in shader & 3D previews loaded smoothly (zero UI freeze)",
-            report.thumbs_loaded, BUILTIN_THUMB_COUNT
+            "[3/3] Async GPU Thumbnails    : {}/{} crisp {}x{} built-in preview loaded smoothly (zero UI freeze)",
+            report.thumbs_loaded, BUILTIN_THUMB_COUNT, THUMB_WIDTH, THUMB_HEIGHT
         );
         println!("============================================================");
         println!("  3-PANE STUDIO UI SMOKE TEST PASSED (Exit Code 0)");
@@ -397,7 +396,14 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             Ok(_) => {}
                             Err(_) => {
                                 let mut cfg = AppConfig::load();
+                                let mut dirty = false;
                                 if sync_folder && cfg.sync_wallpapers_folder() {
+                                    dirty = true;
+                                }
+                                if sync_folder && cfg.enrich_missing_video_specs(2) {
+                                    dirty = true;
+                                }
+                                if dirty {
                                     let _ = cfg.save();
                                 }
                                 let stats = cfg.wallpapers_folder_stats();
@@ -548,15 +554,35 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                                 }
                             }
                             Err(_) => {
+                                let mut cfg = AppConfig::load();
+                                let target_entry = cfg
+                                    .custom_wallpapers
+                                    .iter()
+                                    .find(|w| w.id == id)
+                                    .cloned();
                                 let p = Path::new(&path);
-                                if p.is_file()
+                                let managed_dir = cfg.resolved_wallpapers_dir();
+                                let is_folder_bundle = target_entry.as_ref().is_some_and(|e| {
+                                    matches!(
+                                        e.kind,
+                                        CustomWallpaperKind::Web3D | CustomWallpaperKind::Parallax3D
+                                    ) && p.parent().is_some_and(|par| {
+                                        par != managed_dir && par.starts_with(&managed_dir)
+                                    })
+                                });
+                                if is_folder_bundle && let Some(bundle_dir) = p.parent() {
+                                    if let Err(err) = std::fs::remove_dir_all(bundle_dir) {
+                                        emit(UiIpcEvent::Error(format!(
+                                            "Could not delete scene folder: {err}"
+                                        )));
+                                    }
+                                } else if p.is_file()
                                     && let Err(err) = std::fs::remove_file(p)
                                 {
                                     emit(UiIpcEvent::Error(format!(
                                         "Could not delete video file: {err}"
                                     )));
                                 }
-                                let mut cfg = AppConfig::load();
                                 cfg.custom_wallpapers.retain(|w| w.id != id);
                                 cfg.per_monitor_wallpapers.retain(|_, v| v != &id);
                                 if cfg.active_wallpaper == id {
@@ -688,6 +714,8 @@ struct ControlPanelApp {
     search_query: String,
     error_banner: Option<String>,
     confirm_delete_id: Option<String>,
+    inspector_confirm_delete_id: Option<String>,
+    discover_confirm_delete_id: Option<String>,
     focused_once: bool,
 
     // Smooth debounced live-tuning IPC push (for Brightness / Speed drags)
@@ -701,7 +729,7 @@ struct ControlPanelApp {
     poll_in_flight: bool,
     last_poll: Instant,
 
-    // Real GPU shader, 3D model & first-frame video thumbnails loaded asynchronously (240x135)
+    // Crisp 640x360 GPU shader, 3D model & first-frame video thumbnails loaded asynchronously
     shared_wgpu: Option<(wgpu::Device, wgpu::Queue)>,
     thumbnails: HashMap<String, TextureHandle>,
     video_thumb_in_flight: HashSet<String>,
@@ -710,6 +738,7 @@ struct ControlPanelApp {
 
     // Built-In Online 4K Wallpaper Browser (`Discover` tab)
     discover_category: DiscoverCategory,
+    discover_resolution: DiscoverResolution,
     discover_search_input: String,
     discover_active_query: String,
     discover_items: Vec<DiscoverItem>,
@@ -823,6 +852,8 @@ impl ControlPanelApp {
             search_query: String::new(),
             error_banner: None,
             confirm_delete_id: None,
+            inspector_confirm_delete_id: None,
+            discover_confirm_delete_id: None,
             focused_once: false,
             pending_config_push: false,
             last_config_push: Instant::now() - Duration::from_secs(1),
@@ -837,6 +868,7 @@ impl ControlPanelApp {
             thumb_rx,
             thumb_tx,
             discover_category: DiscoverCategory::Trending,
+            discover_resolution: DiscoverResolution::All,
             discover_search_input: String::new(),
             discover_active_query: String::new(),
             discover_items: Vec::new(),
@@ -946,7 +978,6 @@ impl ControlPanelApp {
             let valid_ids: HashSet<&str> = BUILTIN_SHADERS
                 .iter()
                 .map(|s| s.id)
-                .chain(BUILTIN_3D_SCENES.iter().map(|s| s.id))
                 .chain(
                     self.local_config
                         .custom_wallpapers
@@ -961,6 +992,16 @@ impl ControlPanelApp {
                 && !valid_ids.contains(cid.as_str())
             {
                 self.confirm_delete_id = None;
+            }
+            if let Some(ref cid) = self.inspector_confirm_delete_id
+                && !valid_ids.contains(cid.as_str())
+            {
+                self.inspector_confirm_delete_id = None;
+            }
+            if let Some(ref cid) = self.discover_confirm_delete_id
+                && !valid_ids.contains(cid.as_str())
+            {
+                self.discover_confirm_delete_id = None;
             }
             self.queue_missing_video_thumbnails(ctx.clone());
         }
@@ -1228,6 +1269,7 @@ impl ControlPanelApp {
             id
         } else {
             let new_id = deterministic_file_wallpaper_id(&path);
+            let file_size_bytes = std::fs::metadata(&path).ok().map(|m| m.len());
             self.local_config.custom_wallpapers.insert(
                 0,
                 CustomWallpaper {
@@ -1236,6 +1278,10 @@ impl ControlPanelApp {
                     kind,
                     path,
                     description,
+                    video_width: None,
+                    video_height: None,
+                    video_fps: None,
+                    file_size_bytes,
                 },
             );
             new_id
@@ -1254,13 +1300,13 @@ impl ControlPanelApp {
         id
     }
 
-    fn find_installed_discover_wallpaper_id(&self, item: &DiscoverItem) -> Option<String> {
+    fn find_installed_discover_wallpaper(&self, item: &DiscoverItem) -> Option<(String, String)> {
         let tag = item.file_id_tag().to_ascii_lowercase();
         self.local_config
             .custom_wallpapers
             .iter()
             .find(|cw| cw.path.to_ascii_lowercase().contains(&tag))
-            .map(|cw| cw.id.clone())
+            .map(|cw| (cw.id.clone(), cw.path.clone()))
     }
 
     fn find_installed_steam_wallpaper_id(&self, item: &LocalSteamWorkshopItem) -> Option<String> {
@@ -1328,6 +1374,7 @@ impl ControlPanelApp {
         let item_title = item.title.clone();
         let out_dir = self.local_config.resolved_wallpapers_dir();
         let target_monitor = self.selected_monitor.clone();
+        let preferred_res = self.discover_resolution;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
@@ -1351,10 +1398,16 @@ impl ControlPanelApp {
                 let tx_u = tx.clone();
                 let ctx_u = bg_ctx.clone();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    download_discover_wallpaper(&item, &out_dir, cancel_bg, move |u| {
-                        let _ = tx_u.send(u);
-                        ctx_u.request_repaint();
-                    })
+                    download_discover_wallpaper(
+                        &item,
+                        &out_dir,
+                        preferred_res,
+                        cancel_bg,
+                        move |u| {
+                            let _ = tx_u.send(u);
+                            ctx_u.request_repaint();
+                        },
+                    )
                 }));
                 match res {
                     Ok(Ok(())) => {}
@@ -1816,6 +1869,8 @@ impl ControlPanelApp {
 
     fn apply_wallpaper_async(&mut self, id: &str) {
         self.confirm_delete_id = None;
+        self.inspector_confirm_delete_id = None;
+        self.discover_confirm_delete_id = None;
         self.error_banner = None;
 
         if let Some(ref mon) = self.selected_monitor {
@@ -1837,6 +1892,8 @@ impl ControlPanelApp {
 
     fn confirm_delete_wallpaper_async(&mut self, id: String, path: String) {
         self.confirm_delete_id = None;
+        self.inspector_confirm_delete_id = None;
+        self.discover_confirm_delete_id = None;
         self.error_banner = None;
         self.thumbnails.remove(&id);
         self.video_thumb_in_flight.remove(&id);
@@ -1961,10 +2018,9 @@ impl ControlPanelApp {
             .iter()
             .filter(|w| w.kind.is_3d())
             .count();
-        let scenes_3d_count = BUILTIN_3D_SCENES.len() + user_3d_count;
+        let scenes_3d_count = user_3d_count;
         let shader_count = BUILTIN_SHADERS.len();
-        let total_count =
-            self.local_config.custom_wallpapers.len() + BUILTIN_3D_SCENES.len() + shader_count;
+        let total_count = self.local_config.custom_wallpapers.len() + shader_count;
 
         ui.label(
             RichText::new("COLLECTIONS")
@@ -2068,10 +2124,13 @@ impl ControlPanelApp {
 
         if self.view != prev_view {
             self.confirm_delete_id = None;
+            self.discover_confirm_delete_id = None;
             if self.view == ActiveView::Library {
                 self.request_async_poll(true);
             } else if self.view == ActiveView::Discover && !self.discover_loaded_once {
-                let url = self.discover_category.page_url(1);
+                let url = self
+                    .discover_category
+                    .page_url_for_resolution(1, self.discover_resolution);
                 self.request_discover_page(ui.ctx(), url, false);
             }
         }
@@ -2082,48 +2141,64 @@ impl ControlPanelApp {
     // =========================================================================
     fn render_right_inspector(&mut self, ui: &mut egui::Ui) {
         let active_id = self.current_active_wallpaper_id();
+        if self
+            .inspector_confirm_delete_id
+            .as_deref()
+            .is_some_and(|cid| cid != active_id.as_str())
+        {
+            self.inspector_confirm_delete_id = None;
+        }
 
-        let (active_title, active_sub, active_tag, active_tag_col) =
-            if let Some(cw) = self
-                .local_config
-                .custom_wallpapers
-                .iter()
-                .find(|w| w.id == active_id)
-            {
+        let active_custom: Option<CustomWallpaper> = self
+            .local_config
+            .custom_wallpapers
+            .iter()
+            .find(|w| w.id == active_id)
+            .cloned();
+
+        let (active_title, active_sub, active_specs_badge, active_tag, active_tag_col) =
+            if let Some(ref cw) = active_custom {
                 let col = match cw.kind {
                     CustomWallpaperKind::YouTubeVideo => ACCENT_CYAN,
                     CustomWallpaperKind::Video => ACCENT_EMERALD,
                     CustomWallpaperKind::Scene3D | CustomWallpaperKind::Parallax3D => ACCENT_VIOLET,
                     CustomWallpaperKind::Web3D => ACCENT_CYAN,
                 };
+                let pill_tag = cw
+                    .verified_tier_tag()
+                    .unwrap_or_else(|| cw.kind.badge_label());
+                let pill_col = match pill_tag {
+                    "4K" => ACCENT_CYAN,
+                    "2K" => ACCENT_INDIGO,
+                    "1080p" | "720p" => ACCENT_EMERALD,
+                    _ => col,
+                };
                 (
                     cw.name.clone(),
                     cw.description.clone(),
-                    cw.kind.badge_label(),
-                    col,
-                )
-            } else if let Some(s3d) = find_builtin_3d(&active_id) {
-                (
-                    s3d.name.to_string(),
-                    s3d.subtitle.to_string(),
-                    "3D",
-                    ACCENT_VIOLET,
+                    cw.verified_specs_with_size(),
+                    pill_tag,
+                    pill_col,
                 )
             } else if let Some(sh) = find_builtin(&active_id) {
                 (
                     sh.name.to_string(),
                     sh.subtitle.to_string(),
+                    None,
                     "SHADER",
                     ACCENT_INDIGO,
                 )
             } else {
                 (
-                    "Aurora Veil".to_string(),
-                    "Built-in GPU showcase shader".to_string(),
+                    "Starfield Nebula".to_string(),
+                    "Deep parallax starfield with volumetric nebula clouds".to_string(),
+                    None,
                     "SHADER",
                     ACCENT_INDIGO,
                 )
             };
+
+        let mut inspector_delete_confirm: Option<(String, String)> = None;
 
         let target_label = if self.local_config.monitor_layout == MonitorLayout::SpanAll {
             "Span All".to_string()
@@ -2217,16 +2292,118 @@ impl ControlPanelApp {
                     .selectable(false),
                 )
                 .on_hover_text(&active_title);
-                ui.add_space(2.0);
-                ui.add(
-                    egui::Label::new(
-                        RichText::new(&active_sub)
-                            .font(FontId::proportional(11.2))
-                            .color(TEXT_MUTED),
-                    )
-                    .wrap()
-                    .selectable(false),
-                );
+
+                if let Some(ref specs_line) = active_specs_badge {
+                    ui.add_space(5.0);
+                    Frame::new()
+                        .fill(Color32::from_rgba_unmultiplied(
+                            active_tag_col.r(),
+                            active_tag_col.g(),
+                            active_tag_col.b(),
+                            20,
+                        ))
+                        .corner_radius(CornerRadius::same(6))
+                        .stroke(Stroke::new(
+                            0.9,
+                            Color32::from_rgba_unmultiplied(
+                                active_tag_col.r(),
+                                active_tag_col.g(),
+                                active_tag_col.b(),
+                                105,
+                            ),
+                        ))
+                        .inner_margin(Margin::symmetric(8, 3))
+                        .show(ui, |ui| {
+                            ui.label(
+                                RichText::new(specs_line)
+                                    .font(FontId::proportional(10.8))
+                                    .strong()
+                                    .color(active_tag_col),
+                            );
+                        });
+                } else {
+                    ui.add_space(2.0);
+                    ui.add(
+                        egui::Label::new(
+                            RichText::new(&active_sub)
+                                .font(FontId::proportional(11.2))
+                                .color(TEXT_MUTED),
+                        )
+                        .wrap()
+                        .selectable(false),
+                    );
+                }
+
+                // Quick Delete Wallpaper control (user/downloaded wallpapers only, with inline confirmation)
+                if let Some(ref cw) = active_custom {
+                    ui.add_space(10.0);
+                    let is_confirming = self
+                        .inspector_confirm_delete_id
+                        .as_deref()
+                        == Some(cw.id.as_str());
+                    if is_confirming {
+                        Frame::new()
+                            .fill(Color32::from_rgb(24, 14, 22))
+                            .corner_radius(CornerRadius::same(8))
+                            .stroke(Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.85)))
+                            .inner_margin(Margin::symmetric(10, 8))
+                            .show(ui, |ui| {
+                                ui.set_min_width((ui.available_width() - 22.0).max(200.0));
+                                ui.label(
+                                    RichText::new("Delete this wallpaper from disk?")
+                                        .font(FontId::proportional(11.5))
+                                        .strong()
+                                        .color(TEXT_PRIMARY),
+                                );
+                                ui.add_space(6.0);
+                                let half_w = ((ui.available_width() - 6.0) * 0.5).floor().max(84.0);
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 6.0;
+                                    let confirm_btn = egui::Button::new(
+                                        RichText::new("Confirm Delete")
+                                            .strong()
+                                            .size(11.2)
+                                            .color(Color32::WHITE),
+                                    )
+                                    .fill(ACCENT_ROSE)
+                                    .stroke(Stroke::NONE)
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(half_w, 28.0));
+                                    if ui.add(confirm_btn).clicked() {
+                                        inspector_delete_confirm =
+                                            Some((cw.id.clone(), cw.path.clone()));
+                                    }
+                                    let cancel_btn = egui::Button::new(
+                                        RichText::new("Cancel").size(11.2).color(TEXT_PRIMARY),
+                                    )
+                                    .fill(Color32::from_rgb(30, 38, 56))
+                                    .corner_radius(CornerRadius::same(7))
+                                    .min_size(Vec2::new(half_w, 28.0));
+                                    if ui.add(cancel_btn).clicked() {
+                                        self.inspector_confirm_delete_id = None;
+                                    }
+                                });
+                            });
+                    } else {
+                        let del_w = ui.available_width().max(180.0);
+                        let del_btn = egui::Button::new(
+                            RichText::new("Delete Wallpaper")
+                                .font(FontId::proportional(11.8))
+                                .strong()
+                                .color(ACCENT_ROSE),
+                        )
+                        .fill(Color32::from_rgba_unmultiplied(244, 63, 94, 18))
+                        .stroke(Stroke::new(
+                            1.0,
+                            Color32::from_rgba_unmultiplied(244, 63, 94, 110),
+                        ))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(del_w, 30.0));
+                        if ui.add(del_btn).clicked() {
+                            self.inspector_confirm_delete_id = Some(cw.id.clone());
+                        }
+                    }
+                }
 
                 ui.add_space(14.0);
                 inspector_divider(ui);
@@ -2473,6 +2650,10 @@ impl ControlPanelApp {
                     self.schedule_live_config_push(commit_immediate);
                 }
             });
+
+        if let Some((del_id, del_path)) = inspector_delete_confirm {
+            self.confirm_delete_wallpaper_async(del_id, del_path);
+        }
     }
 
     // =========================================================================
@@ -2480,10 +2661,6 @@ impl ControlPanelApp {
     // =========================================================================
     fn render_library_stage(&mut self, ui: &mut egui::Ui) {
         let query = self.search_query.trim().to_ascii_lowercase();
-        let show_builtin_3d = matches!(
-            self.library_filter,
-            LibraryFilter::All | LibraryFilter::Scenes3D
-        );
         let show_shaders = matches!(
             self.library_filter,
             LibraryFilter::All | LibraryFilter::Shaders
@@ -2507,20 +2684,6 @@ impl ControlPanelApp {
             .cloned()
             .collect();
 
-        let filtered_builtin_3d: Vec<&Builtin3DScene> = if show_builtin_3d {
-            BUILTIN_3D_SCENES
-                .iter()
-                .filter(|s| {
-                    query.is_empty()
-                        || s.name.to_ascii_lowercase().contains(&query)
-                        || s.subtitle.to_ascii_lowercase().contains(&query)
-                        || "3d".contains(&query)
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
         let filtered_shaders: Vec<&BuiltinShader> = if show_shaders {
             BUILTIN_SHADERS
                 .iter()
@@ -2534,8 +2697,7 @@ impl ControlPanelApp {
             Vec::new()
         };
 
-        let total_shown =
-            filtered_custom.len() + filtered_builtin_3d.len() + filtered_shaders.len();
+        let total_shown = filtered_custom.len() + filtered_shaders.len();
         let filter_heading = match self.library_filter {
             LibraryFilter::All => "All Wallpapers",
             LibraryFilter::MyVideos => "My Videos",
@@ -2604,10 +2766,10 @@ impl ControlPanelApp {
 
         let active_id = self.current_active_wallpaper_id();
 
-        // Responsive full-bleed 16:9 studio gallery: 2 lush cards at 1180px, 3 cards when widened
+        // Responsive full-bleed 16:9 studio gallery: 2 columns at 1180px -> up to 4 crisp columns when maximized
         let spacing = 14.0;
         let avail_w = (ui.available_width() - 4.0).max(400.0);
-        let cols: usize = if avail_w >= 820.0 { 3 } else { 2 };
+        let cols: usize = responsive_grid_columns(avail_w);
         let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor();
 
         let mut clicked_apply: Option<String> = None;
@@ -2713,44 +2875,11 @@ impl ControlPanelApp {
                 });
         }
 
-        // Section 2: Built-In 3D Showcase (`Obsidian Crystal`)
-        if !filtered_builtin_3d.is_empty() {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Built-In 3D Showcase")
-                        .font(FontId::proportional(14.0))
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                );
-                ui.label(
-                    RichText::new(format!("({})", filtered_builtin_3d.len()))
-                        .font(FontId::proportional(12.0))
-                        .color(TEXT_MUTED),
-                );
-            });
-            ui.add_space(8.0);
-
-            for row in filtered_builtin_3d.chunks(cols) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = spacing;
-                    for scene3d in row {
-                        let is_active = active_id == scene3d.id;
-                        let thumb = self.thumbnails.get(scene3d.id);
-                        if draw_studio_builtin_3d_card(ui, scene3d, thumb, card_w, is_active) {
-                            clicked_apply = Some(scene3d.id.to_string());
-                        }
-                    }
-                });
-                ui.add_space(spacing);
-            }
-            ui.add_space(6.0);
-        }
-
-        // Section 3: Built-In Shaders
+        // Section 2: Built-In Fallback Shader (`Starfield Nebula`)
         if !filtered_shaders.is_empty() {
             ui.horizontal(|ui| {
                 ui.label(
-                    RichText::new("Built-In Shaders")
+                    RichText::new("Built-In Fallback")
                         .font(FontId::proportional(14.0))
                         .strong()
                         .color(TEXT_PRIMARY),
@@ -2779,11 +2908,7 @@ impl ControlPanelApp {
         }
 
         // Empty search state
-        if filtered_custom.is_empty()
-            && filtered_builtin_3d.is_empty()
-            && filtered_shaders.is_empty()
-            && !query.is_empty()
-        {
+        if filtered_custom.is_empty() && filtered_shaders.is_empty() && !query.is_empty() {
             ui.add_space(28.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -2813,13 +2938,16 @@ impl ControlPanelApp {
 
     fn render_discover_stage(&mut self, ui: &mut egui::Ui) {
         if !self.discover_loaded_once && !self.discover_loading {
-            let url = self.discover_category.page_url(1);
+            let url = self
+                .discover_category
+                .page_url_for_resolution(1, self.discover_resolution);
             self.request_discover_page(ui.ctx(), url, false);
         }
 
         let mut trigger_search = false;
         let mut clear_search = false;
         let mut switch_category: Option<DiscoverCategory> = None;
+        let mut switch_resolution: Option<DiscoverResolution> = None;
         let mut trigger_retry = false;
         let mut trigger_load_more: Option<String> = None;
 
@@ -2840,7 +2968,7 @@ impl ControlPanelApp {
                     )
                 } else {
                     format!(
-                        "{} · Direct 4K & HD live wallpapers — 1-click download & apply",
+                        "{} · Direct 4K & 1080p live wallpapers — 1-click download & apply",
                         self.discover_category.label()
                     )
                 };
@@ -2906,7 +3034,7 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Category Filter Pills Row
+        // Row 1 — Category Filter Pills (`Trending`, `Anime`, `Gaming`, `Movies & TV`, ...)
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             for cat in DiscoverCategory::ALL {
@@ -2925,6 +3053,46 @@ impl ControlPanelApp {
                     switch_category = Some(cat);
                 }
             }
+        });
+
+        ui.add_space(8.0);
+
+        // Row 2 — Resolution Filter & Preferred Download Quality (`All` | `4K` | `2K` | `1080p`)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.label(
+                RichText::new("Resolution:")
+                    .font(FontId::proportional(11.5))
+                    .strong()
+                    .color(TEXT_MUTED),
+            );
+            for res in DiscoverResolution::ALL {
+                let is_sel = self.discover_resolution == res;
+                if animated_pill(
+                    ui,
+                    ("discover_res", res),
+                    res.label(),
+                    is_sel,
+                    true,
+                    ACCENT_INDIGO,
+                )
+                .clicked()
+                {
+                    switch_resolution = Some(res);
+                }
+            }
+            ui.add_space(6.0);
+            let res_hint = match self.discover_resolution {
+                DiscoverResolution::All => "Downloads highest true resolution available",
+                DiscoverResolution::Uhd4k => "4K (3840×2160) streams only",
+                DiscoverResolution::Qhd2k => "Crisp 2K / 4K streams for 1440p displays",
+                DiscoverResolution::Fhd1080p => "Downloads lightweight 1080p (1920×1080) streams",
+            };
+            ui.label(
+                RichText::new(res_hint)
+                    .font(FontId::proportional(11.0))
+                    .color(TEXT_MUTED),
+            );
         });
 
         ui.add_space(14.0);
@@ -2962,10 +3130,10 @@ impl ControlPanelApp {
             ui.add_space(12.0);
         }
 
-        // Responsive 2/3-column grid geometry matching Library Studio cards
+        // Responsive 2–4 column studio grid (up to 4 crisp columns when maximized on 1440p/4K)
         let spacing = 14.0;
         let avail_w = (ui.available_width() - 4.0).max(400.0);
-        let cols: usize = if avail_w >= 820.0 { 3 } else { 2 };
+        let cols: usize = responsive_grid_columns(avail_w);
         let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor();
         let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
 
@@ -2973,6 +3141,16 @@ impl ControlPanelApp {
         let mut clicked_apply_id: Option<String> = None;
         let mut clicked_download: Option<DiscoverItem> = None;
         let mut clicked_cancel_id: Option<String> = None;
+        let mut request_delete_id: Option<String> = None;
+        let mut cancel_delete_confirm = false;
+        let mut confirmed_delete: Option<(String, String)> = None;
+
+        let filtered_items: Vec<DiscoverItem> = self
+            .discover_items
+            .iter()
+            .filter(|it| self.discover_resolution.matches_item(it))
+            .cloned()
+            .collect();
 
         if self.discover_loading && self.discover_items.is_empty() {
             // Smooth animated loading skeletons while fetching catalog page asynchronously
@@ -2989,7 +3167,7 @@ impl ControlPanelApp {
                 });
                 ui.add_space(spacing);
             }
-        } else if self.discover_items.is_empty() && self.discover_error.is_none() {
+        } else if filtered_items.is_empty() && self.discover_error.is_none() {
             Frame::new()
                 .fill(BG_CARD)
                 .corner_radius(CornerRadius::same(12))
@@ -2998,8 +3176,16 @@ impl ControlPanelApp {
                 .show(ui, |ui| {
                     ui.set_min_width((ui.available_width() - 58.0).max(320.0));
                     ui.vertical_centered(|ui| {
+                        let empty_title = if !self.discover_items.is_empty() {
+                            format!(
+                                "No {} wallpapers in this page",
+                                self.discover_resolution.label()
+                            )
+                        } else {
+                            "No wallpapers found for this search".to_string()
+                        };
                         ui.label(
-                            RichText::new("No wallpapers found for this search")
+                            RichText::new(empty_title)
                                 .font(FontId::proportional(15.0))
                                 .strong()
                                 .color(TEXT_PRIMARY),
@@ -3007,31 +3193,41 @@ impl ControlPanelApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Try a shorter keyword or pick one of the categories above.",
+                                "Try switching the resolution filter to All, loading another page, or picking another category.",
                             )
                             .font(FontId::proportional(12.0))
                             .color(TEXT_MUTED),
                         );
-                        if !self.discover_active_query.is_empty() {
-                            ui.add_space(12.0);
-                            if ui.button("Back to Trending").clicked() {
+                        ui.add_space(12.0);
+                        ui.horizontal(|ui| {
+                            if self.discover_resolution != DiscoverResolution::All
+                                && ui.button("Show All Resolutions").clicked()
+                            {
+                                switch_resolution = Some(DiscoverResolution::All);
+                            }
+                            if !self.discover_active_query.is_empty()
+                                && ui.button("Back to Trending").clicked()
+                            {
                                 clear_search = true;
                             }
-                        }
+                        });
                     });
                 });
         } else {
-            let items_snapshot = self.discover_items.clone();
             let time = ui.ctx().input(|i| i.time);
 
-            for row in items_snapshot.chunks(cols) {
+            for row in filtered_items.chunks(cols) {
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for item in row {
-                        let installed_id = self.find_installed_discover_wallpaper_id(item);
-                        let is_active = installed_id
-                            .as_deref()
-                            .is_some_and(|id| id == active_id.as_str());
+                        let installed = self.find_installed_discover_wallpaper(item);
+                        let is_installed = installed.is_some();
+                        let is_active = installed
+                            .as_ref()
+                            .is_some_and(|(id, _)| id == active_id.as_str());
+                        let is_confirming_del = installed.as_ref().is_some_and(|(id, _)| {
+                            self.discover_confirm_delete_id.as_deref() == Some(id.as_str())
+                        });
                         let thumb = self.discover_thumbs.get(&item.id);
                         let dl_state = self
                             .discover_downloads
@@ -3043,8 +3239,9 @@ impl ControlPanelApp {
                             item,
                             thumb,
                             card_w,
-                            installed_id.is_some(),
+                            is_installed,
                             is_active,
+                            is_confirming_del,
                             dl_state,
                             time,
                         ) {
@@ -3052,12 +3249,25 @@ impl ControlPanelApp {
                                 clicked_download = Some(item.clone());
                             }
                             DiscoverCardAction::ApplyInstalled => {
-                                if let Some(id) = installed_id {
+                                if let Some((id, _)) = installed {
                                     clicked_apply_id = Some(id);
                                 }
                             }
                             DiscoverCardAction::CancelDownload => {
                                 clicked_cancel_id = Some(item.id.clone());
+                            }
+                            DiscoverCardAction::RequestDelete => {
+                                if let Some((id, _)) = installed {
+                                    request_delete_id = Some(id);
+                                }
+                            }
+                            DiscoverCardAction::ConfirmDelete => {
+                                if let Some((id, path)) = installed {
+                                    confirmed_delete = Some((id, path));
+                                }
+                            }
+                            DiscoverCardAction::CancelDelete => {
+                                cancel_delete_confirm = true;
                             }
                             DiscoverCardAction::None => {}
                         }
@@ -3099,45 +3309,73 @@ impl ControlPanelApp {
             }
         }
 
-        // Dispatch actions cleanly after UI borrowing ends
-        if clear_search {
+        // Dispatch delete confirmations & catalog actions cleanly after UI borrowing ends
+        if cancel_delete_confirm {
+            self.discover_confirm_delete_id = None;
+        }
+        if let Some(req_id) = request_delete_id {
+            self.discover_confirm_delete_id = Some(req_id);
+        }
+
+        if let Some((del_id, del_path)) = confirmed_delete {
+            self.confirm_delete_wallpaper_async(del_id, del_path);
+        } else if clear_search {
+            self.discover_confirm_delete_id = None;
             self.discover_search_input.clear();
             self.discover_active_query.clear();
-            let url = self.discover_category.page_url(1);
+            let url = self
+                .discover_category
+                .page_url_for_resolution(1, self.discover_resolution);
             self.request_discover_page(ui.ctx(), url, false);
         } else if trigger_search {
+            self.discover_confirm_delete_id = None;
             let q = self.discover_search_input.trim().to_string();
             self.discover_active_query = q.clone();
             let url = if q.is_empty() {
-                self.discover_category.page_url(1)
+                self.discover_category
+                    .page_url_for_resolution(1, self.discover_resolution)
             } else {
                 search_url(&q)
             };
             self.request_discover_page(ui.ctx(), url, false);
         } else if let Some(cat) = switch_category {
+            self.discover_confirm_delete_id = None;
             self.discover_category = cat;
             self.discover_search_input.clear();
             self.discover_active_query.clear();
-            let url = cat.page_url(1);
+            let url = cat.page_url_for_resolution(1, self.discover_resolution);
             self.request_discover_page(ui.ctx(), url, false);
+        } else if let Some(new_res) = switch_resolution {
+            let prev_res = self.discover_resolution;
+            self.discover_resolution = new_res;
+            // When browsing Trending (no active search), toggling 4K switches directly to/from `/4k/`
+            if self.discover_active_query.is_empty()
+                && self.discover_category == DiscoverCategory::Trending
+                && (prev_res == DiscoverResolution::Uhd4k) != (new_res == DiscoverResolution::Uhd4k)
+            {
+                let url = self
+                    .discover_category
+                    .page_url_for_resolution(1, self.discover_resolution);
+                self.request_discover_page(ui.ctx(), url, false);
+            }
         } else if trigger_retry {
             let url = if self.discover_active_query.is_empty() {
-                self.discover_category.page_url(1)
+                self.discover_category
+                    .page_url_for_resolution(1, self.discover_resolution)
             } else {
                 search_url(&self.discover_active_query)
             };
             self.request_discover_page(ui.ctx(), url, false);
         } else if let Some(next_url) = trigger_load_more {
             self.request_discover_page(ui.ctx(), next_url, true);
-        }
-
-        if let Some(cancel_id) = clicked_cancel_id
+        } else if let Some(cancel_id) = clicked_cancel_id
             && let Some(task) = self.discover_downloads.get(&cancel_id)
         {
             task.cancel.store(true, Ordering::SeqCst);
         } else if let Some(apply_id) = clicked_apply_id {
             self.apply_wallpaper_async(&apply_id);
         } else if let Some(item) = clicked_download {
+            self.discover_confirm_delete_id = None;
             self.start_discover_download(ui.ctx(), item);
         }
     }
@@ -4292,11 +4530,7 @@ impl ControlPanelApp {
                     st.thumbs_loaded = BUILTIN_SHADERS
                         .iter()
                         .filter(|s| self.thumbnails.contains_key(s.id))
-                        .count()
-                        + BUILTIN_3D_SCENES
-                            .iter()
-                            .filter(|s| self.thumbnails.contains_key(s.id))
-                            .count();
+                        .count();
 
                     let panes_valid = st.left_rect.width() >= (LEFT_RAIL_W - 10.0)
                         && st.right_rect.width() >= (RIGHT_INSPECTOR_W - 10.0)
@@ -5130,14 +5364,13 @@ fn animated_toggle_row(
     changed
 }
 
+fn responsive_grid_columns(avail_width: f32) -> usize {
+    ((avail_width / 340.0).floor() as usize).clamp(2, 4)
+}
+
 fn placeholder_gradient_colors(id: &str) -> (Color32, Color32) {
     match id {
-        "aurora_veil" => (Color32::from_rgb(12, 46, 54), Color32::from_rgb(36, 22, 68)),
-        "neon_plasma" => (Color32::from_rgb(48, 18, 72), Color32::from_rgb(12, 52, 74)),
-        "cyber_horizon" => (Color32::from_rgb(66, 16, 56), Color32::from_rgb(76, 42, 22)),
         "starfield_nebula" => (Color32::from_rgb(14, 24, 52), Color32::from_rgb(56, 20, 48)),
-        "reactive_ripples" => (Color32::from_rgb(14, 34, 52), Color32::from_rgb(28, 22, 56)),
-        "obsidian_crystal_3d" => (Color32::from_rgb(16, 24, 48), Color32::from_rgb(44, 24, 78)),
         _ => (Color32::from_rgb(16, 22, 36), Color32::from_rgb(24, 34, 54)),
     }
 }
@@ -5305,120 +5538,7 @@ fn paint_kind_pill_bottom_right(
     );
 }
 
-/// Full-bleed 16:9 Studio card for built-in 3D showcase scenes with `3D` badge & smooth hover glow.
-fn draw_studio_builtin_3d_card(
-    ui: &mut egui::Ui,
-    scene: &Builtin3DScene,
-    thumb: Option<&TextureHandle>,
-    card_w: f32,
-    is_active: bool,
-) -> bool {
-    let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
-    let (g1, g2) = placeholder_gradient_colors(scene.id);
-    let rounding = CornerRadius::same(10);
-
-    let mut clicked = false;
-
-    ui.allocate_ui_with_layout(
-        Vec2::new(card_w, card_h),
-        Layout::top_down(Align::Min),
-        |ui| {
-            let (card_rect, card_resp) =
-                ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
-            let hovered = card_resp.hovered();
-            if hovered {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if card_resp.clicked() {
-                clicked = true;
-            }
-
-            let anim_id = ui.scope_id().with("studio_3d_card").with(scene.id);
-            let hov_t = ui.ctx().animate_bool_with_time(anim_id, hovered, 0.14);
-            let act_t = ui
-                .ctx()
-                .animate_bool_with_time(anim_id.with("act"), is_active, 0.16);
-
-            let glow = (hov_t * 0.72).max(act_t);
-            if glow > 0.02 {
-                let glow_col = Color32::from_rgba_unmultiplied(
-                    ACCENT_VIOLET.r(),
-                    ACCENT_VIOLET.g(),
-                    ACCENT_VIOLET.b(),
-                    (glow * 56.0) as u8,
-                );
-                ui.painter().rect_stroke(
-                    card_rect.expand(1.5),
-                    CornerRadius::same(11),
-                    Stroke::new(2.2, glow_col),
-                    StrokeKind::Outside,
-                );
-            }
-
-            paint_fullbleed_thumbnail(
-                ui.painter(),
-                card_rect,
-                thumb,
-                g1,
-                g2,
-                "Rendering 3D preview...",
-                rounding,
-            );
-            paint_bottom_scrim(ui.painter(), card_rect);
-
-            let border = lerp_color(
-                lerp_color(BORDER_SUBTLE, ACCENT_VIOLET, hov_t),
-                ACCENT_CYAN,
-                act_t.max(hov_t * 0.55),
-            );
-            ui.painter().rect_stroke(
-                card_rect,
-                rounding,
-                Stroke::new(1.0 + act_t * 0.9 + hov_t * 0.35, border),
-                StrokeKind::Inside,
-            );
-
-            if is_active {
-                paint_active_badge(ui.painter(), card_rect);
-            }
-            paint_kind_pill_bottom_right(ui.painter(), card_rect, "3D", ACCENT_VIOLET);
-
-            let text_rect = Rect::from_min_max(
-                pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
-                pos2(card_rect.right() - 56.0, card_rect.bottom() - 6.0),
-            );
-            let mut text_ui = ui.new_child(
-                egui::UiBuilder::new()
-                    .max_rect(text_rect)
-                    .layout(Layout::top_down(Align::Min)),
-            );
-            text_ui.spacing_mut().item_spacing.y = 1.0;
-            text_ui.add(
-                egui::Label::new(
-                    RichText::new(scene.name)
-                        .font(FontId::proportional(13.5))
-                        .strong()
-                        .color(Color32::WHITE),
-                )
-                .truncate()
-                .selectable(false),
-            );
-            text_ui.add(
-                egui::Label::new(
-                    RichText::new(scene.subtitle)
-                        .font(FontId::proportional(10.5))
-                        .color(TEXT_SECONDARY),
-                )
-                .truncate()
-                .selectable(false),
-            );
-        },
-    );
-
-    clicked
-}
-
-/// Full-bleed 16:9 Studio card for built-in shaders with bottom gradient scrim & smooth hover glow.
+/// Full-bleed 16:9 Studio card for the built-in shader with bottom gradient scrim & smooth hover glow.
 fn draw_studio_shader_card(
     ui: &mut egui::Ui,
     shader: &BuiltinShader,
@@ -5713,13 +5833,22 @@ fn draw_studio_video_card(
                     paint_active_badge(ui.painter(), card_rect);
                 }
 
-                let kind_col = match cw.kind {
-                    CustomWallpaperKind::YouTubeVideo => ACCENT_CYAN,
-                    CustomWallpaperKind::Video => ACCENT_EMERALD,
-                    CustomWallpaperKind::Scene3D | CustomWallpaperKind::Parallax3D => ACCENT_VIOLET,
-                    CustomWallpaperKind::Web3D => ACCENT_CYAN,
+                let badge_lbl = cw
+                    .verified_tier_tag()
+                    .unwrap_or_else(|| cw.kind.badge_label());
+                let kind_col = match badge_lbl {
+                    "4K" => ACCENT_CYAN,
+                    "2K" => ACCENT_INDIGO,
+                    "1080p" | "720p" => ACCENT_EMERALD,
+                    _ => match cw.kind {
+                        CustomWallpaperKind::YouTubeVideo => ACCENT_CYAN,
+                        CustomWallpaperKind::Video => ACCENT_EMERALD,
+                        CustomWallpaperKind::Scene3D | CustomWallpaperKind::Parallax3D => {
+                            ACCENT_VIOLET
+                        }
+                        CustomWallpaperKind::Web3D => ACCENT_CYAN,
+                    },
                 };
-                let badge_lbl = cw.kind.badge_label();
                 paint_kind_pill_bottom_right(ui.painter(), card_rect, badge_lbl, kind_col);
 
                 // Crisp top-right `×` delete button
@@ -5780,9 +5909,12 @@ fn draw_studio_video_card(
                         .selectable(false),
                     )
                     .on_hover_text(&cw.name);
+                let verified_sub = cw
+                    .verified_specs_badge()
+                    .unwrap_or_else(|| cw.description.clone());
                 text_ui.add(
                     egui::Label::new(
-                        RichText::new(&cw.description)
+                        RichText::new(&verified_sub)
                             .font(FontId::proportional(10.5))
                             .color(TEXT_SECONDARY),
                     )
@@ -5859,6 +5991,9 @@ enum DiscoverCardAction {
     DownloadAndApply,
     ApplyInstalled,
     CancelDownload,
+    RequestDelete,
+    ConfirmDelete,
+    CancelDelete,
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -5869,6 +6004,7 @@ fn draw_discover_card(
     card_w: f32,
     is_installed: bool,
     is_active: bool,
+    is_confirming_delete: bool,
     downloading: Option<(f32, &str)>,
     time_secs: f64,
 ) -> DiscoverCardAction {
@@ -5881,18 +6017,41 @@ fn draw_discover_card(
         Layout::top_down(Align::Min),
         |ui| {
             let is_downloading = downloading.is_some();
-            let sense = if is_downloading {
+            let sense = if is_downloading || is_confirming_delete {
                 Sense::hover()
             } else {
                 Sense::click()
             };
             let (card_rect, card_resp) = ui.allocate_exact_size(Vec2::new(card_w, card_h), sense);
-            let hovered = !is_downloading && card_resp.hovered();
 
-            if hovered {
+            // Crisp top-right `×` delete button on already-installed Discover cards
+            let del_size = 24.0;
+            let del_rect = Rect::from_min_size(
+                pos2(card_rect.right() - del_size - 8.0, card_rect.top() + 8.0),
+                Vec2::splat(del_size),
+            );
+            let del_resp = if is_installed && !is_downloading && !is_confirming_delete {
+                Some(ui.interact(
+                    del_rect,
+                    ui.scope_id().with("del_disc").with(&item.id),
+                    Sense::click(),
+                ))
+            } else {
+                None
+            };
+
+            let del_hovered = del_resp.as_ref().is_some_and(|r| r.hovered());
+            let hovered =
+                !is_downloading && !is_confirming_delete && card_resp.hovered() && !del_hovered;
+
+            if del_hovered || hovered {
                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
             }
-            if !is_downloading && card_resp.clicked() {
+            if let Some(ref r) = del_resp
+                && r.clicked()
+            {
+                action = DiscoverCardAction::RequestDelete;
+            } else if !is_downloading && !is_confirming_delete && card_resp.clicked() {
                 action = if is_installed {
                     DiscoverCardAction::ApplyInstalled
                 } else {
@@ -5905,9 +6064,12 @@ fn draw_discover_card(
             let act_t = ui
                 .ctx()
                 .animate_bool_with_time(anim_id.with("act"), is_active, 0.16);
+            let del_hov_t = ui
+                .ctx()
+                .animate_bool_with_time(anim_id.with("del"), del_hovered, 0.12);
 
             let glow = (hov_t * 0.72).max(act_t);
-            if glow > 0.02 && !is_downloading {
+            if glow > 0.02 && !is_downloading && !is_confirming_delete {
                 let glow_base = if is_installed && !is_active {
                     ACCENT_EMERALD
                 } else {
@@ -5939,7 +6101,66 @@ fn draw_discover_card(
                 paint_skeleton_placeholder(ui.painter(), card_rect, rounding, time_secs);
             }
 
-            if let Some((progress, status)) = downloading {
+            if is_confirming_delete {
+                ui.painter().rect_filled(
+                    card_rect,
+                    rounding,
+                    Color32::from_rgba_unmultiplied(8, 11, 18, 238),
+                );
+                ui.painter().rect_stroke(
+                    card_rect,
+                    rounding,
+                    Stroke::new(1.6, ACCENT_ROSE),
+                    StrokeKind::Inside,
+                );
+
+                let overlay_rect = card_rect.shrink(12.0);
+                let mut overlay_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(overlay_rect)
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                let top_pad = ((overlay_rect.height() - 62.0) * 0.5).max(8.0);
+                overlay_ui.add_space(top_pad);
+                overlay_ui.label(
+                    RichText::new("Delete wallpaper from disk?")
+                        .font(FontId::proportional(13.0))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                overlay_ui.add_space(12.0);
+                overlay_ui.horizontal(|ui| {
+                    let btns_w = 186.0;
+                    let left_pad = ((ui.available_width() - btns_w) * 0.5).max(0.0);
+                    ui.add_space(left_pad);
+
+                    let confirm_btn = egui::Button::new(
+                        RichText::new("Confirm Delete")
+                            .strong()
+                            .size(11.5)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_ROSE)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(110.0, 28.0));
+
+                    if ui.add(confirm_btn).clicked() {
+                        action = DiscoverCardAction::ConfirmDelete;
+                    }
+
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("Cancel").size(11.5).color(TEXT_PRIMARY),
+                    )
+                    .fill(Color32::from_rgb(30, 38, 56))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(68.0, 28.0));
+
+                    if ui.add(cancel_btn).clicked() {
+                        action = DiscoverCardAction::CancelDelete;
+                    }
+                });
+            } else if let Some((progress, status)) = downloading {
                 // Live in-card download overlay with MB + MB/s progress and Cancel button
                 ui.painter().rect_filled(
                     card_rect,
@@ -6024,10 +6245,42 @@ fn draw_discover_card(
                     paint_installed_badge(ui.painter(), card_rect);
                 }
 
+                // Crisp top-right `×` delete button on installed Discover cards
+                if let Some(r) = del_resp {
+                    let del_bg = lerp_color(
+                        Color32::from_rgba_unmultiplied(8, 11, 18, 205),
+                        Color32::from_rgba_unmultiplied(244, 63, 94, 240),
+                        del_hov_t,
+                    );
+                    let del_stroke = lerp_color(
+                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
+                        ACCENT_ROSE,
+                        del_hov_t,
+                    );
+                    ui.painter()
+                        .rect_filled(del_rect, CornerRadius::same(6), del_bg);
+                    ui.painter().rect_stroke(
+                        del_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, del_stroke),
+                        StrokeKind::Inside,
+                    );
+                    ui.painter().text(
+                        del_rect.center(),
+                        Align2::CENTER_CENTER,
+                        "×",
+                        FontId::proportional(15.0),
+                        lerp_color(TEXT_PRIMARY, Color32::WHITE, del_hov_t),
+                    );
+                    r.on_hover_text("Delete wallpaper from disk");
+                }
+
                 let q_col = if item.quality_badge == "4K" {
                     ACCENT_CYAN
-                } else {
+                } else if item.quality_badge == "2K" {
                     ACCENT_INDIGO
+                } else {
+                    ACCENT_EMERALD
                 };
                 paint_kind_pill_bottom_right(ui.painter(), card_rect, &item.quality_badge, q_col);
 
@@ -6126,8 +6379,10 @@ fn draw_discover_card(
                     "Saved in My Wallpapers · Click to apply"
                 } else if item.quality_badge == "4K" {
                     "4K Ultra HD Live Wallpaper"
+                } else if item.quality_badge == "2K" {
+                    "2K QHD Live Wallpaper"
                 } else {
-                    "Full HD Live Wallpaper"
+                    "1080p Full HD Live Wallpaper"
                 };
                 text_ui.add(
                     egui::Label::new(
@@ -6219,5 +6474,13 @@ mod tests {
         assert!(input.is_empty());
         assert!(err.is_none());
         assert!(matches!(flow, VideoUrlFlowState::Idle));
+    }
+
+    #[test]
+    fn responsive_grid_scales_cleanly_from_2_to_4_columns() {
+        assert_eq!(responsive_grid_columns(620.0), 2);
+        assert_eq!(responsive_grid_columns(1050.0), 3);
+        assert_eq!(responsive_grid_columns(1400.0), 4);
+        assert_eq!(responsive_grid_columns(2040.0), 4);
     }
 }

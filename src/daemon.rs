@@ -3,9 +3,11 @@ use crate::config::{
     deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path, normalize_path_key,
 };
 use crate::engine::renderer::Renderer;
-use crate::engine::scene3d::{builtin_3d_ids, find_builtin_3d, verify_gltf_loads};
+use crate::engine::scene3d::verify_gltf_loads;
 use crate::engine::shaders::{builtin_ids, find_builtin};
-use crate::engine::video::{HighResSleeper, VideoDecoder, VideoFrameBuffer, verify_video_decodes};
+use crate::engine::video::{
+    HighResSleeper, VideoDecoder, VideoFrameBuffer, probe_video_specs, verify_video_decodes,
+};
 use crate::ipc::{
     DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, IpcServer, current_build_id,
 };
@@ -68,12 +70,12 @@ pub fn spawn_ui_process(existing: &mut Option<Child>) -> Result<()> {
 }
 
 /// Validate startup wallpaper selections so a missing or corrupt video file NEVER leaves
-/// a red error banner or stalls desktop rendering on startup — silently falls back to `aurora_veil`.
+/// a red error banner or stalls desktop rendering on startup — silently falls back to `starfield_nebula`.
 fn sanitize_startup_wallpapers(config: &mut AppConfig) {
     let mut changed = false;
 
     let is_valid = |id: &str, cfg: &AppConfig| -> bool {
-        if find_builtin(id).is_some() || find_builtin_3d(id).is_some() {
+        if find_builtin(id).is_some() {
             return true;
         }
         let Some(cw) = cfg.custom_wallpapers.iter().find(|w| w.id == id) else {
@@ -159,7 +161,11 @@ fn ensure_desktop_attached(
 
 pub fn run_daemon() -> Result<()> {
     let mut config = AppConfig::load();
-    if config.sync_wallpapers_folder() {
+    let mut cfg_dirty = config.sync_wallpapers_folder();
+    if config.enrich_missing_video_specs(8) {
+        cfg_dirty = true;
+    }
+    if cfg_dirty {
         let _ = config.save();
     }
     sanitize_startup_wallpapers(&mut config);
@@ -268,8 +274,7 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 TrayAction::NextWallpaper => {
-                    let mut all_builtins = builtin_3d_ids();
-                    all_builtins.extend(builtin_ids());
+                    let all_builtins = builtin_ids();
                     let ids = config.all_wallpaper_ids(&all_builtins);
                     if !ids.is_empty() {
                         let cur = ids
@@ -340,9 +345,11 @@ pub fn run_daemon() -> Result<()> {
                     if last_folder_sync.elapsed() >= Duration::from_millis(1500) {
                         last_folder_sync = Instant::now();
                         let prev_active = config.active_wallpaper.clone();
-                        if config.sync_wallpapers_folder() {
+                        let synced = config.sync_wallpapers_folder();
+                        let enriched = config.enrich_missing_video_specs(2);
+                        if synced || enriched {
                             let _ = config.save();
-                            if config.active_wallpaper != prev_active {
+                            if synced && config.active_wallpaper != prev_active {
                                 let _ = renderer.apply_wallpaper(
                                     None,
                                     &config.active_wallpaper,
@@ -435,8 +442,7 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 IpcRequest::NextWallpaper => {
-                    let mut all_builtins = builtin_3d_ids();
-                    all_builtins.extend(builtin_ids());
+                    let all_builtins = builtin_ids();
                     let ids = config.all_wallpaper_ids(&all_builtins);
                     if let Some(next) = if ids.is_empty() {
                         None
@@ -594,6 +600,32 @@ pub fn run_daemon() -> Result<()> {
                                 CustomWallpaperKind::Video => "Local hardware-accelerated video".to_string(),
                             });
 
+                        let (video_width, video_height, video_fps, file_size_bytes) =
+                            if resolved_kind.is_video() {
+                                if let Ok(specs) = probe_video_specs(&path) {
+                                    (
+                                        Some(specs.width),
+                                        Some(specs.height),
+                                        Some(specs.fps),
+                                        Some(specs.file_size_bytes),
+                                    )
+                                } else {
+                                    (
+                                        None,
+                                        None,
+                                        None,
+                                        std::fs::metadata(path_ref).ok().map(|m| m.len()),
+                                    )
+                                }
+                            } else {
+                                (
+                                    None,
+                                    None,
+                                    None,
+                                    std::fs::metadata(path_ref).ok().map(|m| m.len()),
+                                )
+                            };
+
                         let target_key = normalize_path_key(&path);
                         let id = if let Some(pos) = config
                             .custom_wallpapers
@@ -605,6 +637,10 @@ pub fn run_daemon() -> Result<()> {
                             existing.name = clean_name.clone();
                             existing.kind = resolved_kind;
                             existing.description = description;
+                            existing.video_width = video_width;
+                            existing.video_height = video_height;
+                            existing.video_fps = video_fps;
+                            existing.file_size_bytes = file_size_bytes;
                             let existing_id = existing.id.clone();
                             config.custom_wallpapers.insert(0, existing);
                             existing_id
@@ -618,6 +654,10 @@ pub fn run_daemon() -> Result<()> {
                                     kind: resolved_kind,
                                     path: path.clone(),
                                     description,
+                                    video_width,
+                                    video_height,
+                                    video_fps,
+                                    file_size_bytes,
                                 },
                             );
                             new_id
