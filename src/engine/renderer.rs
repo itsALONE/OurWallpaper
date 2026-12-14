@@ -64,6 +64,7 @@ pub struct RenderSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     content: SurfaceContent,
+    shader_time: f64,
 }
 
 pub struct Renderer {
@@ -360,6 +361,7 @@ impl Renderer {
                 surface,
                 config: surf_config,
                 content,
+                shader_time: 0.0,
             });
         }
 
@@ -635,10 +637,7 @@ impl Renderer {
             .as_secs_f32()
             .clamp(0.0001, 0.25);
         self.last_frame_time = now;
-        let speed = config.playback_speed.clamp(0.25, 2.0);
-        let brightness = config.brightness.clamp(0.30, 1.0);
-        self.shader_time += (dt as f64) * (speed as f64);
-        let elapsed = self.shader_time as f32;
+        self.shader_time += dt as f64;
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
         let global_cursor = if config.mouse_reactive {
@@ -652,6 +651,13 @@ impl Renderer {
 
         for surf in &mut self.surfaces {
             let is_mon_paused = paused_monitors.contains(&surf.monitor_name);
+            let tuning = config.effective_tuning_for(&surf.wallpaper_id);
+            let brightness = tuning.brightness;
+            let speed = tuning.playback_speed;
+            if !is_mon_paused {
+                surf.shader_time += (dt as f64) * (speed as f64);
+            }
+            let elapsed = surf.shader_time as f32;
 
             if let SurfaceContent::Web3D(wv) = &mut surf.content {
                 wv.update_live_state(global_cursor, brightness, is_mon_paused);
@@ -751,7 +757,7 @@ impl Renderer {
                             vs.video_width.max(1) as f32,
                             vs.video_height.max(1) as f32,
                         ],
-                        scaling_mode: config.video_scaling.as_u32(),
+                        scaling_mode: tuning.fit_mode.as_u32(),
                         pixel_format: vs.pixel_format.uniform_code(),
                         brightness,
                         _pad: 0,

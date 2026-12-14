@@ -1,11 +1,13 @@
 use crate::config::{
     AppConfig, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MAX_BRIGHTNESS, MAX_PLAYBACK_SPEED,
-    MIN_BRIGHTNESS, MIN_PLAYBACK_SPEED, MonitorLayout, PauseMode, VideoScaling, config_file_path,
+    MIN_BRIGHTNESS, MIN_PLAYBACK_SPEED, MonitorLayout, PauseMode, VideoScaling, WallpaperTuning,
+    config_file_path,
 };
 use crate::engine::discover::{
     DiscoverCategory, DiscoverItem, DiscoverQuality, download_discover_wallpaper,
     fetch_discover_page, search_url,
 };
+use crate::engine::hover_preview::{HoverPreviewController, HoverPreviewTarget};
 use crate::engine::scene3d::{ParallaxLayerSpec, ParallaxManifest};
 use crate::engine::thumbnail::{
     THUMB_HEIGHT, THUMB_WIDTH, extract_video_thumbnail_rgba, extract_web3d_thumbnail_rgba,
@@ -15,7 +17,8 @@ use crate::engine::youtube::{
     DownloadUpdate, ProbeUpdate, QualityTier, download_youtube_wallpaper, probe_video_qualities,
 };
 use crate::ipc::{
-    IpcEndpoint, IpcRequest, IpcResponse, endpoint_file_path, read_running_endpoint, send_request,
+    EngineRunState, IpcEndpoint, IpcRequest, IpcResponse, endpoint_file_path,
+    read_running_endpoint, send_request,
 };
 use crate::platform::win32_desktop::{
     ProcessResourceSnapshot, count_windows_by_title, is_process_alive, process_resource_snapshot,
@@ -978,6 +981,96 @@ pub fn run_chaos_torture_suite() -> Result<()> {
         println!(
             "  [2E] Folder switch, rapid speed/fit sweep (+{} video frames), offline error UX & startup registry round-trip passed",
             vf_end.saturating_sub(vf_start)
+        );
+    }
+
+    // 2F. Wave 2 Regression: Hover Preview Zero-Lock Delete + Per-Wallpaper Tuning + Favorites/Playlist + Pause Parity
+    {
+        // (a) Hover Preview decode + synchronous stop_and_wait() + immediate delete (zero OS Error 32!)
+        let hover_mp4 = temp_dir.join("hover_lock_check.mp4");
+        std::fs::copy(&video_path, &hover_mp4)?;
+        let mut preview_ctrl = HoverPreviewController::new();
+        preview_ctrl.start_headless(HoverPreviewTarget::LocalVideo {
+            key: "chaos_hover".to_string(),
+            path: hover_mp4.to_string_lossy().to_string(),
+        });
+        let decoded_hover_frames =
+            preview_ctrl.wait_for_frames_headless(2, Duration::from_secs(4));
+        preview_ctrl.stop_and_wait();
+        if decoded_hover_frames == 0 {
+            failures.push("Pillar 2F: HoverPreviewController decoded 0 frames from test MP4".to_string());
+        }
+        if let Err(err) = std::fs::remove_file(&hover_mp4) {
+            failures.push(format!(
+                "Pillar 2F: Immediate delete after HoverPreview stop_and_wait hit file lock: {err}"
+            ));
+        }
+
+        // (b) Per-wallpaper WallpaperTuning overrides + Favorites + CyclePlaylistNow + Pause/Resume parity
+        let custom_tuning = WallpaperTuning {
+            brightness: 0.58,
+            playback_speed: 1.5,
+            fit_mode: VideoScaling::Fit,
+        };
+        if let Ok(IpcResponse::Status { telemetry }) = send_request(IpcRequest::GetStatus) {
+            let mut cfg = telemetry.config;
+            cfg.set_tuning_for(&id_video, custom_tuning);
+            let _ = send_request(IpcRequest::UpdateConfig { config: cfg });
+        }
+        let _ = send_request(IpcRequest::ToggleFavorite {
+            wallpaper_id: id_video.clone(),
+        });
+        let _ = send_request(IpcRequest::ToggleFavorite {
+            wallpaper_id: DEFAULT_WALLPAPER_ID.to_string(),
+        });
+        let _ = send_request(IpcRequest::SetWallpaper {
+            monitor: None,
+            wallpaper_id: id_video.clone(),
+        });
+        std::thread::sleep(Duration::from_millis(120));
+        if let Ok(IpcResponse::Status { telemetry }) = send_request(IpcRequest::GetStatus) {
+            if !telemetry
+                .config
+                .effective_tuning_for(&id_video)
+                .approx_eq(&custom_tuning)
+            {
+                failures.push("Pillar 2F: Per-wallpaper WallpaperTuning did not persist in daemon".to_string());
+            }
+            if !telemetry.config.is_favorite(&id_video) {
+                failures.push("Pillar 2F: ToggleFavorite IPC did not persist favorite".to_string());
+            }
+        }
+        // CyclePlaylistNow rotates from id_video -> starfield_nebula cleanly
+        if !matches!(send_request(IpcRequest::CyclePlaylistNow), Ok(IpcResponse::Ok)) {
+            failures.push("Pillar 2F: CyclePlaylistNow IPC failed".to_string());
+        }
+        std::thread::sleep(Duration::from_millis(120));
+        if let Ok(IpcResponse::Status { telemetry }) = send_request(IpcRequest::GetStatus)
+            && telemetry.active_wallpaper == id_video
+        {
+            failures.push("Pillar 2F: CyclePlaylistNow did not advance active wallpaper".to_string());
+        }
+
+        // Live Pause/Resume parity (matching Sidebar pill & Space shortcut)
+        let _ = send_request(IpcRequest::SetPaused { paused: true });
+        std::thread::sleep(Duration::from_millis(160));
+        let paused_ok = matches!(
+            send_request(IpcRequest::GetStatus),
+            Ok(IpcResponse::Status { telemetry }) if telemetry.state == EngineRunState::Paused
+        );
+        let _ = send_request(IpcRequest::SetPaused { paused: false });
+        std::thread::sleep(Duration::from_millis(160));
+        let resumed_ok = matches!(
+            send_request(IpcRequest::GetStatus),
+            Ok(IpcResponse::Status { telemetry }) if telemetry.state == EngineRunState::Rendering
+        );
+        if !paused_ok || !resumed_ok {
+            failures.push(format!(
+                "Pillar 2F: Pause/Resume parity failed (paused_ok={paused_ok}, resumed_ok={resumed_ok})"
+            ));
+        }
+        println!(
+            "  [2F] Wave 2 regression: hover preview ({decoded_hover_frames} frames, 0-lock delete), per-wallpaper tuning, favorites/playlist cycle & pause/resume parity passed"
         );
     }
 

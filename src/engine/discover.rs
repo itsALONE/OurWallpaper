@@ -167,6 +167,8 @@ pub struct DiscoverItem {
     pub has_1080p: bool,
     pub page_url: String,
     pub thumb_url: String,
+    /// Lightweight `960x540` (~1 MB) muted MP4 preview loop URL for sustained-hover previews.
+    pub preview_url: Option<String>,
     pub download_url_4k: Option<String>,
     pub download_url_2k: Option<String>,
     pub download_url_hd: String,
@@ -199,6 +201,218 @@ pub struct DiscoverPage {
 
 pub fn discover_cache_dir() -> PathBuf {
     app_data_dir().join("cache").join("discover")
+}
+
+pub fn previews_cache_dir() -> PathBuf {
+    app_data_dir().join("cache").join("previews")
+}
+
+/// Hard safety limits for hover preview clip downloads & cache (never fetch a 50+ MB 4K master!).
+pub const MAX_PREVIEW_CLIP_BYTES: u64 = 6 * 1024 * 1024;
+pub const MAX_PREVIEW_CACHE_FILES: usize = 40;
+pub const MAX_PREVIEW_CACHE_BYTES: u64 = 25 * 1024 * 1024;
+
+/// Deterministically derive the lightweight `960x540` `.mp4` preview stream URL directly from a
+/// `motionbgs.com` listing thumbnail path (e.g. `/media/10478/columbina-moongoddess.3840x2160.jpg`
+/// -> `https://motionbgs.com/media/10478/columbina-moongoddess.960x540.mp4`).
+pub fn derive_motionbgs_preview_url(thumb_url: &str) -> Option<String> {
+    let media_pos = thumb_url.find("/media/")?;
+    let after_media = &thumb_url[media_pos + "/media/".len()..];
+    let slash = after_media.find('/')?;
+    let media_id = &after_media[..slash];
+    if media_id.is_empty() || !media_id.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let filename = &after_media[slash + 1..];
+    let filename = filename.split(['?', '#']).next().unwrap_or(filename);
+    // Strip `.3840x2160.jpg.webp` / `.1920x1080.jpg` / `.jpg` suffixes to isolate the slug.
+    let slug = filename.split('.').next()?.trim();
+    if slug.is_empty() {
+        return None;
+    }
+    Some(format!("{MOTIONBGS_BASE}/media/{media_id}/{slug}.960x540.mp4"))
+}
+
+/// Fallback extractor for a lightweight preview `.mp4` clip inside a `motionbgs.com` detail page
+/// (strictly selecting `/media/...mp4` preview clips and rejecting full `/dl/` downloads).
+pub fn extract_detail_preview_url(html: &str) -> Option<String> {
+    let mut pos = 0usize;
+    while let Some(rel) = html[pos..].find("/media/") {
+        let start = pos + rel;
+        let rest = &html[start..];
+        let end = rest
+            .find(|c: char| c.is_ascii_whitespace() || matches!(c, '"' | '\'' | '<' | '>'))
+            .unwrap_or(rest.len());
+        let candidate = &rest[..end];
+        pos = start + end.max(1);
+        if candidate.to_ascii_lowercase().ends_with(".mp4") && !candidate.contains("/dl/") {
+            return Some(resolve_motionbgs_url(candidate));
+        }
+    }
+    None
+}
+
+/// Evict oldest cached hover preview clips when `dir` exceeds `max_files` or `max_bytes`.
+pub fn evict_preview_cache(dir: &Path, max_files: usize, max_bytes: u64) {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    let mut files: Vec<(std::time::SystemTime, u64, PathBuf)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if !path.is_file() {
+            continue;
+        }
+        // Clean up any orphaned `.part` file older than 30 seconds
+        if path.extension().and_then(|e| e.to_str()) == Some("part") {
+            let stale = entry
+                .metadata()
+                .and_then(|m| m.modified())
+                .ok()
+                .and_then(|t| t.elapsed().ok())
+                .is_some_and(|e| e > Duration::from_secs(30));
+            if stale {
+                let _ = std::fs::remove_file(&path);
+            }
+            continue;
+        }
+        if let Ok(meta) = entry.metadata() {
+            let modified = meta.modified().unwrap_or(std::time::UNIX_EPOCH);
+            let len = meta.len();
+            total_bytes = total_bytes.saturating_add(len);
+            files.push((modified, len, path));
+        }
+    }
+    if files.len() <= max_files && total_bytes <= max_bytes {
+        return;
+    }
+    // Oldest first
+    files.sort_by_key(|(modified, _, _)| *modified);
+    let mut count = files.len();
+    for (_, len, path) in files {
+        if count <= max_files && total_bytes <= max_bytes {
+            break;
+        }
+        if std::fs::remove_file(&path).is_ok() {
+            count = count.saturating_sub(1);
+            total_bytes = total_bytes.saturating_sub(len);
+        }
+    }
+}
+
+/// Stream a lightweight `<= 6 MB` hover preview `.mp4` clip into `%APPDATA%\OurWallpaper\cache\previews`
+/// with instant cancellation and automatic 25 MB / 40-file LRU eviction.
+pub fn fetch_or_cached_preview_clip(
+    id: &str,
+    preview_url: &str,
+    page_url: &str,
+    cancel: &AtomicBool,
+) -> Result<PathBuf> {
+    if cancel.load(Ordering::Relaxed) {
+        bail!("Preview cancelled");
+    }
+    let cache_dir = previews_cache_dir();
+    let _ = std::fs::create_dir_all(&cache_dir);
+    let safe_id: String = id
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+        .collect();
+    let target = cache_dir.join(format!("p_{safe_id}.mp4"));
+    if let Ok(meta) = std::fs::metadata(&target)
+        && meta.is_file()
+        && meta.len() >= 8192
+        && meta.len() <= MAX_PREVIEW_CLIP_BYTES
+    {
+        return Ok(target);
+    }
+
+    let part = cache_dir.join(format!("p_{safe_id}_{}.part", std::process::id()));
+    let agent = build_http_agent(12);
+
+    let try_download = |url: &str| -> Result<()> {
+        let resp = agent
+            .get(url)
+            .header("User-Agent", USER_AGENT)
+            .header("Referer", page_url)
+            .call()?;
+        if let Some(cl) = resp
+            .headers()
+            .get("content-length")
+            .and_then(|v| v.to_str().ok())
+            .and_then(|s| s.parse::<u64>().ok())
+            && cl > MAX_PREVIEW_CLIP_BYTES
+        {
+            bail!("Preview clip exceeded 6 MB safety ceiling");
+        }
+        let mut reader = resp.into_body().into_reader();
+        let mut file = std::fs::File::create(&part)?;
+        let mut buf = [0u8; 16384];
+        let mut written: u64 = 0;
+        loop {
+            if cancel.load(Ordering::Relaxed) {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+                bail!("Preview cancelled");
+            }
+            let n = reader.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            written = written.saturating_add(n as u64);
+            if written > MAX_PREVIEW_CLIP_BYTES {
+                drop(file);
+                let _ = std::fs::remove_file(&part);
+                bail!("Preview clip exceeded 6 MB safety ceiling");
+            }
+            file.write_all(&buf[..n])?;
+        }
+        file.flush()?;
+        drop(file);
+        if written < 8192 {
+            let _ = std::fs::remove_file(&part);
+            bail!("Preview clip too small");
+        }
+        Ok(())
+    };
+
+    if try_download(preview_url).is_err() {
+        let _ = std::fs::remove_file(&part);
+        if cancel.load(Ordering::Relaxed) || page_url.trim().is_empty() {
+            bail!("Preview unavailable");
+        }
+        // Fallback: inspect detail page once for an explicit `/media/...mp4` preview stream.
+        let html = agent
+            .get(page_url)
+            .header("User-Agent", USER_AGENT)
+            .call()?
+            .body_mut()
+            .read_to_string()?;
+        let fallback_url = extract_detail_preview_url(&html)
+            .ok_or_else(|| anyhow::anyhow!("No preview clip found on page"))?;
+        if fallback_url == preview_url {
+            bail!("Preview clip unavailable");
+        }
+        if let Err(err) = try_download(&fallback_url) {
+            let _ = std::fs::remove_file(&part);
+            return Err(err);
+        }
+    }
+
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&part);
+        bail!("Preview cancelled");
+    }
+
+    if target.exists() {
+        let _ = std::fs::remove_file(&target);
+    }
+    if let Err(err) = std::fs::rename(&part, &target) {
+        let _ = std::fs::remove_file(&part);
+        return Err(err.into());
+    }
+    evict_preview_cache(&cache_dir, MAX_PREVIEW_CACHE_FILES, MAX_PREVIEW_CACHE_BYTES);
+    Ok(target)
 }
 
 fn build_http_agent(read_timeout_secs: u64) -> ureq::Agent {
@@ -492,6 +706,7 @@ pub fn parse_motionbgs_listing_html(html: &str) -> DiscoverPage {
         };
         let download_url_hd = format!("{MOTIONBGS_BASE}/dl/hd/{media_id}/");
         let resolved_thumb = upgrade_motionbgs_thumb_url(&resolve_motionbgs_url(raw_thumb), "960x540");
+        let preview_url = derive_motionbgs_preview_url(raw_thumb);
 
         items.push(DiscoverItem {
             id: media_id,
@@ -502,6 +717,7 @@ pub fn parse_motionbgs_listing_html(html: &str) -> DiscoverPage {
             has_1080p,
             page_url: resolve_motionbgs_url(raw_href),
             thumb_url: resolved_thumb,
+            preview_url,
             download_url_4k,
             download_url_2k,
             download_url_hd,
@@ -1934,6 +2150,7 @@ mod tests {
             has_1080p: true,
             page_url: "https://motionbgs.com/ruiner-cyberpunk".into(),
             thumb_url: String::new(),
+            preview_url: None,
             download_url_4k: Some("https://motionbgs.com/dl/4k/972/".into()),
             download_url_2k: None,
             download_url_hd: "https://motionbgs.com/dl/hd/972/".into(),
@@ -2016,5 +2233,51 @@ mod tests {
         evict_discover_cache_if_oversized(&tmp, 5, 3, 1024 * 1024, 1024 * 1024);
         let remaining = std::fs::read_dir(&tmp).unwrap().count();
         assert_eq!(remaining, 3);
+    }
+
+    #[test]
+    fn preview_url_derivation_detail_extraction_and_preview_cache_eviction_work() {
+        assert_eq!(
+            derive_motionbgs_preview_url("https://motionbgs.com/media/1234/neon-samurai.640x360.jpg")
+                .as_deref(),
+            Some("https://motionbgs.com/media/1234/neon-samurai.960x540.mp4")
+        );
+        assert_eq!(
+            derive_motionbgs_preview_url("https://motionbgs.com/media/5678/cyber-city.jpg")
+                .as_deref(),
+            Some("https://motionbgs.com/media/5678/cyber-city.960x540.mp4")
+        );
+        assert!(derive_motionbgs_preview_url("https://example.com/unrelated.png").is_none());
+
+        let detail_html = r#"<video autoplay loop muted><source src="/media/999/rain-street.960x540.mp4" type="video/mp4"></video>"#;
+        assert_eq!(
+            extract_detail_preview_url(detail_html).as_deref(),
+            Some("https://motionbgs.com/media/999/rain-street.960x540.mp4")
+        );
+
+        // Preview cache enforces both max_files and max_bytes and cleans stray .part files
+        let tmp = std::env::temp_dir().join(format!(
+            "ourwallpaper_preview_evict_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+        let _guard = TempDirGuard(tmp.clone());
+
+        for i in 0..6 {
+            std::fs::write(tmp.join(format!("p_{i}.mp4")), vec![0x11u8; 4096]).unwrap();
+        }
+        // Active in-flight .part file (<30s old) must be preserved, while .mp4 files respect the 12KB budget
+        std::fs::write(tmp.join("p_inflight.part"), vec![0x22u8; 512]).unwrap();
+        evict_preview_cache(&tmp, 4, 12 * 1024);
+
+        let files: Vec<String> = std::fs::read_dir(&tmp)
+            .unwrap()
+            .flatten()
+            .map(|e| e.file_name().to_string_lossy().to_string())
+            .collect();
+        assert!(files.iter().any(|n| n == "p_inflight.part"));
+        let mp4_count = files.iter().filter(|n| n.ends_with(".mp4")).count();
+        assert!(mp4_count <= 3, "expected <= 3 mp4 files under 12KB budget, got {mp4_count}");
     }
 }

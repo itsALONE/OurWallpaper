@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 // Shared Deep Obsidian Studio Color Tokens (synchronized with ui.rs)
 pub const STUDIO_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
 pub const STUDIO_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
+pub const STUDIO_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 pub const STUDIO_ROSE: Color32 = Color32::from_rgb(244, 63, 94);
 pub const STUDIO_TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 251);
 pub const STUDIO_TEXT_MUTED: Color32 = Color32::from_rgb(138, 152, 182);
@@ -1227,6 +1228,133 @@ pub fn paint_dnd_overlay(ctx: &egui::Context, hovered_count: usize) {
         });
 }
 
+// =============================================================================
+// 8. HOVER PREVIEW PULSE BADGE, FUZZY COMMAND SCORING & SHORTCUT GUARDS
+// =============================================================================
+
+/// Subtle corner `PREVIEW` pulse pill painted while a live hover motion preview is loading/playing.
+/// `left_offset` shifts the pill smoothly right when an `ACTIVE` or `INSTALLED` badge occupies top-left.
+pub fn paint_preview_pulse_badge(
+    painter: &egui::Painter,
+    card_rect: Rect,
+    left_offset: f32,
+    playing: bool,
+    time_secs: f64,
+) {
+    let pulse = ((time_secs * 4.2).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
+    let label = if playing { "PREVIEW" } else { "LOADING" };
+    let pill_rect = Rect::from_min_size(
+        pos2(card_rect.left() + 8.0 + left_offset, card_rect.top() + 8.0),
+        Vec2::new(66.0, 19.0),
+    );
+    painter.rect_filled(
+        pill_rect,
+        CornerRadius::same(5),
+        Color32::from_rgba_unmultiplied(8, 14, 26, 224),
+    );
+    painter.rect_stroke(
+        pill_rect,
+        CornerRadius::same(5),
+        Stroke::new(
+            0.9,
+            Color32::from_rgba_unmultiplied(
+                STUDIO_CYAN.r(),
+                STUDIO_CYAN.g(),
+                STUDIO_CYAN.b(),
+                (110.0 + pulse * 115.0) as u8,
+            ),
+        ),
+        StrokeKind::Inside,
+    );
+    let dot_col = if playing { STUDIO_EMERALD } else { STUDIO_CYAN };
+    painter.circle_filled(
+        pos2(pill_rect.left() + 8.5, pill_rect.center().y),
+        2.6 + pulse * 0.6,
+        dot_col,
+    );
+    painter.text(
+        pos2(pill_rect.left() + 16.0, pill_rect.center().y),
+        Align2::LEFT_CENTER,
+        label,
+        font_semibold(8.4),
+        STUDIO_TEXT_PRIMARY,
+    );
+}
+
+/// Unicode-safe fuzzy matcher for the `Ctrl+K` Command Palette.
+/// Returns `Some(score)` (higher = better match) or `None` if `query` does not match.
+pub fn fuzzy_score_command(query: &str, title: &str, subtitle: &str, keywords: &str) -> Option<i32> {
+    let q: Vec<char> = query
+        .trim()
+        .to_lowercase()
+        .chars()
+        .filter(|c| !c.is_whitespace())
+        .collect();
+    if q.is_empty() {
+        return Some(0);
+    }
+
+    let score_field = |text: &str, weight: i32| -> Option<i32> {
+        let hay_str = text.to_lowercase();
+        let q_str: String = q.iter().collect();
+        if hay_str == q_str {
+            return Some(1200 + weight);
+        }
+        if hay_str.starts_with(&q_str) {
+            return Some(950 + weight);
+        }
+        if let Some(byte_idx) = hay_str.find(&q_str) {
+            let boundary_bonus = if byte_idx == 0
+                || hay_str[..byte_idx]
+                    .chars()
+                    .last()
+                    .is_some_and(|c| !c.is_alphanumeric())
+            {
+                140
+            } else {
+                0
+            };
+            return Some(620 + weight + boundary_bonus - (byte_idx.min(80) as i32));
+        }
+
+        // Character subsequence fuzzy match (e.g., "sn" -> "Starfield Nebula")
+        let hay: Vec<char> = hay_str.chars().collect();
+        let mut qi = 0usize;
+        let mut score = 200 + weight;
+        let mut last_match: Option<usize> = None;
+        for (hi, &ch) in hay.iter().enumerate() {
+            if ch == q[qi] {
+                if hi == 0 || !hay[hi - 1].is_alphanumeric() {
+                    score += 45;
+                }
+                if last_match.is_some_and(|prev| prev + 1 == hi) {
+                    score += 30;
+                }
+                last_match = Some(hi);
+                qi += 1;
+                if qi == q.len() {
+                    return Some(score - (hi.min(120) as i32));
+                }
+            }
+        }
+        None
+    };
+
+    score_field(title, 180)
+        .or_else(|| score_field(keywords, 80))
+        .or_else(|| score_field(subtitle, 0))
+}
+
+/// Guard ensuring `Space` pauses/resumes the wallpaper engine ONLY when the user is NOT
+/// typing in any text field, rename dialog, or Command Palette and holds no modifier keys.
+pub fn should_trigger_space_pause(
+    wants_keyboard_input: bool,
+    modal_open: bool,
+    has_modifiers: bool,
+) -> bool {
+    !wants_keyboard_input && !modal_open && !has_modifiers
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1351,5 +1479,23 @@ mod tests {
 
         q.tick(t0 + Duration::from_millis(6000));
         assert!(q.is_empty());
+    }
+
+    #[test]
+    fn command_palette_fuzzy_ranking_and_space_shortcut_guard_work() {
+        let exact = fuzzy_score_command("starfield", "Starfield Nebula", "Shader", "reset").unwrap();
+        let subseq = fuzzy_score_command("sn", "Starfield Nebula", "Shader", "reset").unwrap();
+        let kw = fuzzy_score_command("pause", "Engine State", "Toggle", "pause resume").unwrap();
+        assert!(exact > subseq);
+        assert!(kw > 0);
+        assert!(fuzzy_score_command("zzzzzz", "Starfield Nebula", "Shader", "").is_none());
+        // Multi-byte Unicode query must work cleanly without panicking
+        assert!(fuzzy_score_command("خلف", "خلفية نيون 4K", "Video", "").is_some());
+
+        // Space must NEVER trigger pause when typing or when a modal/modifier is active
+        assert!(should_trigger_space_pause(false, false, false));
+        assert!(!should_trigger_space_pause(true, false, false));
+        assert!(!should_trigger_space_pause(false, true, false));
+        assert!(!should_trigger_space_pause(false, false, true));
     }
 }

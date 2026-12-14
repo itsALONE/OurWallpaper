@@ -4,7 +4,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 static ATOMIC_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 
@@ -110,6 +110,126 @@ impl VideoScaling {
             Self::Fit => "Fit",
             Self::Stretch => "Stretch",
         }
+    }
+}
+
+/// Per-wallpaper saved rendering properties (`Brightness`, `Playback Speed`, `Fit Mode`).
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WallpaperTuning {
+    pub brightness: f32,
+    pub playback_speed: f32,
+    pub fit_mode: VideoScaling,
+}
+
+impl Default for WallpaperTuning {
+    fn default() -> Self {
+        Self {
+            brightness: 1.0,
+            playback_speed: 1.0,
+            fit_mode: VideoScaling::Fill,
+        }
+    }
+}
+
+impl WallpaperTuning {
+    pub fn sanitized(mut self) -> Self {
+        self.brightness = if self.brightness.is_finite() {
+            self.brightness.clamp(MIN_BRIGHTNESS, MAX_BRIGHTNESS)
+        } else {
+            1.0
+        };
+        self.playback_speed = if self.playback_speed.is_finite() {
+            self.playback_speed
+                .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
+        } else {
+            1.0
+        };
+        self
+    }
+
+    pub fn approx_eq(&self, other: &Self) -> bool {
+        (self.brightness - other.brightness).abs() < 0.005
+            && (self.playback_speed - other.playback_speed).abs() < 0.005
+            && self.fit_mode == other.fit_mode
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PlaylistSource {
+    /// Cycles through Favorites when non-empty; otherwise falls back to My Wallpapers.
+    #[default]
+    FavoritesOrMyWallpapers,
+    /// Cycles through all user wallpapers in My Wallpapers.
+    MyWallpapers,
+}
+
+impl PlaylistSource {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::FavoritesOrMyWallpapers => "Favorites (fallback: My Wallpapers)",
+            Self::MyWallpapers => "All My Wallpapers",
+        }
+    }
+}
+
+/// Sanitize auto-cycle playlist interval (`0` = Off; otherwise clamped to `1..=1440` minutes).
+pub fn sanitize_playlist_interval(mins: u32) -> u32 {
+    if mins == 0 {
+        0
+    } else {
+        mins.clamp(1, 1440)
+    }
+}
+
+/// Pure daemon-side playlist rotation timer that respects Smart Auto-Pause and never cycles while paused.
+#[derive(Debug, Clone)]
+pub struct PlaylistCycler {
+    last_switch: Instant,
+}
+
+impl Default for PlaylistCycler {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PlaylistCycler {
+    pub fn new() -> Self {
+        Self {
+            last_switch: Instant::now(),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn with_start(start: Instant) -> Self {
+        Self { last_switch: start }
+    }
+
+    pub fn reset(&mut self, now: Instant) {
+        self.last_switch = now;
+    }
+
+    /// Return the next candidate wallpaper ID if the auto-cycle interval has elapsed and the
+    /// engine is NOT paused; returns `None` while paused, disabled, or when < 2 items exist.
+    pub fn next_due_at(
+        &mut self,
+        config: &AppConfig,
+        is_paused: bool,
+        now: Instant,
+    ) -> Option<String> {
+        let interval = sanitize_playlist_interval(config.playlist_interval_mins);
+        if interval == 0 || is_paused {
+            return None;
+        }
+        let target = Duration::from_secs(interval as u64 * 60);
+        if now.saturating_duration_since(self.last_switch) < target {
+            return None;
+        }
+        let next = config.next_playlist_wallpaper_id()?;
+        self.last_switch = now;
+        Some(next)
     }
 }
 
@@ -247,6 +367,14 @@ pub struct AppConfig {
     pub playback_speed: f32,
     /// Optional custom download/storage directory for video wallpapers.
     pub wallpapers_dir: Option<String>,
+    /// Per-wallpaper saved visual properties (`brightness`, `playback_speed`, `fit_mode`).
+    pub wallpaper_overrides: HashMap<String, WallpaperTuning>,
+    /// Ordered list of user-favorited wallpaper IDs.
+    pub favorites: Vec<String>,
+    /// Auto-cycle playlist rotation interval in minutes (`0` = Off, `15`, `30`, `60`, etc.).
+    pub playlist_interval_mins: u32,
+    /// Pool of wallpapers used by the auto-cycle playlist.
+    pub playlist_source: PlaylistSource,
     pub custom_wallpapers: Vec<CustomWallpaper>,
 }
 
@@ -265,6 +393,10 @@ impl Default for AppConfig {
             brightness: 1.0,
             playback_speed: 1.0,
             wallpapers_dir: None,
+            wallpaper_overrides: HashMap::new(),
+            favorites: Vec::new(),
+            playlist_interval_mins: 0,
+            playlist_source: PlaylistSource::FavoritesOrMyWallpapers,
             custom_wallpapers: Vec::new(),
         }
     }
@@ -403,6 +535,43 @@ impl AppConfig {
             migrated = true;
         }
 
+        // Sanitize per-wallpaper tuning overrides and prune retired built-in IDs.
+        let before_ov = self.wallpaper_overrides.len();
+        self.wallpaper_overrides
+            .retain(|k, _| !k.trim().is_empty() && !RETIRED_BUILTIN_IDS.contains(&k.as_str()));
+        if self.wallpaper_overrides.len() != before_ov {
+            migrated = true;
+        }
+        for tuning in self.wallpaper_overrides.values_mut() {
+            let clean = tuning.sanitized();
+            if tuning.brightness.is_nan()
+                || tuning.playback_speed.is_nan()
+                || (clean.brightness - tuning.brightness).abs() > f32::EPSILON
+                || (clean.playback_speed - tuning.playback_speed).abs() > f32::EPSILON
+            {
+                *tuning = clean;
+                migrated = true;
+            }
+        }
+
+        // Deduplicate favorites and remove retired built-in IDs.
+        let mut seen_fav = HashSet::new();
+        let before_fav = self.favorites.len();
+        self.favorites.retain(|id| {
+            !id.trim().is_empty()
+                && !RETIRED_BUILTIN_IDS.contains(&id.as_str())
+                && seen_fav.insert(id.clone())
+        });
+        if self.favorites.len() != before_fav {
+            migrated = true;
+        }
+
+        let clean_interval = sanitize_playlist_interval(self.playlist_interval_mins);
+        if clean_interval != self.playlist_interval_mins {
+            self.playlist_interval_mins = clean_interval;
+            migrated = true;
+        }
+
         migrated
     }
 
@@ -495,6 +664,111 @@ impl AppConfig {
         Ok(clean)
     }
 
+    /// Resolve effective rendering tuning for `wallpaper_id`, preferring per-wallpaper saved
+    /// overrides and falling back cleanly to baseline defaults.
+    pub fn effective_tuning_for(&self, wallpaper_id: &str) -> WallpaperTuning {
+        if let Some(ov) = self.wallpaper_overrides.get(wallpaper_id) {
+            return ov.sanitized();
+        }
+        WallpaperTuning {
+            brightness: self.brightness,
+            playback_speed: self.playback_speed,
+            fit_mode: self.video_scaling,
+        }
+        .sanitized()
+    }
+
+    pub fn has_custom_tuning(&self, wallpaper_id: &str) -> bool {
+        self.wallpaper_overrides.contains_key(wallpaper_id)
+    }
+
+    /// Save per-wallpaper tuning for `wallpaper_id`; clears the override entry cleanly if equal
+    /// to baseline defaults (`100% / 1.0x / Fill`).
+    pub fn set_tuning_for(&mut self, wallpaper_id: &str, tuning: WallpaperTuning) {
+        let clean = tuning.sanitized();
+        let baseline = WallpaperTuning {
+            brightness: self.brightness,
+            playback_speed: self.playback_speed,
+            fit_mode: self.video_scaling,
+        }
+        .sanitized();
+        if clean.approx_eq(&baseline) {
+            self.wallpaper_overrides.remove(wallpaper_id);
+        } else {
+            self.wallpaper_overrides
+                .insert(wallpaper_id.to_string(), clean);
+        }
+    }
+
+    pub fn reset_tuning_for(&mut self, wallpaper_id: &str) -> bool {
+        self.wallpaper_overrides.remove(wallpaper_id).is_some()
+    }
+
+    pub fn is_favorite(&self, wallpaper_id: &str) -> bool {
+        self.favorites.iter().any(|id| id == wallpaper_id)
+    }
+
+    /// Toggle favorite status for `wallpaper_id`; returns `true` if now favorited, `false` if removed.
+    pub fn toggle_favorite(&mut self, wallpaper_id: &str) -> bool {
+        if let Some(pos) = self.favorites.iter().position(|id| id == wallpaper_id) {
+            self.favorites.remove(pos);
+            false
+        } else {
+            self.favorites.push(wallpaper_id.to_string());
+            true
+        }
+    }
+
+    /// Remove stale per-wallpaper tuning overrides and favorites when a wallpaper is deleted.
+    pub fn prune_wallpaper_metadata(&mut self, wallpaper_id: &str) {
+        self.wallpaper_overrides.remove(wallpaper_id);
+        self.favorites.retain(|id| id != wallpaper_id);
+    }
+
+    /// Ordered candidate wallpaper IDs eligible for the auto-cycle playlist.
+    pub fn playlist_candidates(&self) -> Vec<String> {
+        let valid_custom: HashSet<&str> = self
+            .custom_wallpapers
+            .iter()
+            .map(|w| w.id.as_str())
+            .collect();
+        let is_valid_id =
+            |id: &str| id == DEFAULT_WALLPAPER_ID || valid_custom.contains(id);
+
+        if self.playlist_source == PlaylistSource::FavoritesOrMyWallpapers {
+            let favs: Vec<String> = self
+                .favorites
+                .iter()
+                .filter(|id| is_valid_id(id.as_str()))
+                .cloned()
+                .collect();
+            if !favs.is_empty() {
+                return favs;
+            }
+        }
+        self.custom_wallpapers.iter().map(|w| w.id.clone()).collect()
+    }
+
+    /// Pick the next wallpaper ID in the active playlist after `active_wallpaper`, wrapping around.
+    pub fn next_playlist_wallpaper_id(&self) -> Option<String> {
+        let candidates = self.playlist_candidates();
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 {
+            return if candidates[0] == self.active_wallpaper {
+                None
+            } else {
+                Some(candidates[0].clone())
+            };
+        }
+        let next_idx = match candidates.iter().position(|id| id == &self.active_wallpaper) {
+            Some(pos) => (pos + 1) % candidates.len(),
+            None => 0,
+        };
+        Some(candidates[next_idx].clone())
+    }
+
     pub fn wallpapers_folder_stats(&self) -> (usize, u64) {
         folder_video_stats(&self.resolved_wallpapers_dir())
     }
@@ -556,6 +830,9 @@ impl AppConfig {
             if !removed_ids.is_empty() {
                 self.per_monitor_wallpapers
                     .retain(|_, v| !removed_ids.contains(v));
+                self.wallpaper_overrides
+                    .retain(|k, _| !removed_ids.contains(k));
+                self.favorites.retain(|id| !removed_ids.contains(id));
                 if removed_ids.contains(&self.active_wallpaper) {
                     self.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
                 }
@@ -585,6 +862,9 @@ impl AppConfig {
         if !removed_ids.is_empty() {
             self.per_monitor_wallpapers
                 .retain(|_, v| !removed_ids.contains(v));
+            self.wallpaper_overrides
+                .retain(|k, _| !removed_ids.contains(k));
+            self.favorites.retain(|id| !removed_ids.contains(id));
             if removed_ids.contains(&self.active_wallpaper) {
                 self.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
             }
@@ -1450,5 +1730,104 @@ mod tests {
         assert!(delete_path_for_user(&f, false, true).is_ok());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn per_wallpaper_tuning_persists_resets_and_prunes_on_delete() {
+        let mut cfg = AppConfig::default();
+        cfg.custom_wallpapers.push(CustomWallpaper {
+            id: "wp_tune_a".to_string(),
+            name: "Neon Drift".to_string(),
+            kind: CustomWallpaperKind::Video,
+            path: r"C:\dummy\a.mp4".to_string(),
+            description: "Video".to_string(),
+            video_width: None,
+            video_height: None,
+            video_fps: None,
+            file_size_bytes: None,
+        });
+
+        // Uncustomized wallpapers inherit clean defaults (100% / 1.0x / Fill)
+        assert_eq!(cfg.effective_tuning_for("wp_tune_a"), WallpaperTuning::default());
+        assert!(!cfg.has_custom_tuning("wp_tune_a"));
+
+        // Saving custom per-wallpaper properties applies ONLY to that wallpaper ID
+        let custom = WallpaperTuning {
+            brightness: 0.62,
+            playback_speed: 1.5,
+            fit_mode: VideoScaling::Fit,
+        };
+        cfg.set_tuning_for("wp_tune_a", custom);
+        assert!(cfg.has_custom_tuning("wp_tune_a"));
+        assert_eq!(cfg.effective_tuning_for("wp_tune_a"), custom);
+        assert_eq!(
+            cfg.effective_tuning_for(DEFAULT_WALLPAPER_ID),
+            WallpaperTuning::default()
+        );
+
+        // Round-trip through TOML
+        let raw = toml::to_string_pretty(&cfg).unwrap();
+        let reloaded: AppConfig = toml::from_str(&raw).unwrap();
+        assert_eq!(reloaded.effective_tuning_for("wp_tune_a"), custom);
+
+        // Reset restores defaults and removes override entry
+        assert!(cfg.reset_tuning_for("wp_tune_a"));
+        assert!(!cfg.has_custom_tuning("wp_tune_a"));
+        assert_eq!(cfg.effective_tuning_for("wp_tune_a"), WallpaperTuning::default());
+
+        // Pruning metadata on delete cleans both overrides and favorites
+        cfg.set_tuning_for("wp_tune_a", custom);
+        cfg.toggle_favorite("wp_tune_a");
+        assert!(cfg.is_favorite("wp_tune_a"));
+        cfg.prune_wallpaper_metadata("wp_tune_a");
+        assert!(!cfg.has_custom_tuning("wp_tune_a"));
+        assert!(!cfg.is_favorite("wp_tune_a"));
+    }
+
+    #[test]
+    fn favorites_and_playlist_cycler_respect_pause_and_fall_back_cleanly() {
+        let mut cfg = AppConfig::default();
+        for (id, name) in [("wp_1", "One"), ("wp_2", "Two"), ("wp_3", "Three")] {
+            cfg.custom_wallpapers.push(CustomWallpaper {
+                id: id.to_string(),
+                name: name.to_string(),
+                kind: CustomWallpaperKind::Video,
+                path: format!(r"C:\dummy\{id}.mp4"),
+                description: "Video".to_string(),
+                video_width: None,
+                video_height: None,
+                video_fps: None,
+                file_size_bytes: None,
+            });
+        }
+        cfg.active_wallpaper = "wp_1".to_string();
+        cfg.playlist_interval_mins = 15;
+        cfg.playlist_source = PlaylistSource::FavoritesOrMyWallpapers;
+
+        // With empty Favorites, FavoritesOrMyWallpapers falls back to My Wallpapers
+        assert_eq!(cfg.playlist_candidates(), vec!["wp_1", "wp_2", "wp_3"]);
+        assert_eq!(cfg.next_playlist_wallpaper_id().as_deref(), Some("wp_2"));
+
+        // With 2 Favorites, cycles strictly within Favorites
+        assert!(cfg.toggle_favorite("wp_1"));
+        assert!(cfg.toggle_favorite("wp_3"));
+        assert_eq!(cfg.playlist_candidates(), vec!["wp_1", "wp_3"]);
+        assert_eq!(cfg.next_playlist_wallpaper_id().as_deref(), Some("wp_3"));
+
+        // PlaylistCycler respects interval AND never cycles while paused (fullscreen game/battery)
+        let t0 = Instant::now();
+        let mut cycler = PlaylistCycler::with_start(t0);
+        // Before 15 minutes elapsed -> None
+        assert!(cycler.next_due_at(&cfg, false, t0 + Duration::from_secs(10 * 60)).is_none());
+        // After 15 minutes elapsed, while PAUSED -> None
+        assert!(cycler.next_due_at(&cfg, true, t0 + Duration::from_secs(20 * 60)).is_none());
+        // After unpausing -> yields next Favorite immediately
+        assert_eq!(
+            cycler.next_due_at(&cfg, false, t0 + Duration::from_secs(20 * 60)).as_deref(),
+            Some("wp_3")
+        );
+        // Interval clamped cleanly (`0` = Off)
+        assert_eq!(sanitize_playlist_interval(0), 0);
+        assert_eq!(sanitize_playlist_interval(99999), 1440);
     }
 }

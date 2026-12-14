@@ -9,7 +9,7 @@ keywords = ["wallpaper", "wgpu", "shader", "windows", "rust"]
 categories = ["graphics", "multimedia", "os::windows-apis"]
 
 [profile.release]
-opt-level = 3
+opt-level = "s"
 lto = true
 codegen-units = 1
 strip = true

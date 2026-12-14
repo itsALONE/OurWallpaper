@@ -1,5 +1,5 @@
 use crate::config::{
-    AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID,
+    AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, PlaylistCycler,
     deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path, normalize_path_key,
     sanitize_fps_cap,
 };
@@ -203,7 +203,7 @@ fn ensure_desktop_attached(
         video_slots.clear();
         if let Ok(new_renderer) = Renderer::new(host, config) {
             *renderer = new_renderer;
-            sync_video_decoders(renderer, video_slots, config.playback_speed);
+            sync_video_decoders(renderer, video_slots, config);
         }
     }
 }
@@ -254,10 +254,11 @@ pub fn run_daemon() -> Result<()> {
     let sleeper = HighResSleeper::new();
     let mut activity = ActivityMonitor::new();
     let mut video_slots: HashMap<String, VideoSlot> = HashMap::new();
-    sync_video_decoders(&renderer, &mut video_slots, config.playback_speed);
+    sync_video_decoders(&renderer, &mut video_slots, &config);
 
     let mut ui_child: Option<Child> = None;
     let mut pause_sm = PauseStateMachine::new();
+    let mut playlist_cycler = PlaylistCycler::new();
     let mut last_auto_pause_all = false;
     let mut last_auto_reason = String::new();
     let mut effective_paused = false;
@@ -350,7 +351,8 @@ pub fn run_daemon() -> Result<()> {
                         last_error = Some(err.to_string());
                     } else {
                         last_error = None;
-                        sync_video_decoders(&renderer, &mut video_slots, config.playback_speed);
+                        sync_video_decoders(&renderer, &mut video_slots, &config);
+                        playlist_cycler.reset(Instant::now());
                         for slot in video_slots.values() {
                             slot.decoder.set_paused(false);
                         }
@@ -393,7 +395,8 @@ pub fn run_daemon() -> Result<()> {
                             last_error = Some(err.to_string());
                         } else {
                             last_error = None;
-                            sync_video_decoders(&renderer, &mut video_slots, config.playback_speed);
+                            sync_video_decoders(&renderer, &mut video_slots, &config);
+                            playlist_cycler.reset(Instant::now());
                             for slot in video_slots.values() {
                                 slot.decoder.set_paused(false);
                             }
@@ -474,11 +477,7 @@ pub fn run_daemon() -> Result<()> {
                                         }
                                     }
                                 }
-                                sync_video_decoders(
-                                    &renderer,
-                                    &mut video_slots,
-                                    config.playback_speed,
-                                );
+                                sync_video_decoders(&renderer, &mut video_slots, &config);
                             }
                             if let Some(ref mut t) = tray {
                                 t.sync_wallpapers(
@@ -536,7 +535,8 @@ pub fn run_daemon() -> Result<()> {
                         Ok(()) => {
                             last_error = None;
                             effective_paused = false;
-                            sync_video_decoders(&renderer, &mut video_slots, config.playback_speed);
+                            sync_video_decoders(&renderer, &mut video_slots, &config);
+                            playlist_cycler.reset(Instant::now());
                             for slot in video_slots.values() {
                                 slot.decoder.set_paused(false);
                             }
@@ -601,11 +601,7 @@ pub fn run_daemon() -> Result<()> {
                             Ok(()) => {
                                 last_error = None;
                                 effective_paused = false;
-                                sync_video_decoders(
-                                    &renderer,
-                                    &mut video_slots,
-                                    config.playback_speed,
-                                );
+                                sync_video_decoders(&renderer, &mut video_slots, &config);
                                 for slot in video_slots.values() {
                                     slot.decoder.set_paused(false);
                                 }
@@ -630,6 +626,61 @@ pub fn run_daemon() -> Result<()> {
                     } else {
                         IpcResponse::Ok
                     }
+                }
+                IpcRequest::CyclePlaylistNow => {
+                    if let Some(next_id) = pick_next_valid_playlist_wallpaper(&config) {
+                        let prev_active = config.active_wallpaper.clone();
+                        let prev_per_mon = config.per_monitor_wallpapers.clone();
+                        config.active_wallpaper = next_id.clone();
+                        config.per_monitor_wallpapers.clear();
+                        ensure_desktop_attached(
+                            &mut host,
+                            &mut renderer,
+                            &config,
+                            &mut video_slots,
+                        );
+                        let _ = renderer.resume_from_pause();
+                        match renderer.apply_wallpaper(None, &next_id, &config) {
+                            Ok(()) => {
+                                last_error = None;
+                                sync_video_decoders(&renderer, &mut video_slots, &config);
+                                playlist_cycler.reset(Instant::now());
+                                if let Some(ref mut t) = tray {
+                                    t.sync_wallpapers(
+                                        &config.custom_wallpapers,
+                                        &config.active_wallpaper,
+                                    );
+                                    t.set_status_tooltip(
+                                        &active_wallpaper_display_name(&config),
+                                        effective_paused,
+                                        &pause_reason,
+                                    );
+                                }
+                                let _ = config.save();
+                                IpcResponse::Ok
+                            }
+                            Err(err) => {
+                                config.active_wallpaper = prev_active;
+                                config.per_monitor_wallpapers = prev_per_mon;
+                                IpcResponse::Error {
+                                    message: err.to_string(),
+                                }
+                            }
+                        }
+                    } else {
+                        IpcResponse::Ok
+                    }
+                }
+                IpcRequest::ToggleFavorite { wallpaper_id } => {
+                    let is_fav = config.toggle_favorite(&wallpaper_id);
+                    let _ = config.save();
+                    log::info!(
+                        "{} '{}' {}",
+                        if is_fav { "Added" } else { "Removed" },
+                        wallpaper_id,
+                        if is_fav { "to Favorites" } else { "from Favorites" }
+                    );
+                    IpcResponse::Ok
                 }
                 IpcRequest::TogglePause => {
                     let now_paused = pause_sm.toggle(last_auto_pause_all, &last_auto_reason);
@@ -670,9 +721,7 @@ pub fn run_daemon() -> Result<()> {
                         let _ = new_cfg.switch_wallpapers_dir(&old_dir, &new_dir);
                     }
                     config = new_cfg;
-                    for slot in video_slots.values() {
-                        slot.decoder.set_playback_speed(config.playback_speed);
-                    }
+                    sync_video_decoders(&renderer, &mut video_slots, &config);
                     if folder_changed
                         && !layout_changed
                         && (config.active_wallpaper != prev_active
@@ -687,7 +736,7 @@ pub fn run_daemon() -> Result<()> {
                             let want = config.wallpaper_for_monitor(&mon).to_string();
                             let _ = renderer.apply_wallpaper(Some(&mon), &want, &config);
                         }
-                        sync_video_decoders(&renderer, &mut video_slots, config.playback_speed);
+                        sync_video_decoders(&renderer, &mut video_slots, &config);
                     }
                     if let Some(ref mut t) = tray {
                         t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
@@ -710,11 +759,7 @@ pub fn run_daemon() -> Result<()> {
                             Ok(new_renderer) => {
                                 renderer = new_renderer;
                                 effective_paused = false;
-                                sync_video_decoders(
-                                    &renderer,
-                                    &mut video_slots,
-                                    config.playback_speed,
-                                );
+                                sync_video_decoders(&renderer, &mut video_slots, &config);
                                 last_error = None;
                                 IpcResponse::Ok
                             }
@@ -851,11 +896,7 @@ pub fn run_daemon() -> Result<()> {
                             } else {
                                 last_error = None;
                                 effective_paused = false;
-                                sync_video_decoders(
-                                    &renderer,
-                                    &mut video_slots,
-                                    config.playback_speed,
-                                );
+                                sync_video_decoders(&renderer, &mut video_slots, &config);
                                 for slot in video_slots.values() {
                                     slot.decoder.set_paused(false);
                                 }
@@ -929,6 +970,7 @@ pub fn run_daemon() -> Result<()> {
                     }
 
                     config.custom_wallpapers.retain(|w| w.id != id);
+                    config.prune_wallpaper_metadata(&id);
 
                     // Drop ANY active VideoDecoder / WebView2 / 3D surface holding this wallpaper
                     // BEFORE deleting from disk (preserving unrelated per-monitor assignments!).
@@ -942,7 +984,7 @@ pub fn run_daemon() -> Result<()> {
                         let fallback_wp = config.wallpaper_for_monitor(&mon).to_string();
                         let _ = renderer.apply_wallpaper(Some(&mon), &fallback_wp, &config);
                     }
-                    sync_video_decoders(&renderer, &mut video_slots, config.playback_speed);
+                    sync_video_decoders(&renderer, &mut video_slots, &config);
                     if let Some(ref p) = target_path {
                         let key = normalize_path_key(p);
                         video_slots.retain(|_, slot| normalize_path_key(&slot.decoder.path) != key);
@@ -1094,6 +1136,31 @@ pub fn run_daemon() -> Result<()> {
             continue;
         }
 
+        // 6B. Auto-Cycle Playlist rotation (strictly skipped while paused for games/battery).
+        if let Some(due_id) = playlist_cycler.next_due_at(&config, effective_paused, Instant::now())
+            && let Some(valid_next) = pick_valid_playlist_candidate(&config, &due_id)
+        {
+            let prev_active = config.active_wallpaper.clone();
+            let prev_per_mon = config.per_monitor_wallpapers.clone();
+            config.active_wallpaper = valid_next.clone();
+            config.per_monitor_wallpapers.clear();
+            if renderer
+                .apply_wallpaper(None, &valid_next, &config)
+                .is_ok()
+            {
+                sync_video_decoders(&renderer, &mut video_slots, &config);
+                if let Some(ref mut t) = tray {
+                    t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
+                    t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
+                }
+                let _ = config.save();
+                log::info!("Auto-cycle playlist switched wallpaper -> '{valid_next}'");
+            } else {
+                config.active_wallpaper = prev_active;
+                config.per_monitor_wallpapers = prev_per_mon;
+            }
+        }
+
         // 7. Upload freshly decoded 256-byte-aligned NV12/BGRA video frames into wgpu textures
         // (sharing 1 decoder per unique video path across multi-monitor setups for 50% lower RAM & exact sync).
         let mut fallback_indices = Vec::new();
@@ -1101,11 +1168,16 @@ pub fn run_daemon() -> Result<()> {
         for (key, slot) in &mut video_slots {
             if slot.decoder.take_if_newer(&mut slot.last_seq, &mut slot.frame_buf) {
                 for &surf_idx in &slot.surface_indices {
+                    let tuning = renderer
+                        .surfaces
+                        .get(surf_idx)
+                        .map(|s| config.effective_tuning_for(&s.wallpaper_id))
+                        .unwrap_or_default();
                     renderer.upload_video_frame(
                         surf_idx,
                         &slot.frame_buf,
-                        config.video_scaling,
-                        config.brightness,
+                        tuning.fit_mode,
+                        tuning.brightness,
                     );
                 }
             } else if slot.last_seq == 0
@@ -1187,34 +1259,67 @@ pub fn run_daemon() -> Result<()> {
     Ok(())
 }
 
+fn pick_valid_playlist_candidate(config: &AppConfig, start_id: &str) -> Option<String> {
+    let candidates = config.playlist_candidates();
+    if candidates.is_empty() {
+        return None;
+    }
+    let start_idx = candidates
+        .iter()
+        .position(|id| id == start_id)
+        .unwrap_or(0);
+    for offset in 0..candidates.len() {
+        let id = &candidates[(start_idx + offset) % candidates.len()];
+        if id == DEFAULT_WALLPAPER_ID {
+            return Some(id.clone());
+        }
+        if let Some(cw) = config.custom_wallpapers.iter().find(|w| w.id == *id)
+            && validate_wallpaper_asset(std::path::Path::new(&cw.path), &cw.kind).is_ok()
+        {
+            return Some(id.clone());
+        }
+    }
+    None
+}
+
+fn pick_next_valid_playlist_wallpaper(config: &AppConfig) -> Option<String> {
+    let next = config.next_playlist_wallpaper_id()?;
+    pick_valid_playlist_candidate(config, &next)
+}
+
 fn sync_video_decoders(
     renderer: &Renderer,
     video_slots: &mut HashMap<String, VideoSlot>,
-    playback_speed: f32,
+    config: &AppConfig,
 ) {
-    let mut desired: HashMap<String, (String, Vec<usize>)> = HashMap::new();
+    let mut desired: HashMap<String, (String, f32, Vec<usize>)> = HashMap::new();
     for idx in 0..renderer.surfaces.len() {
         if let Some(path) = renderer.surface_video_path(idx) {
             let key = normalize_path_key(path);
+            let speed = renderer
+                .surfaces
+                .get(idx)
+                .map(|s| config.effective_tuning_for(&s.wallpaper_id).playback_speed)
+                .unwrap_or(config.playback_speed);
             desired
                 .entry(key)
-                .or_insert_with(|| (path.to_string(), Vec::new()))
-                .1
+                .or_insert_with(|| (path.to_string(), speed, Vec::new()))
+                .2
                 .push(idx);
         }
     }
 
     video_slots.retain(|key, _| desired.contains_key(key));
 
-    for (key, (path, indices)) in desired {
+    for (key, (path, speed, indices)) in desired {
         if let Some(slot) = video_slots.get_mut(&key) {
             slot.surface_indices = indices;
-            slot.decoder.set_playback_speed(playback_speed);
+            slot.decoder.set_playback_speed(speed);
         } else {
             video_slots.insert(
                 key,
                 VideoSlot {
-                    decoder: VideoDecoder::start_with_speed(path, playback_speed),
+                    decoder: VideoDecoder::start_with_speed(path, speed),
                     last_seq: 0,
                     frame_buf: VideoFrameBuffer::default(),
                     surface_indices: indices,

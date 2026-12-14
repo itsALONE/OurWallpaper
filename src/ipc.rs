@@ -61,6 +61,10 @@ pub enum IpcRequest {
         wallpaper_id: String,
     },
     NextWallpaper,
+    CyclePlaylistNow,
+    ToggleFavorite {
+        wallpaper_id: String,
+    },
     TogglePause,
     SetPaused {
         paused: bool,
