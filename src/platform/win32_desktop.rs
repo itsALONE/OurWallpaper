@@ -31,7 +31,7 @@ use windows::Win32::UI::HiDpi::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
     DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
-    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM,
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, HWND_BOTTOM, IsWindow,
     IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER,
     SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE, SW_HIDE, SW_RESTORE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE,
@@ -115,6 +115,62 @@ pub struct WallpaperWindow {
 // HWND is an OS handle safe to pass across threads as long as Win32 messages are pumped on creator thread.
 unsafe impl Send for WallpaperWindow {}
 unsafe impl Sync for WallpaperWindow {}
+
+impl WallpaperWindow {
+    /// Verify the desktop host window is alive and re-assert visibility & Z-order strictly behind icons
+    /// (protects against Win+D or Shell layout changes). Returns `false` if our HWND or parent died
+    /// (e.g. Explorer restarted) and the surface needs full re-attachment.
+    pub fn ensure_visible_behind_icons(&self, host: &DesktopHost) -> bool {
+        unsafe {
+            if !IsWindow(Some(self.hwnd)).as_bool()
+                || !IsWindow(Some(host.parent_hwnd)).as_bool()
+            {
+                return false;
+            }
+
+            let mut origin = POINT {
+                x: self.screen_x,
+                y: self.screen_y,
+            };
+            let _ = ScreenToClient(host.parent_hwnd, &mut origin);
+
+            let insert_after = if host.parent_hwnd == host.progman_hwnd {
+                host.defview_hwnd.unwrap_or(HWND_BOTTOM)
+            } else {
+                HWND_BOTTOM
+            };
+
+            let _ = SetWindowPos(
+                self.hwnd,
+                Some(insert_after),
+                origin.x,
+                origin.y,
+                self.width as i32,
+                self.height as i32,
+                SWP_NOACTIVATE | SWP_SHOWWINDOW,
+            );
+            let _ = ShowWindow(self.hwnd, SW_SHOWNOACTIVATE);
+
+            if host.mode == DesktopAttachMode::Win11RaisedDesktop24H2
+                && host.parent_hwnd != host.progman_hwnd
+                && let Some(defview) = host.defview_hwnd
+            {
+                let _ = SetWindowPos(
+                    host.parent_hwnd,
+                    Some(defview),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = ShowWindow(host.parent_hwnd, SW_SHOWNOACTIVATE);
+            }
+
+            true
+        }
+    }
+}
 
 impl HasWindowHandle for WallpaperWindow {
     fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {

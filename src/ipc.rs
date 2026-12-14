@@ -13,6 +13,8 @@ pub struct IpcEndpoint {
     pub port: u16,
     pub pid: u32,
     pub token: String,
+    #[serde(default)]
+    pub build_id: String,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -32,6 +34,12 @@ pub struct DaemonTelemetry {
     pub vram_mode: String,
     pub attach_mode: DesktopAttachMode,
     pub monitors: Vec<MonitorDesc>,
+    #[serde(default)]
+    pub video_frames_rendered: u64,
+    #[serde(default)]
+    pub shader_frames_rendered: u64,
+    #[serde(default)]
+    pub build_id: String,
     pub last_error: Option<String>,
     pub start_with_windows: bool,
     pub config: AppConfig,
@@ -94,6 +102,31 @@ pub fn endpoint_file_path() -> PathBuf {
     crate::config::app_data_dir().join("ipc.json")
 }
 
+/// Unique build fingerprint derived from version + current executable size & modified timestamp
+/// so launching a newly built `ourwallpaper.exe` cleanly replaces an outdated running daemon.
+pub fn current_build_id() -> String {
+    let ver = env!("CARGO_PKG_VERSION");
+    let exe_sig = std::env::current_exe()
+        .ok()
+        .and_then(|p| std::fs::metadata(p).ok())
+        .map(|m| {
+            let secs = m
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            format!("{}-{secs}", m.len())
+        })
+        .unwrap_or_else(|| "unknown".to_string());
+    format!("{ver}:{exe_sig}")
+}
+
+pub fn read_running_endpoint() -> Option<IpcEndpoint> {
+    let raw = std::fs::read_to_string(endpoint_file_path()).ok()?;
+    serde_json::from_str::<IpcEndpoint>(&raw).ok()
+}
+
 fn generate_token() -> String {
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -119,6 +152,7 @@ impl IpcServer {
             port,
             pid: std::process::id(),
             token: token.clone(),
+            build_id: current_build_id(),
         };
 
         let endpoint_path = endpoint_file_path();

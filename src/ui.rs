@@ -23,12 +23,15 @@ use eframe::egui::{
     ViewportBuilder, ViewportCommand, pos2,
 };
 use std::collections::{HashMap, HashSet};
+use std::os::windows::process::CommandExt;
 use std::path::Path;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
 use std::time::{Duration, Instant};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 pub const CONTROL_PANEL_TITLE: &str = "OurWallpaper Control Panel";
 
@@ -47,7 +50,7 @@ const ACCENT_ROSE: Color32 = Color32::from_rgb(244, 63, 94);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 240, 249);
 const TEXT_MUTED: Color32 = Color32::from_rgb(142, 154, 180);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ActiveTab {
     Library,
     AddWallpaper,
@@ -61,6 +64,9 @@ struct UiSmokeVerification {
     rect: (i32, i32, i32, i32),
     width: i32,
     height: i32,
+    header_width: f32,
+    header_bottom: f32,
+    content_top: f32,
     thumbs_loaded: usize,
     error: Option<String>,
 }
@@ -124,6 +130,9 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
         rect: (0, 0, 0, 0),
         width: 0,
         height: 0,
+        header_width: 0.0,
+        header_bottom: 0.0,
+        content_top: 0.0,
         thumbs_loaded: 0,
         error: None,
     }));
@@ -161,7 +170,7 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
             bail!("UI smoke test exited before Win32 window visibility was confirmed");
         }
         println!(
-            "[1/2] Win32 Window Verified   : HWND=0x{:x}, visible=true, rect=({},{})..({},{}), size={}x{}",
+            "[1/3] Win32 Window Verified   : HWND=0x{:x}, visible=true, rect=({},{})..({},{}), size={}x{}",
             report.hwnd,
             report.rect.0,
             report.rect.1,
@@ -171,7 +180,11 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
             report.height
         );
         println!(
-            "[2/2] Async GPU Thumbnails    : {}/5 built-in shader previews loaded smoothly without blocking startup",
+            "[2/3] Header & Layout Bounds  : header_width={:.0}px (full width), header_bottom={:.0}px <= content_top={:.0}px (zero clipping)",
+            report.header_width, report.header_bottom, report.content_top
+        );
+        println!(
+            "[3/3] Async GPU Thumbnails    : {}/5 built-in shader previews loaded smoothly without blocking startup",
             report.thumbs_loaded
         );
         println!("============================================================");
@@ -262,9 +275,11 @@ struct ControlPanelApp {
     yt_flow: YouTubeFlowState,
     yt_feedback: Option<(String, bool)>,
 
-    // Optional `--ui-smoke-test` automated visibility check state
+    // Optional `--ui-smoke-test` automated visibility & layout check state
     smoke_test: bool,
     smoke_started: Instant,
+    last_header_rect: Rect,
+    last_content_top: f32,
     smoke_state: Arc<std::sync::Mutex<UiSmokeVerification>>,
     smoke_done: Arc<AtomicBool>,
 }
@@ -334,6 +349,8 @@ impl ControlPanelApp {
             yt_feedback: None,
             smoke_test,
             smoke_started: Instant::now(),
+            last_header_rect: Rect::NOTHING,
+            last_content_top: 0.0,
             smoke_state,
             smoke_done,
         };
@@ -536,7 +553,7 @@ impl ControlPanelApp {
                 .unwrap_or_else(|| video.title.clone());
 
             let path_str = video.path.to_string_lossy().to_string();
-            match send_request(IpcRequest::ImportVideo {
+            match send_or_autostart_daemon(IpcRequest::ImportVideo {
                 name: final_name.clone(),
                 path: path_str,
                 from_youtube: true,
@@ -675,7 +692,7 @@ impl ControlPanelApp {
 
     fn push_config(&mut self) {
         let _ = self.local_config.save();
-        match send_request(IpcRequest::UpdateConfig {
+        match send_or_autostart_daemon(IpcRequest::UpdateConfig {
             config: self.local_config.clone(),
         }) {
             Ok(IpcResponse::Ok) => {
@@ -692,7 +709,7 @@ impl ControlPanelApp {
     }
 
     fn apply_wallpaper(&mut self, id: &str) {
-        match send_request(IpcRequest::SetWallpaper {
+        match send_or_autostart_daemon(IpcRequest::SetWallpaper {
             monitor: self.selected_monitor.clone(),
             wallpaper_id: id.to_string(),
         }) {
@@ -704,63 +721,58 @@ impl ControlPanelApp {
                 self.toast = Some((message, true));
             }
             Err(err) => {
-                self.toast = Some((format!("Failed to communicate with engine: {err}"), true));
+                self.toast = Some((format!("Failed to start or reach wallpaper engine: {err}"), true));
             }
             _ => {}
         }
     }
 
-    /// Clean, minimal header: title + subtitle on the left, 3 navigation tabs below.
+    /// Clean, minimal full-width header: title + subtitle on the left, 3 navigation tabs below.
     fn render_header(&mut self, ui: &mut egui::Ui) {
-        Frame::new()
-            .fill(BG_HEADER)
-            .inner_margin(Margin::symmetric(18, 12))
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .show(ui, |ui| {
-                ui.vertical(|ui| {
-                    ui.horizontal(|ui| {
-                        ui.label(
-                            RichText::new("OurWallpaper")
-                                .font(FontId::proportional(20.0))
-                                .strong()
-                                .color(TEXT_PRIMARY),
-                        );
-                        ui.label(
-                            RichText::new("v0.1")
-                                .font(FontId::proportional(11.0))
-                                .color(ACCENT_CYAN),
-                        );
-                    });
-                    if self.daemon_connected {
-                        ui.label(
-                            RichText::new("Ultra-Light GPU Live Wallpaper Engine")
-                                .font(FontId::proportional(11.5))
-                                .color(TEXT_MUTED),
-                        );
-                    } else {
-                        ui.label(
-                            RichText::new(
-                                "Engine offline — launch ourwallpaper.exe to start rendering",
-                            )
-                            .font(FontId::proportional(11.5))
-                            .color(ACCENT_AMBER),
-                        );
-                    }
-                });
-
-                ui.add_space(10.0);
-
-                ui.horizontal(|ui| {
-                    tab_button(ui, &mut self.tab, ActiveTab::Library, "Library");
-                    tab_button(ui, &mut self.tab, ActiveTab::AddWallpaper, "Add Wallpaper");
-                    tab_button(
-                        ui,
-                        &mut self.tab,
-                        ActiveTab::Performance,
-                        "Performance & Rules",
-                    );
-                });
+        ui.set_min_width(ui.available_width());
+        ui.vertical(|ui| {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("OurWallpaper")
+                        .font(FontId::proportional(20.0))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new("v0.1")
+                        .font(FontId::proportional(11.0))
+                        .color(ACCENT_CYAN),
+                );
             });
+            if self.daemon_connected {
+                ui.label(
+                    RichText::new("Ultra-Light GPU Live Wallpaper Engine")
+                        .font(FontId::proportional(11.5))
+                        .color(TEXT_MUTED),
+                );
+            } else {
+                ui.label(
+                    RichText::new(
+                        "Ultra-Light GPU Live Wallpaper Engine · Click any wallpaper to start",
+                    )
+                    .font(FontId::proportional(11.5))
+                    .color(ACCENT_AMBER),
+                );
+            }
+        });
+
+        ui.add_space(10.0);
+
+        ui.horizontal(|ui| {
+            tab_button(ui, &mut self.tab, ActiveTab::Library, "Library");
+            tab_button(ui, &mut self.tab, ActiveTab::AddWallpaper, "Add Wallpaper");
+            tab_button(
+                ui,
+                &mut self.tab,
+                ActiveTab::Performance,
+                "Performance & Rules",
+            );
+        });
     }
 
     fn render_library_tab(&mut self, ui: &mut egui::Ui) {
@@ -1272,7 +1284,7 @@ impl ControlPanelApp {
                         .unwrap_or("Local Video")
                         .to_string();
                     let path_str = path.to_string_lossy().to_string();
-                    match send_request(IpcRequest::ImportVideo {
+                    match send_or_autostart_daemon(IpcRequest::ImportVideo {
                         name,
                         path: path_str,
                         from_youtube: false,
@@ -1546,15 +1558,29 @@ impl ControlPanelApp {
                     st.rect = (left, top, right, bottom);
                     st.width = width;
                     st.height = height;
+                    st.header_width = self.last_header_rect.width();
+                    st.header_bottom = self.last_header_rect.bottom();
+                    st.content_top = self.last_content_top;
                     st.thumbs_loaded = BUILTIN_SHADERS
                         .iter()
                         .filter(|s| self.thumbnails.contains_key(s.id))
                         .count();
-                    if visible && width >= 700 && height >= 480 && on_screen {
+
+                    let header_full_width = st.header_width >= (DEFAULT_WIN_W - 24.0);
+                    let content_unclipped = st.content_top >= st.header_bottom - 1.0;
+
+                    if visible
+                        && width >= 700
+                        && height >= 480
+                        && on_screen
+                        && header_full_width
+                        && content_unclipped
+                    {
                         st.verified = true;
                     } else if elapsed >= Duration::from_secs(2) {
                         st.error = Some(format!(
-                            "Window invalid state: visible={visible}, size={width}x{height}, on_screen={on_screen}"
+                            "UI verification failed: visible={visible}, size={width}x{height}, on_screen={on_screen}, header_width={:.0}, header_bottom={:.0}, content_top={:.0}",
+                            st.header_width, st.header_bottom, st.content_top
                         ));
                     }
                 }
@@ -1598,30 +1624,28 @@ impl eframe::App for ControlPanelApp {
         ui.ctx()
             .request_repaint_after(Duration::from_millis(repaint_ms));
 
-        egui::Panel::top("ourwallpaper_header")
-            .frame(Frame::NONE)
+        let header_resp = egui::Panel::top("ourwallpaper_header")
+            .frame(
+                Frame::new()
+                    .fill(BG_HEADER)
+                    .inner_margin(Margin::symmetric(20, 14))
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE)),
+            )
             .show(ui, |ui| {
                 self.render_header(ui);
             });
+        self.last_header_rect = header_resp.response.rect;
 
         egui::CentralPanel::default()
-            .frame(Frame::new().fill(BG_CANVAS).inner_margin(Margin::same(16)))
+            .frame(
+                Frame::new()
+                    .fill(BG_CANVAS)
+                    .inner_margin(Margin::symmetric(20, 14)),
+            )
             .show(ui, |ui| {
-                if let Some(ref t) = self.telemetry
-                    && let Some(ref err) = t.last_error
-                {
-                    Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(244, 63, 94, 24))
-                        .corner_radius(CornerRadius::same(8))
-                        .stroke(Stroke::new(1.0, ACCENT_ROSE))
-                        .inner_margin(Margin::symmetric(12, 8))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(format!("Engine notice: {err}")).color(ACCENT_ROSE),
-                            );
-                        });
-                    ui.add_space(10.0);
-                } else if let Some((ref msg, is_err)) = self.toast {
+                self.last_content_top = ui.cursor().top();
+
+                if let Some((ref msg, is_err)) = self.toast {
                     let accent = if is_err { ACCENT_ROSE } else { ACCENT_EMERALD };
                     Frame::new()
                         .fill(Color32::from_rgb(18, 24, 38))
@@ -1635,14 +1659,46 @@ impl eframe::App for ControlPanelApp {
                 }
 
                 egui::ScrollArea::vertical()
+                    .id_salt(self.tab)
                     .auto_shrink([false, false])
-                    .show(ui, |ui| match self.tab {
-                        ActiveTab::Library => self.render_library_tab(ui),
-                        ActiveTab::AddWallpaper => self.render_add_wallpaper_tab(ui),
-                        ActiveTab::Performance => self.render_performance_tab(ui),
+                    .show(ui, |ui| {
+                        ui.add_space(2.0);
+                        match self.tab {
+                            ActiveTab::Library => self.render_library_tab(ui),
+                            ActiveTab::AddWallpaper => self.render_add_wallpaper_tab(ui),
+                            ActiveTab::Performance => self.render_performance_tab(ui),
+                        }
                     });
             });
     }
+}
+
+/// Send an IPC request to the running daemon; if the daemon isn't running yet, automatically
+/// spawn `ourwallpaper.exe --daemon`, wait briefly for IPC readiness, and retry the request.
+fn send_or_autostart_daemon(req: IpcRequest) -> Result<IpcResponse> {
+    if let Ok(resp) = send_request(req.clone()) {
+        return Ok(resp);
+    }
+
+    log::info!("Daemon not reachable from UI; auto-starting ourwallpaper.exe --daemon...");
+    let exe = std::env::current_exe()?;
+    let _ = Command::new(&exe)
+        .arg("--daemon")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()?;
+
+    let deadline = Instant::now() + Duration::from_secs(4);
+    while Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(120));
+        if matches!(send_request(IpcRequest::Ping), Ok(IpcResponse::Ok)) {
+            return send_request(req);
+        }
+    }
+
+    send_request(req)
 }
 
 fn open_folder_in_explorer(path: &Path) {

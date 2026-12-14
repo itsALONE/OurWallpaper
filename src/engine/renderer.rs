@@ -35,6 +35,7 @@ struct VideoSurfaceState {
     texture: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
     uniform_buffer: wgpu::Buffer,
+    aligned_staging: Vec<u8>,
     has_frame: bool,
 }
 
@@ -68,6 +69,8 @@ pub struct Renderer {
     start_time: Instant,
     last_frame_time: Instant,
     frame_counter: u64,
+    pub video_frames_rendered: u64,
+    pub shader_frames_rendered: u64,
     vram_released: bool,
 }
 
@@ -274,6 +277,8 @@ impl Renderer {
             start_time: Instant::now(),
             last_frame_time: Instant::now(),
             frame_counter: 0,
+            video_frames_rendered: 0,
+            shader_frames_rendered: 0,
             vram_released: false,
         };
 
@@ -319,6 +324,14 @@ impl Renderer {
         } else {
             "Active"
         }
+    }
+
+    /// Ensure every attached wallpaper HWND is alive, visible, and strictly behind desktop icons.
+    /// Returns `false` if any desktop window or Explorer host disappeared (triggering re-attachment).
+    pub fn ensure_surfaces_visible(&self, host: &DesktopHost) -> bool {
+        self.surfaces
+            .iter()
+            .all(|s| s.window.ensure_visible_behind_icons(host))
     }
 
     /// Return the active video path for a surface, if it is currently playing a video wallpaper.
@@ -428,6 +441,28 @@ impl Renderer {
         }
 
         if let Some(ref tex) = vs.texture {
+            let unpadded_bpr = width * 4;
+            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+            let padded_bpr = unpadded_bpr.div_ceil(align) * align;
+
+            let upload_slice: &[u8] = if padded_bpr == unpadded_bpr {
+                &bgra_pixels[..expected]
+            } else {
+                let total_padded = (padded_bpr as usize) * (height as usize);
+                if vs.aligned_staging.len() != total_padded {
+                    vs.aligned_staging.resize(total_padded, 0);
+                }
+                let src_row = unpadded_bpr as usize;
+                let dst_row = padded_bpr as usize;
+                for y in 0..(height as usize) {
+                    let s0 = y * src_row;
+                    let d0 = y * dst_row;
+                    vs.aligned_staging[d0..d0 + src_row]
+                        .copy_from_slice(&bgra_pixels[s0..s0 + src_row]);
+                }
+                &vs.aligned_staging[..total_padded]
+            };
+
             self.queue.write_texture(
                 wgpu::TexelCopyTextureInfo {
                     texture: tex,
@@ -435,10 +470,10 @@ impl Renderer {
                     origin: wgpu::Origin3d::ZERO,
                     aspect: wgpu::TextureAspect::All,
                 },
-                &bgra_pixels[..expected],
+                upload_slice,
                 wgpu::TexelCopyBufferLayout {
                     offset: 0,
-                    bytes_per_row: Some(width * 4),
+                    bytes_per_row: Some(padded_bpr),
                     rows_per_image: Some(height),
                 },
                 wgpu::Extent3d {
@@ -510,8 +545,12 @@ impl Renderer {
         Ok(())
     }
 
-    /// Render one frame across all attached desktop surfaces.
-    pub fn render_frame(&mut self, config: &AppConfig) -> Result<()> {
+    /// Render one frame across all active (non-covered) attached desktop surfaces.
+    pub fn render_frame(
+        &mut self,
+        config: &AppConfig,
+        paused_monitors: &std::collections::HashSet<String>,
+    ) -> Result<()> {
         if self.vram_released {
             return Ok(());
         }
@@ -531,7 +570,13 @@ impl Renderer {
             None
         };
 
+        let mut drew_shader = false;
+        let mut drew_video = false;
+
         for surf in &mut self.surfaces {
+            if paused_monitors.contains(&surf.monitor_name) {
+                continue;
+            }
             let frame = match surf.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(tex)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
@@ -609,6 +654,7 @@ impl Renderer {
                         pass.set_pipeline(pipeline);
                         pass.set_bind_group(0, &ss.bind_group, &[]);
                         pass.draw(0..3, 0..1);
+                        drew_shader = true;
                     }
                 }
                 SurfaceContent::Video(vs) => {
@@ -652,12 +698,20 @@ impl Renderer {
                         pass.set_pipeline(&self.video_pipeline);
                         pass.set_bind_group(0, bg, &[]);
                         pass.draw(0..3, 0..1);
+                        drew_video = true;
                     }
                 }
             }
 
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
+        }
+
+        if drew_shader {
+            self.shader_frames_rendered = self.shader_frames_rendered.wrapping_add(1);
+        }
+        if drew_video {
+            self.video_frames_rendered = self.video_frames_rendered.wrapping_add(1);
         }
 
         Ok(())
@@ -695,6 +749,7 @@ impl Renderer {
                     texture: None,
                     bind_group: None,
                     uniform_buffer,
+                    aligned_staging: Vec::new(),
                     has_frame: false,
                 }))
             }

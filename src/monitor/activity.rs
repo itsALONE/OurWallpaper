@@ -1,16 +1,18 @@
 use crate::config::PauseMode;
+use std::collections::HashSet;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
 };
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
 use windows::Win32::UI::Shell::{
-    QUNS_BUSY, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+    QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+    SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
@@ -20,22 +22,34 @@ use windows::core::{BOOL, PWSTR};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityDecision {
-    pub should_pause: bool,
+    /// Pause the entire engine & release VRAM (true for exclusive D3D games, presentation mode,
+    /// lock screen, or when EVERY display is covered by a fullscreen/maximized app).
+    pub pause_all: bool,
+    /// Per-monitor device names (e.g. `\\.\DISPLAY2`) currently covered by a fullscreen/maximized app
+    /// while other monitors remain visible.
+    pub paused_monitors: HashSet<String>,
     pub reason: String,
 }
 
 impl ActivityDecision {
     pub fn active() -> Self {
         Self {
-            should_pause: false,
+            pause_all: false,
+            paused_monitors: HashSet::new(),
             reason: "Desktop visible".to_string(),
         }
     }
 }
 
-/// Polls Windows shell notification state and window geometry across all monitors every 250ms
-/// to detect exclusive D3D games, borderless fullscreen games, fullscreen browsers/video players
-/// (YouTube/Chrome/Edge/Firefox/VLC), and maximized applications.
+/// Polls Windows shell notification state and per-monitor window geometry every 250ms.
+///
+/// Key Windows 11 reliability rules:
+/// - NEVER pause on `QUNS_BUSY` (Windows 11 returns `QUNS_BUSY` for Focus Assist / Do Not Disturb
+///   / overlays even when the desktop is completely empty!).
+/// - NEVER auto-pause while OurWallpaper's own Control Panel is in the foreground so live
+///   wallpaper switches are immediately visible.
+/// - On multi-monitor setups, track covered monitors individually and only enter global VRAM-release
+///   pause when ALL monitors are covered (or an exclusive D3D fullscreen game / lock screen is active).
 pub struct ActivityMonitor {
     poll_interval: Duration,
     last_poll: Instant,
@@ -53,167 +67,86 @@ impl ActivityMonitor {
         }
     }
 
-    pub fn poll(&mut self, mode: PauseMode) -> &ActivityDecision {
+    pub fn poll(&mut self, mode: PauseMode, total_monitors: usize) -> &ActivityDecision {
         if self.last_poll.elapsed() < self.poll_interval {
             return &self.last_decision;
         }
         self.last_poll = Instant::now();
-        self.last_decision = evaluate_desktop_activity(mode, self.self_pid);
+        self.last_decision = evaluate_desktop_activity(mode, total_monitors.max(1), self.self_pid);
         &self.last_decision
+    }
+
+    /// Force immediate re-evaluation on next poll (e.g., right after switching wallpapers via IPC).
+    pub fn invalidate(&mut self) {
+        self.last_poll = Instant::now() - Duration::from_secs(1);
     }
 }
 
-fn evaluate_desktop_activity(mode: PauseMode, self_pid: u32) -> ActivityDecision {
+fn evaluate_desktop_activity(
+    mode: PauseMode,
+    total_monitors: usize,
+    self_pid: u32,
+) -> ActivityDecision {
     if mode == PauseMode::AlwaysRun {
         return ActivityDecision::active();
     }
 
-    // 1. Lightweight Shell notification state check (exclusive D3D fullscreen / presentation / busy).
+    // Never auto-pause while the user is actively interacting with OurWallpaper Control Panel.
+    unsafe {
+        let fg = GetForegroundWindow();
+        if !fg.is_invalid() && is_ourwallpaper_process(fg, self_pid) {
+            return ActivityDecision::active();
+        }
+    }
+
+    // 1. Reliable Shell notification states ONLY (exclusive D3D fullscreen, presentation mode, lock screen).
+    // Intentionally excludes QUNS_BUSY (2) which fires falsely on Win11 Focus Assist / DND.
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
                 return ActivityDecision {
-                    should_pause: true,
-                    reason: "Exclusive D3D fullscreen app".to_string(),
+                    pause_all: true,
+                    paused_monitors: HashSet::new(),
+                    reason: "Exclusive D3D fullscreen game".to_string(),
                 };
             }
             if state == QUNS_PRESENTATION_MODE {
                 return ActivityDecision {
-                    should_pause: true,
+                    pause_all: true,
+                    paused_monitors: HashSet::new(),
                     reason: "Windows presentation mode".to_string(),
                 };
             }
-            if state == QUNS_BUSY {
-                let fg = GetForegroundWindow();
-                if !is_ignored_window(fg, self_pid) {
-                    return ActivityDecision {
-                        should_pause: true,
-                        reason: "Fullscreen app / game active".to_string(),
-                    };
-                }
-            }
-        }
-    }
-
-    // 2. Foreground window check (fullscreen borderless game, fullscreen browser/video, or maximized app).
-    unsafe {
-        let fg = GetForegroundWindow();
-        if !fg.is_invalid()
-            && IsWindowVisible(fg).as_bool()
-            && !IsIconic(fg).as_bool()
-            && !is_window_cloaked(fg)
-            && !is_ignored_window(fg, self_pid)
-        {
-            if let Some(reason) = check_window_fullscreen_or_max(fg, mode) {
+            if state == QUNS_NOT_PRESENT {
                 return ActivityDecision {
-                    should_pause: true,
-                    reason,
+                    pause_all: true,
+                    paused_monitors: HashSet::new(),
+                    reason: "Screen locked / away".to_string(),
                 };
             }
         }
     }
 
-    // 3. Multi-monitor fullscreen scan: detect fullscreen video players (YouTube/Chrome/Edge/VLC)
-    // or borderless games running fullscreen on ANY monitor even if focus moved to another monitor.
-    if let Some(reason) = find_any_fullscreen_window(self_pid) {
-        return ActivityDecision {
-            should_pause: true,
-            reason,
-        };
+    // 2. Scan visible non-minimized non-cloaked top-level windows per monitor.
+    let (covered_monitors, first_reason) = scan_covered_monitors(mode, self_pid);
+    if covered_monitors.is_empty() {
+        return ActivityDecision::active();
     }
 
-    ActivityDecision::active()
-}
-
-unsafe fn check_window_fullscreen_or_max(hwnd: HWND, mode: PauseMode) -> Option<String> {
-    unsafe {
-        let proc_name = process_exe_name_for_hwnd(hwnd).unwrap_or_else(|| "App".to_string());
-
-        let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut mi = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if !GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return None;
-        }
-
-        if is_hwnd_covering_monitor_fullscreen(hwnd, mi.rcMonitor) {
-            return Some(format!("Fullscreen active ({proc_name})"));
-        }
-
-        if mode == PauseMode::Maximized {
-            if IsZoomed(hwnd).as_bool() {
-                return Some(format!("Maximized window ({proc_name})"));
-            }
-            if let Some(rc) = dwm_or_window_rect(hwnd) {
-                let w = mi.rcWork;
-                let covers_work = rc.left <= w.left + 4
-                    && rc.top <= w.top + 4
-                    && rc.right >= w.right - 4
-                    && rc.bottom >= w.bottom - 4;
-                if covers_work {
-                    return Some(format!("Maximized window ({proc_name})"));
-                }
-            }
-        }
-
-        None
+    let pause_all = covered_monitors.len() >= total_monitors;
+    ActivityDecision {
+        pause_all,
+        paused_monitors: covered_monitors,
+        reason: first_reason.unwrap_or_else(|| "Fullscreen app active".to_string()),
     }
 }
 
-/// Returns true if `hwnd` covers the full monitor bounds `rcMonitor` (including taskbar area),
-/// matching borderless fullscreen games and fullscreen browser/video players (Chrome/Edge/Firefox/VLC).
-unsafe fn is_hwnd_covering_monitor_fullscreen(hwnd: HWND, m: RECT) -> bool {
-    unsafe {
-        let covers = |rc: RECT| -> bool {
-            let mw = m.right - m.left;
-            let mh = m.bottom - m.top;
-            let rw = rc.right - rc.left;
-            let rh = rc.bottom - rc.top;
-            mw > 0
-                && mh > 0
-                && rw >= mw - 4
-                && rh >= mh - 4
-                && rc.left <= m.left + 2
-                && rc.top <= m.top + 2
-                && rc.right >= m.right - 2
-                && rc.bottom >= m.bottom - 2
-        };
-
-        let mut win_rc = RECT::default();
-        let win_covers = GetWindowRect(hwnd, &mut win_rc).is_ok() && covers(win_rc);
-
-        let mut dwm_rc = RECT::default();
-        let dwm_covers = DwmGetWindowAttribute(
-            hwnd,
-            DWMWA_EXTENDED_FRAME_BOUNDS,
-            &mut dwm_rc as *mut RECT as *mut c_void,
-            std::mem::size_of::<RECT>() as u32,
-        )
-        .is_ok()
-            && covers(dwm_rc);
-
-        if !(win_covers || dwm_covers) {
-            return false;
-        }
-
-        // Distinguish true fullscreen from maximized non-fullscreen windows:
-        // True fullscreen covers full `rcMonitor` (not just `rcWork`), and typically lacks `WS_CAPTION`
-        // or extends completely over the taskbar region.
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
-        let is_zoomed = IsZoomed(hwnd).as_bool();
-
-        // Borderless fullscreen / fullscreen video players either drop WS_CAPTION or cover full rcMonitor even when not zoomed.
-        !has_caption || !is_zoomed || dwm_covers
-    }
-}
-
-fn find_any_fullscreen_window(self_pid: u32) -> Option<String> {
+fn scan_covered_monitors(mode: PauseMode, self_pid: u32) -> (HashSet<String>, Option<String>) {
     struct ScanCtx {
+        mode: PauseMode,
         self_pid: u32,
-        found: Option<String>,
+        covered: HashSet<String>,
+        reason: Option<String>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -228,16 +161,34 @@ fn find_any_fullscreen_window(self_pid: u32) -> Option<String> {
             }
 
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-            let mut mi = MONITORINFO {
-                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-                ..Default::default()
-            };
-            if GetMonitorInfoW(hmon, &mut mi).as_bool()
-                && is_hwnd_covering_monitor_fullscreen(hwnd, mi.rcMonitor)
-            {
-                let proc_name = process_exe_name_for_hwnd(hwnd).unwrap_or_else(|| "App".to_string());
-                ctx.found = Some(format!("Fullscreen active ({proc_name})"));
-                return BOOL(0);
+            let mut mi = MONITORINFOEXW::default();
+            mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if !GetMonitorInfoW(hmon, &mut mi as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool() {
+                return BOOL(1);
+            }
+
+            let nul = mi
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(mi.szDevice.len());
+            let mon_name = String::from_utf16_lossy(&mi.szDevice[..nul]);
+
+            let is_fullscreen = is_hwnd_true_fullscreen(hwnd, mi.monitorInfo.rcMonitor, mi.monitorInfo.rcWork);
+            let is_maximized = ctx.mode == PauseMode::Maximized
+                && (IsZoomed(hwnd).as_bool() || is_hwnd_covering_work_area(hwnd, mi.monitorInfo.rcWork));
+
+            if is_fullscreen || is_maximized {
+                if ctx.reason.is_none() {
+                    let proc_name =
+                        process_exe_name_for_hwnd(hwnd).unwrap_or_else(|| "App".to_string());
+                    ctx.reason = Some(if is_fullscreen {
+                        format!("Fullscreen active ({proc_name})")
+                    } else {
+                        format!("Maximized window ({proc_name})")
+                    });
+                }
+                ctx.covered.insert(mon_name);
             }
 
             BOOL(1)
@@ -245,13 +196,78 @@ fn find_any_fullscreen_window(self_pid: u32) -> Option<String> {
     }
 
     let mut ctx = ScanCtx {
+        mode,
         self_pid,
-        found: None,
+        covered: HashSet::new(),
+        reason: None,
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut ScanCtx as isize));
     }
-    ctx.found
+    (ctx.covered, ctx.reason)
+}
+
+/// Detect true borderless fullscreen games and fullscreen video players (Chrome/Edge/Firefox/VLC)
+/// without falsely matching regular maximized windows that stay above the taskbar.
+unsafe fn is_hwnd_true_fullscreen(hwnd: HWND, mon: RECT, work: RECT) -> bool {
+    unsafe {
+        let Some(rc) = dwm_or_window_rect(hwnd) else {
+            return false;
+        };
+
+        let mw = mon.right - mon.left;
+        let mh = mon.bottom - mon.top;
+        if mw <= 0 || mh <= 0 {
+            return false;
+        }
+
+        let covers_full_monitor = rc.left <= mon.left + 2
+            && rc.top <= mon.top + 2
+            && rc.right >= mon.right - 2
+            && rc.bottom >= mon.bottom - 2;
+
+        if !covers_full_monitor {
+            return false;
+        }
+
+        // If a taskbar exists on this monitor (`work != mon`), covering the full `mon` rect
+        // (including over the taskbar!) is a definitive fullscreen signal (games & YouTube/VLC F11).
+        let monitor_has_taskbar =
+            work.left != mon.left || work.top != mon.top || work.right != mon.right || work.bottom != mon.bottom;
+        if monitor_has_taskbar {
+            return true;
+        }
+
+        // If taskbar is auto-hidden (`work == mon`), require borderless style (no `WS_CAPTION`)
+        // or non-zoomed full-monitor bounds so normal maximized desktop windows don't false-trigger.
+        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
+        let has_caption = (style & WS_CAPTION.0) == WS_CAPTION.0;
+        !has_caption || !IsZoomed(hwnd).as_bool()
+    }
+}
+
+unsafe fn is_hwnd_covering_work_area(hwnd: HWND, work: RECT) -> bool {
+    unsafe {
+        let Some(rc) = dwm_or_window_rect(hwnd) else {
+            return false;
+        };
+        rc.left <= work.left + 4
+            && rc.top <= work.top + 4
+            && rc.right >= work.right - 4
+            && rc.bottom >= work.bottom - 4
+    }
+}
+
+unsafe fn is_ourwallpaper_process(hwnd: HWND, self_pid: u32) -> bool {
+    unsafe {
+        let mut pid = 0u32;
+        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        if pid == self_pid {
+            return true;
+        }
+        process_exe_name_for_pid(pid)
+            .is_some_and(|exe| exe.eq_ignore_ascii_case("ourwallpaper.exe"))
+    }
 }
 
 unsafe fn is_ignored_window(hwnd: HWND, self_pid: u32) -> bool {
@@ -259,9 +275,7 @@ unsafe fn is_ignored_window(hwnd: HWND, self_pid: u32) -> bool {
         if hwnd.is_invalid() {
             return true;
         }
-        let mut pid = 0u32;
-        let _ = GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        if pid == self_pid {
+        if is_ourwallpaper_process(hwnd, self_pid) {
             return true;
         }
 
@@ -280,13 +294,26 @@ unsafe fn is_ignored_window(hwnd: HWND, self_pid: u32) -> bool {
                     | "OurWallpaperSurfaceHost"
                     | "EdgeUiInputTopWndClass"
                     | "NativeHWNDHost"
+                    | "XamlExplorerHostIslandWindow"
+                    | "Shell_InputSwitchTopLevelWindow"
+                    | "ForegroundStaging"
             ) {
                 return true;
             }
         }
 
-        if let Some(exe) = process_exe_name_for_pid(pid)
-            && exe.eq_ignore_ascii_case("ourwallpaper.exe")
+        // Ignore transparent/invisible helper overlays (e.g. NVIDIA Share / GeForce Experience overlay)
+        if let Some(exe) = process_exe_name_for_hwnd(hwnd)
+            && matches!(
+                exe.to_ascii_lowercase().as_str(),
+                "explorer.exe"
+                    | "searchhost.exe"
+                    | "startmenuexperiencehost.exe"
+                    | "shellexperiencehost.exe"
+                    | "nvidia overlay.exe"
+                    | "nvidia share.exe"
+                    | "textinputhost.exe"
+            )
         {
             return true;
         }

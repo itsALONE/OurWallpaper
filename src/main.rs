@@ -25,7 +25,8 @@ fn print_usage() {
            ourwallpaper.exe --daemon        Run background wallpaper daemon explicitly\n\
            ourwallpaper.exe --ui            Open on-demand Control Panel UI\n\
            ourwallpaper.exe --smoke-test                Run automated desktop attachment, GPU render & VRAM check\n\
-           ourwallpaper.exe --ui-smoke-test             Launch Control Panel for 2s & verify Win32 window visibility\n\
+           ourwallpaper.exe --ui-smoke-test             Launch Control Panel for 2s & verify Win32 window & layout\n\
+           ourwallpaper.exe --e2e-live-test URL         Full live E2E test: daemon + 2K 60fps video + shader + UI\n\
            ourwallpaper.exe --test-youtube-qualities U  Test 480p->4K 60fps download & decode with cleanup\n\
            ourwallpaper.exe --version                   Print version information\n\
            ourwallpaper.exe --help                      Show this help message",
@@ -73,6 +74,16 @@ fn main() -> Result<()> {
         logging::init(true, debug_logs);
         install_ui_panic_hook();
         return ui::run_ui_smoke_test();
+    }
+
+    // Full live end-to-end integration test (live daemon + 2K 60fps video + shader switch + UI check).
+    if let Some(pos) = args.iter().position(|a| a == "--e2e-live-test") {
+        logging::init(true, debug_logs);
+        let url = args
+            .get(pos + 1)
+            .map(String::as_str)
+            .unwrap_or("https://www.youtube.com/watch?v=7fmW9faGDDI");
+        return smoke_test::run_e2e_live_test(url);
     }
 
     // Automated multi-quality YouTube download + Media Foundation decode test (480p -> 4K 60fps) with cleanup.
@@ -144,6 +155,26 @@ fn main() -> Result<()> {
 
     match SingleInstanceGuard::acquire()? {
         InstanceCheck::AlreadyRunning => {
+            // Check build_id handshake: if an older build of ourwallpaper.exe is still running,
+            // shut it down cleanly and take over with this newly built binary.
+            let my_build = ipc::current_build_id();
+            let running_stale = ipc::read_running_endpoint()
+                .is_some_and(|ep| !ep.build_id.is_empty() && ep.build_id != my_build);
+
+            if running_stale {
+                log::info!("Detected outdated background daemon; replacing with newer build...");
+                let _ = ipc::send_request(ipc::IpcRequest::Shutdown);
+                let deadline = std::time::Instant::now() + std::time::Duration::from_secs(3);
+                while std::time::Instant::now() < deadline {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
+                    if let Ok(InstanceCheck::Primary(_new_guard)) = SingleInstanceGuard::acquire() {
+                        let res = daemon::run_daemon();
+                        cleanup_desktop_and_restore_wallpaper();
+                        return res;
+                    }
+                }
+            }
+
             if bring_window_to_foreground(ui::CONTROL_PANEL_TITLE) {
                 return Ok(());
             }
