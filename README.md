@@ -3,7 +3,7 @@
 **Ultra-lightweight, open-source live wallpaper engine for Windows 10 & Windows 11 (including 24H2+) written in pure Rust and `wgpu`.**
 
 > **Zero WebView2. Zero Electron. Zero Chromium. Zero external DLLs.**  
-> Pure native GPU rendering (`DX12` / `Vulkan`), native Windows Media Foundation hardware video decoding (up to **4K 60 FPS** via RGB32 & BT.709 NV12), built-in YouTube URL wallpaper importing, and an on-demand dark obsidian Control Panel that exits completely when closed.
+> Pure native GPU rendering (`DX12` / `Vulkan`), native Windows Media Foundation hardware video decoding with **zero-overhead GPU NV12 BT.709 conversion & wall-clock PTS sync** (locked `1.00x` up to **4K 60 FPS**), multi-platform Video URL importing (YouTube, X, Instagram, TikTok & more), live folder sync, and an instant non-blocking dark obsidian Control Panel that exits completely when closed.
 
 ---
 
@@ -14,8 +14,9 @@
   - **Daemon Mode (`--daemon` / default):** Runs headlessly behind your desktop with a lightweight Win32 message loop, system tray icon, local TCP IPC, and single-instance Windows Named Mutex.
   - **Control Panel Mode (`--ui`):** Spawned on demand from the tray icon (or by re-launching `ourwallpaper.exe`). Closing the window terminates the UI process completely so background RAM returns to bare daemon levels.
 - **5 Built-In 60+ FPS Showcase Wallpapers with Real GPU Previews:** Embedded directly in the binary with click-to-apply cards and async offscreen `240×135` `wgpu` snapshot previews.
-- **Two-Step YouTube URL Wallpaper Importer (480p → 4K 60 FPS):** Paste any YouTube link in **Add Wallpaper**, inspect available resolutions (`480p`, `720p`, `1080p`, `2K`, `4K`) and frame rates (`30 FPS` / `60 FPS`), edit the custom display name, and click **Download & Apply** with live MB progress, instant cancel, automatic post-download playback verification, and real first-frame video thumbnails.
-- **Native Hardware-Accelerated Video Engine (`RGB32` + `NV12` BT.709):** Plays `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) natively through **Windows Media Foundation** (`IMFSourceReader`), supporting `Fill / Crop`, `Fit`, and `Stretch` aspect scaling and seamless looping.
+- **Multi-Platform Video URL Importer (480p → 4K 60 FPS):** Paste links from **YouTube, X (Twitter), Instagram, TikTok, Reddit, Vimeo** & more in **Add Wallpaper**. Inspect available resolutions (`480p`, `720p`, `1080p`, `2K`, `4K` — supporting both landscape and vertical Reels/TikToks) and frame rates (`30 FPS` / `60 FPS`), customize the display name, and click **Download & Apply** with live MB progress, instant cancel, and automatic playback verification.
+- **Zero-Overhead GPU `NV12` Pipeline & Real-Time Wall-Clock PTS Sync (`1.00x` at 4K 60 FPS):** Plays `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) via **Windows Media Foundation** (`IMFSourceReader`), uploading native `Y` (`R8Unorm`) + `UV` (`Rg8Unorm`) planes directly to the GPU (62.5% less PCIe bandwidth than BGRA) with GPU BT.709 color conversion, pre-allocated reusable buffers, high-resolution waitable timer pacing, and stale-frame catch-up so 2K/4K 60fps always plays at true `1.00x` speed.
+- **Live Wallpaper Folder Sync & Safe Delete Confirmation:** Videos downloaded or dropped into your Wallpapers folder automatically appear at the top of **Library** under **My Wallpapers** (newest first) with auto-generated thumbnails, and removed files are pruned automatically. Clicking `×` on any user video card opens an inline **Confirm Delete / Cancel** prompt before removing it from disk.
 - **Smart Fullscreen / Game Pause & Automatic VRAM Release:** Polls `SHQueryUserNotificationState` and multi-monitor window geometry every 250ms to detect exclusive D3D games, borderless fullscreen games, fullscreen video players (YouTube/Chrome/Edge/Firefox/VLC), and maximized apps. Automatically halts rendering (**0% GPU**) and frees heavy VRAM buffers while paused, resuming in ~3–4 ms.
 - **Configurable Wallpaper Storage Folder & Per-Monitor Multi-Display Support:** Choose any folder for saved wallpapers and run independent wallpapers per monitor or span a single continuous canvas across negative/mixed-DPI virtual desktop layouts.
 
@@ -68,7 +69,7 @@ cargo build --release
 # Automated Control Panel window visibility & async thumbnail verification
 .\target\release\ourwallpaper.exe --ui-smoke-test
 
-# Automated 480p -> 4K 60fps YouTube download + Media Foundation decode check (cleans up temp files)
+# Automated 9-tier (480p30 -> 4K60) download + GPU NV12 upload & 1.00x speed check (cleans up temp files)
 .\target\release\ourwallpaper.exe --test-youtube-qualities "https://www.youtube.com/watch?v=7fmW9faGDDI"
 ```
 

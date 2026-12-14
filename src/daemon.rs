@@ -1,7 +1,10 @@
-use crate::config::{AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID};
+use crate::config::{
+    AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID,
+    deterministic_file_wallpaper_id, normalize_path_key,
+};
 use crate::engine::renderer::Renderer;
 use crate::engine::shaders::{builtin_ids, find_builtin};
-use crate::engine::video::{VideoDecoder, verify_video_decodes};
+use crate::engine::video::{HighResSleeper, VideoDecoder, VideoFrameBuffer, verify_video_decodes};
 use crate::ipc::{
     DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, IpcServer, current_build_id,
 };
@@ -18,14 +21,16 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 struct VideoSlot {
     decoder: VideoDecoder,
     last_seq: u64,
-    scratch: Vec<u8>,
+    frame_buf: VideoFrameBuffer,
+    /// All render surface indices sharing this decoded video stream (1 decoder per unique video file).
+    surface_indices: Vec<usize>,
 }
 
 /// Launch the on-demand `--ui` Control Panel process without opening a console window,
@@ -119,7 +124,7 @@ fn ensure_desktop_attached(
     host: &mut DesktopHost,
     renderer: &mut Renderer,
     config: &AppConfig,
-    video_slots: &mut HashMap<usize, VideoSlot>,
+    video_slots: &mut HashMap<String, VideoSlot>,
 ) {
     if renderer.ensure_surfaces_visible(host) {
         return;
@@ -137,6 +142,9 @@ fn ensure_desktop_attached(
 
 pub fn run_daemon() -> Result<()> {
     let mut config = AppConfig::load();
+    if config.sync_wallpapers_folder() {
+        let _ = config.save();
+    }
     sanitize_startup_wallpapers(&mut config);
 
     let mut host = discover_desktop_host().context("Desktop attachment discovery failed")?;
@@ -154,8 +162,9 @@ pub fn run_daemon() -> Result<()> {
         }
     };
 
+    let sleeper = HighResSleeper::new();
     let mut activity = ActivityMonitor::new();
-    let mut video_slots: HashMap<usize, VideoSlot> = HashMap::new();
+    let mut video_slots: HashMap<String, VideoSlot> = HashMap::new();
     sync_video_decoders(&renderer, &mut video_slots);
 
     let mut ui_child: Option<Child> = None;
@@ -164,6 +173,7 @@ pub fn run_daemon() -> Result<()> {
     let mut pause_reason = String::new();
     let mut last_error: Option<String> = None;
     let mut last_zorder_check = Instant::now();
+    let mut last_folder_sync = Instant::now();
 
     let mut smoothed_fps = 0.0f32;
     let mut fps_frames = 0u32;
@@ -260,6 +270,21 @@ pub fn run_daemon() -> Result<()> {
                     }
                 },
                 IpcRequest::GetStatus => {
+                    if last_folder_sync.elapsed() >= Duration::from_millis(1500) {
+                        last_folder_sync = Instant::now();
+                        let prev_active = config.active_wallpaper.clone();
+                        if config.sync_wallpapers_folder() {
+                            let _ = config.save();
+                            if config.active_wallpaper != prev_active {
+                                let _ = renderer.apply_wallpaper(
+                                    None,
+                                    &config.active_wallpaper,
+                                    &config,
+                                );
+                                sync_video_decoders(&renderer, &mut video_slots);
+                            }
+                        }
+                    }
                     let telemetry = DaemonTelemetry {
                         ram_mb: current_process_ram_mb(),
                         fps: if effective_paused { 0.0 } else { smoothed_fps },
@@ -393,8 +418,12 @@ pub fn run_daemon() -> Result<()> {
                         },
                     }
                 }
-                IpcRequest::UpdateConfig { config: new_cfg } => {
+                IpcRequest::UpdateConfig { config: mut new_cfg } => {
                     let layout_changed = new_cfg.monitor_layout != config.monitor_layout;
+                    let folder_changed = new_cfg.wallpapers_dir != config.wallpapers_dir;
+                    if folder_changed {
+                        let _ = new_cfg.sync_wallpapers_folder();
+                    }
                     config = new_cfg;
                     activity.invalidate();
                     if let Err(err) = config.save() {
@@ -427,6 +456,7 @@ pub fn run_daemon() -> Result<()> {
                     name,
                     path,
                     from_youtube,
+                    source_label,
                     apply,
                 } => {
                     if !std::path::Path::new(&path).exists() {
@@ -443,31 +473,50 @@ pub fn run_daemon() -> Result<()> {
                         } else {
                             name.trim().to_string()
                         };
-
-                        let id = if let Some(existing) = config
-                            .custom_wallpapers
-                            .iter_mut()
-                            .find(|w| w.path.eq_ignore_ascii_case(&path))
-                        {
-                            existing.name = clean_name.clone();
-                            existing.id.clone()
-                        } else {
-                            let new_id = unique_custom_id(if from_youtube { "yt" } else { "video" });
-                            config.custom_wallpapers.push(CustomWallpaper {
-                                id: new_id.clone(),
-                                name: clean_name.clone(),
-                                kind: if from_youtube {
-                                    CustomWallpaperKind::YouTubeVideo
-                                } else {
-                                    CustomWallpaperKind::Video
-                                },
-                                path: path.clone(),
-                                description: if from_youtube {
-                                    "Downloaded from YouTube".to_string()
+                        let description = source_label
+                            .filter(|s| !s.trim().is_empty())
+                            .unwrap_or_else(|| {
+                                if from_youtube {
+                                    "Imported from Video URL".to_string()
                                 } else {
                                     "Local hardware-accelerated video".to_string()
-                                },
+                                }
                             });
+
+                        let target_key = normalize_path_key(&path);
+                        let id = if let Some(pos) = config
+                            .custom_wallpapers
+                            .iter()
+                            .position(|w| normalize_path_key(&w.path) == target_key)
+                        {
+                            // Update custom display name and move to front (newest first).
+                            let mut existing = config.custom_wallpapers.remove(pos);
+                            existing.name = clean_name.clone();
+                            existing.kind = if from_youtube {
+                                CustomWallpaperKind::YouTubeVideo
+                            } else {
+                                CustomWallpaperKind::Video
+                            };
+                            existing.description = description;
+                            let existing_id = existing.id.clone();
+                            config.custom_wallpapers.insert(0, existing);
+                            existing_id
+                        } else {
+                            let new_id = deterministic_file_wallpaper_id(&path);
+                            config.custom_wallpapers.insert(
+                                0,
+                                CustomWallpaper {
+                                    id: new_id.clone(),
+                                    name: clean_name.clone(),
+                                    kind: if from_youtube {
+                                        CustomWallpaperKind::YouTubeVideo
+                                    } else {
+                                        CustomWallpaperKind::Video
+                                    },
+                                    path: path.clone(),
+                                    description,
+                                },
+                            );
                             new_id
                         };
 
@@ -504,16 +553,73 @@ pub fn run_daemon() -> Result<()> {
                         }
                     }
                 }
-                IpcRequest::RemoveCustomWallpaper { id } => {
-                    config.custom_wallpapers.retain(|w| w.id != id);
-                    config.per_monitor_wallpapers.retain(|_, v| v != &id);
+                IpcRequest::RemoveCustomWallpaper { id, delete_file } => {
+                    let target_path = config
+                        .custom_wallpapers
+                        .iter()
+                        .find(|w| w.id == id)
+                        .map(|w| w.path.clone());
+
+                    let mut need_reapply = false;
                     if config.active_wallpaper == id {
                         config.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
+                        need_reapply = true;
+                    }
+                    let affected_monitors: Vec<String> = config
+                        .per_monitor_wallpapers
+                        .iter()
+                        .filter(|(_, v)| v.as_str() == id.as_str())
+                        .map(|(k, _)| k.clone())
+                        .collect();
+                    for mon in affected_monitors {
+                        config.per_monitor_wallpapers.remove(&mon);
+                        need_reapply = true;
+                    }
+
+                    config.custom_wallpapers.retain(|w| w.id != id);
+
+                    // Stop and drop any VideoDecoder holding this file BEFORE deleting from disk!
+                    if need_reapply {
                         let _ = renderer.apply_wallpaper(None, &config.active_wallpaper, &config);
                         sync_video_decoders(&renderer, &mut video_slots);
+                    } else if let Some(ref p) = target_path {
+                        let key = normalize_path_key(p);
+                        video_slots.retain(|_, slot| normalize_path_key(&slot.decoder.path) != key);
                     }
+
+                    let mut delete_err: Option<String> = None;
+                    if delete_file && let Some(ref file_path) = target_path {
+                        let p = std::path::Path::new(file_path);
+                        if p.is_file() {
+                            let mut deleted = false;
+                            let mut last_io_err = None;
+                            for _ in 0..8 {
+                                match std::fs::remove_file(p) {
+                                    Ok(()) => {
+                                        deleted = true;
+                                        break;
+                                    }
+                                    Err(err) => {
+                                        last_io_err = Some(err);
+                                        std::thread::sleep(Duration::from_millis(40));
+                                    }
+                                }
+                            }
+                            if !deleted && let Some(err) = last_io_err {
+                                log::warn!("Failed to delete '{}': {err}", p.display());
+                                delete_err = Some(format!("Could not delete video file: {err}"));
+                            } else {
+                                log::info!("Deleted video wallpaper file '{}'", p.display());
+                            }
+                        }
+                    }
+
                     let _ = config.save();
-                    IpcResponse::Ok
+                    if let Some(msg) = delete_err {
+                        IpcResponse::Error { message: msg }
+                    } else {
+                        IpcResponse::Ok
+                    }
                 }
                 IpcRequest::Shutdown => {
                     request_shutdown();
@@ -576,25 +682,31 @@ pub fn run_daemon() -> Result<()> {
             continue;
         }
 
-        // 7. Upload freshly decoded video frames into wgpu textures; fall back silently to aurora_veil
-        // if a video decoder hits a fatal error before producing any frames.
+        // 7. Upload freshly decoded 256-byte-aligned NV12/BGRA video frames into wgpu textures
+        // (sharing 1 decoder per unique video path across multi-monitor setups for 50% lower RAM & exact sync).
         let mut fallback_indices = Vec::new();
-        for (&surf_idx, slot) in &mut video_slots {
-            if let Some((w, h)) = slot.decoder.take_if_newer(&mut slot.last_seq, &mut slot.scratch)
-            {
-                renderer.upload_video_frame(surf_idx, w, h, &slot.scratch, config.video_scaling);
+        let mut failed_keys = Vec::new();
+        for (key, slot) in &mut video_slots {
+            if slot.decoder.take_if_newer(&mut slot.last_seq, &mut slot.frame_buf) {
+                for &surf_idx in &slot.surface_indices {
+                    renderer.upload_video_frame(surf_idx, &slot.frame_buf, config.video_scaling);
+                }
             } else if slot.last_seq == 0
                 && let Some(err) = slot.decoder.last_error()
             {
                 log::warn!(
-                    "Video surface {surf_idx} failed initial decode ({err}); falling back to {DEFAULT_WALLPAPER_ID}"
+                    "Video decoder '{}' failed initial decode ({err}); falling back to {DEFAULT_WALLPAPER_ID}",
+                    slot.decoder.path
                 );
-                fallback_indices.push(surf_idx);
+                failed_keys.push(key.clone());
+                fallback_indices.extend(slot.surface_indices.iter().copied());
             }
         }
         if !fallback_indices.is_empty() {
+            for key in failed_keys {
+                video_slots.remove(&key);
+            }
             for idx in fallback_indices {
-                video_slots.remove(&idx);
                 if let Some(mon_name) = renderer.surfaces.get(idx).map(|s| s.monitor_name.clone()) {
                     config.per_monitor_wallpapers.remove(&mon_name);
                     if config.active_wallpaper != DEFAULT_WALLPAPER_ID {
@@ -630,7 +742,7 @@ pub fn run_daemon() -> Result<()> {
             let target = Duration::from_secs_f64(1.0 / config.fps_cap as f64);
             let spent = frame_start.elapsed();
             if target > spent {
-                std::thread::sleep(target - spent);
+                sleeper.sleep(target - spent);
             }
         }
     }
@@ -643,33 +755,34 @@ pub fn run_daemon() -> Result<()> {
     Ok(())
 }
 
-fn sync_video_decoders(renderer: &Renderer, video_slots: &mut HashMap<usize, VideoSlot>) {
-    let mut desired: HashMap<usize, String> = HashMap::new();
+fn sync_video_decoders(renderer: &Renderer, video_slots: &mut HashMap<String, VideoSlot>) {
+    let mut desired: HashMap<String, (String, Vec<usize>)> = HashMap::new();
     for idx in 0..renderer.surfaces.len() {
         if let Some(path) = renderer.surface_video_path(idx) {
-            desired.insert(idx, path.to_string());
+            let key = normalize_path_key(path);
+            desired
+                .entry(key)
+                .or_insert_with(|| (path.to_string(), Vec::new()))
+                .1
+                .push(idx);
         }
     }
 
-    video_slots.retain(|idx, slot| {
-        desired
-            .get(idx)
-            .is_some_and(|p| p.as_str() == slot.decoder.path.as_str())
-    });
+    video_slots.retain(|key, _| desired.contains_key(key));
 
-    for (idx, path) in desired {
-        video_slots.entry(idx).or_insert_with(|| VideoSlot {
-            decoder: VideoDecoder::start(path),
-            last_seq: 0,
-            scratch: Vec::new(),
-        });
+    for (key, (path, indices)) in desired {
+        if let Some(slot) = video_slots.get_mut(&key) {
+            slot.surface_indices = indices;
+        } else {
+            video_slots.insert(
+                key,
+                VideoSlot {
+                    decoder: VideoDecoder::start(path),
+                    last_seq: 0,
+                    frame_buf: VideoFrameBuffer::default(),
+                    surface_indices: indices,
+                },
+            );
+        }
     }
-}
-
-fn unique_custom_id(prefix: &str) -> String {
-    let ms = SystemTime::now()
-        .duration_since(UNIX_EPOCH)
-        .map(|d| d.as_millis())
-        .unwrap_or(0);
-    format!("{prefix}_{ms:x}")
 }

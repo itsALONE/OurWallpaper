@@ -1,5 +1,6 @@
 use crate::config::bin_dir;
-use crate::engine::video::{VideoDecoder, verify_video_decodes};
+use crate::engine::renderer::HeadlessVideoUploader;
+use crate::engine::video::{HighResSleeper, VideoDecoder, VideoFrameBuffer, verify_video_decodes};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -101,6 +102,28 @@ pub struct DownloadedVideo {
     pub title: String,
     pub path: PathBuf,
     pub quality_label: String,
+    pub source_label: String,
+}
+
+/// Return a clean user-facing source label based on the video URL host.
+pub fn detect_source_platform(url: &str) -> &'static str {
+    let lower = url.to_ascii_lowercase();
+    if lower.contains("youtube.com") || lower.contains("youtu.be") {
+        "YouTube"
+    } else if lower.contains("twitter.com") || lower.contains("://x.com") || lower.contains(".x.com")
+    {
+        "X"
+    } else if lower.contains("instagram.com") {
+        "Instagram"
+    } else if lower.contains("tiktok.com") {
+        "TikTok"
+    } else if lower.contains("reddit.com") || lower.contains("redd.it") {
+        "Reddit"
+    } else if lower.contains("vimeo.com") {
+        "Vimeo"
+    } else {
+        "Video URL"
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -125,14 +148,15 @@ pub fn local_yt_dlp_path() -> PathBuf {
     bin_dir().join("yt-dlp.exe")
 }
 
-/// Validate that the user entered a plausible HTTP/HTTPS video URL.
+/// Validate that the user entered a plausible HTTP/HTTPS video URL
+/// (supports YouTube, X/Twitter, Instagram, TikTok, Reddit, Vimeo, etc.).
 pub fn validate_video_url(raw: &str) -> Result<String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
-        bail!("Please paste a YouTube or video URL first.");
+        bail!("Please paste a video link first.");
     }
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        bail!("URL must start with https:// or http:// (e.g. https://www.youtube.com/watch?v=...)");
+        bail!("URL must start with https:// or http:// (e.g. YouTube, X, Instagram, TikTok)");
     }
     if trimmed.chars().any(|c| c.is_whitespace()) {
         bail!("URL cannot contain spaces.");
@@ -140,51 +164,90 @@ pub fn validate_video_url(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Build the primary format selector based on chosen max height (`480`..`2160`) and max FPS (`30` or `60`).
-/// - `<= 1080p`: prefers H.264 (`avc1`) MP4 (direct HTTPS preferred for fast downloads & accurate MB progress).
-/// - `2K` / `4K`: prefers VP9 (`vp9` / `vp09`) over AV1 (`av01`) for optimal Windows 11 Media Foundation hardware decode.
+fn tier_min_height_for(max_height: u32) -> u32 {
+    match max_height {
+        0..=480 => 360,
+        481..=720 => 600,
+        721..=1080 => 900,
+        1081..=1440 => 1200,
+        _ => 1800,
+    }
+}
+
+/// Build a smart multi-platform format selector for target short-side resolution (`480`..`2160`)
+/// and FPS (`30` or `60`):
+/// - Handles both landscape (`3840x2160`) and vertical Reels/TikToks (`1080x1920`).
+/// - Uses tier lower bounds first so requesting e.g. `2K 30fps` on a `60fps`-only source stays at `2K`
+///   instead of silently downgrading to `480p`.
+/// - Falls back cleanly to combined `.mp4` streams for X/Twitter, Instagram, TikTok, and Reddit.
 pub fn build_format_selector(max_height: u32, max_fps: u32) -> String {
+    let min_h = tier_min_height_for(max_height);
+    let fps_cap = max_fps.saturating_add(1);
+
     if max_height <= 1080 {
         format!(
-            "bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4][vcodec^=avc1][protocol=https]/\
-             bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4][vcodec^=avc1]/\
-             bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4]/\
-             bestvideo[height<={max_height}][fps<={max_fps}]/\
-             best[height<={max_height}]"
+            "bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4][vcodec^=avc1][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4][vcodec^=avc1]/\
+             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][fps<={fps_cap}][ext=mp4][vcodec^=avc1]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4]/\
+             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][fps<={fps_cap}][ext=mp4]/\
+             best[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4]/\
+             best[width>={min_h}][width<={max_height}][height>={min_h}][fps<={fps_cap}][ext=mp4]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4][vcodec^=avc1][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4][vcodec^=avc1]/\
+             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][ext=mp4][vcodec^=avc1]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4]/\
+             best[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4]/\
+             best[width>={min_h}][width<={max_height}][height>={min_h}][ext=mp4]/\
+             bestvideo[height<={max_height}][fps<={fps_cap}][ext=mp4][vcodec^=avc1]/\
+             bestvideo[height<={max_height}][fps<={fps_cap}]/\
+             best[height<={max_height}][ext=mp4]/\
+             best[width<={max_height}][ext=mp4]/\
+             best[ext=mp4]/best"
         )
     } else {
         format!(
-            "bestvideo[height<={max_height}][fps<={max_fps}][vcodec^=vp9][protocol=https]/\
-             bestvideo[height<={max_height}][fps<={max_fps}][vcodec^=vp9]/\
-             bestvideo[height<={max_height}][fps<={max_fps}][vcodec^=vp09]/\
-             bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4][protocol=https]/\
-             bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4]/\
-             bestvideo[height<={max_height}][fps<={max_fps}]"
+            "bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][vcodec^=vp9][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][vcodec^=vp9]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][vcodec^=vp09]/\
+             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][fps<={fps_cap}][vcodec^=vp9]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][vcodec^=vp9][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][vcodec^=vp9]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][vcodec^=vp09]/\
+             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][vcodec^=vp9]/\
+             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4]/\
+             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][ext=mp4]/\
+             best[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4]/\
+             best[width>={min_h}][width<={max_height}][height>={min_h}][ext=mp4]/\
+             bestvideo[height<={max_height}][fps<={fps_cap}]/\
+             best[height<={max_height}][ext=mp4]/\
+             best[ext=mp4]/best"
         )
     }
 }
 
-/// Alternate fallback selectors used automatically if post-download decode verification fails
-/// (e.g. when a machine lacks ffmpeg to remux fragmented DASH MP4s or lacks a Store codec):
-/// tries VP9 WebM at exact target resolution/FPS, then MP4 at target resolution, then progressive MP4.
+/// Alternate fallback selectors used automatically if post-download decode verification fails:
+/// tries VP9 WebM at exact target resolution/FPS, then MP4 at target resolution, then combined MP4.
 fn build_fallback_format_selectors(max_height: u32, max_fps: u32) -> Vec<String> {
+    let min_h = tier_min_height_for(max_height);
+    let fps_cap = max_fps.saturating_add(1);
     let mut fallbacks = Vec::new();
     if max_height <= 1080 {
-        // Fallback 1: VP9 WebM at exact target resolution & FPS (decodes natively in Win11 without ffmpeg!)
         fallbacks.push(format!(
-            "bestvideo[height<={max_height}][fps<={max_fps}][vcodec^=vp9][protocol=https]/\
-             bestvideo[height<={max_height}][fps<={max_fps}][vcodec^=vp9]"
+            "bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][vcodec^=vp9][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][vcodec^=vp9][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][vcodec^=vp9]"
         ));
     } else {
-        // Fallback 1: Direct MP4 container at requested 2K/4K resolution
         fallbacks.push(format!(
-            "bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4][protocol=https]/\
-             bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4]"
+            "bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][ext=mp4][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][ext=mp4]"
         ));
     }
-    // Ultimate universal Windows fallback: progressive H.264 MP4 stream
     fallbacks.push(format!(
-        "best[height<={max_height}][ext=mp4]/best[ext=mp4]"
+        "best[height<={max_height}][ext=mp4]/best[width<={max_height}][ext=mp4]/best[ext=mp4]/best"
     ));
     fallbacks
 }
@@ -292,6 +355,8 @@ pub fn parse_download_progress(line: &str) -> Option<(f32, String)> {
 }
 
 /// Parse video metadata JSON (`-J`) into available resolution tiers (`480p`..`4K`) and FPS capabilities.
+/// Uses `min(width, height)` so both vertical Reels/TikToks (`1080x1920`) and landscape videos
+/// (`3840x2160`) map accurately to `480p`, `720p`, `1080p`, `2K`, and `4K`.
 pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbeInfo> {
     let root: serde_json::Value =
         serde_json::from_str(json_str).context("Failed to read video quality information")?;
@@ -301,7 +366,7 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
         .and_then(|v| v.as_str())
         .map(str::trim)
         .filter(|s| !s.is_empty())
-        .unwrap_or("YouTube Video")
+        .unwrap_or("Imported Video")
         .to_string();
 
     let mut video_streams: Vec<(u32, f64)> = Vec::new();
@@ -311,16 +376,36 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
             if vcodec.eq_ignore_ascii_case("none") {
                 continue;
             }
+            let width = fmt.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             let height = fmt.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-            if height == 0 {
-                continue;
-            }
+            let short_side = match (width, height) {
+                (0, 0) => continue,
+                (0, h) => h,
+                (w, 0) => w,
+                (w, h) => w.min(h),
+            };
             let fps = fmt.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0);
-            video_streams.push((height, fps));
+            video_streams.push((short_side, fps));
         }
     }
 
-    let max_height = video_streams.iter().map(|(h, _)| *h).max().unwrap_or(0);
+    // Fallback for single-stream platforms (Instagram/TikTok/X direct responses without `formats` array)
+    if video_streams.is_empty() {
+        let width = root.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let height = root.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
+        let short_side = match (width, height) {
+            (0, 0) => 0,
+            (0, h) => h,
+            (w, 0) => w,
+            (w, h) => w.min(h),
+        };
+        if short_side > 0 {
+            let fps = root.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0);
+            video_streams.push((short_side, fps));
+        }
+    }
+
+    let max_short_side = video_streams.iter().map(|(s, _)| *s).max().unwrap_or(0);
 
     let mut tiers = [TierAvailability {
         tier: QualityTier::P480,
@@ -330,10 +415,10 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
 
     for (idx, tier) in QualityTier::ALL.iter().copied().enumerate() {
         let target_h = tier.height();
-        let available = max_height >= target_h;
+        let available = max_short_side >= target_h;
         let has_60fps = available
-            && video_streams.iter().any(|&(h, fps)| {
-                h >= tier.bucket_min_height() && h <= target_h + 16 && fps > 30.5
+            && video_streams.iter().any(|&(s, fps)| {
+                s >= tier.bucket_min_height() && s <= target_h + 16 && fps > 30.5
             });
         tiers[idx] = TierAvailability {
             tier,
@@ -993,6 +1078,7 @@ where
         selectors.push((fb, Some(format!("compat{}", idx + 1))));
     }
 
+    let source_label = format!("Imported from {}", detect_source_platform(&url));
     let mut last_decode_err = String::new();
 
     for (attempt_idx, (format_sel, suffix)) in selectors.iter().enumerate() {
@@ -1054,6 +1140,7 @@ where
                     title: final_name,
                     path,
                     quality_label: format!("{w}×{h} · {} FPS", max_fps),
+                    source_label: source_label.clone(),
                 }));
                 return Ok(());
             }
@@ -1084,6 +1171,7 @@ where
                                 title: final_name,
                                 path,
                                 quality_label: format!("{w}×{h} · {} FPS", max_fps),
+                                source_label: source_label.clone(),
                             }));
                             return Ok(());
                         }
@@ -1110,14 +1198,18 @@ impl Drop for TempDirGuard {
 }
 
 /// Automated CLI verification (`ourwallpaper.exe --test-youtube-qualities <URL>`):
-/// Downloads 480p 30fps, 720p 60fps, 1080p 60fps, 2K 60fps, and 4K 60fps into a temporary folder,
-/// verifies real Media Foundation `VideoDecoder` BGRA frame output + dimensions for every tier,
-/// and deletes every temporary file & folder cleanly.
+/// Sequentially tests ALL 9 quality & framerate tiers (`480p 30fps`, `720p 30fps`, `720p 60fps`,
+/// `1080p 30fps`, `1080p 60fps`, `2K 30fps`, `2K 60fps`, `4K 30fps`, `4K 60fps`):
+/// - Downloads into a temporary folder.
+/// - Runs `VideoDecoder` + real `wgpu` GPU texture uploads (`NV12` R8+RG8 or `BGRA`) for 120 frames.
+/// - Measures exact wall-clock playback speed ratio (`expected_pts_elapsed / wall_clock_elapsed`)
+///   and achieved FPS, asserting `0.92x <= speed_ratio <= 1.08x` (zero slow-motion).
+/// - Immediately deletes every downloaded file before moving to the next tier and removes the temp folder.
 pub fn run_all_qualities_decode_test(url: &str) -> Result<()> {
-    println!("============================================================");
-    println!("  OurWallpaper Multi-Quality Download & Decode Verification");
+    println!("==========================================================================");
+    println!("  OurWallpaper 9-Tier Multi-Quality GPU Upload & Real-Time Speed Matrix");
     println!("  URL: {url}");
-    println!("============================================================");
+    println!("==========================================================================");
 
     let temp_dir = std::env::temp_dir().join(format!(
         "ourwallpaper_quality_test_{}",
@@ -1126,18 +1218,27 @@ pub fn run_all_qualities_decode_test(url: &str) -> Result<()> {
     std::fs::create_dir_all(&temp_dir)?;
     let _cleanup = TempDirGuard(temp_dir.clone());
 
+    let mut gpu_uploader = HeadlessVideoUploader::new()
+        .context("Failed to initialize headless wgpu device for GPU video upload benchmark")?;
+    let sleeper = HighResSleeper::new();
+
     let cases: &[(QualityTier, u32)] = &[
         (QualityTier::P480, 30),
+        (QualityTier::P720, 30),
         (QualityTier::P720, 60),
+        (QualityTier::P1080, 30),
         (QualityTier::P1080, 60),
+        (QualityTier::P1440, 30),
         (QualityTier::P1440, 60),
+        (QualityTier::P2160, 30),
         (QualityTier::P2160, 60),
     ];
 
+    let total_cases = cases.len();
+    let target_frames: u32 = 120;
     let cancel = Arc::new(AtomicBool::new(false));
 
     for (idx, &(tier, fps)) in cases.iter().enumerate() {
-        let t0 = Instant::now();
         let mut downloaded: Option<DownloadedVideo> = None;
         let mut last_status = String::new();
 
@@ -1170,49 +1271,95 @@ pub fn run_all_qualities_decode_test(url: &str) -> Result<()> {
             .unwrap_or(0.0);
         let path_str = vid.path.to_string_lossy().to_string();
 
-        // 1. Direct synchronous Media Foundation verify
-        let (vw, vh, dec_desc) = verify_video_decodes(&path_str)?;
-
-        // 2. Full threaded VideoDecoder verification (exact runtime wallpaper path)
+        // Run real Media Foundation threaded VideoDecoder + real wgpu GPU texture uploads for 120 frames
         let decoder = VideoDecoder::start(path_str.clone());
         let mut seq = 0u64;
-        let mut frame_buf = Vec::new();
-        let wait_start = Instant::now();
-        let mut decoded_dims = None;
-        while wait_start.elapsed() < Duration::from_secs(8) {
-            if let Some(dims) = decoder.take_if_newer(&mut seq, &mut frame_buf) {
-                decoded_dims = Some(dims);
-                break;
-            }
-            if let Some(err) = decoder.last_error() {
-                drop(decoder);
-                let _ = std::fs::remove_file(&vid.path);
-                bail!("VideoDecoder worker failed on {} {}fps: {err}", tier.label(), fps);
-            }
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        drop(decoder);
+        let mut frame_buf = VideoFrameBuffer::default();
+        let bench_deadline = Instant::now() + Duration::from_secs(14);
 
-        // Immediately delete test video file before next tier
+        let mut frames_uploaded: u32 = 0;
+        let mut first_wall: Option<Instant> = None;
+        let mut last_wall = Instant::now();
+        let mut prev_pts: i64 = 0;
+        let mut accum_pts_100ns: i64 = 0;
+        let mut dw = 0u32;
+        let mut dh = 0u32;
+
+        while frames_uploaded < target_frames && Instant::now() < bench_deadline {
+            if decoder.take_if_newer(&mut seq, &mut frame_buf) {
+                gpu_uploader.upload(&frame_buf);
+                let now = Instant::now();
+                dw = frame_buf.width;
+                dh = frame_buf.height;
+
+                if frames_uploaded == 0 {
+                    first_wall = Some(now);
+                    prev_pts = frame_buf.pts_100ns;
+                } else {
+                    if frame_buf.pts_100ns > prev_pts {
+                        accum_pts_100ns += frame_buf.pts_100ns - prev_pts;
+                    }
+                    prev_pts = frame_buf.pts_100ns;
+                    last_wall = now;
+                }
+                frames_uploaded += 1;
+            } else {
+                if let Some(err) = decoder.last_error() {
+                    drop(decoder);
+                    gpu_uploader.clear_textures();
+                    let _ = std::fs::remove_file(&vid.path);
+                    bail!(
+                        "VideoDecoder worker failed on {} {}fps: {err}",
+                        tier.label(),
+                        fps
+                    );
+                }
+                sleeper.sleep(Duration::from_millis(1));
+            }
+        }
+
+        let dec_desc = decoder.decoder_label();
+        let dropped = decoder.dropped_frames();
+        drop(decoder);
+        gpu_uploader.clear_textures();
+
+        // Immediately delete test video file before moving to the next tier
         let _ = std::fs::remove_file(&vid.path);
 
-        let (dw, dh) = decoded_dims.with_context(|| {
-            format!(
-                "VideoDecoder produced no BGRA frame within 8s for {} {}fps",
+        if frames_uploaded < target_frames {
+            bail!(
+                "Tier {} {}fps only decoded/uploaded {frames_uploaded}/{target_frames} frames within timeout",
                 tier.label(),
                 fps
-            )
-        })?;
-        assert_eq!(frame_buf.len(), (dw as usize) * (dh as usize) * 4);
-        assert_eq!((dw, dh), (vw, vh));
-        assert!(
-            dh >= tier.bucket_min_height(),
-            "Expected decoded height >= {} for {}, got {}x{}",
-            tier.bucket_min_height(),
-            tier.label(),
-            dw,
-            dh
-        );
+            );
+        }
+
+        let wall_elapsed = last_wall
+            .duration_since(first_wall.unwrap_or(last_wall))
+            .as_secs_f64()
+            .max(0.001);
+        let expected_pts_elapsed = accum_pts_100ns as f64 / 10_000_000.0;
+        let speed_ratio = expected_pts_elapsed / wall_elapsed;
+        let achieved_fps = (frames_uploaded - 1) as f64 / wall_elapsed;
+
+        let short_side = dw.min(dh);
+        if short_side < tier.bucket_min_height() {
+            bail!(
+                "Expected decoded short side >= {} for {}, got {}x{}",
+                tier.bucket_min_height(),
+                tier.label(),
+                dw,
+                dh
+            );
+        }
+
+        if !(0.92..=1.08).contains(&speed_ratio) {
+            bail!(
+                "Tier {} {}fps failed real-time speed check: speed_ratio={speed_ratio:.3}x (expected 0.92x..1.08x; pts={expected_pts_elapsed:.3}s, wall={wall_elapsed:.3}s, fps={achieved_fps:.1}, dropped={dropped})",
+                tier.label(),
+                fps
+            );
+        }
 
         let ext = vid
             .path
@@ -1220,22 +1367,25 @@ pub fn run_all_qualities_decode_test(url: &str) -> Result<()> {
             .and_then(|e| e.to_str())
             .unwrap_or("?");
         println!(
-            "[{}/5] {:<5} {:>2}fps : PASS | {}x{} (.{}, {:.1} MB) | Decoder: {} | {:.2}s (cleaned up)",
+            "[{}/{}] {:<5} {:>2}fps : PASS | {}x{} (.{}, {:>4.1} MB) | {:>5.1} FPS | speed={:.3}x (drop={}) | {} [cleaned]",
             idx + 1,
+            total_cases,
             tier.label(),
             fps,
             dw,
             dh,
             ext,
             file_mb,
-            dec_desc,
-            t0.elapsed().as_secs_f64()
+            achieved_fps,
+            speed_ratio,
+            dropped,
+            dec_desc
         );
     }
 
-    println!("============================================================");
-    println!("  ALL 5 QUALITY TIERS (480p -> 4K 60fps) PASSED & CLEANED UP");
-    println!("============================================================");
+    println!("==========================================================================");
+    println!("  ALL {total_cases} TIERS (480p30 -> 4K60) PASSED AT ~1.00x SPEED & CLEANED UP");
+    println!("==========================================================================");
     Ok(())
 }
 
@@ -1293,20 +1443,38 @@ mod tests {
     fn validates_video_urls_cleanly() {
         assert!(validate_video_url("https://www.youtube.com/watch?v=7fmW9faGDDI").is_ok());
         assert!(validate_video_url("https://youtu.be/7fmW9faGDDI").is_ok());
+        assert!(validate_video_url("https://x.com/user/status/123456789").is_ok());
+        assert!(validate_video_url("https://www.instagram.com/reel/CxYZ123/").is_ok());
+        assert!(validate_video_url("https://www.tiktok.com/@creator/video/987654321").is_ok());
+        assert!(validate_video_url("https://www.reddit.com/r/wallpaper/comments/abc/title").is_ok());
+        assert_eq!(detect_source_platform("https://x.com/foo/status/1"), "X");
+        assert_eq!(
+            detect_source_platform("https://www.instagram.com/reel/abc"),
+            "Instagram"
+        );
+        assert_eq!(
+            detect_source_platform("https://www.tiktok.com/@a/video/1"),
+            "TikTok"
+        );
         assert!(validate_video_url("").is_err());
         assert!(validate_video_url("not-a-url").is_err());
         assert!(validate_video_url("https://youtube.com/watch?v=abc def").is_err());
     }
 
     #[test]
-    fn builds_dynamic_format_selectors_for_hd_and_4k() {
+    fn builds_dynamic_format_selectors_for_hd_vertical_and_4k() {
         let f1080 = build_format_selector(1080, 60);
-        assert!(f1080.contains("bestvideo[height<=1080][fps<=60][ext=mp4][vcodec^=avc1]"));
-        assert!(f1080.contains("best[height<=1080]"));
+        assert!(f1080.contains(
+            "bestvideo[height>=900][height<=1080][width>=900][fps<=61][ext=mp4][vcodec^=avc1]"
+        ));
+        assert!(f1080.contains("best[width>=900][width<=1080][height>=900][fps<=61][ext=mp4]"));
+        assert!(f1080.contains("best[ext=mp4]/best"));
 
         let f4k = build_format_selector(2160, 60);
-        assert!(f4k.contains("bestvideo[height<=2160][fps<=60][vcodec^=vp9]"));
-        assert!(f4k.contains("bestvideo[height<=2160][fps<=60][ext=mp4]"));
+        assert!(
+            f4k.contains("bestvideo[height>=1800][height<=2160][width>=1800][fps<=61][vcodec^=vp9]")
+        );
+        assert!(f4k.contains("bestvideo[height>=1800][height<=2160][width>=1800][ext=mp4]"));
     }
 
     #[test]
@@ -1350,6 +1518,30 @@ mod tests {
         assert!(info.tier_info(QualityTier::P1440).available);
         assert!(info.tier_info(QualityTier::P2160).available);
         assert!(info.tier_info(QualityTier::P2160).has_60fps);
+        assert_eq!(info.default_tier, QualityTier::P1080);
+        assert_eq!(info.default_fps, 60);
+    }
+
+    #[test]
+    fn maps_vertical_reels_and_tiktok_using_short_side() {
+        let vertical_reel = r#"{
+            "id": "reel_1080x1920",
+            "title": "Vertical Neon Reel",
+            "formats": [
+                {"vcodec": "avc1.64002a", "width": 720, "height": 1280, "fps": 30},
+                {"vcodec": "avc1.64002a", "width": 1080, "height": 1920, "fps": 60}
+            ]
+        }"#;
+
+        let info = parse_video_metadata_json("https://www.instagram.com/reel/abc", vertical_reel)
+            .expect("should parse vertical Reel metadata");
+        assert!(info.tier_info(QualityTier::P480).available);
+        assert!(info.tier_info(QualityTier::P720).available);
+        assert!(info.tier_info(QualityTier::P1080).available);
+        assert!(info.tier_info(QualityTier::P1080).has_60fps);
+        // Must NOT erroneously claim 2K or 4K just because vertical height is 1920!
+        assert!(!info.tier_info(QualityTier::P1440).available);
+        assert!(!info.tier_info(QualityTier::P2160).available);
         assert_eq!(info.default_tier, QualityTier::P1080);
         assert_eq!(info.default_fps, 60);
     }

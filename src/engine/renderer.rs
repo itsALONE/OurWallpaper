@@ -1,6 +1,7 @@
 use crate::config::{AppConfig, CustomWallpaperKind, MonitorLayout, VideoScaling};
 use crate::engine::shaders::{VIDEO_BLIT_WGSL, ValidatedWgslProgram, find_builtin, validate_wgsl};
 use crate::engine::uniforms::{ShaderUniforms, VideoUniforms};
+use crate::engine::video::{VideoFrameBuffer, VideoPixelFormat};
 use crate::platform::win32_desktop::{
     DesktopAttachMode, DesktopHost, MonitorDesc, WallpaperWindow, create_wallpaper_window,
     cursor_position, enumerate_monitors, virtual_desktop_rect,
@@ -32,10 +33,11 @@ struct VideoSurfaceState {
     video_path: String,
     video_width: u32,
     video_height: u32,
-    texture: Option<wgpu::Texture>,
+    pixel_format: VideoPixelFormat,
+    primary_texture: Option<wgpu::Texture>,
+    uv_texture: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
     uniform_buffer: wgpu::Buffer,
-    aligned_staging: Vec<u8>,
     has_frame: bool,
 }
 
@@ -206,6 +208,16 @@ impl Renderer {
                 wgpu::BindGroupLayoutEntry {
                     binding: 2,
                     visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
                     count: None,
                 },
@@ -373,16 +385,15 @@ impl Renderer {
         Ok(())
     }
 
-    /// Upload a freshly decoded BGRA video frame into the reusable `wgpu::Texture` for `surface_idx`.
+    /// Upload a freshly decoded 256-byte row-aligned video frame (`NV12` Y+UV planes or `BGRA`)
+    /// directly into reusable `wgpu::Texture`s with zero per-frame staging copies or allocations.
     pub fn upload_video_frame(
         &mut self,
         surface_idx: usize,
-        width: u32,
-        height: u32,
-        bgra_pixels: &[u8],
+        frame: &VideoFrameBuffer,
         scaling: VideoScaling,
     ) {
-        if self.vram_released || width == 0 || height == 0 {
+        if self.vram_released || frame.width == 0 || frame.height == 0 {
             return;
         }
         let Some(surf) = self.surfaces.get_mut(surface_idx) else {
@@ -392,30 +403,16 @@ impl Renderer {
             return;
         };
 
-        let expected = (width as usize) * (height as usize) * 4;
-        if bgra_pixels.len() < expected {
-            return;
-        }
-
-        let need_alloc =
-            vs.texture.is_none() || vs.video_width != width || vs.video_height != height;
+        let need_alloc = vs.primary_texture.is_none()
+            || vs.uv_texture.is_none()
+            || vs.video_width != frame.width
+            || vs.video_height != frame.height
+            || vs.pixel_format != frame.format;
 
         if need_alloc {
-            let texture = self.device.create_texture(&wgpu::TextureDescriptor {
-                label: Some("OurWallpaper Video Frame Texture"),
-                size: wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Bgra8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            });
-            let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+            let (primary_tex, uv_tex) = create_video_textures(&self.device, frame);
+            let y_view = primary_tex.create_view(&wgpu::TextureViewDescriptor::default());
+            let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("Video Frame BindGroup"),
                 layout: &self.video_bgl,
@@ -426,67 +423,34 @@ impl Renderer {
                     },
                     wgpu::BindGroupEntry {
                         binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&view),
+                        resource: wgpu::BindingResource::TextureView(&y_view),
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
+                        resource: wgpu::BindingResource::TextureView(&uv_view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 3,
                         resource: wgpu::BindingResource::Sampler(&self.video_sampler),
                     },
                 ],
             });
-            vs.texture = Some(texture);
+            vs.primary_texture = Some(primary_tex);
+            vs.uv_texture = Some(uv_tex);
             vs.bind_group = Some(bind_group);
-            vs.video_width = width;
-            vs.video_height = height;
+            vs.video_width = frame.width;
+            vs.video_height = frame.height;
+            vs.pixel_format = frame.format;
         }
 
-        if let Some(ref tex) = vs.texture {
-            let unpadded_bpr = width * 4;
-            let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
-            let padded_bpr = unpadded_bpr.div_ceil(align) * align;
-
-            let upload_slice: &[u8] = if padded_bpr == unpadded_bpr {
-                &bgra_pixels[..expected]
-            } else {
-                let total_padded = (padded_bpr as usize) * (height as usize);
-                if vs.aligned_staging.len() != total_padded {
-                    vs.aligned_staging.resize(total_padded, 0);
-                }
-                let src_row = unpadded_bpr as usize;
-                let dst_row = padded_bpr as usize;
-                for y in 0..(height as usize) {
-                    let s0 = y * src_row;
-                    let d0 = y * dst_row;
-                    vs.aligned_staging[d0..d0 + src_row]
-                        .copy_from_slice(&bgra_pixels[s0..s0 + src_row]);
-                }
-                &vs.aligned_staging[..total_padded]
-            };
-
-            self.queue.write_texture(
-                wgpu::TexelCopyTextureInfo {
-                    texture: tex,
-                    mip_level: 0,
-                    origin: wgpu::Origin3d::ZERO,
-                    aspect: wgpu::TextureAspect::All,
-                },
-                upload_slice,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded_bpr),
-                    rows_per_image: Some(height),
-                },
-                wgpu::Extent3d {
-                    width,
-                    height,
-                    depth_or_array_layers: 1,
-                },
-            );
+        if let (Some(primary_tex), Some(uv_tex)) = (&vs.primary_texture, &vs.uv_texture) {
+            write_video_frame_to_textures(&self.queue, primary_tex, uv_tex, frame);
             let vu = VideoUniforms {
                 screen_size: [surf.config.width as f32, surf.config.height as f32],
-                video_size: [width as f32, height as f32],
+                video_size: [frame.width as f32, frame.height as f32],
                 scaling_mode: scaling.as_u32(),
-                _pad: [0; 3],
+                pixel_format: frame.format.uniform_code(),
+                _pad: [0; 2],
             };
             self.queue
                 .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
@@ -507,7 +471,8 @@ impl Renderer {
                 }
                 SurfaceContent::Video(vs) => {
                     vs.bind_group = None;
-                    vs.texture = None;
+                    vs.primary_texture = None;
+                    vs.uv_texture = None;
                     vs.has_frame = false;
                 }
             }
@@ -665,7 +630,8 @@ impl Renderer {
                             vs.video_height.max(1) as f32,
                         ],
                         scaling_mode: config.video_scaling.as_u32(),
-                        _pad: [0; 3],
+                        pixel_format: vs.pixel_format.uniform_code(),
+                        _pad: [0; 2],
                     };
                     self.queue
                         .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
@@ -733,7 +699,8 @@ impl Renderer {
                     screen_size: [width.max(1) as f32, height.max(1) as f32],
                     video_size: [1920.0, 1080.0],
                     scaling_mode: 0,
-                    _pad: [0; 3],
+                    pixel_format: VideoPixelFormat::Nv12.uniform_code(),
+                    _pad: [0; 2],
                 };
                 let uniform_buffer =
                     self.device
@@ -746,10 +713,11 @@ impl Renderer {
                     video_path: path.clone(),
                     video_width: 0,
                     video_height: 0,
-                    texture: None,
+                    pixel_format: VideoPixelFormat::Nv12,
+                    primary_texture: None,
+                    uv_texture: None,
                     bind_group: None,
                     uniform_buffer,
-                    aligned_staging: Vec::new(),
                     has_frame: false,
                 }))
             }
@@ -891,19 +859,242 @@ fn init_instance_and_adapter(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No compatible DX12 or Vulkan GPU adapter found")))
 }
 
-fn pick_present_mode(modes: &[wgpu::PresentMode], fps_cap: u32) -> wgpu::PresentMode {
-    if fps_cap == 0 || fps_cap > 60 {
-        if modes.contains(&wgpu::PresentMode::Mailbox) {
-            return wgpu::PresentMode::Mailbox;
-        }
-        if modes.contains(&wgpu::PresentMode::Immediate) {
-            return wgpu::PresentMode::Immediate;
-        }
+fn pick_present_mode(modes: &[wgpu::PresentMode], _fps_cap: u32) -> wgpu::PresentMode {
+    // Prefer non-blocking Mailbox (tear-free) or Immediate so multi-monitor rendering
+    // never stalls sequentially on two displays' VBlanks (which halves 60 FPS -> 30 FPS under Fifo).
+    // Exact FPS cap pacing is enforced by `HighResSleeper` in the daemon loop.
+    if modes.contains(&wgpu::PresentMode::Mailbox) {
+        return wgpu::PresentMode::Mailbox;
+    }
+    if modes.contains(&wgpu::PresentMode::Immediate) {
+        return wgpu::PresentMode::Immediate;
     }
     if modes.contains(&wgpu::PresentMode::Fifo) {
         wgpu::PresentMode::Fifo
     } else {
         modes[0]
+    }
+}
+
+/// Create reusable GPU textures matching either native `NV12` (`R8Unorm` Y + `Rg8Unorm` UV)
+/// or `BGRA` (`Bgra8Unorm` + 1x1 dummy `Rg8Unorm`).
+pub fn create_video_textures(
+    device: &wgpu::Device,
+    frame: &VideoFrameBuffer,
+) -> (wgpu::Texture, wgpu::Texture) {
+    match frame.format {
+        VideoPixelFormat::Nv12 => {
+            let y_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("OurWallpaper NV12 Y Texture"),
+                size: wgpu::Extent3d {
+                    width: frame.width.max(1),
+                    height: frame.height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::R8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let uv_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("OurWallpaper NV12 UV Texture"),
+                size: wgpu::Extent3d {
+                    width: frame.uv_width.max(1),
+                    height: frame.uv_height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            (y_tex, uv_tex)
+        }
+        VideoPixelFormat::Bgra => {
+            let bgra_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("OurWallpaper BGRA Video Texture"),
+                size: wgpu::Extent3d {
+                    width: frame.width.max(1),
+                    height: frame.height.max(1),
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Bgra8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let dummy_uv = device.create_texture(&wgpu::TextureDescriptor {
+                label: Some("OurWallpaper Dummy UV Texture"),
+                size: wgpu::Extent3d {
+                    width: 1,
+                    height: 1,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rg8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            (bgra_tex, dummy_uv)
+        }
+    }
+}
+
+/// Upload 256-byte row-aligned frame planes directly into GPU textures (zero extra staging copies).
+pub fn write_video_frame_to_textures(
+    queue: &wgpu::Queue,
+    primary_tex: &wgpu::Texture,
+    uv_tex: &wgpu::Texture,
+    frame: &VideoFrameBuffer,
+) {
+    let primary_bytes = (frame.primary_stride as usize) * (frame.height as usize);
+    if frame.primary.len() < primary_bytes || frame.primary_stride == 0 {
+        return;
+    }
+
+    queue.write_texture(
+        wgpu::TexelCopyTextureInfo {
+            texture: primary_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        &frame.primary[..primary_bytes],
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(frame.primary_stride),
+            rows_per_image: Some(frame.height),
+        },
+        wgpu::Extent3d {
+            width: frame.width,
+            height: frame.height,
+            depth_or_array_layers: 1,
+        },
+    );
+
+    if frame.format == VideoPixelFormat::Nv12 {
+        let uv_bytes = (frame.uv_stride as usize) * (frame.uv_height as usize);
+        if frame.uv.len() >= uv_bytes && frame.uv_stride > 0 && frame.uv_width > 0 && frame.uv_height > 0
+        {
+            queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: uv_tex,
+                    mip_level: 0,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &frame.uv[..uv_bytes],
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(frame.uv_stride),
+                    rows_per_image: Some(frame.uv_height),
+                },
+                wgpu::Extent3d {
+                    width: frame.uv_width,
+                    height: frame.uv_height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+    }
+}
+
+/// Headless GPU texture uploader used by `--test-youtube-qualities` to benchmark real
+/// Media Foundation NV12/BGRA decode + live `wgpu::Queue::write_texture` GPU uploads across 120 frames.
+pub struct HeadlessVideoUploader {
+    _instance: wgpu::Instance,
+    device: wgpu::Device,
+    queue: wgpu::Queue,
+    width: u32,
+    height: u32,
+    format: VideoPixelFormat,
+    primary_tex: Option<wgpu::Texture>,
+    uv_tex: Option<wgpu::Texture>,
+}
+
+impl HeadlessVideoUploader {
+    pub fn new() -> Result<Self> {
+        let mut last_err = None;
+        for backend in [wgpu::Backends::DX12, wgpu::Backends::VULKAN] {
+            let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+            desc.backends = backend;
+            desc.flags = wgpu::InstanceFlags::empty();
+            desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+            let instance = wgpu::Instance::new(desc);
+
+            let adapter_res = pollster::block_on(instance.request_adapter(
+                &wgpu::RequestAdapterOptions {
+                    power_preference: wgpu::PowerPreference::LowPower,
+                    compatible_surface: None,
+                    force_fallback_adapter: false,
+                    ..Default::default()
+                },
+            ));
+            match adapter_res {
+                Ok(adapter) => {
+                    let (device, queue) =
+                        pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                            label: Some("OurWallpaper Headless Video Uploader"),
+                            required_features: wgpu::Features::empty(),
+                            required_limits: wgpu::Limits::downlevel_defaults()
+                                .using_resolution(adapter.limits()),
+                            memory_hints: wgpu::MemoryHints::MemoryUsage,
+                            ..Default::default()
+                        }))?;
+                    return Ok(Self {
+                        _instance: instance,
+                        device,
+                        queue,
+                        width: 0,
+                        height: 0,
+                        format: VideoPixelFormat::Nv12,
+                        primary_tex: None,
+                        uv_tex: None,
+                    });
+                }
+                Err(err) => last_err = Some(anyhow::anyhow!("{backend:?}: {err}")),
+            }
+        }
+        Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No compatible GPU adapter found")))
+    }
+
+    pub fn upload(&mut self, frame: &VideoFrameBuffer) {
+        if frame.width == 0 || frame.height == 0 {
+            return;
+        }
+        let need_alloc = self.primary_tex.is_none()
+            || self.uv_tex.is_none()
+            || self.width != frame.width
+            || self.height != frame.height
+            || self.format != frame.format;
+        if need_alloc {
+            let (p, uv) = create_video_textures(&self.device, frame);
+            self.primary_tex = Some(p);
+            self.uv_tex = Some(uv);
+            self.width = frame.width;
+            self.height = frame.height;
+            self.format = frame.format;
+        }
+        if let (Some(p), Some(uv)) = (&self.primary_tex, &self.uv_tex) {
+            write_video_frame_to_textures(&self.queue, p, uv, frame);
+            self.queue.submit(std::iter::empty());
+        }
+    }
+
+    pub fn clear_textures(&mut self) {
+        self.primary_tex = None;
+        self.uv_tex = None;
+        self.width = 0;
+        self.height = 0;
+        let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
     }
 }
 

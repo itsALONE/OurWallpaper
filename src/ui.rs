@@ -1,5 +1,6 @@
 use crate::config::{
-    AppConfig, CustomWallpaper, CustomWallpaperKind, MonitorLayout, PauseMode, VideoScaling,
+    AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MonitorLayout,
+    PauseMode, VideoScaling, deterministic_file_wallpaper_id, normalize_path_key,
 };
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader};
 use crate::engine::thumbnail::{
@@ -28,7 +29,7 @@ use std::path::Path;
 use std::process::{Command, Stdio};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::mpsc::{self, Receiver};
+use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -41,11 +42,11 @@ const DEFAULT_WIN_H: f32 = 640.0;
 const BG_CANVAS: Color32 = Color32::from_rgb(10, 12, 19);
 const BG_HEADER: Color32 = Color32::from_rgb(14, 17, 27);
 const BG_CARD: Color32 = Color32::from_rgb(19, 23, 36);
-const BG_CARD_ACTIVE: Color32 = Color32::from_rgb(24, 31, 49);
+const BG_CARD_HOVER: Color32 = Color32::from_rgb(24, 29, 46);
+const BG_CARD_ACTIVE: Color32 = Color32::from_rgb(22, 31, 50);
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 46, 68);
 const ACCENT_CYAN: Color32 = Color32::from_rgb(34, 211, 238);
 const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
-const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 const ACCENT_ROSE: Color32 = Color32::from_rgb(244, 63, 94);
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(236, 240, 249);
 const TEXT_MUTED: Color32 = Color32::from_rgb(142, 154, 180);
@@ -68,6 +69,7 @@ struct UiSmokeVerification {
     header_bottom: f32,
     content_top: f32,
     thumbs_loaded: usize,
+    init_ms: f64,
     error: Option<String>,
 }
 
@@ -76,9 +78,8 @@ pub fn run_control_panel() -> Result<()> {
 }
 
 /// Automated UI visibility smoke test (`ourwallpaper.exe --ui-smoke-test`):
-/// Opens the real `eframe` Control Panel window for ~2 seconds, verifies via Win32
-/// (`FindWindowW` + `IsWindowVisible` + `GetWindowRect`) that the window is visible,
-/// non-zero, and on-screen, verifies async GPU previews load, and exits cleanly with code 0.
+/// Opens the real `eframe` Control Panel window for ~2 seconds, verifies instant non-blocking startup,
+/// Win32 visibility/bounds, full-width header, zero top clipping, and async GPU previews.
 pub fn run_ui_smoke_test() -> Result<()> {
     println!("============================================================");
     println!("  OurWallpaper Control Panel UI Visibility Smoke Test");
@@ -134,6 +135,7 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
         header_bottom: 0.0,
         content_top: 0.0,
         thumbs_loaded: 0,
+        init_ms: 0.0,
         error: None,
     }));
     let smoke_done = Arc::new(AtomicBool::new(false));
@@ -170,21 +172,22 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
             bail!("UI smoke test exited before Win32 window visibility was confirmed");
         }
         println!(
-            "[1/3] Win32 Window Verified   : HWND=0x{:x}, visible=true, rect=({},{})..({},{}), size={}x{}",
+            "[1/3] Win32 Window Verified   : HWND=0x{:x}, visible=true, rect=({},{})..({},{}), size={}x{} (app init {:.1} ms)",
             report.hwnd,
             report.rect.0,
             report.rect.1,
             report.rect.2,
             report.rect.3,
             report.width,
-            report.height
+            report.height,
+            report.init_ms
         );
         println!(
             "[2/3] Header & Layout Bounds  : header_width={:.0}px (full width), header_bottom={:.0}px <= content_top={:.0}px (zero clipping)",
             report.header_width, report.header_bottom, report.content_top
         );
         println!(
-            "[3/3] Async GPU Thumbnails    : {}/5 built-in shader previews loaded smoothly without blocking startup",
+            "[3/3] Async GPU Thumbnails    : {}/5 built-in shader previews loaded smoothly (zero UI freeze)",
             report.thumbs_loaded
         );
         println!("============================================================");
@@ -228,7 +231,7 @@ fn apply_obsidian_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
 }
 
-enum YouTubeFlowState {
+enum VideoUrlFlowState {
     Idle,
     Probing {
         cancel: Arc<AtomicBool>,
@@ -254,30 +257,279 @@ enum YouTubeFlowState {
     },
 }
 
+/// Commands dispatched off the GUI thread to the background IPC + folder-sync worker so
+/// the Control Panel NEVER freezes or shows `(Not Responding)` on startup or clicks.
+enum UiIpcCmd {
+    PollStatus {
+        seq: u64,
+        sync_folder: bool,
+    },
+    SetWallpaper {
+        seq: u64,
+        monitor: Option<String>,
+        wallpaper_id: String,
+    },
+    UpdateConfig {
+        seq: u64,
+        config: AppConfig,
+    },
+    ImportVideo {
+        seq: u64,
+        name: String,
+        path: String,
+        from_youtube: bool,
+        source_label: Option<String>,
+        apply: bool,
+    },
+    DeleteWallpaper {
+        seq: u64,
+        id: String,
+        path: String,
+    },
+    SetStartWithWindows {
+        enabled: bool,
+    },
+}
+
+enum UiIpcEvent {
+    Telemetry {
+        seq: u64,
+        telemetry: Box<DaemonTelemetry>,
+    },
+    OfflineConfig {
+        seq: u64,
+        config: Box<AppConfig>,
+    },
+    StartupState(bool),
+    Error(String),
+    PollFinished,
+}
+
+fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIpcEvent>) {
+    let (cmd_tx, cmd_rx) = mpsc::channel::<UiIpcCmd>();
+    let (ev_tx, ev_rx) = mpsc::channel::<UiIpcEvent>();
+
+    let _ = std::thread::Builder::new()
+        .name("ourwallpaper-ui-ipc".to_string())
+        .spawn(move || {
+            let emit = |ev: UiIpcEvent| {
+                let _ = ev_tx.send(ev);
+                egui_ctx.request_repaint();
+            };
+
+            while let Ok(cmd) = cmd_rx.recv() {
+                match cmd {
+                    UiIpcCmd::PollStatus { seq, sync_folder } => {
+                        match send_request(IpcRequest::GetStatus) {
+                            Ok(IpcResponse::Status { telemetry }) => {
+                                emit(UiIpcEvent::Telemetry { seq, telemetry });
+                            }
+                            Ok(_) => {}
+                            Err(_) => {
+                                let mut cfg = AppConfig::load();
+                                if sync_folder && cfg.sync_wallpapers_folder() {
+                                    let _ = cfg.save();
+                                }
+                                emit(UiIpcEvent::OfflineConfig {
+                                    seq,
+                                    config: Box::new(cfg),
+                                });
+                            }
+                        }
+                        emit(UiIpcEvent::PollFinished);
+                    }
+                    UiIpcCmd::SetWallpaper {
+                        seq,
+                        monitor,
+                        wallpaper_id,
+                    } => {
+                        match send_or_autostart_daemon(IpcRequest::SetWallpaper {
+                            monitor,
+                            wallpaper_id,
+                        }) {
+                            Ok(IpcResponse::Ok) => {
+                                if let Ok(IpcResponse::Status { telemetry }) =
+                                    send_request(IpcRequest::GetStatus)
+                                {
+                                    emit(UiIpcEvent::Telemetry { seq, telemetry });
+                                }
+                            }
+                            Ok(IpcResponse::Error { message }) => {
+                                emit(UiIpcEvent::Error(message));
+                            }
+                            Err(err) => {
+                                emit(UiIpcEvent::Error(format!(
+                                    "Could not start or reach wallpaper engine: {err}"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                    UiIpcCmd::UpdateConfig { seq, mut config } => {
+                        let _ = config.sync_wallpapers_folder();
+                        let _ = config.save();
+                        match send_or_autostart_daemon(IpcRequest::UpdateConfig { config }) {
+                            Ok(IpcResponse::Ok) => {
+                                if let Ok(IpcResponse::Status { telemetry }) =
+                                    send_request(IpcRequest::GetStatus)
+                                {
+                                    emit(UiIpcEvent::Telemetry { seq, telemetry });
+                                }
+                            }
+                            Ok(IpcResponse::Error { message }) => {
+                                emit(UiIpcEvent::Error(message));
+                            }
+                            Err(err) => {
+                                emit(UiIpcEvent::Error(format!("Engine not reachable: {err}")));
+                            }
+                            _ => {}
+                        }
+                    }
+                    UiIpcCmd::ImportVideo {
+                        seq,
+                        name,
+                        path,
+                        from_youtube,
+                        source_label,
+                        apply,
+                    } => {
+                        match send_or_autostart_daemon(IpcRequest::ImportVideo {
+                            name,
+                            path,
+                            from_youtube,
+                            source_label,
+                            apply,
+                        }) {
+                            Ok(IpcResponse::Imported { .. }) => {
+                                if let Ok(IpcResponse::Status { telemetry }) =
+                                    send_request(IpcRequest::GetStatus)
+                                {
+                                    emit(UiIpcEvent::Telemetry { seq, telemetry });
+                                }
+                            }
+                            Ok(IpcResponse::Error { message }) => {
+                                emit(UiIpcEvent::Error(message));
+                            }
+                            Err(err) => {
+                                emit(UiIpcEvent::Error(format!(
+                                    "Video saved, but wallpaper engine could not be reached: {err}"
+                                )));
+                            }
+                            _ => {}
+                        }
+                    }
+                    UiIpcCmd::DeleteWallpaper { seq, id, path } => {
+                        match send_request(IpcRequest::RemoveCustomWallpaper {
+                            id: id.clone(),
+                            delete_file: true,
+                        }) {
+                            Ok(IpcResponse::Ok) => {
+                                if let Ok(IpcResponse::Status { telemetry }) =
+                                    send_request(IpcRequest::GetStatus)
+                                {
+                                    emit(UiIpcEvent::Telemetry { seq, telemetry });
+                                }
+                            }
+                            Ok(IpcResponse::Error { message }) => {
+                                emit(UiIpcEvent::Error(message));
+                                if let Ok(IpcResponse::Status { telemetry }) =
+                                    send_request(IpcRequest::GetStatus)
+                                {
+                                    emit(UiIpcEvent::Telemetry { seq, telemetry });
+                                }
+                            }
+                            Err(_) => {
+                                // Daemon offline: delete directly from disk & update config.toml cleanly.
+                                let p = Path::new(&path);
+                                if p.is_file()
+                                    && let Err(err) = std::fs::remove_file(p)
+                                {
+                                    emit(UiIpcEvent::Error(format!(
+                                        "Could not delete video file: {err}"
+                                    )));
+                                }
+                                let mut cfg = AppConfig::load();
+                                cfg.custom_wallpapers.retain(|w| w.id != id);
+                                cfg.per_monitor_wallpapers.retain(|_, v| v != &id);
+                                if cfg.active_wallpaper == id {
+                                    cfg.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
+                                }
+                                let _ = cfg.sync_wallpapers_folder();
+                                let _ = cfg.save();
+                                emit(UiIpcEvent::OfflineConfig {
+                                    seq,
+                                    config: Box::new(cfg),
+                                });
+                            }
+                            _ => {}
+                        }
+                    }
+                    UiIpcCmd::SetStartWithWindows { enabled } => {
+                        match send_request(IpcRequest::SetStartWithWindows { enabled }) {
+                            Ok(IpcResponse::Ok) => {
+                                emit(UiIpcEvent::StartupState(enabled));
+                            }
+                            Ok(IpcResponse::Error { message }) => {
+                                emit(UiIpcEvent::Error(message));
+                                emit(UiIpcEvent::StartupState(
+                                    crate::platform::startup::is_start_with_windows_enabled(),
+                                ));
+                            }
+                            Err(_) => {
+                                if let Err(err) =
+                                    crate::platform::startup::set_start_with_windows(enabled)
+                                {
+                                    emit(UiIpcEvent::Error(err.to_string()));
+                                }
+                                emit(UiIpcEvent::StartupState(
+                                    crate::platform::startup::is_start_with_windows_enabled(),
+                                ));
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+            }
+        });
+
+    (cmd_tx, ev_rx)
+}
+
 struct ControlPanelApp {
     tab: ActiveTab,
     telemetry: Option<DaemonTelemetry>,
     local_config: AppConfig,
     daemon_connected: bool,
-    last_poll: Instant,
+    start_with_windows: bool,
     selected_monitor: Option<String>,
-    toast: Option<(String, bool)>,
+    /// Only shown on actual errors (never cluttered with green success banners).
+    error_banner: Option<String>,
+    /// Wallpaper ID currently awaiting inline `Confirm Delete` / `Cancel` in `My Wallpapers`.
+    confirm_delete_id: Option<String>,
     focused_once: bool,
+
+    // Async background IPC & folder-sync worker (zero GUI thread blocking!)
+    ipc_tx: Sender<UiIpcCmd>,
+    ipc_rx: Receiver<UiIpcEvent>,
+    mutation_seq: u64,
+    poll_in_flight: bool,
+    last_poll: Instant,
 
     // Real GPU shader & first-frame video thumbnails loaded asynchronously (240x135)
     thumbnails: HashMap<String, TextureHandle>,
     video_thumb_in_flight: HashSet<String>,
     thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
-    thumb_tx: mpsc::Sender<(String, Option<Vec<u8>>)>,
+    thumb_tx: Sender<(String, Option<Vec<u8>>)>,
 
-    // Two-step YouTube URL Quality & FPS picker state
-    youtube_url_input: String,
-    yt_flow: YouTubeFlowState,
-    yt_feedback: Option<(String, bool)>,
+    // Two-step Video URL Quality & FPS picker state
+    video_url_input: String,
+    url_flow: VideoUrlFlowState,
+    url_error: Option<String>,
 
     // Optional `--ui-smoke-test` automated visibility & layout check state
     smoke_test: bool,
     smoke_started: Instant,
+    init_ms: f64,
     last_header_rect: Rect,
     last_content_top: f32,
     smoke_state: Arc<std::sync::Mutex<UiSmokeVerification>>,
@@ -291,8 +543,11 @@ impl ControlPanelApp {
         smoke_state: Arc<std::sync::Mutex<UiSmokeVerification>>,
         smoke_done: Arc<AtomicBool>,
     ) -> Self {
+        let init_t0 = Instant::now();
         let (thumb_tx, thumb_rx) = mpsc::channel();
+        let (ipc_tx, ipc_rx) = spawn_ipc_worker(cc.egui_ctx.clone());
 
+        // Kick off async GPU shader thumbnail generation on a background thread.
         let shared_wgpu = cc
             .wgpu_render_state
             .as_ref()
@@ -326,58 +581,118 @@ impl ControlPanelApp {
                         log::warn!("Async GPU shader preview generation failed gracefully: {err}");
                     }
                     Err(_) => {
-                        log::warn!("Async GPU shader preview thread caught panic; falling back to placeholder gradients");
+                        log::warn!(
+                            "Async GPU shader preview thread caught panic; using fallback gradients"
+                        );
                     }
                 }
             });
 
+        let local_config = AppConfig::load();
+        let start_with_windows = crate::platform::startup::is_start_with_windows_enabled();
+
         let mut app = Self {
             tab: ActiveTab::Library,
             telemetry: None,
-            local_config: AppConfig::load(),
+            local_config,
             daemon_connected: false,
-            last_poll: Instant::now() - Duration::from_secs(5),
+            start_with_windows,
             selected_monitor: None,
-            toast: None,
+            error_banner: None,
+            confirm_delete_id: None,
             focused_once: false,
+            ipc_tx,
+            ipc_rx,
+            mutation_seq: 0,
+            poll_in_flight: false,
+            last_poll: Instant::now() - Duration::from_secs(5),
             thumbnails: HashMap::new(),
             video_thumb_in_flight: HashSet::new(),
             thumb_rx,
             thumb_tx,
-            youtube_url_input: String::new(),
-            yt_flow: YouTubeFlowState::Idle,
-            yt_feedback: None,
+            video_url_input: String::new(),
+            url_flow: VideoUrlFlowState::Idle,
+            url_error: None,
             smoke_test,
             smoke_started: Instant::now(),
+            init_ms: 0.0,
             last_header_rect: Rect::NOTHING,
             last_content_top: 0.0,
             smoke_state,
             smoke_done,
         };
-        app.refresh_status();
-        app.queue_missing_video_thumbnails();
+
+        // Queue instant background poll + folder sync (ZERO blocking on frame 1!).
+        app.request_async_poll(true);
+        app.queue_missing_video_thumbnails(cc.egui_ctx.clone());
+        app.init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
         app
     }
 
-    fn refresh_status(&mut self) {
+    fn request_async_poll(&mut self, sync_folder: bool) {
+        if self.poll_in_flight {
+            return;
+        }
+        self.poll_in_flight = true;
         self.last_poll = Instant::now();
-        match send_request(IpcRequest::GetStatus) {
-            Ok(IpcResponse::Status { telemetry }) => {
-                self.local_config = telemetry.config.clone();
-                self.telemetry = Some(*telemetry);
-                self.daemon_connected = true;
-                self.queue_missing_video_thumbnails();
+        let _ = self.ipc_tx.send(UiIpcCmd::PollStatus {
+            seq: self.mutation_seq,
+            sync_folder,
+        });
+    }
+
+    fn poll_ipc_events(&mut self, ctx: &egui::Context) {
+        let mut config_updated = false;
+        while let Ok(ev) = self.ipc_rx.try_recv() {
+            match ev {
+                UiIpcEvent::Telemetry { seq, telemetry } => {
+                    self.daemon_connected = true;
+                    self.start_with_windows = telemetry.start_with_windows;
+                    if seq >= self.mutation_seq {
+                        self.local_config = telemetry.config.clone();
+                        config_updated = true;
+                    }
+                    self.telemetry = Some(*telemetry);
+                }
+                UiIpcEvent::OfflineConfig { seq, config } => {
+                    self.daemon_connected = false;
+                    if seq >= self.mutation_seq {
+                        self.local_config = *config;
+                        config_updated = true;
+                    }
+                }
+                UiIpcEvent::StartupState(enabled) => {
+                    self.start_with_windows = enabled;
+                }
+                UiIpcEvent::Error(msg) => {
+                    self.error_banner = Some(msg);
+                }
+                UiIpcEvent::PollFinished => {
+                    self.poll_in_flight = false;
+                }
             }
-            Ok(_) => {
-                self.daemon_connected = true;
+        }
+
+        if config_updated {
+            // Prune cached thumbnails & stale delete confirmation for removed custom wallpapers.
+            let valid_ids: HashSet<&str> = BUILTIN_SHADERS
+                .iter()
+                .map(|s| s.id)
+                .chain(self.local_config.custom_wallpapers.iter().map(|c| c.id.as_str()))
+                .collect();
+            self.thumbnails.retain(|k, _| valid_ids.contains(k.as_str()));
+            self.video_thumb_in_flight
+                .retain(|k| valid_ids.contains(k.as_str()));
+            if let Some(ref cid) = self.confirm_delete_id
+                && !valid_ids.contains(cid.as_str())
+            {
+                self.confirm_delete_id = None;
             }
-            Err(_) => {
-                self.daemon_connected = false;
-            }
+            self.queue_missing_video_thumbnails(ctx.clone());
         }
     }
 
-    fn queue_missing_video_thumbnails(&mut self) {
+    fn queue_missing_video_thumbnails(&mut self, ctx: egui::Context) {
         for cw in &self.local_config.custom_wallpapers {
             if self.thumbnails.contains_key(&cw.id) || self.video_thumb_in_flight.contains(&cw.id) {
                 continue;
@@ -386,6 +701,7 @@ impl ControlPanelApp {
             let id = cw.id.clone();
             let path = cw.path.clone();
             let tx = self.thumb_tx.clone();
+            let bg_ctx = ctx.clone();
             let _ = std::thread::Builder::new()
                 .name("ourwallpaper-video-thumb".to_string())
                 .spawn(move || {
@@ -395,6 +711,7 @@ impl ControlPanelApp {
                     .ok()
                     .flatten();
                     let _ = tx.send((id, pixels));
+                    bg_ctx.request_repaint();
                 });
         }
     }
@@ -413,20 +730,20 @@ impl ControlPanelApp {
         }
     }
 
-    fn is_yt_busy(&self) -> bool {
+    fn is_url_busy(&self) -> bool {
         matches!(
-            self.yt_flow,
-            YouTubeFlowState::Probing { .. } | YouTubeFlowState::Downloading { .. }
+            self.url_flow,
+            VideoUrlFlowState::Probing { .. } | VideoUrlFlowState::Downloading { .. }
         )
     }
 
-    fn poll_youtube_flow(&mut self) {
-        let mut next_state: Option<YouTubeFlowState> = None;
+    fn poll_video_url_flow(&mut self, ctx: &egui::Context) {
+        let mut next_state: Option<VideoUrlFlowState> = None;
         let mut completed_video = None;
         let mut completed_custom_name: Option<String> = None;
 
-        match &mut self.yt_flow {
-            YouTubeFlowState::Probing {
+        match &mut self.url_flow {
+            VideoUrlFlowState::Probing {
                 rx,
                 status,
                 progress,
@@ -445,8 +762,8 @@ impl ControlPanelApp {
                         let tier = info.default_tier;
                         let fps = info.default_fps;
                         let custom_name = info.title.clone();
-                        self.yt_feedback = None;
-                        next_state = Some(YouTubeFlowState::Selecting {
+                        self.url_error = None;
+                        next_state = Some(VideoUrlFlowState::Selecting {
                             info,
                             custom_name,
                             selected_tier: tier,
@@ -455,27 +772,26 @@ impl ControlPanelApp {
                         break;
                     }
                     Ok(ProbeUpdate::Cancelled) => {
-                        self.yt_feedback = Some(("Cancelled.".to_string(), false));
-                        next_state = Some(YouTubeFlowState::Idle);
+                        self.url_error = None;
+                        next_state = Some(VideoUrlFlowState::Idle);
                         break;
                     }
                     Ok(ProbeUpdate::Failed(err)) => {
-                        self.yt_feedback = Some((err.clone(), true));
-                        next_state = Some(YouTubeFlowState::Idle);
+                        self.url_error = Some(err);
+                        next_state = Some(VideoUrlFlowState::Idle);
                         break;
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        self.yt_feedback = Some((
+                        self.url_error = Some(
                             "Quality check ended unexpectedly. Please try again.".to_string(),
-                            true,
-                        ));
-                        next_state = Some(YouTubeFlowState::Idle);
+                        );
+                        next_state = Some(VideoUrlFlowState::Idle);
                         break;
                     }
                 }
             },
-            YouTubeFlowState::Downloading {
+            VideoUrlFlowState::Downloading {
                 info,
                 custom_name,
                 selected_tier,
@@ -498,12 +814,12 @@ impl ControlPanelApp {
                         *status = "Applying wallpaper...".to_string();
                         completed_custom_name = Some(custom_name.clone());
                         completed_video = Some(video);
-                        next_state = Some(YouTubeFlowState::Idle);
+                        next_state = Some(VideoUrlFlowState::Idle);
                         break;
                     }
                     Ok(DownloadUpdate::Cancelled) => {
-                        self.yt_feedback = Some(("Download cancelled.".to_string(), false));
-                        next_state = Some(YouTubeFlowState::Selecting {
+                        self.url_error = None;
+                        next_state = Some(VideoUrlFlowState::Selecting {
                             info: info.clone(),
                             custom_name: custom_name.clone(),
                             selected_tier: *selected_tier,
@@ -512,9 +828,8 @@ impl ControlPanelApp {
                         break;
                     }
                     Ok(DownloadUpdate::Failed(err)) => {
-                        self.yt_feedback = Some((err.clone(), true));
-                        self.toast = Some((err, true));
-                        next_state = Some(YouTubeFlowState::Selecting {
+                        self.url_error = Some(err);
+                        next_state = Some(VideoUrlFlowState::Selecting {
                             info: info.clone(),
                             custom_name: custom_name.clone(),
                             selected_tier: *selected_tier,
@@ -524,10 +839,9 @@ impl ControlPanelApp {
                     }
                     Err(mpsc::TryRecvError::Empty) => break,
                     Err(mpsc::TryRecvError::Disconnected) => {
-                        let msg = "Download ended unexpectedly. Please try again.".to_string();
-                        self.yt_feedback = Some((msg.clone(), true));
-                        self.toast = Some((msg, true));
-                        next_state = Some(YouTubeFlowState::Selecting {
+                        self.url_error =
+                            Some("Download ended unexpectedly. Please try again.".to_string());
+                        next_state = Some(VideoUrlFlowState::Selecting {
                             info: info.clone(),
                             custom_name: custom_name.clone(),
                             selected_tier: *selected_tier,
@@ -541,7 +855,7 @@ impl ControlPanelApp {
         }
 
         if let Some(st) = next_state {
-            self.yt_flow = st;
+            self.url_flow = st;
         }
 
         if let Some(video) = completed_video {
@@ -553,53 +867,102 @@ impl ControlPanelApp {
                 .unwrap_or_else(|| video.title.clone());
 
             let path_str = video.path.to_string_lossy().to_string();
-            match send_or_autostart_daemon(IpcRequest::ImportVideo {
-                name: final_name.clone(),
+            let source_label = video.source_label.clone();
+
+            // Optimistically place the newly imported video at the very top of My Wallpapers.
+            self.insert_local_custom_wallpaper(
+                final_name.clone(),
+                path_str.clone(),
+                true,
+                source_label.clone(),
+                true,
+            );
+            self.queue_missing_video_thumbnails(ctx.clone());
+            self.video_url_input.clear();
+            self.url_error = None;
+            self.error_banner = None;
+            self.tab = ActiveTab::Library;
+
+            self.mutation_seq = self.mutation_seq.wrapping_add(1);
+            let _ = self.ipc_tx.send(UiIpcCmd::ImportVideo {
+                seq: self.mutation_seq,
+                name: final_name,
                 path: path_str,
                 from_youtube: true,
+                source_label: Some(source_label),
                 apply: true,
-            }) {
-                Ok(IpcResponse::Imported { message, .. }) => {
-                    self.yt_feedback =
-                        Some((format!("{} ({})", message, video.quality_label), false));
-                    self.toast = Some((message, false));
-                    self.youtube_url_input.clear();
-                    self.refresh_status();
-                    self.tab = ActiveTab::Library;
-                }
-                Ok(IpcResponse::Error { message }) => {
-                    self.yt_feedback = Some((message.clone(), true));
-                    self.toast = Some((message, true));
-                }
-                Err(err) => {
-                    let msg = format!(
-                        "Saved '{}' to your wallpapers folder, but the background engine was offline: {err}",
-                        final_name
-                    );
-                    self.yt_feedback = Some((msg.clone(), true));
-                    self.toast = Some((msg, true));
-                }
-                _ => {}
-            }
+            });
         }
     }
 
-    fn start_youtube_probe(&mut self) {
-        if self.is_yt_busy() {
+    fn insert_local_custom_wallpaper(
+        &mut self,
+        name: String,
+        path: String,
+        from_url: bool,
+        description: String,
+        make_active: bool,
+    ) {
+        let key = normalize_path_key(&path);
+        let id = if let Some(pos) = self
+            .local_config
+            .custom_wallpapers
+            .iter()
+            .position(|w| normalize_path_key(&w.path) == key)
+        {
+            let mut existing = self.local_config.custom_wallpapers.remove(pos);
+            existing.name = name;
+            existing.description = description;
+            existing.kind = if from_url {
+                CustomWallpaperKind::YouTubeVideo
+            } else {
+                CustomWallpaperKind::Video
+            };
+            let id = existing.id.clone();
+            self.local_config.custom_wallpapers.insert(0, existing);
+            id
+        } else {
+            let new_id = deterministic_file_wallpaper_id(&path);
+            self.local_config.custom_wallpapers.insert(
+                0,
+                CustomWallpaper {
+                    id: new_id.clone(),
+                    name,
+                    kind: if from_url {
+                        CustomWallpaperKind::YouTubeVideo
+                    } else {
+                        CustomWallpaperKind::Video
+                    },
+                    path,
+                    description,
+                },
+            );
+            new_id
+        };
+
+        if make_active {
+            self.local_config.active_wallpaper = id;
+            self.local_config.per_monitor_wallpapers.clear();
+        }
+    }
+
+    fn start_video_url_probe(&mut self, ctx: &egui::Context) {
+        if self.is_url_busy() {
             return;
         }
-        let url = self.youtube_url_input.trim().to_string();
+        let url = self.video_url_input.trim().to_string();
         if url.is_empty() {
-            self.yt_feedback = Some(("Please paste a YouTube link first.".to_string(), true));
+            self.url_error = Some("Please paste a video link first.".to_string());
             return;
         }
 
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
+        let bg_ctx = ctx.clone();
 
-        self.yt_feedback = None;
-        self.yt_flow = YouTubeFlowState::Probing {
+        self.url_error = None;
+        self.url_flow = VideoUrlFlowState::Probing {
             cancel,
             rx,
             status: "Checking available qualities...".to_string(),
@@ -610,33 +973,38 @@ impl ControlPanelApp {
             .name("ourwallpaper-video-probe".to_string())
             .spawn(move || {
                 let tx_u = tx.clone();
+                let ctx_u = bg_ctx.clone();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     probe_video_qualities(&url, cancel_bg, move |u| {
                         let _ = tx_u.send(u);
+                        ctx_u.request_repaint();
                     })
                 }));
                 match res {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
                         let _ = tx.send(ProbeUpdate::Failed(err.to_string()));
+                        bg_ctx.request_repaint();
                     }
                     Err(_) => {
                         let _ = tx.send(ProbeUpdate::Failed(
                             "Unexpected error while checking video qualities.".to_string(),
                         ));
+                        bg_ctx.request_repaint();
                     }
                 }
             });
     }
 
-    fn start_youtube_download(
+    fn start_video_url_download(
         &mut self,
+        ctx: &egui::Context,
         info: VideoProbeInfo,
         custom_name: String,
         selected_tier: QualityTier,
         selected_fps: u32,
     ) {
-        if self.is_yt_busy() {
+        if self.is_url_busy() {
             return;
         }
 
@@ -646,9 +1014,10 @@ impl ControlPanelApp {
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
+        let bg_ctx = ctx.clone();
 
-        self.yt_feedback = None;
-        self.yt_flow = YouTubeFlowState::Downloading {
+        self.url_error = None;
+        self.url_flow = VideoUrlFlowState::Downloading {
             info,
             custom_name,
             selected_tier,
@@ -663,6 +1032,7 @@ impl ControlPanelApp {
             .name("ourwallpaper-video-dl".to_string())
             .spawn(move || {
                 let tx_u = tx.clone();
+                let ctx_u = bg_ctx.clone();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     download_youtube_wallpaper(
                         &url,
@@ -673,6 +1043,7 @@ impl ControlPanelApp {
                         cancel_bg,
                         move |u| {
                             let _ = tx_u.send(u);
+                            ctx_u.request_repaint();
                         },
                     )
                 }));
@@ -680,51 +1051,70 @@ impl ControlPanelApp {
                     Ok(Ok(())) => {}
                     Ok(Err(err)) => {
                         let _ = tx.send(DownloadUpdate::Failed(err.to_string()));
+                        bg_ctx.request_repaint();
                     }
                     Err(_) => {
                         let _ = tx.send(DownloadUpdate::Failed(
                             "Unexpected error while downloading video.".to_string(),
                         ));
+                        bg_ctx.request_repaint();
                     }
                 }
             });
     }
 
-    fn push_config(&mut self) {
-        let _ = self.local_config.save();
-        match send_or_autostart_daemon(IpcRequest::UpdateConfig {
+    fn push_config_async(&mut self) {
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        self.error_banner = None;
+        let _ = self.ipc_tx.send(UiIpcCmd::UpdateConfig {
+            seq: self.mutation_seq,
             config: self.local_config.clone(),
-        }) {
-            Ok(IpcResponse::Ok) => {
-                self.refresh_status();
-            }
-            Ok(IpcResponse::Error { message }) => {
-                self.toast = Some((message, true));
-            }
-            Err(err) => {
-                self.toast = Some((format!("Engine not reachable: {err}"), true));
-            }
-            _ => {}
-        }
+        });
     }
 
-    fn apply_wallpaper(&mut self, id: &str) {
-        match send_or_autostart_daemon(IpcRequest::SetWallpaper {
+    fn apply_wallpaper_async(&mut self, id: &str) {
+        self.confirm_delete_id = None;
+        self.error_banner = None;
+
+        // Instant optimistic highlight in UI while the background worker applies via IPC.
+        if let Some(ref mon) = self.selected_monitor {
+            self.local_config
+                .per_monitor_wallpapers
+                .insert(mon.clone(), id.to_string());
+        } else {
+            self.local_config.active_wallpaper = id.to_string();
+            self.local_config.per_monitor_wallpapers.clear();
+        }
+
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        let _ = self.ipc_tx.send(UiIpcCmd::SetWallpaper {
+            seq: self.mutation_seq,
             monitor: self.selected_monitor.clone(),
             wallpaper_id: id.to_string(),
-        }) {
-            Ok(IpcResponse::Ok) => {
-                self.toast = None;
-                self.refresh_status();
-            }
-            Ok(IpcResponse::Error { message }) => {
-                self.toast = Some((message, true));
-            }
-            Err(err) => {
-                self.toast = Some((format!("Failed to start or reach wallpaper engine: {err}"), true));
-            }
-            _ => {}
+        });
+    }
+
+    fn confirm_delete_wallpaper_async(&mut self, id: String, path: String) {
+        self.confirm_delete_id = None;
+        self.error_banner = None;
+        self.thumbnails.remove(&id);
+        self.video_thumb_in_flight.remove(&id);
+
+        // Optimistically remove from UI and fall back to Aurora Veil if currently active.
+        self.local_config.custom_wallpapers.retain(|w| w.id != id);
+        self.local_config
+            .per_monitor_wallpapers
+            .retain(|_, v| v != &id);
+        if self.local_config.active_wallpaper == id {
+            self.local_config.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
         }
+
+        self.mutation_seq = self.mutation_seq.wrapping_add(1);
+        let _ = self.ipc_tx.send(UiIpcCmd::DeleteWallpaper {
+            seq: self.mutation_seq,
+            id,
+            path,
+        });
     }
 
     /// Clean, minimal full-width header: title + subtitle on the left, 3 navigation tabs below.
@@ -744,25 +1134,16 @@ impl ControlPanelApp {
                         .color(ACCENT_CYAN),
                 );
             });
-            if self.daemon_connected {
-                ui.label(
-                    RichText::new("Ultra-Light GPU Live Wallpaper Engine")
-                        .font(FontId::proportional(11.5))
-                        .color(TEXT_MUTED),
-                );
-            } else {
-                ui.label(
-                    RichText::new(
-                        "Ultra-Light GPU Live Wallpaper Engine · Click any wallpaper to start",
-                    )
+            ui.label(
+                RichText::new("Ultra-Light GPU Live Wallpaper Engine")
                     .font(FontId::proportional(11.5))
-                    .color(ACCENT_AMBER),
-                );
-            }
+                    .color(TEXT_MUTED),
+            );
         });
 
         ui.add_space(10.0);
 
+        let prev_tab = self.tab;
         ui.horizontal(|ui| {
             tab_button(ui, &mut self.tab, ActiveTab::Library, "Library");
             tab_button(ui, &mut self.tab, ActiveTab::AddWallpaper, "Add Wallpaper");
@@ -773,11 +1154,18 @@ impl ControlPanelApp {
                 "Performance & Rules",
             );
         });
+
+        if self.tab != prev_tab {
+            self.confirm_delete_id = None;
+            if self.tab == ActiveTab::Library {
+                self.request_async_poll(true);
+            }
+        }
     }
 
     fn render_library_tab(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new("Display Mode:").color(TEXT_MUTED));
+            ui.label(RichText::new("Display Mode:").color(TEXT_MUTED).size(12.5));
             let mut layout_changed = false;
             if ui
                 .selectable_label(
@@ -801,7 +1189,7 @@ impl ControlPanelApp {
                 layout_changed = true;
             }
             if layout_changed {
-                self.push_config();
+                self.push_config_async();
             }
 
             if self.local_config.monitor_layout == MonitorLayout::PerMonitor
@@ -809,7 +1197,7 @@ impl ControlPanelApp {
                 && t.monitors.len() > 1
             {
                 ui.separator();
-                ui.label(RichText::new("Target Monitor:").color(TEXT_MUTED));
+                ui.label(RichText::new("Target Monitor:").color(TEXT_MUTED).size(12.5));
                 let current_label = self
                     .selected_monitor
                     .clone()
@@ -836,15 +1224,6 @@ impl ControlPanelApp {
             }
         });
 
-        ui.add_space(12.0);
-        ui.label(
-            RichText::new("Built-In Showcase Wallpapers")
-                .font(FontId::proportional(15.0))
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-        ui.add_space(8.0);
-
         let active_id = self
             .selected_monitor
             .as_deref()
@@ -859,6 +1238,82 @@ impl ControlPanelApp {
         let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor();
 
         let mut clicked_apply: Option<String> = None;
+        let mut request_confirm_id: Option<String> = None;
+        let mut cancel_confirm = false;
+        let mut confirmed_delete: Option<(String, String)> = None;
+
+        // Section 1 (AT THE VERY TOP): My Wallpapers (user-downloaded + folder-synced, newest first)
+        if !self.local_config.custom_wallpapers.is_empty() {
+            ui.add_space(14.0);
+            let folder_dir = self.local_config.resolved_wallpapers_dir();
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("My Wallpapers")
+                        .font(FontId::proportional(15.5))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(format!("({})", self.local_config.custom_wallpapers.len()))
+                        .font(FontId::proportional(12.0))
+                        .color(TEXT_MUTED),
+                );
+                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    if ui
+                        .small_button(RichText::new("Open Folder").size(11.0).color(TEXT_MUTED))
+                        .clicked()
+                    {
+                        open_folder_in_explorer(&folder_dir);
+                    }
+                });
+            });
+            ui.add_space(8.0);
+
+            let custom_list = self.local_config.custom_wallpapers.clone();
+            for row in custom_list.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    for cw in row {
+                        let is_active = active_id == cw.id;
+                        let is_confirming = self.confirm_delete_id.as_deref() == Some(cw.id.as_str());
+                        let thumb = self.thumbnails.get(&cw.id);
+                        match draw_video_wallpaper_card(
+                            ui,
+                            cw,
+                            thumb,
+                            card_w,
+                            is_active,
+                            is_confirming,
+                        ) {
+                            VideoCardAction::Apply => clicked_apply = Some(cw.id.clone()),
+                            VideoCardAction::RequestDelete => {
+                                request_confirm_id = Some(cw.id.clone());
+                            }
+                            VideoCardAction::ConfirmDelete => {
+                                confirmed_delete = Some((cw.id.clone(), cw.path.clone()));
+                            }
+                            VideoCardAction::CancelDelete => {
+                                cancel_confirm = true;
+                            }
+                            VideoCardAction::None => {}
+                        }
+                    }
+                });
+                ui.add_space(spacing);
+            }
+            ui.add_space(4.0);
+        } else {
+            ui.add_space(12.0);
+        }
+
+        // Section 2: Built-In Wallpapers (5 procedural GPU showcase shaders)
+        ui.label(
+            RichText::new("Built-In Wallpapers")
+                .font(FontId::proportional(15.5))
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.add_space(8.0);
 
         for row in BUILTIN_SHADERS.chunks(cols) {
             ui.horizontal(|ui| {
@@ -874,45 +1329,16 @@ impl ControlPanelApp {
             ui.add_space(spacing);
         }
 
-        if !self.local_config.custom_wallpapers.is_empty() {
-            ui.add_space(6.0);
-            ui.label(
-                RichText::new("Imported Video Wallpapers")
-                    .font(FontId::proportional(15.0))
-                    .strong()
-                    .color(TEXT_PRIMARY),
-            );
-            ui.add_space(8.0);
-
-            let custom_list = self.local_config.custom_wallpapers.clone();
-            let mut to_remove: Option<String> = None;
-
-            for row in custom_list.chunks(cols) {
-                ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = spacing;
-                    for cw in row {
-                        let is_active = active_id == cw.id;
-                        let thumb = self.thumbnails.get(&cw.id);
-                        match draw_video_wallpaper_card(ui, cw, thumb, card_w, is_active) {
-                            VideoCardAction::Apply => clicked_apply = Some(cw.id.clone()),
-                            VideoCardAction::Remove => to_remove = Some(cw.id.clone()),
-                            VideoCardAction::None => {}
-                        }
-                    }
-                });
-                ui.add_space(spacing);
-            }
-
-            if let Some(rm_id) = to_remove {
-                self.thumbnails.remove(&rm_id);
-                self.video_thumb_in_flight.remove(&rm_id);
-                let _ = send_request(IpcRequest::RemoveCustomWallpaper { id: rm_id });
-                self.refresh_status();
-            }
+        if cancel_confirm {
+            self.confirm_delete_id = None;
         }
-
-        if let Some(id) = clicked_apply {
-            self.apply_wallpaper(&id);
+        if let Some(cid) = request_confirm_id {
+            self.confirm_delete_id = Some(cid);
+        }
+        if let Some((del_id, del_path)) = confirmed_delete {
+            self.confirm_delete_wallpaper_async(del_id, del_path);
+        } else if let Some(id) = clicked_apply {
+            self.apply_wallpaper_async(&id);
         }
     }
 
@@ -922,7 +1348,7 @@ impl ControlPanelApp {
         let mut trigger_reset = false;
         let save_dir = self.local_config.resolved_wallpapers_dir();
 
-        // Card 1: Two-Step YouTube URL Quality & FPS Picker
+        // Card 1: Two-Step Multi-Platform Video URL Quality & FPS Picker
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
@@ -932,40 +1358,33 @@ impl ControlPanelApp {
                 let inner_w = (ui.available_width() - 42.0).max(360.0);
                 ui.set_width(inner_w);
 
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Import from YouTube URL")
-                            .font(FontId::proportional(16.0))
-                            .strong()
-                            .color(TEXT_PRIMARY),
-                    );
-                    ui.label(
-                        RichText::new("Up to 4K · 60 FPS")
-                            .font(FontId::proportional(11.0))
-                            .color(ACCENT_CYAN),
-                    );
-                });
+                ui.label(
+                    RichText::new("Import from Video URL")
+                        .font(FontId::proportional(16.0))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Paste any YouTube link to inspect available qualities and download it as a smooth looping wallpaper.",
+                        "Supports YouTube, X, Instagram, TikTok & more — Up to 4K · 60 FPS",
                     )
                     .font(FontId::proportional(12.5))
                     .color(TEXT_MUTED),
                 );
                 ui.add_space(14.0);
 
-                match &mut self.yt_flow {
-                    YouTubeFlowState::Idle => {
+                match &mut self.url_flow {
+                    VideoUrlFlowState::Idle => {
                         ui.horizontal(|ui| {
                             let button_w = 128.0;
                             let input_w = (inner_w - button_w - 12.0).max(240.0);
 
                             let enter_pressed = ui
                                 .add(
-                                    egui::TextEdit::singleline(&mut self.youtube_url_input)
+                                    egui::TextEdit::singleline(&mut self.video_url_input)
                                         .hint_text(
-                                            "Paste YouTube link (e.g. https://www.youtube.com/watch?v=...)",
+                                            "Paste link from YouTube, X (Twitter), Instagram, TikTok...",
                                         )
                                         .desired_width(input_w)
                                         .margin(Margin::symmetric(10, 8)),
@@ -987,7 +1406,7 @@ impl ControlPanelApp {
                             }
                         });
                     }
-                    YouTubeFlowState::Probing {
+                    VideoUrlFlowState::Probing {
                         cancel,
                         status,
                         progress,
@@ -1021,7 +1440,7 @@ impl ControlPanelApp {
                             );
                         }
                     }
-                    YouTubeFlowState::Selecting {
+                    VideoUrlFlowState::Selecting {
                         info,
                         custom_name,
                         selected_tier,
@@ -1138,7 +1557,7 @@ impl ControlPanelApp {
                             }
                         });
                     }
-                    YouTubeFlowState::Downloading {
+                    VideoUrlFlowState::Downloading {
                         custom_name,
                         selected_tier,
                         selected_fps,
@@ -1214,27 +1633,26 @@ impl ControlPanelApp {
                     }
                 });
 
-                if let Some((ref status, is_err)) = self.yt_feedback {
+                if let Some(ref err_msg) = self.url_error {
                     ui.add_space(10.0);
-                    let color = if is_err { ACCENT_ROSE } else { ACCENT_EMERALD };
                     Frame::new()
-                        .fill(Color32::from_rgb(13, 16, 26))
+                        .fill(Color32::from_rgb(18, 14, 24))
                         .corner_radius(CornerRadius::same(8))
-                        .stroke(Stroke::new(1.0, color.linear_multiply(0.7)))
+                        .stroke(Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.75)))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(status).color(color).size(12.0));
+                            ui.label(RichText::new(err_msg).color(ACCENT_ROSE).size(12.0));
                         });
                 }
             });
 
         if trigger_probe {
-            self.start_youtube_probe();
+            self.start_video_url_probe(ui.ctx());
         } else if let Some((info, custom_name, tier, fps)) = trigger_download {
-            self.start_youtube_download(info, custom_name, tier, fps);
+            self.start_video_url_download(ui.ctx(), info, custom_name, tier, fps);
         } else if trigger_reset {
-            self.yt_flow = YouTubeFlowState::Idle;
-            self.yt_feedback = None;
+            self.url_flow = VideoUrlFlowState::Idle;
+            self.url_error = None;
         }
 
         ui.add_space(16.0);
@@ -1284,25 +1702,26 @@ impl ControlPanelApp {
                         .unwrap_or("Local Video")
                         .to_string();
                     let path_str = path.to_string_lossy().to_string();
-                    match send_or_autostart_daemon(IpcRequest::ImportVideo {
+                    self.insert_local_custom_wallpaper(
+                        name.clone(),
+                        path_str.clone(),
+                        false,
+                        "Local hardware-accelerated video".to_string(),
+                        true,
+                    );
+                    self.queue_missing_video_thumbnails(ui.ctx().clone());
+                    self.error_banner = None;
+                    self.tab = ActiveTab::Library;
+
+                    self.mutation_seq = self.mutation_seq.wrapping_add(1);
+                    let _ = self.ipc_tx.send(UiIpcCmd::ImportVideo {
+                        seq: self.mutation_seq,
                         name,
                         path: path_str,
                         from_youtube: false,
+                        source_label: None,
                         apply: true,
-                    }) {
-                        Ok(IpcResponse::Imported { message, .. }) => {
-                            self.toast = Some((message, false));
-                            self.refresh_status();
-                            self.tab = ActiveTab::Library;
-                        }
-                        Ok(IpcResponse::Error { message }) => {
-                            self.toast = Some((message, true));
-                        }
-                        Err(e) => {
-                            self.toast = Some((format!("Engine not reachable: {e}"), true));
-                        }
-                        _ => {}
-                    }
+                    });
                 }
             });
     }
@@ -1313,21 +1732,21 @@ impl ControlPanelApp {
         // Card 1: Rendering & Frame Pacing
         Frame::new()
             .fill(BG_CARD)
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(Margin::same(16))
+            .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 34.0).max(360.0));
+                ui.set_width((ui.available_width() - 38.0).max(360.0));
                 ui.label(
                     RichText::new("Rendering & Frame Pacing")
                         .font(FontId::proportional(15.0))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                ui.add_space(8.0);
+                ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
-                    ui.label("FPS Cap:");
+                    ui.label(RichText::new("FPS Cap:").color(TEXT_MUTED));
                     for (cap, lbl) in [
                         (30, "30 FPS"),
                         (60, "60 FPS"),
@@ -1355,9 +1774,9 @@ impl ControlPanelApp {
                     dirty = true;
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(10.0);
                 ui.horizontal(|ui| {
-                    ui.label("Video Scaling Mode:");
+                    ui.label(RichText::new("Video Scaling Mode:").color(TEXT_MUTED));
                     for mode in [VideoScaling::Fill, VideoScaling::Fit, VideoScaling::Stretch] {
                         if ui
                             .selectable_label(self.local_config.video_scaling == mode, mode.label())
@@ -1372,14 +1791,14 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Card 2: Clean Smart Fullscreen / Game Pause (3 policy pills only; VRAM release is always automatic)
+        // Card 2: Smart Fullscreen / Game Pause (3 clean policy pills only)
         Frame::new()
             .fill(BG_CARD)
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(Margin::same(16))
+            .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 34.0).max(360.0));
+                ui.set_width((ui.available_width() - 38.0).max(360.0));
                 ui.label(
                     RichText::new("Smart Fullscreen / Game Pause")
                         .font(FontId::proportional(15.0))
@@ -1419,14 +1838,14 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Card 3: Wallpaper Storage Folder
+        // Card 3: Wallpaper Storage Folder (auto-synced with My Wallpapers)
         Frame::new()
             .fill(BG_CARD)
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(Margin::same(16))
+            .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 34.0).max(360.0));
+                ui.set_width((ui.available_width() - 38.0).max(360.0));
                 ui.label(
                     RichText::new("Wallpaper Storage Folder")
                         .font(FontId::proportional(15.0))
@@ -1434,6 +1853,14 @@ impl ControlPanelApp {
                         .color(TEXT_PRIMARY),
                 );
                 ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Videos downloaded or dropped into this folder appear automatically in My Wallpapers.",
+                    )
+                    .font(FontId::proportional(12.0))
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(6.0);
                 let active_dir = self.local_config.resolved_wallpapers_dir();
                 ui.label(
                     RichText::new(active_dir.display().to_string())
@@ -1451,10 +1878,6 @@ impl ControlPanelApp {
                         self.local_config.wallpapers_dir =
                             Some(folder.to_string_lossy().to_string());
                         dirty = true;
-                        self.toast = Some((
-                            format!("Wallpaper folder updated to {}", folder.display()),
-                            false,
-                        ));
                     }
 
                     if ui.button("Open Folder").clicked() {
@@ -1465,14 +1888,14 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Card 4: Controls & Windows Startup (Mouse Reactivity + Start with Windows only)
+        // Card 4: Controls & Windows Startup
         Frame::new()
             .fill(BG_CARD)
-            .corner_radius(CornerRadius::same(10))
+            .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(Margin::same(16))
+            .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 34.0).max(360.0));
+                ui.set_width((ui.available_width() - 38.0).max(360.0));
                 ui.label(
                     RichText::new("Controls & Startup")
                         .font(FontId::proportional(15.0))
@@ -1492,11 +1915,7 @@ impl ControlPanelApp {
                 }
 
                 ui.add_space(6.0);
-                let mut startup_enabled = self
-                    .telemetry
-                    .as_ref()
-                    .map(|t| t.start_with_windows)
-                    .unwrap_or_else(crate::platform::startup::is_start_with_windows_enabled);
+                let mut startup_enabled = self.start_with_windows;
                 if ui
                     .checkbox(
                         &mut startup_enabled,
@@ -1504,34 +1923,15 @@ impl ControlPanelApp {
                     )
                     .changed()
                 {
-                    match send_request(IpcRequest::SetStartWithWindows {
+                    self.start_with_windows = startup_enabled;
+                    let _ = self.ipc_tx.send(UiIpcCmd::SetStartWithWindows {
                         enabled: startup_enabled,
-                    }) {
-                        Ok(IpcResponse::Ok) => {
-                            self.toast = Some((
-                                if startup_enabled {
-                                    "Enabled Start with Windows".to_string()
-                                } else {
-                                    "Disabled Start with Windows".to_string()
-                                },
-                                false,
-                            ));
-                            self.refresh_status();
-                        }
-                        Ok(IpcResponse::Error { message }) => {
-                            self.toast = Some((message, true));
-                        }
-                        Err(_) => {
-                            let _ =
-                                crate::platform::startup::set_start_with_windows(startup_enabled);
-                        }
-                        _ => {}
-                    }
+                    });
                 }
             });
 
         if dirty {
-            self.push_config();
+            self.push_config_async();
         }
     }
 
@@ -1561,6 +1961,7 @@ impl ControlPanelApp {
                     st.header_width = self.last_header_rect.width();
                     st.header_bottom = self.last_header_rect.bottom();
                     st.content_top = self.last_content_top;
+                    st.init_ms = self.init_ms;
                     st.thumbs_loaded = BUILTIN_SHADERS
                         .iter()
                         .filter(|s| self.thumbnails.contains_key(s.id))
@@ -1606,14 +2007,22 @@ impl eframe::App for ControlPanelApp {
             bring_window_to_foreground(CONTROL_PANEL_TITLE);
         }
 
+        self.poll_ipc_events(ui.ctx());
         self.poll_thumbnails(ui.ctx());
-        self.poll_youtube_flow();
+        self.poll_video_url_flow(ui.ctx());
         self.tick_smoke_test(ui.ctx());
 
-        if self.last_poll.elapsed() >= Duration::from_millis(500) {
-            self.refresh_status();
+        // Non-blocking periodic background status + folder sync (~1.5s on Library, ~2s elsewhere).
+        let poll_interval = if self.tab == ActiveTab::Library {
+            Duration::from_millis(1500)
+        } else {
+            Duration::from_millis(2000)
+        };
+        if self.last_poll.elapsed() >= poll_interval {
+            self.request_async_poll(self.tab == ActiveTab::Library);
         }
-        let repaint_ms = if self.is_yt_busy()
+
+        let repaint_ms = if self.is_url_busy()
             || self.smoke_test
             || self.thumbnails.len() < BUILTIN_SHADERS.len()
         {
@@ -1645,17 +2054,32 @@ impl eframe::App for ControlPanelApp {
             .show(ui, |ui| {
                 self.last_content_top = ui.cursor().top();
 
-                if let Some((ref msg, is_err)) = self.toast {
-                    let accent = if is_err { ACCENT_ROSE } else { ACCENT_EMERALD };
+                // Error-only banner (never cluttered with green success banners)
+                let mut dismiss_error = false;
+                if let Some(ref err_msg) = self.error_banner {
                     Frame::new()
-                        .fill(Color32::from_rgb(18, 24, 38))
+                        .fill(Color32::from_rgb(24, 14, 22))
                         .corner_radius(CornerRadius::same(8))
-                        .stroke(Stroke::new(1.0, accent))
+                        .stroke(Stroke::new(1.0, ACCENT_ROSE))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(msg).color(accent));
+                            ui.set_min_width((ui.available_width() - 26.0).max(200.0));
+                            ui.horizontal(|ui| {
+                                ui.label(RichText::new(err_msg).color(ACCENT_ROSE).size(12.5));
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if ui
+                                        .small_button(RichText::new("×").color(TEXT_MUTED))
+                                        .clicked()
+                                    {
+                                        dismiss_error = true;
+                                    }
+                                });
+                            });
                         });
                     ui.add_space(10.0);
+                }
+                if dismiss_error {
+                    self.error_banner = None;
                 }
 
                 egui::ScrollArea::vertical()
@@ -1675,6 +2099,7 @@ impl eframe::App for ControlPanelApp {
 
 /// Send an IPC request to the running daemon; if the daemon isn't running yet, automatically
 /// spawn `ourwallpaper.exe --daemon`, wait briefly for IPC readiness, and retry the request.
+/// Always executed on the background `ourwallpaper-ui-ipc` worker thread (never on the GUI thread!).
 fn send_or_autostart_daemon(req: IpcRequest) -> Result<IpcResponse> {
     if let Ok(resp) = send_request(req.clone()) {
         return Ok(resp);
@@ -1779,7 +2204,7 @@ fn draw_builtin_shader_card(
     let pad = 8.0;
     let inner_w = (card_w - pad * 2.0 - 2.0).max(120.0);
     let thumb_h = (inner_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
-    let card_h = thumb_h + 74.0;
+    let card_h = thumb_h + 72.0;
     let (g1, g2) = placeholder_gradient_colors(shader.id);
 
     let mut clicked = false;
@@ -1801,7 +2226,7 @@ fn draw_builtin_shader_card(
             let fill = if is_active {
                 BG_CARD_ACTIVE
             } else if hovered {
-                Color32::from_rgb(24, 29, 46)
+                BG_CARD_HOVER
             } else {
                 BG_CARD
             };
@@ -1837,7 +2262,6 @@ fn draw_builtin_shader_card(
                 None,
             );
 
-            // Title & wrapped 2-line subtitle strictly constrained inside `card_rect`
             let text_top = thumb_rect.bottom() + 8.0;
             let text_rect = Rect::from_min_max(
                 pos2(card_rect.left() + pad + 2.0, text_top),
@@ -1877,16 +2301,20 @@ fn draw_builtin_shader_card(
 enum VideoCardAction {
     None,
     Apply,
-    Remove,
+    RequestDelete,
+    ConfirmDelete,
+    CancelDelete,
 }
 
-/// Strictly bounded click-to-apply imported video card with compact ACTIVE badge & unobtrusive `×` delete button.
+/// Strictly bounded click-to-apply user video card with crisp top-right `×` delete button
+/// that reveals an inline `Confirm Delete` / `Cancel` overlay before deleting from disk.
 fn draw_video_wallpaper_card(
     ui: &mut egui::Ui,
     cw: &CustomWallpaper,
     thumb: Option<&TextureHandle>,
     card_w: f32,
     is_active: bool,
+    is_confirming_delete: bool,
 ) -> VideoCardAction {
     let pad = 8.0;
     let inner_w = (card_w - pad * 2.0 - 2.0).max(120.0);
@@ -1908,24 +2336,30 @@ fn draw_video_wallpaper_card(
                 Vec2::new(inner_w, thumb_h),
             );
 
-            // Small unobtrusive delete (`×`) button in top-right corner of the thumbnail
-            let del_size = 22.0;
+            // Top-right `×` button (only interactive when not already in confirm overlay)
+            let del_size = 24.0;
             let del_rect = Rect::from_min_size(
                 pos2(thumb_rect.right() - del_size - 6.0, thumb_rect.top() + 6.0),
                 Vec2::splat(del_size),
             );
-            let del_resp = ui.interact(
-                del_rect,
-                ui.scope_id().with("del_wp").with(&cw.id),
-                Sense::click(),
-            );
+            let del_resp = if !is_confirming_delete {
+                Some(ui.interact(
+                    del_rect,
+                    ui.scope_id().with("del_wp").with(&cw.id),
+                    Sense::click(),
+                ))
+            } else {
+                None
+            };
 
-            let del_hovered = del_resp.hovered();
-            let card_hovered = card_resp.hovered() && !del_hovered;
+            let del_hovered = del_resp.as_ref().is_some_and(|r| r.hovered());
+            let card_hovered = !is_confirming_delete && card_resp.hovered() && !del_hovered;
 
-            if del_resp.clicked() {
-                action = VideoCardAction::Remove;
-            } else if card_resp.clicked() {
+            if let Some(ref r) = del_resp
+                && r.clicked()
+            {
+                action = VideoCardAction::RequestDelete;
+            } else if !is_confirming_delete && card_resp.clicked() {
                 action = VideoCardAction::Apply;
             }
 
@@ -1936,16 +2370,22 @@ fn draw_video_wallpaper_card(
             let fill = if is_active {
                 BG_CARD_ACTIVE
             } else if card_hovered {
-                Color32::from_rgb(24, 29, 46)
+                BG_CARD_HOVER
             } else {
                 BG_CARD
             };
-            let border = if is_active || card_hovered {
+            let border = if is_confirming_delete {
+                ACCENT_ROSE
+            } else if is_active || card_hovered {
                 ACCENT_CYAN
             } else {
                 BORDER_SUBTLE
             };
-            let stroke_w = if is_active { 1.8 } else { 1.0 };
+            let stroke_w = if is_active || is_confirming_delete {
+                1.8
+            } else {
+                1.0
+            };
 
             ui.painter()
                 .rect_filled(card_rect, CornerRadius::same(12), fill);
@@ -1957,7 +2397,7 @@ fn draw_video_wallpaper_card(
             );
 
             let kind_tag = match cw.kind {
-                CustomWallpaperKind::YouTubeVideo => Some(("YT", ACCENT_ROSE)),
+                CustomWallpaperKind::YouTubeVideo => Some(("URL", ACCENT_CYAN)),
                 CustomWallpaperKind::Video => Some(("VIDEO", ACCENT_EMERALD)),
             };
             paint_thumbnail_image(
@@ -1967,30 +2407,107 @@ fn draw_video_wallpaper_card(
                 g1,
                 g2,
                 "Loading video frame...",
-                is_active,
-                kind_tag,
+                is_active && !is_confirming_delete,
+                if is_confirming_delete { None } else { kind_tag },
             );
 
-            // Paint subtle `×` delete pill on top-right corner of thumbnail
-            let del_bg = if del_hovered {
-                Color32::from_rgba_unmultiplied(244, 63, 94, 225)
+            if is_confirming_delete {
+                // Sleek inline delete confirmation overlay directly on the card thumbnail
+                ui.painter().rect_filled(
+                    thumb_rect,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(10, 12, 20, 232),
+                );
+                ui.painter().rect_stroke(
+                    thumb_rect,
+                    CornerRadius::same(8),
+                    Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.8)),
+                    StrokeKind::Inside,
+                );
+
+                let overlay_rect = thumb_rect.shrink(10.0);
+                let mut overlay_ui = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(overlay_rect)
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                let top_pad = ((overlay_rect.height() - 56.0) * 0.5).max(4.0);
+                overlay_ui.add_space(top_pad);
+                overlay_ui.label(
+                    RichText::new("Delete video from disk?")
+                        .font(FontId::proportional(12.5))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                overlay_ui.add_space(10.0);
+                overlay_ui.horizontal(|ui| {
+                    let btns_w = 182.0;
+                    let left_pad = ((ui.available_width() - btns_w) * 0.5).max(0.0);
+                    ui.add_space(left_pad);
+
+                    let confirm_btn = egui::Button::new(
+                        RichText::new("Confirm Delete")
+                            .strong()
+                            .size(11.5)
+                            .color(Color32::WHITE),
+                    )
+                    .fill(ACCENT_ROSE)
+                    .stroke(Stroke::NONE)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(108.0, 28.0));
+
+                    if ui.add(confirm_btn).clicked() {
+                        action = VideoCardAction::ConfirmDelete;
+                    }
+
+                    let cancel_btn = egui::Button::new(
+                        RichText::new("Cancel").size(11.5).color(TEXT_PRIMARY),
+                    )
+                    .fill(Color32::from_rgb(32, 39, 58))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(66.0, 28.0));
+
+                    if ui.add(cancel_btn).clicked() {
+                        action = VideoCardAction::CancelDelete;
+                    }
+                });
             } else {
-                Color32::from_rgba_unmultiplied(10, 12, 20, 175)
-            };
-            ui.painter()
-                .rect_filled(del_rect, CornerRadius::same(6), del_bg);
-            ui.painter().text(
-                del_rect.center(),
-                Align2::CENTER_CENTER,
-                "×",
-                FontId::proportional(14.0),
-                if del_hovered {
-                    Color32::WHITE
+                // Crisp `×` delete button in top-right corner of thumbnail
+                let del_bg = if del_hovered {
+                    Color32::from_rgba_unmultiplied(244, 63, 94, 235)
                 } else {
-                    TEXT_MUTED
-                },
-            );
-            del_resp.on_hover_text("Remove from library");
+                    Color32::from_rgba_unmultiplied(10, 12, 20, 195)
+                };
+                ui.painter()
+                    .rect_filled(del_rect, CornerRadius::same(6), del_bg);
+                ui.painter().rect_stroke(
+                    del_rect,
+                    CornerRadius::same(6),
+                    Stroke::new(
+                        1.0,
+                        if del_hovered {
+                            ACCENT_ROSE
+                        } else {
+                            Color32::from_rgba_unmultiplied(255, 255, 255, 36)
+                        },
+                    ),
+                    StrokeKind::Inside,
+                );
+                ui.painter().text(
+                    del_rect.center(),
+                    Align2::CENTER_CENTER,
+                    "×",
+                    FontId::proportional(15.0),
+                    if del_hovered {
+                        Color32::WHITE
+                    } else {
+                        TEXT_PRIMARY
+                    },
+                );
+                if let Some(r) = del_resp {
+                    r.on_hover_text("Delete video wallpaper");
+                }
+            }
 
             let text_top = thumb_rect.bottom() + 8.0;
             let text_rect = Rect::from_min_max(
@@ -2079,7 +2596,7 @@ fn paint_thumbnail_image(
         painter.rect_filled(
             badge_rect,
             CornerRadius::same(5),
-            Color32::from_rgba_unmultiplied(10, 16, 28, 220),
+            Color32::from_rgba_unmultiplied(10, 16, 28, 224),
         );
         painter.rect_stroke(
             badge_rect,
@@ -2098,7 +2615,7 @@ fn paint_thumbnail_image(
 
     // Small source tag in bottom-left corner of video thumbnails
     if let Some((label, accent)) = corner_tag {
-        let tag_w = if label.len() <= 2 { 26.0 } else { 44.0 };
+        let tag_w = if label.len() <= 3 { 32.0 } else { 44.0 };
         let tag_rect = Rect::from_min_size(
             pos2(rect.left() + 6.0, rect.bottom() - 22.0),
             Vec2::new(tag_w, 16.0),

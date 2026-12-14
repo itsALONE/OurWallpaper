@@ -1,49 +1,266 @@
 use anyhow::{Context, Result, bail};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader, MF_MT_DEFAULT_STRIDE,
-    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
-    MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED,
-    MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION, MFCreateAttributes, MFCreateMediaType,
-    MFCreateSourceReaderFromURL, MFMediaType_Video, MFSTARTUP_NOSOCKET, MFShutdown, MFStartup,
-    MFVideoFormat_NV12, MFVideoFormat_RGB32,
+    MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE, MF_MT_MINIMUM_DISPLAY_APERTURE,
+    MF_MT_SUBTYPE, MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS,
+    MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING, MF_SOURCE_READER_FIRST_VIDEO_STREAM,
+    MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED, MF_SOURCE_READERF_ENDOFSTREAM, MF_VERSION,
+    MFCreateAttributes, MFCreateMediaType, MFCreateSourceReaderFromURL, MFMediaType_Video,
+    MFSTARTUP_NOSOCKET, MFShutdown, MFStartup, MFVideoFormat_NV12, MFVideoFormat_RGB32,
 };
 use windows::Win32::System::Com::StructuredStorage::{
     PROPVARIANT, PROPVARIANT_0, PROPVARIANT_0_0, PROPVARIANT_0_0_0,
 };
 use windows::Win32::System::Com::{COINIT_MULTITHREADED, CoInitializeEx, CoUninitialize};
+use windows::Win32::System::Threading::{
+    CREATE_WAITABLE_TIMER_HIGH_RESOLUTION, CreateWaitableTimerExW, INFINITE, SetWaitableTimer,
+    WaitForSingleObject,
+};
 use windows::Win32::System::Variant::VT_I8;
 use windows::core::{GUID, HSTRING};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum DecodedPixelFormat {
-    Rgb32,
-    Nv12,
+const WGPU_ROW_ALIGN: usize = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT as usize;
+/// `SYNCHRONIZE | TIMER_MODIFY_STATE` (sufficient for `CreateWaitableTimerExW` + `SetWaitableTimer`).
+const TIMER_ACCESS_MASK: u32 = 0x0010_0002;
+
+#[inline]
+fn align_up_256(n: usize) -> usize {
+    n.div_ceil(WGPU_ROW_ALIGN) * WGPU_ROW_ALIGN
 }
 
-impl DecodedPixelFormat {
-    fn label(self) -> &'static str {
-        match self {
-            Self::Rgb32 => "RGB32",
-            Self::Nv12 => "NV12->BGRA (BT.709)",
+/// Reusable Windows high-resolution waitable timer (`CREATE_WAITABLE_TIMER_HIGH_RESOLUTION`)
+/// that delivers sub-millisecond sleep accuracy on Windows 10/11 without altering global OS timer ticks.
+pub struct HighResSleeper {
+    timer: Option<HANDLE>,
+}
+
+impl HighResSleeper {
+    pub fn new() -> Self {
+        let timer = unsafe {
+            CreateWaitableTimerExW(
+                None,
+                None,
+                CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                TIMER_ACCESS_MASK,
+            )
+            .ok()
+        };
+        Self { timer }
+    }
+
+    pub fn sleep(&self, duration: Duration) {
+        if duration.is_zero() {
+            return;
+        }
+        if duration < Duration::from_micros(300) {
+            let end = Instant::now() + duration;
+            while Instant::now() < end {
+                std::hint::spin_loop();
+            }
+            return;
+        }
+        if let Some(handle) = self.timer {
+            // Negative relative time in 100-nanosecond intervals.
+            let ticks_100ns = (duration.as_nanos() / 100).max(1) as i64;
+            let due_time: i64 = -ticks_100ns;
+            unsafe {
+                if SetWaitableTimer(handle, &due_time, 0, None, None, false).is_ok() {
+                    let _ = WaitForSingleObject(handle, INFINITE);
+                    return;
+                }
+            }
+        }
+        std::thread::sleep(duration);
+    }
+}
+
+impl Default for HighResSleeper {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl Drop for HighResSleeper {
+    fn drop(&mut self) {
+        if let Some(handle) = self.timer.take() {
+            unsafe {
+                let _ = CloseHandle(handle);
+            }
         }
     }
 }
 
-pub struct DecodedFrame {
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum VideoPixelFormat {
+    #[default]
+    Bgra,
+    Nv12,
+}
+
+impl VideoPixelFormat {
+    pub fn uniform_code(self) -> u32 {
+        match self {
+            Self::Bgra => 0,
+            Self::Nv12 => 1,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Bgra => "RGB32/BGRA",
+            Self::Nv12 => "NV12 (GPU BT.709)",
+        }
+    }
+}
+
+/// Pre-allocated, 256-byte row-aligned frame plane container swapped directly between the
+/// Media Foundation worker thread and the GPU upload thread with zero per-frame heap allocations.
+#[derive(Default)]
+pub struct VideoFrameBuffer {
     pub width: u32,
     pub height: u32,
-    pub bgra: Vec<u8>,
+    pub format: VideoPixelFormat,
+    /// For `Nv12`: `Y` plane (`R8Unorm`, `primary_stride * height`).
+    /// For `Bgra`: packed `BGRA` image (`Bgra8Unorm`, `primary_stride * height`).
+    pub primary: Vec<u8>,
+    pub primary_stride: u32,
+    /// For `Nv12`: interleaved `UV` plane (`Rg8Unorm`, `uv_stride * uv_height`). Unused for `Bgra`.
+    pub uv: Vec<u8>,
+    pub uv_width: u32,
+    pub uv_height: u32,
+    pub uv_stride: u32,
+    /// Presentation timestamp in 100ns ticks (Media Foundation clock).
+    pub pts_100ns: i64,
     pub seq: u64,
 }
 
+/// Wall-clock PTS synchronizer that anchors playback to `playback_start + sample_pts`,
+/// sleeps only for remaining slack, and drops stale intermediate frames if decode lags by `> 1.5`
+/// frame intervals so playback stays locked at `1.00x` real-time speed.
+pub struct PtsPacer {
+    playback_start: Instant,
+    base_pts_100ns: Option<i64>,
+    prev_raw_pts_100ns: Option<i64>,
+    synthetic_pts_100ns: i64,
+    last_published_pts: Duration,
+    frame_duration: Duration,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PacerAction {
+    Present {
+        target_instant: Instant,
+        effective_pts_100ns: i64,
+        pts_dur: Duration,
+    },
+    DropStale {
+        effective_pts_100ns: i64,
+    },
+}
+
+impl PtsPacer {
+    pub fn new(frame_duration: Duration, now: Instant) -> Self {
+        Self {
+            playback_start: now,
+            base_pts_100ns: None,
+            prev_raw_pts_100ns: None,
+            synthetic_pts_100ns: 0,
+            last_published_pts: Duration::ZERO,
+            frame_duration: frame_duration.max(Duration::from_millis(2)),
+        }
+    }
+
+    pub fn set_frame_duration(&mut self, frame_duration: Duration) {
+        self.frame_duration = frame_duration.max(Duration::from_millis(2));
+    }
+
+    pub fn reset_for_loop(&mut self, now: Instant) {
+        self.playback_start = now;
+        self.base_pts_100ns = None;
+        self.prev_raw_pts_100ns = None;
+        self.synthetic_pts_100ns = 0;
+        self.last_published_pts = Duration::ZERO;
+    }
+
+    pub fn on_resume(&mut self, now: Instant) {
+        if self.base_pts_100ns.is_some() {
+            self.playback_start = now.checked_sub(self.last_published_pts).unwrap_or(now);
+        }
+    }
+
+    pub fn on_presented(&mut self, pts_dur: Duration) {
+        self.last_published_pts = pts_dur;
+    }
+
+    pub fn evaluate(
+        &mut self,
+        raw_pts_100ns: i64,
+        now: Instant,
+        has_published_first: bool,
+    ) -> PacerAction {
+        let frame_100ns = (self.frame_duration.as_nanos() / 100).max(1) as i64;
+        let effective_pts_100ns = match self.base_pts_100ns {
+            None => {
+                self.base_pts_100ns = Some(raw_pts_100ns);
+                self.prev_raw_pts_100ns = Some(raw_pts_100ns);
+                self.synthetic_pts_100ns = raw_pts_100ns;
+                self.playback_start = now;
+                raw_pts_100ns
+            }
+            Some(_) => {
+                if self.prev_raw_pts_100ns.is_some_and(|prev| raw_pts_100ns <= prev) {
+                    // Guard against duplicate or missing container timestamps by advancing synthetically.
+                    self.synthetic_pts_100ns = self.synthetic_pts_100ns.saturating_add(frame_100ns);
+                    self.synthetic_pts_100ns
+                } else {
+                    self.prev_raw_pts_100ns = Some(raw_pts_100ns);
+                    self.synthetic_pts_100ns = raw_pts_100ns;
+                    raw_pts_100ns
+                }
+            }
+        };
+
+        let base = self.base_pts_100ns.unwrap_or(effective_pts_100ns);
+        let rel_100ns = (effective_pts_100ns - base).max(0) as u64;
+        let pts_dur = Duration::from_nanos(rel_100ns.saturating_mul(100));
+        let target_instant = self.playback_start + pts_dur;
+
+        // If the process slept / suspended for > 2 seconds, re-anchor cleanly rather than burst-dropping.
+        if now > target_instant + Duration::from_secs(2) {
+            self.playback_start = now.checked_sub(pts_dur).unwrap_or(now);
+            return PacerAction::Present {
+                target_instant: now,
+                effective_pts_100ns,
+                pts_dur,
+            };
+        }
+
+        // Drop stale intermediate frames if decode fell behind wall clock by > 1.5 frame intervals.
+        let drop_threshold = self.frame_duration.mul_f64(1.5);
+        if has_published_first && now > target_instant + drop_threshold {
+            return PacerAction::DropStale {
+                effective_pts_100ns,
+            };
+        }
+
+        PacerAction::Present {
+            target_instant,
+            effective_pts_100ns,
+            pts_dur,
+        }
+    }
+}
+
 struct SharedVideoState {
-    latest_frame: Mutex<DecodedFrame>,
+    latest_frame: Mutex<VideoFrameBuffer>,
     last_error: Mutex<Option<String>>,
+    decoder_label: Mutex<String>,
+    dropped_frames: AtomicU64,
     paused: AtomicBool,
     stop: AtomicBool,
     wake_mutex: Mutex<()>,
@@ -51,8 +268,8 @@ struct SharedVideoState {
 }
 
 /// Hardware-accelerated native Windows Media Foundation video decoder running on a background thread.
-/// Decodes `.mp4`, `.mkv`, `.webm`, `.mov` (H.264, VP9, AV1, HEVC) via RGB32 or native NV12
-/// (with fast BT.709 YUV->BGRA conversion) into reusable BGRA buffers with seamless looping.
+/// Prefers native `MFVideoFormat_NV12` for zero-overhead GPU YUV->RGB conversion (62.5% less PCIe
+/// bandwidth for 2K/4K 60fps), falling back cleanly to `RGB32`, with wall-clock PTS pacing (`1.00x`).
 pub struct VideoDecoder {
     pub path: String,
     shared: Arc<SharedVideoState>,
@@ -62,13 +279,10 @@ pub struct VideoDecoder {
 impl VideoDecoder {
     pub fn start(path: String) -> Self {
         let shared = Arc::new(SharedVideoState {
-            latest_frame: Mutex::new(DecodedFrame {
-                width: 0,
-                height: 0,
-                bgra: Vec::new(),
-                seq: 0,
-            }),
+            latest_frame: Mutex::new(VideoFrameBuffer::default()),
             last_error: Mutex::new(None),
+            decoder_label: Mutex::new(String::new()),
+            dropped_frames: AtomicU64::new(0),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             wake_mutex: Mutex::new(()),
@@ -104,16 +318,31 @@ impl VideoDecoder {
         self.shared.last_error.lock().ok().and_then(|g| g.clone())
     }
 
-    /// Borrow the newest frame if its sequence number is newer than `last_seen_seq`.
-    pub fn take_if_newer(&self, last_seen_seq: &mut u64, out: &mut Vec<u8>) -> Option<(u32, u32)> {
-        let guard = self.shared.latest_frame.lock().ok()?;
+    pub fn decoder_label(&self) -> String {
+        self.shared
+            .decoder_label
+            .lock()
+            .ok()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn dropped_frames(&self) -> u64 {
+        self.shared.dropped_frames.load(Ordering::Relaxed)
+    }
+
+    /// Zero-copy swap of the newest decoded frame into caller's reusable `VideoFrameBuffer`
+    /// if a newer frame (`seq > *last_seen_seq`) has arrived.
+    pub fn take_if_newer(&self, last_seen_seq: &mut u64, out: &mut VideoFrameBuffer) -> bool {
+        let Ok(mut guard) = self.shared.latest_frame.lock() else {
+            return false;
+        };
         if guard.seq > *last_seen_seq && guard.width > 0 && guard.height > 0 {
             *last_seen_seq = guard.seq;
-            out.clear();
-            out.extend_from_slice(&guard.bgra);
-            Some((guard.width, guard.height))
+            std::mem::swap(&mut *guard, out);
+            true
         } else {
-            None
+            false
         }
     }
 }
@@ -167,12 +396,29 @@ impl Drop for ComMfGuard {
 
 struct OpenedReader {
     reader: IMFSourceReader,
+    /// Visible display width/height (cropped via `MF_MT_MINIMUM_DISPLAY_APERTURE` to hide 16px macroblock padding).
     width: u32,
     height: u32,
+    /// Decoded macroblock surface height used to locate the exact NV12 UV plane offset (`src_stride * surface_height`).
+    surface_height: u32,
     stride: i32,
-    pixel_format: DecodedPixelFormat,
+    pixel_format: VideoPixelFormat,
     frame_duration: Duration,
     mode_label: &'static str,
+}
+
+fn sleep_until_or_interrupt(sleeper: &HighResSleeper, target: Instant, shared: &SharedVideoState) {
+    loop {
+        if shared.stop.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
+            return;
+        }
+        let now = Instant::now();
+        if now >= target {
+            return;
+        }
+        let remaining = target.saturating_duration_since(now);
+        sleeper.sleep(remaining.min(Duration::from_millis(40)));
+    }
 }
 
 fn video_worker_loop(path: &str, shared: &SharedVideoState) {
@@ -198,30 +444,41 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
         }
     };
 
+    let desc = format!("{} [{}]", opened.pixel_format.label(), opened.mode_label);
+    if let Ok(mut lbl) = shared.decoder_label.lock() {
+        *lbl = desc.clone();
+    }
+
     log::info!(
-        "Media Foundation opened '{}': {}x{}, stride={}, fmt={} [{}], target_fps={:.2}",
+        "Media Foundation opened '{}': {}x{}, stride={}, fmt={}, target_fps={:.2}",
         path,
         opened.width,
         opened.height,
         opened.stride,
-        opened.pixel_format.label(),
-        opened.mode_label,
+        desc,
         1.0 / opened.frame_duration.as_secs_f64().max(0.001)
     );
 
+    let sleeper = HighResSleeper::new();
     let stream_index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    let mut staging = vec![0u8; (opened.width as usize) * (opened.height as usize) * 4];
+    let mut work_buf = VideoFrameBuffer::default();
     let mut seq = 0u64;
-    let mut next_frame_due = Instant::now();
+    let mut pacer = PtsPacer::new(opened.frame_duration, Instant::now());
+    let mut was_paused = false;
 
     while !shared.stop.load(Ordering::Relaxed) {
         if shared.paused.load(Ordering::Relaxed) {
+            was_paused = true;
             let guard = shared.wake_mutex.lock().unwrap();
             let _ = shared
                 .wake_cvar
                 .wait_timeout(guard, Duration::from_millis(120));
-            next_frame_due = Instant::now();
             continue;
+        }
+
+        if was_paused {
+            was_paused = false;
+            pacer.on_resume(Instant::now());
         }
 
         let mut flags: u32 = 0;
@@ -247,10 +504,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
 
         if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
             refresh_reader_metrics(&mut opened, stream_index);
-            let needed = (opened.width as usize) * (opened.height as usize) * 4;
-            if staging.len() != needed {
-                staging.resize(needed, 0);
-            }
+            pacer.set_frame_duration(opened.frame_duration);
         }
 
         if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
@@ -260,39 +514,41 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                     .reader
                     .SetCurrentPosition(&GUID::zeroed(), &zero_pos);
             }
-            next_frame_due = Instant::now();
+            pacer.reset_for_loop(Instant::now());
             continue;
         }
 
         if let Some(sample) = sample_opt {
-            if let Ok(()) = extract_sample_to_bgra(
-                &sample,
-                opened.width,
-                opened.height,
-                opened.stride,
-                opened.pixel_format,
-                &mut staging,
-            ) {
-                seq = seq.wrapping_add(1);
-                if let Ok(mut slot) = shared.latest_frame.lock() {
-                    slot.width = opened.width;
-                    slot.height = opened.height;
-                    slot.bgra.clear();
-                    slot.bgra.extend_from_slice(&staging);
-                    slot.seq = seq;
+            match pacer.evaluate(timestamp_100ns, Instant::now(), seq > 0) {
+                PacerAction::DropStale { .. } => {
+                    shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                    continue;
+                }
+                PacerAction::Present {
+                    target_instant,
+                    effective_pts_100ns,
+                    pts_dur,
+                } => {
+                    if extract_sample_to_aligned_planes(&sample, &opened, &mut work_buf).is_ok() {
+                        sleep_until_or_interrupt(&sleeper, target_instant, shared);
+                        if shared.stop.load(Ordering::Relaxed)
+                            || shared.paused.load(Ordering::Relaxed)
+                        {
+                            continue;
+                        }
+
+                        seq = seq.wrapping_add(1);
+                        work_buf.seq = seq;
+                        work_buf.pts_100ns = effective_pts_100ns;
+                        if let Ok(mut slot) = shared.latest_frame.lock() {
+                            std::mem::swap(&mut *slot, &mut work_buf);
+                        }
+                        pacer.on_presented(pts_dur);
+                    }
                 }
             }
-
-            next_frame_due += opened.frame_duration;
-            let now = Instant::now();
-            if next_frame_due > now {
-                let sleep_for = (next_frame_due - now).min(Duration::from_millis(100));
-                std::thread::sleep(sleep_for);
-            } else if now.duration_since(next_frame_due) > Duration::from_millis(200) {
-                next_frame_due = now;
-            }
         } else {
-            std::thread::sleep(Duration::from_millis(4));
+            sleeper.sleep(Duration::from_millis(2));
         }
     }
 }
@@ -311,21 +567,20 @@ fn make_i64_propvariant(val: i64) -> PROPVARIANT {
     }
 }
 
-/// Open a Media Foundation `IMFSourceReader` with progressive fallbacks:
-/// 1. Hardware Transforms + Advanced Video Processing -> try RGB32, then NV12
-/// 2. Hardware Transforms only (no XVP, required by many Win11 VP9/AV1 2K/4K decoders) -> NV12
-/// 3. Software DMO fallback -> try NV12, then RGB32
+/// Open a Media Foundation `IMFSourceReader` prioritizing native GPU-friendly `NV12` output first
+/// (eliminating CPU/XVP color conversion and cutting 4K PCIe upload bandwidth by 62.5%),
+/// with progressive fallbacks to `HW+XVP NV12`, `SW-DMO NV12`, and `RGB32`.
 fn open_mf_reader(path: &str) -> Result<OpenedReader> {
     if !std::path::Path::new(path).exists() {
         bail!("Video file does not exist");
     }
 
-    let strategies: &[(bool, bool, DecodedPixelFormat, &'static str)] = &[
-        (true, true, DecodedPixelFormat::Rgb32, "HW+XVP"),
-        (true, true, DecodedPixelFormat::Nv12, "HW+XVP"),
-        (true, false, DecodedPixelFormat::Nv12, "HW-Direct"),
-        (false, false, DecodedPixelFormat::Nv12, "SW-DMO"),
-        (false, true, DecodedPixelFormat::Rgb32, "SW-XVP"),
+    let strategies: &[(bool, bool, VideoPixelFormat, &'static str)] = &[
+        (true, false, VideoPixelFormat::Nv12, "HW-Direct"),
+        (true, true, VideoPixelFormat::Nv12, "HW+XVP"),
+        (false, false, VideoPixelFormat::Nv12, "SW-DMO"),
+        (true, true, VideoPixelFormat::Bgra, "HW+XVP"),
+        (false, true, VideoPixelFormat::Bgra, "SW-XVP"),
     ];
 
     let mut last_err: Option<anyhow::Error> = None;
@@ -344,14 +599,15 @@ fn open_mf_reader(path: &str) -> Result<OpenedReader> {
         }
     }
 
-    Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No compatible Windows Media Foundation decoder found")))
+    Err(last_err
+        .unwrap_or_else(|| anyhow::anyhow!("No compatible Windows Media Foundation decoder found")))
 }
 
 fn try_open_mf_reader(
     path: &str,
     enable_hw: bool,
     enable_xvp: bool,
-    pixel_format: DecodedPixelFormat,
+    pixel_format: VideoPixelFormat,
     mode_label: &'static str,
 ) -> Result<OpenedReader> {
     unsafe {
@@ -376,8 +632,8 @@ fn try_open_mf_reader(
             .SetGUID(&MF_MT_MAJOR_TYPE, &MFMediaType_Video)
             .context("Failed to set MF_MT_MAJOR_TYPE")?;
         let subtype = match pixel_format {
-            DecodedPixelFormat::Rgb32 => MFVideoFormat_RGB32,
-            DecodedPixelFormat::Nv12 => MFVideoFormat_NV12,
+            VideoPixelFormat::Bgra => MFVideoFormat_RGB32,
+            VideoPixelFormat::Nv12 => MFVideoFormat_NV12,
         };
         out_type
             .SetGUID(&MF_MT_SUBTYPE, &subtype)
@@ -394,32 +650,23 @@ fn try_open_mf_reader(
         let frame_size = current_type
             .GetUINT64(&MF_MT_FRAME_SIZE)
             .context("Video stream missing MF_MT_FRAME_SIZE")?;
-        let width = (frame_size >> 32) as u32;
-        let height = (frame_size & 0xFFFF_FFFF) as u32;
-        if width == 0 || height == 0 {
-            bail!("Invalid video dimensions {width}x{height}");
+        let surface_w = (frame_size >> 32) as u32;
+        let surface_h = (frame_size & 0xFFFF_FFFF) as u32;
+        if surface_w == 0 || surface_h == 0 {
+            bail!("Invalid video dimensions {surface_w}x{surface_h}");
         }
+        let (width, height) = parse_display_aperture(&current_type)
+            .map(|(aw, ah)| (aw.min(surface_w), ah.min(surface_h)))
+            .unwrap_or((surface_w, surface_h));
 
-        let fps = current_type
-            .GetUINT64(&MF_MT_FRAME_RATE)
-            .ok()
-            .and_then(|packed| {
-                let num = (packed >> 32) as u32;
-                let den = (packed & 0xFFFF_FFFF) as u32;
-                if num > 0 && den > 0 {
-                    Some((num as f64 / den as f64).clamp(1.0, 240.0))
-                } else {
-                    None
-                }
-            })
-            .unwrap_or(30.0);
+        let fps = parse_mf_fps(&current_type).unwrap_or(30.0);
 
         let default_stride = current_type
             .GetUINT32(&MF_MT_DEFAULT_STRIDE)
             .map(|v| v as i32)
             .unwrap_or(match pixel_format {
-                DecodedPixelFormat::Rgb32 => (width * 4) as i32,
-                DecodedPixelFormat::Nv12 => width as i32,
+                VideoPixelFormat::Bgra => (surface_w * 4) as i32,
+                VideoPixelFormat::Nv12 => surface_w as i32,
             });
 
         let frame_duration = Duration::from_secs_f64(1.0 / fps);
@@ -427,6 +674,7 @@ fn try_open_mf_reader(
             reader,
             width,
             height,
+            surface_height: surface_h,
             stride: default_stride,
             pixel_format,
             frame_duration,
@@ -435,12 +683,235 @@ fn try_open_mf_reader(
     }
 }
 
+unsafe fn parse_display_aperture(media_type: &IMFMediaType) -> Option<(u32, u32)> {
+    let mut blob = [0u8; 16];
+    let mut got = 0u32;
+    unsafe {
+        media_type
+            .GetBlob(&MF_MT_MINIMUM_DISPLAY_APERTURE, &mut blob, Some(&mut got))
+            .ok()?;
+    }
+    if got < 16 {
+        return None;
+    }
+    let cx = i32::from_le_bytes([blob[8], blob[9], blob[10], blob[11]]);
+    let cy = i32::from_le_bytes([blob[12], blob[13], blob[14], blob[15]]);
+    if cx > 0 && cy > 0 {
+        Some((cx as u32, cy as u32))
+    } else {
+        None
+    }
+}
+
+unsafe fn parse_mf_fps(media_type: &IMFMediaType) -> Option<f64> {
+    let packed = unsafe { media_type.GetUINT64(&MF_MT_FRAME_RATE).ok()? };
+    let num = (packed >> 32) as u32;
+    let den = (packed & 0xFFFF_FFFF) as u32;
+    if num > 0 && den > 0 {
+        Some((num as f64 / den as f64).clamp(1.0, 240.0))
+    } else {
+        None
+    }
+}
+
+/// Extract a Media Foundation sample directly into `dst` with 256-byte aligned row strides so
+/// `wgpu::Queue::write_texture` can upload `primary` (and `uv` for NV12) directly with zero extra copies.
+fn extract_sample_to_aligned_planes(
+    sample: &IMFSample,
+    opened: &OpenedReader,
+    dst: &mut VideoFrameBuffer,
+) -> Result<()> {
+    unsafe {
+        let buffer: IMFMediaBuffer = sample
+            .ConvertToContiguousBuffer()
+            .context("ConvertToContiguousBuffer failed")?;
+        let mut data_ptr: *mut u8 = std::ptr::null_mut();
+        let mut current_len: u32 = 0;
+        buffer
+            .Lock(&mut data_ptr, None, Some(&mut current_len))
+            .context("IMFMediaBuffer::Lock failed")?;
+
+        let result = if data_ptr.is_null() || current_len == 0 {
+            Err(anyhow::anyhow!(
+                "Media Foundation returned empty frame buffer"
+            ))
+        } else {
+            let src = std::slice::from_raw_parts(data_ptr, current_len as usize);
+            match opened.pixel_format {
+                VideoPixelFormat::Nv12 => copy_nv12_to_aligned_planes(
+                    src,
+                    opened.width,
+                    opened.height,
+                    opened.surface_height,
+                    opened.stride,
+                    dst,
+                ),
+                VideoPixelFormat::Bgra => {
+                    copy_rgb32_to_aligned_bgra(src, opened.width, opened.height, opened.stride, dst)
+                }
+            }
+        };
+
+        let _ = buffer.Unlock();
+        result
+    }
+}
+
+fn copy_nv12_to_aligned_planes(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    surface_height: u32,
+    stride: i32,
+    dst: &mut VideoFrameBuffer,
+) -> Result<()> {
+    let w = width as usize;
+    let h = height as usize;
+    let surf_h = (surface_height as usize).max(h);
+    let src_stride = (stride.unsigned_abs() as usize).max(w);
+
+    let uv_h = h.div_ceil(2).max(1);
+    let min_uv_rows = (h / 2).max(1);
+    let min_packed = src_stride.saturating_mul(h + min_uv_rows);
+    if src.len() < min_packed {
+        bail!(
+            "NV12 buffer shorter than expected ({} < {})",
+            src.len(),
+            min_packed
+        );
+    }
+
+    // Use the decoder's reported macroblock slice height (e.g. 1088 for 1080p) when buffer fits,
+    // else fall back to 16-row inference or visible height.
+    let aligned16 = (h + 15) & !15;
+    let y_plane_rows = if surf_h > h && src.len() >= src_stride.saturating_mul(surf_h + min_uv_rows)
+    {
+        surf_h
+    } else if aligned16 > h {
+        let padded_total = src_stride.saturating_mul(aligned16 + aligned16 / 2);
+        if src.len() >= padded_total && src.len() < padded_total + src_stride * 32 {
+            aligned16
+        } else {
+            h
+        }
+    } else {
+        h
+    };
+
+    let uv_base = src_stride * y_plane_rows;
+    if uv_base + src_stride * min_uv_rows > src.len() {
+        bail!("NV12 UV plane exceeds buffer bounds");
+    }
+
+    let y_plane = &src[..uv_base];
+    let uv_plane = &src[uv_base..];
+    let avail_uv_rows = (uv_plane.len() / src_stride).max(1);
+
+    let y_dst_stride = align_up_256(w);
+    let y_needed = y_dst_stride * h;
+    if dst.primary.len() != y_needed {
+        dst.primary.resize(y_needed, 0);
+    }
+
+    // Fast path: 4K (3840), 2K (2560), 720p (1280) are already 256-byte aligned -> single bulk memcpy!
+    if src_stride == y_dst_stride {
+        dst.primary[..y_needed].copy_from_slice(&y_plane[..y_needed]);
+    } else {
+        for y in 0..h {
+            let s0 = y * src_stride;
+            let d0 = y * y_dst_stride;
+            dst.primary[d0..d0 + w].copy_from_slice(&y_plane[s0..s0 + w]);
+        }
+    }
+
+    let uv_w = w.div_ceil(2).max(1);
+    let uv_row_bytes = (uv_w * 2).min(src_stride);
+    let uv_dst_stride = align_up_256(uv_w * 2);
+    let uv_needed = uv_dst_stride * uv_h;
+    if dst.uv.len() != uv_needed {
+        dst.uv.resize(uv_needed, 128);
+    }
+
+    if src_stride == uv_dst_stride && avail_uv_rows >= uv_h {
+        dst.uv[..uv_needed].copy_from_slice(&uv_plane[..uv_needed]);
+    } else {
+        for r in 0..uv_h {
+            let src_r = r.min(avail_uv_rows - 1);
+            let s0 = src_r * src_stride;
+            let d0 = r * uv_dst_stride;
+            dst.uv[d0..d0 + uv_row_bytes].copy_from_slice(&uv_plane[s0..s0 + uv_row_bytes]);
+        }
+    }
+
+    dst.width = width;
+    dst.height = height;
+    dst.format = VideoPixelFormat::Nv12;
+    dst.primary_stride = y_dst_stride as u32;
+    dst.uv_width = uv_w as u32;
+    dst.uv_height = uv_h as u32;
+    dst.uv_stride = uv_dst_stride as u32;
+    Ok(())
+}
+
+fn copy_rgb32_to_aligned_bgra(
+    src: &[u8],
+    width: u32,
+    height: u32,
+    stride: i32,
+    dst: &mut VideoFrameBuffer,
+) -> Result<()> {
+    let w = width as usize;
+    let h = height as usize;
+    let row_bytes = w * 4;
+    let src_stride = (stride.unsigned_abs() as usize).max(row_bytes);
+    let required = src_stride.saturating_mul(h);
+    if src.len() < required {
+        bail!(
+            "RGB32 buffer shorter than expected ({} < {})",
+            src.len(),
+            required
+        );
+    }
+
+    let dst_stride = align_up_256(row_bytes);
+    let needed = dst_stride * h;
+    if dst.primary.len() != needed {
+        dst.primary.resize(needed, 0);
+    }
+
+    if stride >= 0 && src_stride == dst_stride {
+        dst.primary[..needed].copy_from_slice(&src[..needed]);
+    } else if stride >= 0 {
+        for y in 0..h {
+            let s0 = y * src_stride;
+            let d0 = y * dst_stride;
+            dst.primary[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+        }
+    } else {
+        for y in 0..h {
+            let src_y = h - 1 - y;
+            let s0 = src_y * src_stride;
+            let d0 = y * dst_stride;
+            dst.primary[d0..d0 + row_bytes].copy_from_slice(&src[s0..s0 + row_bytes]);
+        }
+    }
+
+    dst.width = width;
+    dst.height = height;
+    dst.format = VideoPixelFormat::Bgra;
+    dst.primary_stride = dst_stride as u32;
+    dst.uv_width = 0;
+    dst.uv_height = 0;
+    dst.uv_stride = 0;
+    Ok(())
+}
+
 fn extract_sample_to_bgra(
     sample: &IMFSample,
     width: u32,
     height: u32,
     stride: i32,
-    pixel_format: DecodedPixelFormat,
+    pixel_format: VideoPixelFormat,
     dst_bgra: &mut [u8],
 ) -> Result<()> {
     unsafe {
@@ -454,12 +925,16 @@ fn extract_sample_to_bgra(
             .context("IMFMediaBuffer::Lock failed")?;
 
         let result = if data_ptr.is_null() || current_len == 0 {
-            Err(anyhow::anyhow!("Media Foundation returned empty frame buffer"))
+            Err(anyhow::anyhow!(
+                "Media Foundation returned empty frame buffer"
+            ))
         } else {
             let src = std::slice::from_raw_parts(data_ptr, current_len as usize);
             match pixel_format {
-                DecodedPixelFormat::Rgb32 => copy_rgb32_to_bgra(src, width, height, stride, dst_bgra),
-                DecodedPixelFormat::Nv12 => convert_nv12_to_bgra_bt709(src, width, height, stride, dst_bgra),
+                VideoPixelFormat::Bgra => copy_rgb32_to_bgra(src, width, height, stride, dst_bgra),
+                VideoPixelFormat::Nv12 => {
+                    convert_nv12_to_bgra_bt709(src, width, height, stride, dst_bgra)
+                }
             }
         };
 
@@ -504,8 +979,8 @@ fn copy_rgb32_to_bgra(
     Ok(())
 }
 
-/// Fast fixed-point BT.709 limited-range NV12 (`Y` plane + interleaved `UV` plane) -> BGRA conversion.
-/// Respects row stride and 16-row hardware slice padding (e.g. 1080 -> 1088) cleanly.
+/// Fixed-point BT.709 limited-range NV12 (`Y` + interleaved `UV`) -> BGRA conversion.
+/// Used strictly for single-frame thumbnail extraction (live playback runs NV12->RGB on GPU).
 pub fn convert_nv12_to_bgra_bt709(
     src: &[u8],
     width: u32,
@@ -522,7 +997,6 @@ pub fn convert_nv12_to_bgra_bt709(
     let abs_stride = stride.unsigned_abs() as usize;
     let src_stride = abs_stride.max(w);
 
-    // Infer Y-plane slice height (hardware decoders may pad 1080 -> 1088 rows before the UV plane).
     let aligned16 = (h + 15) & !15;
     let min_packed = src_stride.saturating_mul(h + h.div_ceil(2));
     if src.len() < min_packed {
@@ -552,11 +1026,6 @@ pub fn convert_nv12_to_bgra_bt709(
     let y_plane = &src[..uv_base];
     let uv_plane = &src[uv_base..];
 
-    // BT.709 studio-range YUV -> RGB fixed-point coefficients (scaled by 1024):
-    // C = Y - 16, D = U - 128, E = V - 128
-    // R = (1192*C + 1836*E + 512) >> 10
-    // G = (1192*C - 218*D - 546*E + 512) >> 10
-    // B = (1192*C + 2163*D + 512) >> 10
     for y in 0..h {
         let y_row = &y_plane[y * src_stride..y * src_stride + w];
         let uv_row_idx = (y >> 1) * src_stride;
@@ -573,7 +1042,6 @@ pub fn convert_nv12_to_bgra_bt709(
             let g_uv = -218 * d - 546 * e + 512;
             let b_uv = 2163 * d + 512;
 
-            // Pixel 0
             let c0 = 1192 * (y_row[x] as i32 - 16);
             let di0 = x * 4;
             dst_row[di0] = ((c0 + b_uv) >> 10).clamp(0, 255) as u8;
@@ -581,7 +1049,6 @@ pub fn convert_nv12_to_bgra_bt709(
             dst_row[di0 + 2] = ((c0 + r_uv) >> 10).clamp(0, 255) as u8;
             dst_row[di0 + 3] = 255;
 
-            // Pixel 1
             let c1 = 1192 * (y_row[x + 1] as i32 - 16);
             let di1 = di0 + 4;
             dst_row[di1] = ((c1 + b_uv) >> 10).clamp(0, 255) as u8;
@@ -592,7 +1059,6 @@ pub fn convert_nv12_to_bgra_bt709(
             x += 2;
         }
 
-        // Handle odd width gracefully
         if x < w {
             let uv_idx = (x & !1).min(src_stride.saturating_sub(2));
             let d = uv_row[uv_idx] as i32 - 128;
@@ -616,8 +1082,8 @@ fn set_video_error(shared: &SharedVideoState, msg: String) {
     }
 }
 
-/// Decode a single video frame into BGRA via Windows Media Foundation (supports RGB32 and NV12).
-/// Used for both thumbnail extraction (seeks ~1s in first) and post-download decode verification.
+/// Decode a single video frame into BGRA via Windows Media Foundation (supports NV12 and RGB32).
+/// Used for first-frame thumbnail extraction (seeks ~1s in first).
 pub fn extract_first_frame_bgra(path: &str) -> Result<(u32, u32, Vec<u8>)> {
     extract_frame_bgra_with_seek(path, true)
 }
@@ -626,27 +1092,40 @@ fn refresh_reader_metrics(opened: &mut OpenedReader, stream_index: u32) {
     unsafe {
         if let Ok(current_type) = opened.reader.GetCurrentMediaType(stream_index) {
             if let Ok(frame_size) = current_type.GetUINT64(&MF_MT_FRAME_SIZE) {
-                let w = (frame_size >> 32) as u32;
-                let h = (frame_size & 0xFFFF_FFFF) as u32;
-                if w > 0 && h > 0 {
-                    opened.width = w;
-                    opened.height = h;
+                let sw = (frame_size >> 32) as u32;
+                let sh = (frame_size & 0xFFFF_FFFF) as u32;
+                if sw > 0 && sh > 0 {
+                    opened.surface_height = sh;
+                    if let Some((aw, ah)) = parse_display_aperture(&current_type) {
+                        opened.width = aw.min(sw);
+                        opened.height = ah.min(sh);
+                    } else if opened.width == 0 || opened.height == 0 {
+                        opened.width = sw;
+                        opened.height = sh;
+                    } else {
+                        // Keep crisp visible dimensions when HW decoder merely expanded MF_MT_FRAME_SIZE to 16px macroblocks.
+                        opened.width = opened.width.min(sw);
+                        opened.height = opened.height.min(sh);
+                    }
                 }
             }
             if let Ok(stride_u32) = current_type.GetUINT32(&MF_MT_DEFAULT_STRIDE) {
                 opened.stride = stride_u32 as i32;
             }
+            if let Some(fps) = parse_mf_fps(&current_type) {
+                opened.frame_duration = Duration::from_secs_f64(1.0 / fps);
+            }
         }
     }
 }
 
-/// Verify that a video file decodes cleanly to real non-empty BGRA pixels on this Windows system,
+/// Verify that a video file decodes cleanly to valid GPU planes on this Windows system,
 /// returning `(width, height, decoder_description)`.
 pub fn verify_video_decodes(path: &str) -> Result<(u32, u32, String)> {
     let _guard = ComMfGuard::init()?;
     let mut opened = open_mf_reader(path)?;
     let stream_index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
-    let mut dst = vec![0u8; (opened.width as usize) * (opened.height as usize) * 4];
+    let mut frame_buf = VideoFrameBuffer::default();
 
     for _ in 0..24 {
         let mut flags: u32 = 0;
@@ -666,7 +1145,6 @@ pub fn verify_video_decodes(path: &str) -> Result<(u32, u32, String)> {
 
         if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
             refresh_reader_metrics(&mut opened, stream_index);
-            dst.resize((opened.width as usize) * (opened.height as usize) * 4, 0);
         }
 
         if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
@@ -674,14 +1152,7 @@ pub fn verify_video_decodes(path: &str) -> Result<(u32, u32, String)> {
         }
 
         if let Some(sample) = sample_opt {
-            extract_sample_to_bgra(
-                &sample,
-                opened.width,
-                opened.height,
-                opened.stride,
-                opened.pixel_format,
-                &mut dst,
-            )?;
+            extract_sample_to_aligned_planes(&sample, &opened, &mut frame_buf)?;
             let desc = format!("{} [{}]", opened.pixel_format.label(), opened.mode_label);
             return Ok((opened.width, opened.height, desc));
         }
@@ -692,7 +1163,7 @@ pub fn verify_video_decodes(path: &str) -> Result<(u32, u32, String)> {
 
 fn extract_frame_bgra_with_seek(path: &str, seek_past_intro: bool) -> Result<(u32, u32, Vec<u8>)> {
     let _guard = ComMfGuard::init()?;
-    let opened = open_mf_reader(path)?;
+    let mut opened = open_mf_reader(path)?;
     let stream_index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let mut dst = vec![0u8; (opened.width as usize) * (opened.height as usize) * 4];
 
@@ -731,6 +1202,10 @@ fn extract_frame_bgra_with_seek(path: &str, seek_past_intro: bool) -> Result<(u3
             if res.is_err() || (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
                 break;
             }
+            if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
+                refresh_reader_metrics(&mut opened, stream_index);
+                dst.resize((opened.width as usize) * (opened.height as usize) * 4, 0);
+            }
             if let Some(sample) = sample_opt
                 && extract_sample_to_bgra(
                     &sample,
@@ -756,13 +1231,11 @@ mod tests {
 
     #[test]
     fn nv12_bt709_converts_white_black_and_pure_colors_accurately() {
-        // 4x2 NV12 frame with 8-byte padded stride
         let w = 4u32;
         let h = 2u32;
         let stride = 8i32;
-        let mut nv12 = vec![0u8; (stride as usize) * 3]; // 2 Y rows + 1 UV row
+        let mut nv12 = vec![0u8; (stride as usize) * 3];
 
-        // Neutral bright white in limited-range YUV: Y=235, U=128, V=128 -> BGRA=(255,255,255,255)
         for y in 0..2 {
             for x in 0..4 {
                 nv12[y * 8 + x] = 235;
@@ -780,6 +1253,59 @@ mod tests {
 
         for px in bgra.chunks_exact(4) {
             assert!(px[0] >= 253 && px[1] >= 253 && px[2] >= 253 && px[3] == 255);
+        }
+    }
+
+    #[test]
+    fn nv12_aligned_plane_copy_respects_256_byte_gpu_alignment() {
+        // 1920x1080 with 1088 padded slice height -> 2048-byte GPU row alignment
+        let w = 1920u32;
+        let h = 1080u32;
+        let src_stride = 1920i32;
+        let mut src = vec![42u8; 1920 * (1088 + 544)];
+        let uv_start = 1920 * 1088;
+        src[uv_start..uv_start + 1920 * 540].fill(130);
+
+        let mut buf = VideoFrameBuffer::default();
+        copy_nv12_to_aligned_planes(&src, w, h, 1088, src_stride, &mut buf)
+            .expect("NV12 aligned copy should succeed");
+
+        assert_eq!(buf.format, VideoPixelFormat::Nv12);
+        assert_eq!(buf.primary_stride, 2048);
+        assert_eq!(buf.uv_stride, 2048);
+        assert_eq!(buf.uv_width, 960);
+        assert_eq!(buf.uv_height, 540);
+        assert_eq!(buf.primary.len(), 2048 * 1080);
+        assert_eq!(buf.uv.len(), 2048 * 540);
+        assert_eq!(buf.primary[0], 42);
+        assert_eq!(buf.uv[0], 130);
+    }
+
+    #[test]
+    fn pts_pacer_maintains_realtime_and_drops_stale_frames() {
+        let t0 = Instant::now();
+        let frame_dur = Duration::from_nanos(16_666_667); // 60 fps
+        let mut pacer = PtsPacer::new(frame_dur, t0);
+
+        // Frame 0 arrives at t0
+        match pacer.evaluate(0, t0, false) {
+            PacerAction::Present { target_instant, .. } => assert_eq!(target_instant, t0),
+            other => panic!("Expected Present for frame 0, got {other:?}"),
+        }
+
+        // Frame 1 (PTS = 16.67ms) decoded early at t0 + 4ms -> targets t0 + 16.67ms
+        match pacer.evaluate(166_667, t0 + Duration::from_millis(4), true) {
+            PacerAction::Present { target_instant, .. } => {
+                let target_ms = target_instant.duration_since(t0).as_secs_f64() * 1000.0;
+                assert!((target_ms - 16.6667).abs() < 0.05);
+            }
+            other => panic!("Expected Present for early frame 1, got {other:?}"),
+        }
+
+        // Frame 2 (PTS = 33.33ms) decoded way late at t0 + 70ms (> 1.5 frames behind) -> DropStale!
+        match pacer.evaluate(333_333, t0 + Duration::from_millis(70), true) {
+            PacerAction::DropStale { .. } => {}
+            other => panic!("Expected DropStale for late frame 2, got {other:?}"),
         }
     }
 }

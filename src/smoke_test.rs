@@ -241,6 +241,7 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         name: "E2E 2K Test".to_string(),
         path: video.path.to_string_lossy().to_string(),
         from_youtube: true,
+        source_label: Some(video.source_label.clone()),
         apply: true,
     })? {
         IpcResponse::Imported { id, .. } => id,
@@ -262,7 +263,10 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
             vid_ram = telemetry.ram_mb;
             vid_state = telemetry.state;
             if let Some(err) = telemetry.last_error {
-                let _ = send_request(IpcRequest::RemoveCustomWallpaper { id: imported_id });
+                let _ = send_request(IpcRequest::RemoveCustomWallpaper {
+                    id: imported_id,
+                    delete_file: true,
+                });
                 let _ = send_request(IpcRequest::Shutdown);
                 bail!("Live daemon reported video error: {err}");
             }
@@ -273,7 +277,10 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(120));
     }
     if vid_frames < 30 {
-        let _ = send_request(IpcRequest::RemoveCustomWallpaper { id: imported_id });
+        let _ = send_request(IpcRequest::RemoveCustomWallpaper {
+            id: imported_id,
+            delete_file: true,
+        });
         let _ = send_request(IpcRequest::Shutdown);
         bail!(
             "Live desktop rendered only {vid_frames} video frames (< 30) within 10s (state={vid_state:?})"
@@ -294,7 +301,10 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
     })? {
         IpcResponse::Ok => {}
         other => {
-            let _ = send_request(IpcRequest::RemoveCustomWallpaper { id: imported_id });
+            let _ = send_request(IpcRequest::RemoveCustomWallpaper {
+                id: imported_id,
+                delete_file: true,
+            });
             let _ = send_request(IpcRequest::Shutdown);
             bail!("SetWallpaper(reactive_ripples) failed: {other:?}");
         }
@@ -314,7 +324,10 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         std::thread::sleep(Duration::from_millis(100));
     }
     if sh_delta < 30 {
-        let _ = send_request(IpcRequest::RemoveCustomWallpaper { id: imported_id });
+        let _ = send_request(IpcRequest::RemoveCustomWallpaper {
+            id: imported_id,
+            delete_file: true,
+        });
         let _ = send_request(IpcRequest::Shutdown);
         bail!("Live desktop rendered only {sh_delta} reactive_ripples frames (< 30)");
     }
@@ -323,7 +336,10 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
     );
 
     // Clean temporary custom wallpaper from config & restore default `aurora_veil`
-    let _ = send_request(IpcRequest::RemoveCustomWallpaper { id: imported_id });
+    let _ = send_request(IpcRequest::RemoveCustomWallpaper {
+        id: imported_id,
+        delete_file: true,
+    });
     let _ = send_request(IpcRequest::SetWallpaper {
         monitor: None,
         wallpaper_id: DEFAULT_WALLPAPER_ID.to_string(),

@@ -70,10 +70,14 @@ pub enum IpcRequest {
         name: String,
         path: String,
         from_youtube: bool,
+        #[serde(default)]
+        source_label: Option<String>,
         apply: bool,
     },
     RemoveCustomWallpaper {
         id: String,
+        #[serde(default)]
+        delete_file: bool,
     },
     Shutdown,
 }

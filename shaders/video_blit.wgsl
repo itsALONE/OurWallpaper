@@ -1,22 +1,26 @@
 // OurWallpaper Hardware Video Presentation Shader
-// Supports Fill/Crop (0), Fit/Letterbox (1), and Stretch (2) aspect scaling modes.
+// Supports native GPU NV12 (Y R8Unorm + UV Rg8Unorm -> BT.709 RGB) and BGRA fallback,
+// plus Fill/Crop (0), Fit/Letterbox (1), and Stretch (2) aspect scaling modes.
 
 struct VideoParams {
     screen_size: vec2<f32>,
     video_size: vec2<f32>,
     scaling_mode: u32,
+    pixel_format: u32, // 0 = BGRA, 1 = NV12 (BT.709 limited-range)
     _pad0: u32,
     _pad1: u32,
-    _pad2: u32,
 };
 
 @group(0) @binding(0)
 var<uniform> vp: VideoParams;
 
 @group(0) @binding(1)
-var video_tex: texture_2d<f32>;
+var y_or_bgra_tex: texture_2d<f32>;
 
 @group(0) @binding(2)
+var uv_tex: texture_2d<f32>;
+
+@group(0) @binding(3)
 var video_sampler: sampler;
 
 struct VsOut {
@@ -59,12 +63,35 @@ fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
             let scale = video_aspect / screen_aspect;
             uv.y = (uv.y - 0.5) * scale + 0.5;
         }
-        if (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0) {
-            return vec4<f32>(0.02, 0.02, 0.03, 1.0);
-        }
     }
     // mode == 2u: Stretch uses uv directly
 
-    let color = textureSample(video_tex, video_sampler, clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0)));
-    return vec4<f32>(color.rgb, 1.0);
+    let clamped_uv = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
+    var rgb: vec3<f32>;
+
+    if (vp.pixel_format == 1u) {
+        // Native NV12 -> BT.709 studio-range RGB on GPU (62.5% less PCIe upload bandwidth for 4K)
+        let y_raw = textureSample(y_or_bgra_tex, video_sampler, clamped_uv).r;
+        let uv_raw = textureSample(uv_tex, video_sampler, clamped_uv).rg;
+        let y = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);
+        let u = (uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0);
+        let v = (uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0);
+        rgb = clamp(
+            vec3<f32>(
+                y + 1.5748 * v,
+                y - 0.187324 * u - 0.468124 * v,
+                y + 1.8556 * u
+            ),
+            vec3<f32>(0.0),
+            vec3<f32>(1.0)
+        );
+    } else {
+        rgb = textureSample(y_or_bgra_tex, video_sampler, clamped_uv).rgb;
+    }
+
+    if (vp.scaling_mode == 1u && (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)) {
+        return vec4<f32>(0.02, 0.02, 0.03, 1.0);
+    }
+
+    return vec4<f32>(rgb, 1.0);
 }

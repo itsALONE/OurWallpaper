@@ -46,7 +46,9 @@ pub struct VideoUniforms {
     pub screen_size: [f32; 2],
     pub video_size: [f32; 2],
     pub scaling_mode: u32,
-    pub _pad: [u32; 3],
+    /// `0` = BGRA (`Bgra8Unorm`), `1` = native NV12 (`R8Unorm` Y + `Rg8Unorm` UV with GPU BT.709).
+    pub pixel_format: u32,
+    pub _pad: [u32; 2],
 }
 
 impl Default for VideoUniforms {
@@ -55,7 +57,8 @@ impl Default for VideoUniforms {
             screen_size: [1920.0, 1080.0],
             video_size: [1920.0, 1080.0],
             scaling_mode: 0,
-            _pad: [0; 3],
+            pixel_format: 0,
+            _pad: [0; 2],
         }
     }
 }

@@ -1,7 +1,8 @@
 use anyhow::{Context, Result};
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
-use std::path::PathBuf;
+use std::collections::{HashMap, HashSet};
+use std::path::{Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 pub const DEFAULT_WALLPAPER_ID: &str = "aurora_veil";
 
@@ -216,6 +217,145 @@ impl AppConfig {
         }
         out
     }
+
+    /// Synchronize `custom_wallpapers` directly with the user's `wallpapers` folder on disk:
+    /// - Automatically prunes any custom wallpaper whose file no longer exists on disk
+    ///   (resetting `active_wallpaper` to `aurora_veil` if the active video was deleted).
+    /// - Automatically registers any untracked `.mp4` / `.webm` / `.mkv` / `.mov` files
+    ///   present in `resolved_wallpapers_dir()`, newest first.
+    ///
+    /// Returns `true` if `custom_wallpapers` or active selections changed.
+    pub fn sync_wallpapers_folder(&mut self) -> bool {
+        let dir = self.resolved_wallpapers_dir();
+        self.sync_wallpapers_folder_in(&dir)
+    }
+
+    pub fn sync_wallpapers_folder_in(&mut self, dir: &Path) -> bool {
+        let mut changed = false;
+
+        // 1. Prune entries whose video file no longer exists on disk.
+        let mut removed_ids: HashSet<String> = HashSet::new();
+        self.custom_wallpapers.retain(|cw| {
+            let exists = Path::new(&cw.path).is_file();
+            if !exists {
+                removed_ids.insert(cw.id.clone());
+                changed = true;
+            }
+            exists
+        });
+
+        if !removed_ids.is_empty() {
+            self.per_monitor_wallpapers
+                .retain(|_, v| !removed_ids.contains(v));
+            if removed_ids.contains(&self.active_wallpaper) {
+                self.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
+            }
+        }
+
+        // 2. Scan `dir` for any untracked video files (.mp4, .webm, .mkv, .mov).
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            let known_paths: HashSet<String> = self
+                .custom_wallpapers
+                .iter()
+                .map(|cw| normalize_path_key(&cw.path))
+                .collect();
+
+            let mut discovered: Vec<(SystemTime, PathBuf)> = Vec::new();
+            for entry in entries.flatten() {
+                let path = entry.path();
+                if !is_supported_video_file(&path) {
+                    continue;
+                }
+                let key = normalize_path_key(&path.to_string_lossy());
+                if known_paths.contains(&key) {
+                    continue;
+                }
+                let modified = entry
+                    .metadata()
+                    .and_then(|m| m.modified())
+                    .unwrap_or(UNIX_EPOCH);
+                discovered.push((modified, path));
+            }
+
+            if !discovered.is_empty() {
+                // Newest first so freshly added/dropped videos appear at top-left of My Wallpapers.
+                discovered.sort_by(|a, b| b.0.cmp(&a.0));
+                let mut new_entries = Vec::with_capacity(discovered.len() + self.custom_wallpapers.len());
+                for (_, path) in discovered {
+                    let path_str = path.to_string_lossy().to_string();
+                    new_entries.push(CustomWallpaper {
+                        id: deterministic_file_wallpaper_id(&path_str),
+                        name: friendly_name_from_path(&path),
+                        kind: CustomWallpaperKind::Video,
+                        path: path_str,
+                        description: "Synced from Wallpapers folder".to_string(),
+                    });
+                }
+                new_entries.append(&mut self.custom_wallpapers);
+                self.custom_wallpapers = new_entries;
+                changed = true;
+            }
+        }
+
+        changed
+    }
+}
+
+pub fn normalize_path_key(path: &str) -> String {
+    path.trim().replace('/', "\\").to_ascii_lowercase()
+}
+
+pub fn is_supported_video_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 1024 {
+        return false;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| {
+            ext.eq_ignore_ascii_case("mp4")
+                || ext.eq_ignore_ascii_case("webm")
+                || ext.eq_ignore_ascii_case("mkv")
+                || ext.eq_ignore_ascii_case("mov")
+        })
+}
+
+pub fn deterministic_file_wallpaper_id(path: &str) -> String {
+    let key = normalize_path_key(path);
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in key.as_bytes() {
+        hash ^= *b as u64;
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    format!("file_{hash:016x}")
+}
+
+fn friendly_name_from_path(path: &Path) -> String {
+    let raw = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("Video Wallpaper");
+    // Trim trailing `[video_id]` suffix produced by URL downloads when syncing from disk.
+    let without_id = if let Some(idx) = raw.rfind(" [")
+        && raw.ends_with(']')
+        && idx > 0
+    {
+        &raw[..idx]
+    } else {
+        raw
+    };
+    let cleaned: String = without_id
+        .replace('_', " ")
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ");
+    if cleaned.is_empty() {
+        "Video Wallpaper".to_string()
+    } else {
+        cleaned
+    }
 }
 
 #[cfg(test)]
@@ -255,5 +395,38 @@ mod tests {
         );
         assert_eq!(decoded.custom_wallpapers.len(), 1);
         assert_eq!(decoded.custom_wallpapers[0].id, "yt_1");
+    }
+
+    #[test]
+    fn folder_sync_registers_new_videos_and_prunes_deleted_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ourwallpaper_sync_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        let vid_a = tmp.join("Neon_City [abc123].mp4");
+        let ignored = tmp.join("partial.mp4.part");
+        std::fs::write(&vid_a, vec![0xAAu8; 4096]).unwrap();
+        std::fs::write(&ignored, vec![0xBBu8; 4096]).unwrap();
+
+        let mut cfg = AppConfig::default();
+        assert!(cfg.sync_wallpapers_folder_in(&tmp));
+        assert_eq!(cfg.custom_wallpapers.len(), 1);
+        assert_eq!(cfg.custom_wallpapers[0].name, "Neon City");
+        let synced_id = cfg.custom_wallpapers[0].id.clone();
+
+        // Second sync with no changes returns false.
+        assert!(!cfg.sync_wallpapers_folder_in(&tmp));
+
+        // Simulate making it active, then deleting the file on disk -> auto-pruned & reset to aurora_veil.
+        cfg.active_wallpaper = synced_id;
+        std::fs::remove_file(&vid_a).unwrap();
+        assert!(cfg.sync_wallpapers_folder_in(&tmp));
+        assert!(cfg.custom_wallpapers.is_empty());
+        assert_eq!(cfg.active_wallpaper, DEFAULT_WALLPAPER_ID);
+
+        let _ = std::fs::remove_dir_all(&tmp);
     }
 }
