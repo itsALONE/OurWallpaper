@@ -370,6 +370,7 @@ pub struct WebViewWallpaperHost {
     _web_context: WebContext,
     _asset_server: LocalWebAssetServer,
     paused: bool,
+    surface_hidden: bool,
     last_mouse_push: Instant,
     last_cursor: Option<(i32, i32)>,
     last_brightness: f32,
@@ -440,32 +441,49 @@ impl WebViewWallpaperHost {
             _web_context: web_context,
             _asset_server: asset_server,
             paused: false,
+            surface_hidden: false,
             last_mouse_push: Instant::now() - Duration::from_secs(1),
             last_cursor: None,
             last_brightness: 1.0,
         })
     }
 
-    pub fn set_paused(&mut self, paused: bool) {
-        if self.paused == paused {
+    /// Pause or resume WebGL animation.
+    /// When `hide_surface == false` (Manual Pause or Battery Pause where the desktop stays visible),
+    /// halts WebGL animation (`0% GPU`) while keeping the frozen frame cleanly visible on screen
+    /// so the native static Windows wallpaper never flashes through.
+    /// Only hides the child HWND/WebView2 when `hide_surface == true` (100% fullscreen occlusion).
+    pub fn set_paused(&mut self, paused: bool, hide_surface: bool) {
+        let want_hidden = paused && hide_surface;
+        if self.paused == paused && self.surface_hidden == want_hidden {
             return;
         }
+        let pause_changed = self.paused != paused;
+        let hide_changed = self.surface_hidden != want_hidden;
         self.paused = paused;
+        self.surface_hidden = want_hidden;
+
         if let Some(ref wv) = self.webview {
-            let js = if paused {
-                "if(window.__ourwallpaperSetPaused)window.__ourwallpaperSetPaused(true);"
-            } else {
-                "if(window.__ourwallpaperSetPaused)window.__ourwallpaperSetPaused(false);"
-            };
-            let _ = wv.evaluate_script(js);
-            let _ = wv.set_visible(!paused);
+            if pause_changed {
+                let js = if paused {
+                    "if(window.__ourwallpaperSetPaused)window.__ourwallpaperSetPaused(true);"
+                } else {
+                    "if(window.__ourwallpaperSetPaused)window.__ourwallpaperSetPaused(false);"
+                };
+                let _ = wv.evaluate_script(js);
+            }
+            if hide_changed {
+                let _ = wv.set_visible(!want_hidden);
+            }
         }
-        self.window.set_visible(!paused);
+        if hide_changed {
+            self.window.set_visible(!want_hidden);
+        }
     }
 
     pub fn ensure_visible_behind_icons(&self, host: &DesktopHost) -> bool {
-        if self.paused {
-            // Even while paused, verify Explorer/Progman/parent are still alive so Explorer restarts trigger reattach.
+        if self.surface_hidden {
+            // Even while hidden under a fullscreen game, verify Explorer/Progman/parent are still alive.
             return unsafe {
                 IsWindow(Some(host.parent_hwnd)).as_bool()
                     && IsWindow(Some(host.progman_hwnd)).as_bool()
@@ -488,8 +506,9 @@ impl WebViewWallpaperHost {
         global_cursor: Option<(i32, i32)>,
         brightness: f32,
         paused: bool,
+        hide_surface: bool,
     ) {
-        self.set_paused(paused);
+        self.set_paused(paused, hide_surface);
         if paused {
             return;
         }

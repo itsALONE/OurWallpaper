@@ -2,7 +2,7 @@ use crate::config::PauseMode;
 use std::collections::HashSet;
 use std::ffi::c_void;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{COLORREF, CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MONITORINFOEXW, MonitorFromWindow,
@@ -16,36 +16,113 @@ use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow, GetWindowLongPtrW,
-    GetWindowRect, GetWindowThreadProcessId, IsIconic, IsWindowVisible, IsZoomed, WS_CAPTION,
-    WS_EX_TRANSPARENT,
+    EnumWindows, GWL_EXSTYLE, GWL_STYLE, GetClassNameW, GetForegroundWindow,
+    GetLayeredWindowAttributes, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
+    IsIconic, IsWindowVisible, IsZoomed, LAYERED_WINDOW_ATTRIBUTES_FLAGS, LWA_ALPHA, WS_CAPTION,
+    WS_EX_LAYERED, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PWSTR};
 
+/// Minimum continuous duration a fullscreen/maximized/auto-pause condition must persist
+/// before Auto-Pause engages, eliminating 1-frame popup, Alt+Tab, and overlay flashes.
+pub const AUTO_PAUSE_DEBOUNCE: Duration = Duration::from_millis(500);
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ActivityDecision {
-    /// Pause the entire engine & release VRAM (true for exclusive D3D games, presentation mode,
-    /// lock screen, or when EVERY display is covered by a fullscreen/maximized app).
+    /// Pause the entire engine (`0% GPU` ticks).
     pub pause_all: bool,
+    /// `true` ONLY when every desktop surface is genuinely 100% occluded (opaque fullscreen on
+    /// every monitor, single-monitor exclusive D3D game, presentation mode, or locked screen),
+    /// making VRAM release / WebView2 hiding invisible to the user.
+    /// `false` when the desktop remains visible (Battery/Power Saver, Manual Pause, or multi-monitor
+    /// D3D where secondary displays are visible) so the last wallpaper frame stays visibly frozen.
+    pub can_release_vram: bool,
     /// Per-monitor device names (e.g. `\\.\DISPLAY2`) currently covered by a fullscreen/maximized app
     /// while other monitors remain visible.
     pub paused_monitors: HashSet<String>,
     pub reason: String,
+    /// Detailed forensic metadata (process name, window class, monitor(s)) logged on state transitions.
+    pub diagnostic: String,
 }
 
 impl ActivityDecision {
     pub fn active() -> Self {
         Self {
             pause_all: false,
+            can_release_vram: false,
             paused_monitors: HashSet::new(),
             reason: "Desktop visible".to_string(),
+            diagnostic: String::new(),
         }
     }
 }
 
-/// Coordinates user manual `Pause / Resume` (from System Tray or IPC) with Smart Auto-Pause
-/// (`Fullscreen`, `Maximized`, `Battery / Power Saver`) so manual Resume never fights auto-pause
-/// and the tray label always reflects the true effective engine state.
+/// Pure, time-injected confirmation debouncer for Auto-Pause:
+/// - Engaging global `pause_all` or any individual monitor in `paused_monitors` requires the
+///   condition to remain continuously active for at least `debounce` (`500 ms`).
+/// - Releasing/resuming when the desktop becomes visible again is instantaneous (`0 ms` lag).
+#[derive(Debug, Clone)]
+pub struct AutoPauseDebouncer {
+    debounce: Duration,
+    pending_all_since: Option<Instant>,
+    pending_monitors_since: std::collections::HashMap<String, Instant>,
+}
+
+impl AutoPauseDebouncer {
+    pub fn new(debounce: Duration) -> Self {
+        Self {
+            debounce,
+            pending_all_since: None,
+            pending_monitors_since: std::collections::HashMap::new(),
+        }
+    }
+
+    pub fn reset(&mut self) {
+        self.pending_all_since = None;
+        self.pending_monitors_since.clear();
+    }
+
+    pub fn filter(&mut self, raw: ActivityDecision, now: Instant) -> ActivityDecision {
+        // 1. Debounce per-monitor occlusion independently
+        self.pending_monitors_since
+            .retain(|mon, _| raw.paused_monitors.contains(mon));
+        let mut confirmed_monitors = HashSet::new();
+        for mon in &raw.paused_monitors {
+            let started = *self
+                .pending_monitors_since
+                .entry(mon.clone())
+                .or_insert(now);
+            if now.saturating_duration_since(started) >= self.debounce {
+                confirmed_monitors.insert(mon.clone());
+            }
+        }
+
+        // 2. Debounce global pause_all
+        let confirmed_all = if raw.pause_all {
+            let started = *self.pending_all_since.get_or_insert(now);
+            now.saturating_duration_since(started) >= self.debounce
+        } else {
+            self.pending_all_since = None;
+            false
+        };
+
+        if !confirmed_all && confirmed_monitors.is_empty() {
+            return ActivityDecision::active();
+        }
+
+        ActivityDecision {
+            pause_all: confirmed_all,
+            can_release_vram: confirmed_all && raw.can_release_vram,
+            paused_monitors: confirmed_monitors,
+            reason: raw.reason,
+            diagnostic: raw.diagnostic,
+        }
+    }
+}
+
+/// Coordinates user manual `Pause / Resume` (from System Tray, Sidebar, Space, or IPC) with Smart
+/// Auto-Pause (`Fullscreen`, `Maximized`, `Battery / Power Saver`) so manual Resume never fights
+/// auto-pause and Manual/Battery pauses ALWAYS keep the last wallpaper frame visibly frozen.
 #[derive(Debug, Default, Clone)]
 pub struct PauseStateMachine {
     manual_paused: bool,
@@ -62,12 +139,12 @@ impl PauseStateMachine {
         self.manual_paused = false;
     }
 
-    /// Toggle pause state from Tray or IPC:
+    /// Toggle pause state from Tray, Sidebar, Space shortcut, or IPC:
     /// - If currently paused (manually OR by auto-pause), resume immediately (suppressing the
     ///   active auto-pause condition until it clears and triggers fresh).
     /// - If currently active, enter manual pause.
     pub fn toggle(&mut self, auto_pause_all: bool, auto_reason: &str) -> bool {
-        let (currently_paused, _) = self.evaluate(auto_pause_all, auto_reason);
+        let (currently_paused, _, _) = self.evaluate(auto_pause_all, false, auto_reason);
         if currently_paused {
             self.manual_paused = false;
             if auto_pause_all && !auto_reason.is_empty() {
@@ -93,38 +170,37 @@ impl PauseStateMachine {
         }
     }
 
-    /// Evaluate effective `(should_pause_all, reason)` for the current frame.
-    /// Once a suppressed auto-pause condition clears, suppression resets automatically so future
-    /// fullscreen/battery events pause as expected.
-    pub fn evaluate(&mut self, auto_pause_all: bool, auto_reason: &str) -> (bool, String) {
+    /// Evaluate effective `(should_pause_all, can_release_vram, reason)` for the current frame.
+    /// Manual pause ALWAYS returns `can_release_vram = false` so the frozen wallpaper remains
+    /// cleanly visible on desktop without ever flashing the native Windows static wallpaper.
+    pub fn evaluate(
+        &mut self,
+        auto_pause_all: bool,
+        auto_can_release_vram: bool,
+        auto_reason: &str,
+    ) -> (bool, bool, String) {
         if !auto_pause_all {
             self.suppressed_auto_reason = None;
         }
         if self.manual_paused {
-            return (true, "Manually paused".to_string());
+            return (true, false, "Manually paused".to_string());
         }
         if auto_pause_all {
             if self.suppressed_auto_reason.as_deref() == Some(auto_reason) {
-                return (false, String::new());
+                return (false, false, String::new());
             }
-            return (true, auto_reason.to_string());
+            return (true, auto_can_release_vram, auto_reason.to_string());
         }
-        (false, String::new())
+        (false, false, String::new())
     }
 }
 
-/// Polls Windows shell notification state and per-monitor window geometry every 250ms.
-///
-/// Key Windows 11 reliability rules:
-/// - NEVER pause on `QUNS_BUSY` (Windows 11 returns `QUNS_BUSY` for Focus Assist / Do Not Disturb
-///   / overlays even when the desktop is completely empty!).
-/// - NEVER auto-pause while OurWallpaper's own Control Panel is in the foreground so live
-///   wallpaper switches are immediately visible.
-/// - On multi-monitor setups, track covered monitors individually and only enter global VRAM-release
-///   pause when ALL monitors are covered (or an exclusive D3D fullscreen game / lock screen is active).
+/// Polls Windows shell notification state and per-monitor window geometry every 250ms,
+/// applying a 500ms confirmation debounce so transient overlays/popups never flash the desktop.
 pub struct ActivityMonitor {
     poll_interval: Duration,
     last_poll: Instant,
+    debouncer: AutoPauseDebouncer,
     last_decision: ActivityDecision,
     self_pid: u32,
 }
@@ -134,6 +210,7 @@ impl ActivityMonitor {
         Self {
             poll_interval: Duration::from_millis(250),
             last_poll: Instant::now() - Duration::from_secs(1),
+            debouncer: AutoPauseDebouncer::new(AUTO_PAUSE_DEBOUNCE),
             last_decision: ActivityDecision::active(),
             self_pid: std::process::id(),
         }
@@ -148,15 +225,18 @@ impl ActivityMonitor {
         if self.last_poll.elapsed() < self.poll_interval {
             return &self.last_decision;
         }
-        self.last_poll = Instant::now();
-        self.last_decision =
+        let now = Instant::now();
+        self.last_poll = now;
+        let raw =
             evaluate_desktop_activity(mode, pause_on_battery, total_monitors.max(1), self.self_pid);
+        self.last_decision = self.debouncer.filter(raw, now);
         &self.last_decision
     }
 
     /// Force immediate re-evaluation on next poll (e.g., right after switching wallpapers via IPC).
     pub fn invalidate(&mut self) {
         self.last_poll = Instant::now() - Duration::from_secs(1);
+        self.debouncer.reset();
     }
 }
 
@@ -215,11 +295,14 @@ fn evaluate_desktop_activity(
     }
 
     // 0. Battery / Windows Power Saver check (honored even if PauseMode == AlwaysRun).
+    // Desktop stays visible to the user -> `can_release_vram = false` (freeze last frame visibly!).
     if let Some(reason) = check_battery_or_power_saver(pause_on_battery) {
         return ActivityDecision {
             pause_all: true,
+            can_release_vram: false,
             paused_monitors: HashSet::new(),
             reason: reason.to_string(),
+            diagnostic: format!("power_state='{reason}', monitors=all (visible freeze)"),
         };
     }
 
@@ -231,32 +314,57 @@ fn evaluate_desktop_activity(
     // Intentionally excludes QUNS_BUSY (2) which fires falsely on Win11 Focus Assist / DND.
     unsafe {
         if let Ok(state) = SHQueryUserNotificationState() {
+            let fg = GetForegroundWindow();
+            let fg_proc = if !fg.is_invalid() {
+                process_exe_name_for_hwnd(fg).unwrap_or_else(|| "Unknown".to_string())
+            } else {
+                "None".to_string()
+            };
+            let fg_class = if !fg.is_invalid() {
+                window_class_name(fg).unwrap_or_else(|| "Unknown".to_string())
+            } else {
+                "None".to_string()
+            };
+
             if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-                return ActivityDecision {
-                    pause_all: true,
-                    paused_monitors: HashSet::new(),
-                    reason: "Exclusive D3D fullscreen game".to_string(),
-                };
+                // Ignore transient capture/overlay processes even if they trigger a shell D3D hint.
+                if !is_ignored_process_name(&fg_proc) {
+                    return ActivityDecision {
+                        pause_all: true,
+                        // Only release VRAM on single-monitor exclusive D3D; on multi-monitor keep
+                        // other visible desktop monitors showing the frozen frame cleanly (0% GPU).
+                        can_release_vram: total_monitors <= 1,
+                        paused_monitors: HashSet::new(),
+                        reason: format!("Exclusive D3D fullscreen ({fg_proc})"),
+                        diagnostic: format!(
+                            "quns=D3D_FULLSCREEN, fg_proc='{fg_proc}', fg_class='{fg_class}', monitors={total_monitors}"
+                        ),
+                    };
+                }
             }
             if state == QUNS_PRESENTATION_MODE {
                 return ActivityDecision {
                     pause_all: true,
+                    can_release_vram: true,
                     paused_monitors: HashSet::new(),
                     reason: "Windows presentation mode".to_string(),
+                    diagnostic: format!("quns=PRESENTATION_MODE, fg_proc='{fg_proc}', fg_class='{fg_class}'"),
                 };
             }
             if state == QUNS_NOT_PRESENT {
                 return ActivityDecision {
                     pause_all: true,
+                    can_release_vram: true,
                     paused_monitors: HashSet::new(),
                     reason: "Screen locked / away".to_string(),
+                    diagnostic: "quns=NOT_PRESENT (locked/away)".to_string(),
                 };
             }
         }
     }
 
-    // 2. Scan visible non-minimized non-cloaked top-level windows per monitor.
-    let (covered_monitors, first_reason) = scan_covered_monitors(mode, self_pid);
+    // 2. Scan visible non-minimized non-cloaked opaque top-level windows per monitor.
+    let (covered_monitors, first_reason, diagnostics) = scan_covered_monitors(mode, self_pid);
     if covered_monitors.is_empty() {
         return ActivityDecision::active();
     }
@@ -264,17 +372,23 @@ fn evaluate_desktop_activity(
     let pause_all = covered_monitors.len() >= total_monitors;
     ActivityDecision {
         pause_all,
+        can_release_vram: pause_all,
         paused_monitors: covered_monitors,
         reason: first_reason.unwrap_or_else(|| "Fullscreen app active".to_string()),
+        diagnostic: diagnostics.join(" | "),
     }
 }
 
-fn scan_covered_monitors(mode: PauseMode, self_pid: u32) -> (HashSet<String>, Option<String>) {
+fn scan_covered_monitors(
+    mode: PauseMode,
+    self_pid: u32,
+) -> (HashSet<String>, Option<String>, Vec<String>) {
     struct ScanCtx {
         mode: PauseMode,
         self_pid: u32,
         covered: HashSet<String>,
         reason: Option<String>,
+        diagnostics: Vec<String>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
@@ -288,9 +402,10 @@ fn scan_covered_monitors(mode: PauseMode, self_pid: u32) -> (HashSet<String>, Op
                 return BOOL(1);
             }
 
-            // Ignore click-through transparent overlays (Discord/RTSS/f.lux/screen dimmers) before any expensive syscall.
+            // Ignore click-through transparent overlays AND zero-opacity / translucent layered windows
+            // (Snipping Tool / Discord / RTSS / f.lux / screen dimmers) before any expensive syscall.
             let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+            if is_transparent_or_translucent_overlay(hwnd, ex_style) {
                 return BOOL(1);
             }
 
@@ -324,16 +439,22 @@ fn scan_covered_monitors(mode: PauseMode, self_pid: u32) -> (HashSet<String>, Op
                 .unwrap_or(mi.szDevice.len());
             let mon_name = String::from_utf16_lossy(&mi.szDevice[..nul]);
 
+            let proc_name =
+                process_exe_name_for_hwnd(hwnd).unwrap_or_else(|| "App".to_string());
+            let cls_name = window_class_name(hwnd).unwrap_or_else(|| "Unknown".to_string());
             if ctx.reason.is_none() {
-                let proc_name =
-                    process_exe_name_for_hwnd(hwnd).unwrap_or_else(|| "App".to_string());
                 ctx.reason = Some(if is_fullscreen {
                     format!("Fullscreen active ({proc_name})")
                 } else {
                     format!("Maximized window ({proc_name})")
                 });
             }
-            ctx.covered.insert(mon_name);
+            if ctx.covered.insert(mon_name.clone()) {
+                ctx.diagnostics.push(format!(
+                    "monitor='{mon_name}' proc='{proc_name}' class='{cls_name}' kind={}",
+                    if is_fullscreen { "fullscreen" } else { "maximized" }
+                ));
+            }
 
             BOOL(1)
         }
@@ -344,11 +465,12 @@ fn scan_covered_monitors(mode: PauseMode, self_pid: u32) -> (HashSet<String>, Op
         self_pid,
         covered: HashSet::new(),
         reason: None,
+        diagnostics: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut ScanCtx as isize));
     }
-    (ctx.covered, ctx.reason)
+    (ctx.covered, ctx.reason, ctx.diagnostics)
 }
 
 /// Detect true borderless fullscreen games and fullscreen video players (Chrome/Edge/Firefox/VLC)
@@ -414,6 +536,64 @@ unsafe fn is_ourwallpaper_process(hwnd: HWND, self_pid: u32) -> bool {
     }
 }
 
+/// Pure allow-list of transient Windows Shell, screen-capture, and overlay processes
+/// that must NEVER trigger fullscreen Auto-Pause or hide the live wallpaper.
+pub fn is_ignored_process_name(exe: &str) -> bool {
+    matches!(
+        exe.trim().to_ascii_lowercase().as_str(),
+        "ourwallpaper.exe"
+            | "explorer.exe"
+            | "screenclippinghost.exe"
+            | "snippingtool.exe"
+            | "shellexperiencehost.exe"
+            | "startmenuexperiencehost.exe"
+            | "searchhost.exe"
+            | "searchapp.exe"
+            | "textinputhost.exe"
+            | "lockapp.exe"
+            | "gamebar.exe"
+            | "nvidia overlay.exe"
+            | "nvidia share.exe"
+            | "rtss.exe"
+            | "sharex.exe"
+    )
+}
+
+unsafe fn is_transparent_or_translucent_overlay(hwnd: HWND, ex_style: u32) -> bool {
+    if (ex_style & WS_EX_TRANSPARENT.0) != 0 {
+        return true;
+    }
+    if (ex_style & WS_EX_LAYERED.0) != 0 {
+        let mut color_key = COLORREF(0);
+        let mut alpha: u8 = 255;
+        let mut flags = LAYERED_WINDOW_ATTRIBUTES_FLAGS(0);
+        let ok = unsafe {
+            GetLayeredWindowAttributes(
+                hwnd,
+                Some(&mut color_key),
+                Some(&mut alpha),
+                Some(&mut flags),
+            )
+            .is_ok()
+        };
+        // Zero-opacity or semi-transparent layered capture/dimmer overlays must never pause desktop.
+        if ok && (flags.0 & LWA_ALPHA.0) != 0 && alpha < 220 {
+            return true;
+        }
+    }
+    false
+}
+
+unsafe fn window_class_name(hwnd: HWND) -> Option<String> {
+    let mut class_buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    if len <= 0 {
+        return None;
+    }
+    let safe_len = (len as usize).min(class_buf.len());
+    Some(String::from_utf16_lossy(&class_buf[..safe_len]))
+}
+
 unsafe fn is_ignored_window(hwnd: HWND, self_pid: u32) -> bool {
     unsafe {
         if hwnd.is_invalid() {
@@ -423,12 +603,8 @@ unsafe fn is_ignored_window(hwnd: HWND, self_pid: u32) -> bool {
             return true;
         }
 
-        let mut class_buf = [0u16; 128];
-        let len = GetClassNameW(hwnd, &mut class_buf);
-        if len > 0 {
-            let safe_len = (len as usize).min(class_buf.len());
-            let class_name = String::from_utf16_lossy(&class_buf[..safe_len]);
-            if matches!(
+        if let Some(class_name) = window_class_name(hwnd)
+            && matches!(
                 class_name.as_str(),
                 "Progman"
                     | "WorkerW"
@@ -442,23 +618,15 @@ unsafe fn is_ignored_window(hwnd: HWND, self_pid: u32) -> bool {
                     | "XamlExplorerHostIslandWindow"
                     | "Shell_InputSwitchTopLevelWindow"
                     | "ForegroundStaging"
-            ) {
-                return true;
-            }
+                    | "ScreenClippingHost"
+            )
+        {
+            return true;
         }
 
-        // Ignore transparent/invisible helper overlays (e.g. NVIDIA Share / GeForce Experience overlay)
+        // Ignore Windows Shell, screenshot capture, and HUD/GPU overlay processes.
         if let Some(exe) = process_exe_name_for_hwnd(hwnd)
-            && matches!(
-                exe.to_ascii_lowercase().as_str(),
-                "explorer.exe"
-                    | "searchhost.exe"
-                    | "startmenuexperiencehost.exe"
-                    | "shellexperiencehost.exe"
-                    | "nvidia overlay.exe"
-                    | "nvidia share.exe"
-                    | "textinputhost.exe"
-            )
+            && is_ignored_process_name(&exe)
         {
             return true;
         }
@@ -570,33 +738,98 @@ mod tests {
         let mut sm = PauseStateMachine::new();
 
         // 1. Desktop active -> running
-        assert_eq!(sm.evaluate(false, ""), (false, String::new()));
+        assert_eq!(sm.evaluate(false, false, ""), (false, false, String::new()));
 
-        // 2. Fullscreen game starts -> auto-paused
+        // 2. Occluded fullscreen game starts -> auto-paused with VRAM release allowed
         assert_eq!(
-            sm.evaluate(true, "Fullscreen active (game.exe)"),
-            (true, "Fullscreen active (game.exe)".to_string())
+            sm.evaluate(true, true, "Fullscreen active (game.exe)"),
+            (true, true, "Fullscreen active (game.exe)".to_string())
         );
 
         // 3. User clicks Tray "Resume Wallpaper" while auto-paused -> overrides cleanly without fighting!
         assert!(!sm.toggle(true, "Fullscreen active (game.exe)"));
         assert_eq!(
-            sm.evaluate(true, "Fullscreen active (game.exe)"),
-            (false, String::new())
+            sm.evaluate(true, true, "Fullscreen active (game.exe)"),
+            (false, false, String::new())
         );
 
-        // 4. Game exits (auto-pause clears), then a NEW fullscreen app opens -> auto-pause re-arms!
-        assert_eq!(sm.evaluate(false, ""), (false, String::new()));
+        // 4. Game exits (auto-pause clears), then Battery Pause starts -> paused WITHOUT releasing/hiding visible wallpaper!
+        assert_eq!(sm.evaluate(false, false, ""), (false, false, String::new()));
         assert_eq!(
-            sm.evaluate(true, "Fullscreen active (vlc.exe)"),
-            (true, "Fullscreen active (vlc.exe)".to_string())
+            sm.evaluate(true, false, "Running on Battery power"),
+            (true, false, "Running on Battery power".to_string())
         );
 
-        // 5. Desktop visible -> user manually pauses from Tray -> stays paused until toggled back
-        assert_eq!(sm.evaluate(false, ""), (false, String::new()));
+        // 5. Desktop visible -> user manually pauses -> paused with can_release_vram = false (visible frozen frame!)
+        assert_eq!(sm.evaluate(false, false, ""), (false, false, String::new()));
         assert!(sm.toggle(false, ""));
-        assert_eq!(sm.evaluate(false, ""), (true, "Manually paused".to_string()));
+        assert_eq!(
+            sm.evaluate(false, false, ""),
+            (true, false, "Manually paused".to_string())
+        );
         sm.clear_manual_pause();
-        assert_eq!(sm.evaluate(false, ""), (false, String::new()));
+        assert_eq!(sm.evaluate(false, false, ""), (false, false, String::new()));
+    }
+
+    #[test]
+    fn auto_pause_debounces_500ms_ignores_overlays_and_tracks_monitors_independently() {
+        // Ignored shell/capture/overlay processes must NEVER trigger Auto-Pause
+        for proc in [
+            "SnippingTool.exe",
+            "ScreenClippingHost.exe",
+            "ShellExperienceHost.exe",
+            "StartMenuExperienceHost.exe",
+            "SearchHost.exe",
+            "SearchApp.exe",
+            "TextInputHost.exe",
+            "LockApp.exe",
+            "GameBar.exe",
+            "NVIDIA Overlay.exe",
+            "NVIDIA Share.exe",
+            "RTSS.exe",
+            "ShareX.exe",
+            "ourwallpaper.exe",
+        ] {
+            assert!(
+                is_ignored_process_name(proc),
+                "Expected overlay/capture process '{proc}' to be ignored"
+            );
+        }
+        assert!(!is_ignored_process_name("Cyberpunk2077.exe"));
+        assert!(!is_ignored_process_name("vlc.exe"));
+
+        // 500ms debounce rejects transient popups and only pauses the covered monitor on dual-monitor setups
+        let mut debouncer = AutoPauseDebouncer::new(AUTO_PAUSE_DEBOUNCE);
+        let t0 = Instant::now();
+        let mon2_only = ActivityDecision {
+            pause_all: false,
+            can_release_vram: false,
+            paused_monitors: HashSet::from([r"\\.\DISPLAY2".to_string()]),
+            reason: "Fullscreen active (chrome.exe)".to_string(),
+            diagnostic: "monitor='\\\\.\\DISPLAY2' proc='chrome.exe'".to_string(),
+        };
+
+        // At t=0ms and t=350ms -> still active (not yet confirmed for 500ms)
+        let d0 = debouncer.filter(mon2_only.clone(), t0);
+        assert!(!d0.pause_all && d0.paused_monitors.is_empty());
+        let d1 = debouncer.filter(mon2_only.clone(), t0 + Duration::from_millis(350));
+        assert!(!d1.pause_all && d1.paused_monitors.is_empty());
+
+        // Transient popup vanishes at t=400ms -> resets debounce timer completely!
+        let cleared = debouncer.filter(ActivityDecision::active(), t0 + Duration::from_millis(400));
+        assert!(!cleared.pause_all && cleared.paused_monitors.is_empty());
+        let restart = debouncer.filter(mon2_only.clone(), t0 + Duration::from_millis(550));
+        assert!(!restart.pause_all && restart.paused_monitors.is_empty());
+
+        // Sustained for >= 500ms on Monitor 2 ONLY -> pauses ONLY Monitor 2; Monitor 1 stays active & rendering!
+        let confirmed = debouncer.filter(mon2_only, t0 + Duration::from_millis(1100));
+        assert!(!confirmed.pause_all);
+        assert!(!confirmed.can_release_vram);
+        assert!(confirmed.paused_monitors.contains(r"\\.\DISPLAY2"));
+        assert!(!confirmed.paused_monitors.contains(r"\\.\DISPLAY1"));
+
+        // Uncovering resumes instantaneously (0 ms delay)
+        let resumed = debouncer.filter(ActivityDecision::active(), t0 + Duration::from_millis(1110));
+        assert!(!resumed.pause_all && resumed.paused_monitors.is_empty());
     }
 }

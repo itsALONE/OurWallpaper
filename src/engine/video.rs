@@ -591,18 +591,23 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
 
         if let Err(err) = read_res {
             consecutive_read_errors = consecutive_read_errors.saturating_add(1);
-            set_video_error(shared, format!("Video decode error: {err}"));
-            if consecutive_read_errors >= 6 {
-                // Attempt clean reader reopen once after persistent decode error (e.g. GPU reset); exit if file is gone.
+            log::debug!(
+                "Transient Media Foundation ReadSample error #{consecutive_read_errors} on '{path}': {err}"
+            );
+            if consecutive_read_errors >= 4 {
+                // Attempt seamless off-thread reader reopen (e.g. GPU reset or transient VFR glitch)
+                // while keeping the last valid GPU texture frozen cleanly on screen.
                 if let Ok(reopened) = open_mf_reader(path) {
                     opened = reopened;
                     pacer.reset_for_loop(Instant::now());
                     consecutive_read_errors = 0;
+                    log::info!("Recovered video decoder cleanly after transient ReadSample error on '{path}'");
                 } else {
+                    set_video_error(shared, format!("Video decode error: {err}"));
                     return;
                 }
             } else {
-                std::thread::sleep(Duration::from_millis(250));
+                std::thread::sleep(Duration::from_millis(60));
             }
             continue;
         }

@@ -1051,26 +1051,44 @@ pub fn run_chaos_torture_suite() -> Result<()> {
             failures.push("Pillar 2F: CyclePlaylistNow did not advance active wallpaper".to_string());
         }
 
-        // Live Pause/Resume parity (matching Sidebar pill & Space shortcut)
+        // Live Pause/Resume parity (matching Sidebar pill & Space shortcut):
+        // Manual pause MUST keep the wallpaper visibly frozen (`Frozen (Visible)`, 0% GPU ticks,
+        // NEVER freeing/hiding visible surfaces or flashing the native Windows static wallpaper!).
         let _ = send_request(IpcRequest::SetPaused { paused: true });
         std::thread::sleep(Duration::from_millis(160));
-        let paused_ok = matches!(
-            send_request(IpcRequest::GetStatus),
-            Ok(IpcResponse::Status { telemetry }) if telemetry.state == EngineRunState::Paused
-        );
+        let (paused_ok, frozen_visible_ok, paused_frames_t0) = match send_request(IpcRequest::GetStatus) {
+            Ok(IpcResponse::Status { telemetry }) => (
+                telemetry.state == EngineRunState::Paused,
+                telemetry.vram_mode == "Frozen (Visible)",
+                telemetry.shader_frames_rendered + telemetry.video_frames_rendered,
+            ),
+            _ => (false, false, 0),
+        };
+        std::thread::sleep(Duration::from_millis(220));
+        let paused_frames_t1 = match send_request(IpcRequest::GetStatus) {
+            Ok(IpcResponse::Status { telemetry }) => {
+                telemetry.shader_frames_rendered + telemetry.video_frames_rendered
+            }
+            _ => u64::MAX,
+        };
+        let zero_gpu_ticks_while_paused = paused_frames_t1 == paused_frames_t0;
+
         let _ = send_request(IpcRequest::SetPaused { paused: false });
-        std::thread::sleep(Duration::from_millis(160));
+        std::thread::sleep(Duration::from_millis(200));
         let resumed_ok = matches!(
             send_request(IpcRequest::GetStatus),
-            Ok(IpcResponse::Status { telemetry }) if telemetry.state == EngineRunState::Rendering
+            Ok(IpcResponse::Status { telemetry })
+                if telemetry.state == EngineRunState::Rendering
+                    && telemetry.vram_mode == "Active"
+                    && (telemetry.shader_frames_rendered + telemetry.video_frames_rendered) > paused_frames_t1
         );
-        if !paused_ok || !resumed_ok {
+        if !paused_ok || !frozen_visible_ok || !zero_gpu_ticks_while_paused || !resumed_ok {
             failures.push(format!(
-                "Pillar 2F: Pause/Resume parity failed (paused_ok={paused_ok}, resumed_ok={resumed_ok})"
+                "Pillar 2F: Visible-Freeze Pause/Resume parity failed (paused_ok={paused_ok}, frozen_visible={frozen_visible_ok}, zero_gpu_ticks={zero_gpu_ticks_while_paused}, resumed_ok={resumed_ok})"
             ));
         }
         println!(
-            "  [2F] Wave 2 regression: hover preview ({decoded_hover_frames} frames, 0-lock delete), per-wallpaper tuning, favorites/playlist cycle & pause/resume parity passed"
+            "  [2F] Wave 2 + Visible-Freeze regression: hover preview ({decoded_hover_frames} frames, 0-lock delete), per-wallpaper tuning, favorites/playlist cycle & visible-freeze pause/resume parity passed"
         );
     }
 

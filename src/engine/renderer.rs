@@ -372,12 +372,36 @@ impl Renderer {
         self.vram_released
     }
 
-    pub fn vram_mode_label(&self) -> &'static str {
+    pub fn vram_mode_label_for(&self, paused: bool) -> &'static str {
         if self.vram_released {
             "Freed (Paused)"
+        } else if paused {
+            "Frozen (Visible)"
         } else {
             "Active"
         }
+    }
+
+    /// Freeze playback visibly on screen (used for Manual Pause and Battery / Power Saver pause
+    /// where the desktop remains visible to the user). Halts GPU rendering and WebGL animation
+    /// (`0% GPU`) while keeping every desktop HWND and last rendered frame cleanly visible so
+    /// the static native Windows wallpaper NEVER flashes through.
+    pub fn pause_visible_freeze(&mut self) {
+        for surf in &mut self.surfaces {
+            if let SurfaceContent::Web3D(wv) = &mut surf.content {
+                wv.set_paused(true, false);
+            }
+        }
+    }
+
+    /// Resume smoothly from a visible frozen pause without rebuilding VRAM pipelines or flashing.
+    pub fn resume_from_visible_freeze(&mut self) {
+        for surf in &mut self.surfaces {
+            if let SurfaceContent::Web3D(wv) = &mut surf.content {
+                wv.set_paused(false, false);
+            }
+        }
+        self.last_frame_time = Instant::now();
     }
 
     /// Ensure every attached wallpaper HWND is alive, visible, strictly behind desktop icons,
@@ -563,7 +587,7 @@ impl Renderer {
                     par.release_vram();
                 }
                 SurfaceContent::Web3D(wv) => {
-                    wv.set_paused(true);
+                    wv.set_paused(true, true);
                 }
             }
         }
@@ -576,6 +600,7 @@ impl Renderer {
     /// Recreate shader/3D pipelines (and wake WebView2 / video decoders) upon resume.
     pub fn resume_from_pause(&mut self) -> Result<()> {
         if !self.vram_released {
+            self.resume_from_visible_freeze();
             return Ok(());
         }
         let t0 = Instant::now();
@@ -607,7 +632,7 @@ impl Renderer {
                     par.reload_if_released(&self.device, &self.queue, &self.parallax_pipelines)?;
                 }
                 SurfaceContent::Web3D(wv) => {
-                    wv.set_paused(false);
+                    wv.set_paused(false, false);
                 }
                 _ => {}
             }
@@ -660,11 +685,18 @@ impl Renderer {
             let elapsed = surf.shader_time as f32;
 
             if let SurfaceContent::Web3D(wv) = &mut surf.content {
-                wv.update_live_state(global_cursor, brightness, is_mon_paused);
+                wv.update_live_state(global_cursor, brightness, is_mon_paused, is_mon_paused);
                 continue;
             }
 
             if is_mon_paused {
+                continue;
+            }
+            // Never acquire or present an empty clear frame for a Video surface before its first
+            // decoded frame is uploaded — keeps the previous valid swapchain image visible with zero black flash.
+            if let SurfaceContent::Video(vs) = &surf.content
+                && (!vs.has_frame || vs.bind_group.is_none())
+            {
                 continue;
             }
             let frame = match surf.surface.get_current_texture() {
@@ -675,10 +707,22 @@ impl Renderer {
                     surf.config.width = cw.max(1);
                     surf.config.height = ch.max(1);
                     surf.surface.configure(&self.device, &surf.config);
+                    // Immediately re-acquire and draw on the same frame so DXGI reconfiguration
+                    // never drops a visible frame or exposes background pixels.
+                    match surf.surface.get_current_texture() {
+                        wgpu::CurrentSurfaceTexture::Success(tex)
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                        _ => continue,
+                    }
+                }
+                wgpu::CurrentSurfaceTexture::Timeout => {
+                    log::debug!(
+                        "DXGI surface timeout on '{}' — keeping last presented frame visible",
+                        surf.monitor_name
+                    );
                     continue;
                 }
-                wgpu::CurrentSurfaceTexture::Timeout
-                | wgpu::CurrentSurfaceTexture::Occluded
+                wgpu::CurrentSurfaceTexture::Occluded
                 | wgpu::CurrentSurfaceTexture::Validation => {
                     continue;
                 }

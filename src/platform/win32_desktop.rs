@@ -37,18 +37,19 @@ use windows::Win32::UI::HiDpi::{
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW,
-    GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetCursorPos, GetParent,
-    GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_BOTTOM, IsIconic,
-    IsWindow, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassExW, RegisterWindowMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
-    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
-    SPIF_SENDCHANGE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GWL_EXSTYLE,
+    GWL_STYLE, GetClientRect, GetCursorPos, GetParent, GetSystemMetrics, GetWindow,
+    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_BOTTOM, IsIconic, IsWindow,
+    IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW,
+    RegisterWindowMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
+    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
     SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
-    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
-    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -62,6 +63,10 @@ static TRAY_REBUILD_SIGNAL: AtomicBool = AtomicBool::new(false);
 static TRACKED_WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CLEANED_UP: AtomicBool = AtomicBool::new(false);
+/// Set while OurWallpaper itself intentionally calls `ShowWindow`/`SetWindowPos`/`DestroyWindow`
+/// so `WM_WINDOWPOSCHANGING` allows our own visibility transitions while blocking external shell
+/// reshuffles from unexpectedly hiding `OurWallpaperSurfaceHost`.
+static ALLOW_INTERNAL_HIDE: AtomicBool = AtomicBool::new(false);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DesktopAttachMode {
@@ -162,10 +167,16 @@ impl WallpaperWindow {
     pub fn set_visible(&self, visible: bool) {
         unsafe {
             if IsWindow(Some(self.hwnd)).as_bool() {
+                if !visible {
+                    ALLOW_INTERNAL_HIDE.store(true, Ordering::SeqCst);
+                }
                 let _ = ShowWindow(
                     self.hwnd,
                     if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
                 );
+                if !visible {
+                    ALLOW_INTERNAL_HIDE.store(false, Ordering::SeqCst);
+                }
             }
         }
     }
@@ -218,6 +229,45 @@ impl WallpaperWindow {
                 y: self.screen_y,
             };
             let _ = ScreenToClient(host.parent_hwnd, &mut origin);
+
+            // Detect genuine visibility, geometry, or Z-order drift BEFORE calling `SetWindowPos`,
+            // avoiding unnecessary periodic DWM re-composition pulses while repairing any shell
+            // reshuffle (Explorer redraw, Win+Shift+S, Alt+Tab, Win+D) immediately without hiding!
+            let self_visible = IsWindowVisible(self.hwnd).as_bool();
+            let parent_visible = IsWindowVisible(host.parent_hwnd).as_bool();
+            let mut wr = RECT::default();
+            let rect_matches = GetWindowRect(self.hwnd, &mut wr).is_ok()
+                && wr.left == self.screen_x
+                && wr.top == self.screen_y
+                && (wr.right - wr.left) == self.width as i32
+                && (wr.bottom - wr.top) == self.height as i32;
+
+            let zorder_drifted = if host.mode == DesktopAttachMode::Win11RaisedDesktop24H2
+                && let Some(defview) = host.defview_hwnd
+            {
+                if host.parent_hwnd == host.progman_hwnd {
+                    // `self.hwnd` must sit strictly behind `SHELLDLL_DefView` inside `Progman`.
+                    !is_hwnd_behind_sibling(defview, self.hwnd)
+                } else {
+                    // Child `WorkerW` must sit strictly behind `SHELLDLL_DefView` inside `Progman`!
+                    !is_hwnd_behind_sibling(defview, host.parent_hwnd)
+                }
+            } else {
+                false
+            };
+
+            if self_visible && parent_visible && rect_matches && !zorder_drifted {
+                return true;
+            }
+
+            log::info!(
+                "Restoring desktop surface {:?} placement (visible={}, parent_visible={}, rect_ok={}, zorder_drift={})",
+                self.hwnd.0,
+                self_visible,
+                parent_visible,
+                rect_matches,
+                zorder_drifted
+            );
 
             let insert_after = if host.parent_hwnd == host.progman_hwnd {
                 host.defview_hwnd.unwrap_or(HWND_BOTTOM)
@@ -282,8 +332,10 @@ impl Drop for WallpaperWindow {
             }
             unsafe {
                 if IsWindow(Some(self.hwnd)).as_bool() {
+                    ALLOW_INTERNAL_HIDE.store(true, Ordering::SeqCst);
                     let _ = ShowWindow(self.hwnd, SW_HIDE);
                     let _ = DestroyWindow(self.hwnd);
+                    ALLOW_INTERNAL_HIDE.store(false, Ordering::SeqCst);
                 }
             }
         }
@@ -417,6 +469,7 @@ pub fn cleanup_desktop_and_restore_wallpaper() {
     };
 
     unsafe {
+        ALLOW_INTERNAL_HIDE.store(true, Ordering::SeqCst);
         for raw in hwnds {
             if raw != 0 {
                 let hwnd = HWND(raw as *mut c_void);
@@ -426,6 +479,7 @@ pub fn cleanup_desktop_and_restore_wallpaper() {
                 }
             }
         }
+        ALLOW_INTERNAL_HIDE.store(false, Ordering::SeqCst);
     }
 
     refresh_native_wallpaper();
@@ -793,6 +847,25 @@ pub fn apply_dark_titlebar_to_window(title: &str) {
     }
 }
 
+/// Walk `GW_HWNDNEXT` starting from `front_sibling` (`SHELLDLL_DefView`) to confirm `target`
+/// (`WorkerW` or our surface HWND) is genuinely stacked behind it in Z-order.
+unsafe fn is_hwnd_behind_sibling(front_sibling: HWND, target: HWND) -> bool {
+    let mut cur = front_sibling;
+    for _ in 0..64 {
+        let Ok(next) = (unsafe { GetWindow(cur, GW_HWNDNEXT) }) else {
+            return false;
+        };
+        if next.is_invalid() {
+            return false;
+        }
+        if next == target {
+            return true;
+        }
+        cur = next;
+    }
+    false
+}
+
 unsafe extern "system" fn wallpaper_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -806,6 +879,25 @@ unsafe extern "system" fn wallpaper_wnd_proc(
     }
     match msg {
         WM_ERASEBKGND => LRESULT(1), // Prevent GDI background flicker; wgpu owns every pixel.
+        WM_WINDOWPOSCHANGING => {
+            if lparam.0 != 0 {
+                unsafe {
+                    let wp = &mut *(lparam.0 as *mut WINDOWPOS);
+                    // Never allow the wallpaper surface to steal keyboard focus/activation.
+                    wp.flags |= SWP_NOACTIVATE;
+                    // Block stray external shell reshuffles from hiding our live wallpaper surface;
+                    // our own intentional hide/teardown sets `ALLOW_INTERNAL_HIDE`.
+                    if !ALLOW_INTERNAL_HIDE.load(Ordering::SeqCst)
+                        && (wp.flags.0 & SWP_HIDEWINDOW.0) != 0
+                    {
+                        wp.flags = windows::Win32::UI::WindowsAndMessaging::SET_WINDOW_POS_FLAGS(
+                            wp.flags.0 & !SWP_HIDEWINDOW.0,
+                        );
+                    }
+                }
+            }
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         WM_DISPLAYCHANGE | WM_DPICHANGED => {
             DESKTOP_REATTACH_SIGNAL.store(true, Ordering::Release);
             unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
