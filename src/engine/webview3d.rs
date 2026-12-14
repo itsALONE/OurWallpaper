@@ -1,0 +1,510 @@
+use crate::config::app_data_dir;
+use crate::platform::win32_desktop::{DesktopHost, WallpaperWindow, create_wallpaper_window};
+use anyhow::{Context, Result, bail};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::Path;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::{Duration, Instant};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use wry::dpi::{PhysicalPosition, PhysicalSize};
+use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+
+const WEBVIEW_INIT_SCRIPT: &str = r#"
+(function() {
+  if (window.__ourwallpaperHooked) return;
+  window.__ourwallpaperHooked = true;
+
+  var paused = false;
+  var queuedRafs = [];
+  var nativeRaf = window.requestAnimationFrame.bind(window);
+
+  window.requestAnimationFrame = function(cb) {
+    if (paused) {
+      queuedRafs.push(cb);
+      return 0;
+    }
+    return nativeRaf(cb);
+  };
+
+  window.__ourwallpaperSetPaused = function(p) {
+    var next = !!p;
+    if (paused === next) return;
+    paused = next;
+    try {
+      document.querySelectorAll('video').forEach(function(v) {
+        v.muted = true;
+        if (paused) v.pause(); else v.play().catch(function(){});
+      });
+    } catch (_) {}
+    if (!paused && queuedRafs.length > 0) {
+      var batch = queuedRafs.splice(0, queuedRafs.length);
+      for (var i = 0; i < batch.length; i++) {
+        nativeRaf(batch[i]);
+      }
+    }
+  };
+
+  window.__ourwallpaperSetBrightness = function(b) {
+    var v = Math.max(0.3, Math.min(1.0, Number(b) || 1.0));
+    try {
+      if (document.documentElement) {
+        document.documentElement.style.filter = v < 0.999 ? ('brightness(' + v.toFixed(3) + ')') : '';
+      }
+    } catch (_) {}
+  };
+
+  window.__ourwallpaperMouse = function(px, py, nx, ny) {
+    window.__ourwallpaperCursor = { x: px, y: py, nx: nx, ny: ny };
+    try {
+      var init = {
+        bubbles: true,
+        cancelable: false,
+        clientX: px,
+        clientY: py,
+        screenX: px,
+        screenY: py,
+        pointerType: 'mouse'
+      };
+      var canvas = document.querySelector('canvas');
+      var target = canvas || document.body || document.documentElement;
+      if (target) {
+        if (typeof PointerEvent !== 'undefined') {
+          target.dispatchEvent(new PointerEvent('pointermove', init));
+        }
+        target.dispatchEvent(new MouseEvent('mousemove', init));
+      }
+      window.dispatchEvent(new MouseEvent('mousemove', init));
+    } catch (_) {}
+  };
+
+  function applyWallpaperStyles() {
+    try {
+      if (document.documentElement) {
+        document.documentElement.style.overflow = 'hidden';
+        document.documentElement.style.margin = '0';
+        document.documentElement.style.padding = '0';
+        document.documentElement.style.background = '#080b11';
+      }
+      if (document.body) {
+        document.body.style.overflow = 'hidden';
+        document.body.style.margin = '0';
+        document.body.style.padding = '0';
+        document.body.style.userSelect = 'none';
+      }
+      document.querySelectorAll('audio, video').forEach(function(m) {
+        m.muted = true;
+      });
+    } catch (_) {}
+  }
+
+  if (document.readyState === 'loading') {
+    document.addEventListener('DOMContentLoaded', applyWallpaperStyles);
+  } else {
+    applyWallpaperStyles();
+  }
+})();
+"#;
+
+fn ensure_com_sta_initialized() {
+    unsafe {
+        // S_OK, S_FALSE, or RPC_E_CHANGED_MODE are all acceptable when attaching WebView2 on the UI/daemon thread.
+        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    }
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let Ok(s) = std::str::from_utf8(&bytes[i + 1..i + 3])
+            && let Ok(val) = u8::from_str_radix(s, 16)
+        {
+            out.push(val);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+fn mime_type_for_path(path: &Path) -> &'static str {
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("html" | "htm") => "text/html; charset=utf-8",
+        Some("js" | "mjs") => "application/javascript; charset=utf-8",
+        Some("css") => "text/css; charset=utf-8",
+        Some("json") => "application/json; charset=utf-8",
+        Some("wasm") => "application/wasm",
+        Some("svg") => "image/svg+xml",
+        Some("png") => "image/png",
+        Some("jpg" | "jpeg") => "image/jpeg",
+        Some("webp") => "image/webp",
+        Some("gif") => "image/gif",
+        Some("ico") => "image/x-icon",
+        Some("glb") => "model/gltf-binary",
+        Some("gltf") => "model/gltf+json",
+        Some("mp4") => "video/mp4",
+        Some("webm") => "video/webm",
+        Some("woff2") => "font/woff2",
+        Some("woff") => "font/woff",
+        Some("ttf") => "font/ttf",
+        Some("glsl" | "vert" | "frag" | "wgsl" | "txt") => "text/plain; charset=utf-8",
+        _ => "application/octet-stream",
+    }
+}
+
+/// Lightweight loopback HTTP/1.1 static asset server for local HTML5 / Three.js / WebGL wallpapers.
+/// Eliminates `file://` CORS blocks on ES modules, textures, GLSL shaders, and `.glb` assets.
+pub struct LocalWebAssetServer {
+    port: u16,
+    entry_file: String,
+    stop: Arc<AtomicBool>,
+    worker: Option<JoinHandle<()>>,
+}
+
+impl LocalWebAssetServer {
+    pub fn start(html_path: &Path) -> Result<Self> {
+        if !html_path.is_file() {
+            bail!("Web wallpaper entry file not found: {}", html_path.display());
+        }
+        let root_dir = html_path
+            .parent()
+            .context("Web wallpaper entry path has no parent directory")?
+            .canonicalize()
+            .with_context(|| format!("Failed to resolve directory for {}", html_path.display()))?;
+        let entry_file = html_path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .unwrap_or("index.html")
+            .to_string();
+
+        let listener =
+            TcpListener::bind("127.0.0.1:0").context("Failed to bind local WebGL asset server")?;
+        listener.set_nonblocking(true)?;
+        let port = listener.local_addr()?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+
+        let worker = std::thread::Builder::new()
+            .name("ourwallpaper-web-assets".to_string())
+            .spawn(move || {
+                while !stop_bg.load(Ordering::Relaxed) {
+                    match listener.accept() {
+                        Ok((stream, _)) => {
+                            let root_clone = root_dir.clone();
+                            let _ = std::thread::Builder::new()
+                                .name("ourwallpaper-web-req".to_string())
+                                .spawn(move || {
+                                    serve_http_connection(stream, &root_clone);
+                                });
+                        }
+                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(12));
+                        }
+                        Err(_) => break,
+                    }
+                }
+            })
+            .context("Failed to spawn WebGL asset server thread")?;
+
+        Ok(Self {
+            port,
+            entry_file,
+            stop,
+            worker: Some(worker),
+        })
+    }
+
+    pub fn entry_url(&self) -> String {
+        format!("http://127.0.0.1:{}/{}", self.port, self.entry_file)
+    }
+}
+
+impl Drop for LocalWebAssetServer {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        let _ = TcpStream::connect_timeout(
+            &std::net::SocketAddr::from(([127, 0, 0, 1], self.port)),
+            Duration::from_millis(50),
+        );
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
+    }
+}
+
+fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+
+    let mut request_line = String::new();
+    {
+        let mut reader = BufReader::new(&stream);
+        if reader.read_line(&mut request_line).is_err() {
+            return;
+        }
+    }
+
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let raw_target = parts.next().unwrap_or("/");
+    if method != "GET" && method != "HEAD" {
+        let _ = stream.write_all(b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    let path_only = raw_target.split('?').next().unwrap_or("/");
+    let decoded = percent_decode(path_only);
+    let rel = decoded.trim_start_matches('/');
+    let rel = if rel.is_empty() { "index.html" } else { rel };
+
+    // Reject path traversal cleanly before filesystem access
+    if rel.split(['/', '\\']).any(|seg| seg == "..") {
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    let candidate = canonical_root.join(rel);
+    let Ok(resolved) = candidate.canonicalize() else {
+        let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    if !resolved.starts_with(canonical_root) || !resolved.is_file() {
+        let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    }
+
+    let Ok(bytes) = std::fs::read(&resolved) else {
+        let _ = stream.write_all(b"HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+        return;
+    };
+    let mime = mime_type_for_path(&resolved);
+    let header = format!(
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {}\r\nAccess-Control-Allow-Origin: *\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n",
+        bytes.len()
+    );
+    let _ = stream.write_all(header.as_bytes());
+    if method == "GET" {
+        let _ = stream.write_all(&bytes);
+    }
+    let _ = stream.flush();
+}
+
+/// Borderless Windows 11 Edge WebView2 host attached strictly behind `SHELLDLL_DefView`
+/// for interactive WebGL / Three.js / Steam Workshop `Type: Web` 3D wallpapers.
+pub struct WebViewWallpaperHost {
+    _html_path: String,
+    window: WallpaperWindow,
+    // Keep WebView dropped BEFORE `window` and `_web_context` so HWND stays alive during COM teardown.
+    webview: Option<WebView>,
+    _web_context: WebContext,
+    _asset_server: LocalWebAssetServer,
+    paused: bool,
+    last_mouse_push: Instant,
+    last_cursor: Option<(i32, i32)>,
+    last_brightness: f32,
+}
+
+impl WebViewWallpaperHost {
+    pub fn new(
+        host: &DesktopHost,
+        monitor_name: &str,
+        screen_x: i32,
+        screen_y: i32,
+        width: u32,
+        height: u32,
+        html_path: &str,
+    ) -> Result<Self> {
+        ensure_com_sta_initialized();
+
+        let asset_server = LocalWebAssetServer::start(Path::new(html_path))?;
+        let url = asset_server.entry_url();
+
+        let window = create_wallpaper_window(
+            host,
+            format!("{monitor_name}_Web3D"),
+            screen_x,
+            screen_y,
+            width,
+            height,
+        )?;
+
+        let data_dir = app_data_dir().join("webview2_cache");
+        let _ = std::fs::create_dir_all(&data_dir);
+        let mut web_context = WebContext::new(Some(data_dir));
+
+        let bounds = Rect {
+            position: PhysicalPosition::new(0i32, 0i32).into(),
+            size: PhysicalSize::new(width.max(1), height.max(1)).into(),
+        };
+
+        let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+            .with_url(&url)
+            .with_bounds(bounds)
+            .with_background_color((8, 11, 17, 255))
+            .with_autoplay(true)
+            .with_initialization_script(WEBVIEW_INIT_SCRIPT)
+            .with_additional_browser_args(
+                "--mute-audio --disable-backgrounding-occluded-windows --autoplay-policy=no-user-gesture-required",
+            )
+            .build_as_child(&window)
+            .map_err(|err| {
+                anyhow::anyhow!(
+                    "Windows WebView2 failed to initialize ({err}). Ensure Microsoft Edge WebView2 Runtime is installed."
+                )
+            })?;
+
+        log::info!(
+            "Attached WebView2 3D WebGL wallpaper '{}' on '{}' ({}x{}) via {}",
+            html_path,
+            monitor_name,
+            width,
+            height,
+            url
+        );
+
+        Ok(Self {
+            _html_path: html_path.to_string(),
+            window,
+            webview: Some(webview),
+            _web_context: web_context,
+            _asset_server: asset_server,
+            paused: false,
+            last_mouse_push: Instant::now() - Duration::from_secs(1),
+            last_cursor: None,
+            last_brightness: 1.0,
+        })
+    }
+
+    pub fn set_paused(&mut self, paused: bool) {
+        if self.paused == paused {
+            return;
+        }
+        self.paused = paused;
+        if let Some(ref wv) = self.webview {
+            let js = if paused {
+                "if(window.__ourwallpaperSetPaused)window.__ourwallpaperSetPaused(true);"
+            } else {
+                "if(window.__ourwallpaperSetPaused)window.__ourwallpaperSetPaused(false);"
+            };
+            let _ = wv.evaluate_script(js);
+            let _ = wv.set_visible(!paused);
+        }
+        self.window.set_visible(!paused);
+    }
+
+    pub fn ensure_visible_behind_icons(&self, host: &DesktopHost) -> bool {
+        if self.paused {
+            return true;
+        }
+        let ok = self.window.ensure_visible_behind_icons(host);
+        if ok && let Some(ref wv) = self.webview {
+            let (cw, ch) = self.window.current_client_size();
+            let _ = wv.set_bounds(Rect {
+                position: PhysicalPosition::new(0i32, 0i32).into(),
+                size: PhysicalSize::new(cw.max(1), ch.max(1)).into(),
+            });
+        }
+        ok
+    }
+
+    /// Forward live desktop cursor coordinates & live Brightness control into the WebView2 3D page.
+    pub fn update_live_state(
+        &mut self,
+        global_cursor: Option<(i32, i32)>,
+        brightness: f32,
+        paused: bool,
+    ) {
+        self.set_paused(paused);
+        if paused {
+            return;
+        }
+        let Some(ref wv) = self.webview else {
+            return;
+        };
+
+        let clamped_b = brightness.clamp(0.30, 1.0);
+        if (clamped_b - self.last_brightness).abs() >= 0.01 {
+            self.last_brightness = clamped_b;
+            let _ = wv.evaluate_script(&format!(
+                "if(window.__ourwallpaperSetBrightness)window.__ourwallpaperSetBrightness({clamped_b:.3});"
+            ));
+        }
+
+        if let Some((cx, cy)) = global_cursor
+            && self.last_mouse_push.elapsed() >= Duration::from_millis(33)
+        {
+            let lx = (cx - self.window.screen_x).clamp(0, self.window.width as i32);
+            let ly = (cy - self.window.screen_y).clamp(0, self.window.height as i32);
+            let moved = self
+                .last_cursor
+                .is_none_or(|(px, py)| (px - lx).abs() >= 2 || (py - ly).abs() >= 2);
+            if moved {
+                self.last_cursor = Some((lx, ly));
+                self.last_mouse_push = Instant::now();
+                let w = self.window.width.max(1) as f32;
+                let h = self.window.height.max(1) as f32;
+                let nx = (lx as f32 / w).clamp(0.0, 1.0);
+                let ny = (ly as f32 / h).clamp(0.0, 1.0);
+                let _ = wv.evaluate_script(&format!(
+                    "if(window.__ourwallpaperMouse)window.__ourwallpaperMouse({lx},{ly},{nx:.4},{ny:.4});"
+                ));
+            }
+        }
+    }
+}
+
+impl Drop for WebViewWallpaperHost {
+    fn drop(&mut self) {
+        if let Some(wv) = self.webview.take() {
+            let _ = wv.evaluate_script(
+                "if(window.__ourwallpaperSetPaused)window.__ourwallpaperSetPaused(true);",
+            );
+            let _ = wv.set_visible(false);
+            drop(wv);
+        }
+        self.window.set_visible(false);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn local_web_asset_server_serves_html_and_blocks_traversal() {
+        let dir = std::env::temp_dir().join(format!("ourwallpaper_web_test_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let html = dir.join("index.html");
+        std::fs::write(&html, "<!doctype html><canvas id='c'></canvas>").unwrap();
+
+        let server = LocalWebAssetServer::start(&html).expect("start local asset server");
+        let url = server.entry_url();
+        assert!(url.starts_with("http://127.0.0.1:"));
+
+        let mut resp = ureq::get(&url).call().expect("GET index.html");
+        let body = resp.body_mut().read_to_string().unwrap();
+        assert!(body.contains("<canvas id='c'>"));
+
+        // Verify path traversal attempt is rejected cleanly
+        let bad_url = format!("http://127.0.0.1:{}/../Windows/win.ini", server.port);
+        let bad_res = ureq::get(&bad_url).call();
+        assert!(bad_res.is_err());
+
+        drop(server);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

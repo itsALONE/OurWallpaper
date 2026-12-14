@@ -1,4 +1,4 @@
-use crate::config::bin_dir;
+use crate::config::{CustomWallpaperKind, bin_dir};
 use crate::engine::renderer::HeadlessVideoUploader;
 use crate::engine::steam_workshop::{
     SteamWorkshopDetails, download_steam_workshop_wallpaper, extract_steam_workshop_id,
@@ -108,6 +108,7 @@ pub struct DownloadedVideo {
     pub path: PathBuf,
     pub quality_label: String,
     pub source_label: String,
+    pub kind: CustomWallpaperKind,
 }
 
 /// Return a clean user-facing source label based on the video URL host.
@@ -1324,6 +1325,7 @@ where
                     path,
                     quality_label: format!("{w}×{h} · {} FPS", max_fps),
                     source_label: source_label.clone(),
+                    kind: CustomWallpaperKind::YouTubeVideo,
                 }));
                 return Ok(());
             }
@@ -1355,6 +1357,7 @@ where
                                 path,
                                 quality_label: format!("{w}×{h} · {} FPS", max_fps),
                                 source_label: source_label.clone(),
+                                kind: CustomWallpaperKind::YouTubeVideo,
                             }));
                             return Ok(());
                         }

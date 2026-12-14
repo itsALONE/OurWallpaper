@@ -2,8 +2,8 @@
 
 **Ultra-lightweight, open-source live wallpaper engine for Windows 10 & Windows 11 (including 24H2+) written in pure Rust and `wgpu`.**
 
-> **Zero WebView2. Zero Electron. Zero Chromium. Zero external DLLs.**  
-> Pure native GPU rendering (`DX12` / `Vulkan`), native Windows Media Foundation hardware video decoding with **zero-overhead GPU NV12 BT.709 conversion & wall-clock PTS sync** (locked `1.00x` up to **4K 60 FPS**), multi-platform Video URL importing (**YouTube, Steam Workshop, X, Instagram, TikTok & more**), live folder sync, and an instant non-blocking dark obsidian Control Panel that exits completely when closed.
+> **Zero Electron. Zero Chromium bundle. Zero external DLLs.**  
+> Pure native GPU rendering (`DX12` / `Vulkan`), **native `wgpu` 3D `.glb`/`.gltf` & 2.5D/3D Parallax engine**, on-demand Windows 11 **WebView2 3D WebGL / Three.js** support (auto-suspended at 0% GPU on fullscreen games), native Windows Media Foundation hardware video decoding with **zero-overhead GPU NV12 BT.709 conversion & wall-clock PTS sync** (locked `1.00x` up to **4K 60 FPS**), multi-platform Video URL & Steam Workshop 3D/Web/Video importing, live folder sync, and an instant non-blocking 3-Pane Studio Control Panel that exits completely when closed.
 
 ---
 
@@ -13,8 +13,10 @@
 - **Single-Binary Dual-Mode Architecture (`ourwallpaper.exe`):**
   - **Daemon Mode (`--daemon` / default):** Runs headlessly behind your desktop with a lightweight Win32 message loop, system tray icon, local TCP IPC, and single-instance Windows Named Mutex.
   - **Control Panel Mode (`--ui`):** Spawned on demand from the tray icon (or by re-launching `ourwallpaper.exe`). Closing the window terminates the UI process completely so background RAM returns to bare daemon levels.
-- **5 Built-In 60+ FPS Showcase Wallpapers with Real GPU Previews:** Embedded directly in the binary with click-to-apply cards and async offscreen `240×135` `wgpu` snapshot previews.
-- **Multi-Platform Video URL & Steam Workshop Importer (480p → 4K 60 FPS · 8× Multi-Connection Downloads):** Paste links from **YouTube, Steam Workshop (`steamcommunity.com/sharedfiles/filedetails/?id=...`), X (Twitter), Instagram, TikTok, Reddit, Vimeo** & more in **Add Wallpaper**. YouTube/social links inspect resolutions (`480p`–`4K`, landscape & vertical) and frame rates (`30`/`60 FPS`) with 8-stream parallel downloads and live `MB` + `MB/s` + `ETA` progress; Steam Workshop links query Valve's public metadata API, filter out non-video 3D/Web scenes, import via direct Steam CDN, local Steam library cache, or silent anonymous Workshop fetch, and unpack Wallpaper Engine `.pkg` archives in pure Rust.
+- **Native `wgpu` 3D Model & Showcase Engine (`.glb` / `.gltf` + `Obsidian Crystal`):** Load any `.glb` or `.gltf` 3D model (auto-centered & normalized with directional + dual cyan/indigo rim lighting, `Depth32Float`, ACES tone mapping, live Brightness & Playback Speed, interactive desktop cursor 3D parallax, and offscreen `240×135` GPU previews). Ships with **Obsidian Crystal**, a built-in interactive 3D showcase ready on launch.
+- **Interactive 3D WebGL / Three.js Wallpapers (Windows 11 WebView2):** Host local `index.html` or Steam Workshop `Type: Web` Three.js / WebGL 3D scenes inside a borderless child surface strictly behind `SHELLDLL_DefView`, with live desktop mouse forwarding, live Brightness control, clean zero-flicker switching back to `wgpu`, and instant suspension (`0% GPU`) on fullscreen games or battery.
+- **5 Built-In 60+ FPS Showcase Shaders + Built-In 3D Showcase with Real GPU Previews:** Embedded directly in the binary with click-to-apply cards and async offscreen `240×135` `wgpu` snapshot previews.
+- **Multi-Platform Video URL & Steam Workshop Importer (`Video` / `3D Web` / `3D Scene` · 8× Downloads):** Paste links from **YouTube, Steam Workshop (`steamcommunity.com/sharedfiles/filedetails/?id=...`), X (Twitter), Instagram, TikTok, Reddit, Vimeo** & more in **Add Wallpaper**. Steam Workshop links import `Video` loops, `Type: Web` WebGL folders, `.glb`/`.gltf` 3D models, and `.pkg` `.png`/`.jpg`/`.tex` image layers assembled into **2.5D/3D Multi-Layer Parallax Scenes** in pure Rust.
 - **Zero-Overhead GPU `NV12` Pipeline & Real-Time Wall-Clock PTS Sync (`1.00x` at 4K 60 FPS):** Plays `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) via **Windows Media Foundation** (`IMFSourceReader`), uploading native `Y` (`R8Unorm`) + `UV` (`Rg8Unorm`) planes directly to the GPU (62.5% less PCIe bandwidth than BGRA) with GPU BT.709 color conversion, pre-allocated reusable buffers, high-resolution waitable timer pacing, and stale-frame catch-up so 2K/4K 60fps always plays at true `1.00x` speed.
 - **Live Wallpaper Folder Sync & Safe Delete Confirmation:** Videos downloaded or dropped into your Wallpapers folder automatically appear at the top of **Library** under **My Wallpapers** (newest first) with auto-generated thumbnails, and removed files are pruned automatically. Clicking `×` on any user video card opens an inline **Confirm Delete / Cancel** prompt before removing it from disk.
 - **Wallpaper Engine-Style 3-Pane Studio Interface (`1180×740`):** Left Studio navigation sidebar with custom vector icons & collection counts, full-bleed `16:9` gallery cards with bottom gradient scrims, and an always-visible right **Active Wallpaper Inspector** featuring a live preview card, visual mini-monitor selector, and live **Brightness (`30%–100%`)**, **Playback Speed (`0.25×–2.00×`)**, **Fit Mode**, and **Auto-Pause** controls.
@@ -48,6 +50,7 @@
 | `cyber_horizon` | **Cyber Horizon** | Synthwave perspective grid with segmented retro sunset |
 | `starfield_nebula` | **Starfield Nebula** | 4-layer parallax cosmic starfield drifting through volumetric nebula dust |
 | `reactive_ripples` | **Reactive Ripples** | Minimalist obsidian brushed-metallic fluid responding to desktop cursor waves |
+| `obsidian_crystal_3d` | **Obsidian Crystal (3D)** | Interactive native `wgpu` 3D obsidian prism with orbital metallic rings, crystal shards & cursor parallax |
 
 ---
 

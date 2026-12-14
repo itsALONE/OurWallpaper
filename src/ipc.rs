@@ -75,6 +75,8 @@ pub enum IpcRequest {
         from_youtube: bool,
         #[serde(default)]
         source_label: Option<String>,
+        #[serde(default)]
+        kind: Option<crate::config::CustomWallpaperKind>,
         apply: bool,
     },
     RemoveCustomWallpaper {

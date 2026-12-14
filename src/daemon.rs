@@ -1,8 +1,9 @@
 use crate::config::{
     AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID,
-    deterministic_file_wallpaper_id, normalize_path_key,
+    deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path, normalize_path_key,
 };
 use crate::engine::renderer::Renderer;
+use crate::engine::scene3d::{builtin_3d_ids, find_builtin_3d, verify_gltf_loads};
 use crate::engine::shaders::{builtin_ids, find_builtin};
 use crate::engine::video::{HighResSleeper, VideoDecoder, VideoFrameBuffer, verify_video_decodes};
 use crate::ipc::{
@@ -72,7 +73,7 @@ fn sanitize_startup_wallpapers(config: &mut AppConfig) {
     let mut changed = false;
 
     let is_valid = |id: &str, cfg: &AppConfig| -> bool {
-        if find_builtin(id).is_some() {
+        if find_builtin(id).is_some() || find_builtin_3d(id).is_some() {
             return true;
         }
         let Some(cw) = cfg.custom_wallpapers.iter().find(|w| w.id == id) else {
@@ -87,14 +88,30 @@ fn sanitize_startup_wallpapers(config: &mut AppConfig) {
             );
             return false;
         }
-        if let Err(err) = verify_video_decodes(&cw.path) {
-            log::warn!(
-                "Startup wallpaper '{}' ('{}') failed decode check ({err}); falling back to {}",
-                cw.name,
-                cw.path,
-                DEFAULT_WALLPAPER_ID
-            );
-            return false;
+        match cw.kind {
+            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => {
+                if let Err(err) = verify_video_decodes(&cw.path) {
+                    log::warn!(
+                        "Startup wallpaper '{}' ('{}') failed decode check ({err}); falling back to {}",
+                        cw.name,
+                        cw.path,
+                        DEFAULT_WALLPAPER_ID
+                    );
+                    return false;
+                }
+            }
+            CustomWallpaperKind::Scene3D => {
+                if let Err(err) = verify_gltf_loads(&cw.path) {
+                    log::warn!(
+                        "Startup 3D wallpaper '{}' ('{}') failed glTF check ({err}); falling back to {}",
+                        cw.name,
+                        cw.path,
+                        DEFAULT_WALLPAPER_ID
+                    );
+                    return false;
+                }
+            }
+            CustomWallpaperKind::Web3D | CustomWallpaperKind::Parallax3D => {}
         }
         true
     };
@@ -251,7 +268,9 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 TrayAction::NextWallpaper => {
-                    let ids = config.all_wallpaper_ids(&builtin_ids());
+                    let mut all_builtins = builtin_3d_ids();
+                    all_builtins.extend(builtin_ids());
+                    let ids = config.all_wallpaper_ids(&all_builtins);
                     if !ids.is_empty() {
                         let cur = ids
                             .iter()
@@ -416,7 +435,9 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 IpcRequest::NextWallpaper => {
-                    let ids = config.all_wallpaper_ids(&builtin_ids());
+                    let mut all_builtins = builtin_3d_ids();
+                    all_builtins.extend(builtin_ids());
+                    let ids = config.all_wallpaper_ids(&all_builtins);
                     if let Some(next) = if ids.is_empty() {
                         None
                     } else {
@@ -542,30 +563,34 @@ pub fn run_daemon() -> Result<()> {
                     path,
                     from_youtube,
                     source_label,
+                    kind,
                     apply,
                 } => {
-                    if !std::path::Path::new(&path).exists() {
+                    let path_ref = std::path::Path::new(&path);
+                    if !path_ref.exists() {
                         IpcResponse::Error {
-                            message: format!("Video file not found: {path}"),
+                            message: format!("Wallpaper file not found: {path}"),
                         }
                     } else {
+                        let resolved_kind = kind
+                            .unwrap_or_else(|| infer_wallpaper_kind_from_path(path_ref, from_youtube));
                         let clean_name = if name.trim().is_empty() {
-                            std::path::Path::new(&path)
+                            path_ref
                                 .file_stem()
                                 .and_then(|s| s.to_str())
-                                .unwrap_or("Video Wallpaper")
+                                .unwrap_or("Wallpaper")
                                 .to_string()
                         } else {
                             name.trim().to_string()
                         };
                         let description = source_label
                             .filter(|s| !s.trim().is_empty())
-                            .unwrap_or_else(|| {
-                                if from_youtube {
-                                    "Imported from Video URL".to_string()
-                                } else {
-                                    "Local hardware-accelerated video".to_string()
-                                }
+                            .unwrap_or_else(|| match resolved_kind {
+                                CustomWallpaperKind::Scene3D => "Local 3D Model (.glb/.gltf)".to_string(),
+                                CustomWallpaperKind::Web3D => "Interactive 3D WebGL Scene".to_string(),
+                                CustomWallpaperKind::Parallax3D => "3D Parallax Scene".to_string(),
+                                CustomWallpaperKind::YouTubeVideo => "Imported from Video URL".to_string(),
+                                CustomWallpaperKind::Video => "Local hardware-accelerated video".to_string(),
                             });
 
                         let target_key = normalize_path_key(&path);
@@ -577,11 +602,7 @@ pub fn run_daemon() -> Result<()> {
                             // Update custom display name and move to front (newest first).
                             let mut existing = config.custom_wallpapers.remove(pos);
                             existing.name = clean_name.clone();
-                            existing.kind = if from_youtube {
-                                CustomWallpaperKind::YouTubeVideo
-                            } else {
-                                CustomWallpaperKind::Video
-                            };
+                            existing.kind = resolved_kind;
                             existing.description = description;
                             let existing_id = existing.id.clone();
                             config.custom_wallpapers.insert(0, existing);
@@ -593,11 +614,7 @@ pub fn run_daemon() -> Result<()> {
                                 CustomWallpaper {
                                     id: new_id.clone(),
                                     name: clean_name.clone(),
-                                    kind: if from_youtube {
-                                        CustomWallpaperKind::YouTubeVideo
-                                    } else {
-                                        CustomWallpaperKind::Video
-                                    },
+                                    kind: resolved_kind,
                                     path: path.clone(),
                                     description,
                                 },
@@ -646,11 +663,12 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 IpcRequest::RemoveCustomWallpaper { id, delete_file } => {
-                    let target_path = config
+                    let target_entry = config
                         .custom_wallpapers
                         .iter()
                         .find(|w| w.id == id)
-                        .map(|w| w.path.clone());
+                        .cloned();
+                    let target_path = target_entry.as_ref().map(|w| w.path.clone());
 
                     let mut need_reapply = false;
                     if config.active_wallpaper == id {
@@ -683,9 +701,24 @@ pub fn run_daemon() -> Result<()> {
                     }
 
                     let mut delete_err: Option<String> = None;
-                    if delete_file && let Some(ref file_path) = target_path {
-                        let p = std::path::Path::new(file_path);
-                        if p.is_file() {
+                    if delete_file && let Some(ref entry) = target_entry {
+                        let p = std::path::Path::new(&entry.path);
+                        let managed_dir = config.resolved_wallpapers_dir();
+                        let is_folder_bundle = matches!(
+                            entry.kind,
+                            CustomWallpaperKind::Web3D | CustomWallpaperKind::Parallax3D
+                        ) && p
+                            .parent()
+                            .is_some_and(|par| par != managed_dir && par.starts_with(&managed_dir));
+
+                        if is_folder_bundle && let Some(bundle_dir) = p.parent() {
+                            if let Err(err) = std::fs::remove_dir_all(bundle_dir) {
+                                log::warn!("Failed to delete folder '{}': {err}", bundle_dir.display());
+                                delete_err = Some(format!("Could not delete scene folder: {err}"));
+                            } else {
+                                log::info!("Deleted 3D scene folder '{}'", bundle_dir.display());
+                            }
+                        } else if p.is_file() {
                             let mut deleted = false;
                             let mut last_io_err = None;
                             for _ in 0..8 {
@@ -702,9 +735,9 @@ pub fn run_daemon() -> Result<()> {
                             }
                             if !deleted && let Some(err) = last_io_err {
                                 log::warn!("Failed to delete '{}': {err}", p.display());
-                                delete_err = Some(format!("Could not delete video file: {err}"));
+                                delete_err = Some(format!("Could not delete wallpaper file: {err}"));
                             } else {
-                                log::info!("Deleted video wallpaper file '{}'", p.display());
+                                log::info!("Deleted wallpaper file '{}'", p.display());
                             }
                         }
                     }

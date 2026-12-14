@@ -82,6 +82,51 @@ impl VideoScaling {
 pub enum CustomWallpaperKind {
     Video,
     YouTubeVideo,
+    /// Native `wgpu` 3D `.glb` / `.gltf` model.
+    Scene3D,
+    /// Interactive HTML5 / WebGL / Three.js 3D scene hosted in Windows 11 WebView2 (`index.html`).
+    Web3D,
+    /// Multi-layer 2.5D/3D depth-parallax scene rendered in `wgpu` (`ourwallpaper_parallax.json`).
+    Parallax3D,
+}
+
+impl CustomWallpaperKind {
+    pub fn is_video(&self) -> bool {
+        matches!(self, Self::Video | Self::YouTubeVideo)
+    }
+
+    pub fn is_3d(&self) -> bool {
+        matches!(self, Self::Scene3D | Self::Web3D | Self::Parallax3D)
+    }
+
+    pub fn badge_label(&self) -> &'static str {
+        match self {
+            Self::Video | Self::YouTubeVideo => "VIDEO",
+            Self::Scene3D | Self::Parallax3D => "3D",
+            Self::Web3D => "3D WEB",
+        }
+    }
+}
+
+pub fn infer_wallpaper_kind_from_path(path: &Path, from_url: bool) -> CustomWallpaperKind {
+    if path
+        .file_name()
+        .and_then(|n| n.to_str())
+        .is_some_and(|n| n.eq_ignore_ascii_case("ourwallpaper_parallax.json"))
+    {
+        return CustomWallpaperKind::Parallax3D;
+    }
+    match path
+        .extension()
+        .and_then(|e| e.to_str())
+        .map(|e| e.to_ascii_lowercase())
+        .as_deref()
+    {
+        Some("glb" | "gltf") => CustomWallpaperKind::Scene3D,
+        Some("html" | "htm") => CustomWallpaperKind::Web3D,
+        _ if from_url => CustomWallpaperKind::YouTubeVideo,
+        _ => CustomWallpaperKind::Video,
+    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -359,7 +404,8 @@ impl AppConfig {
             }
         }
 
-        // 2. Scan `dir` for any untracked video files (.mp4, .webm, .mkv, .mov).
+        // 2. Scan `dir` for any untracked video files (.mp4/.webm/.mkv/.mov/.avi),
+        // 3D models (.glb/.gltf), or 3D Web / Parallax scene subdirectories.
         if let Ok(entries) = std::fs::read_dir(dir) {
             let known_paths: HashSet<String> = self
                 .custom_wallpapers
@@ -367,12 +413,68 @@ impl AppConfig {
                 .map(|cw| normalize_path_key(&cw.path))
                 .collect();
 
-            let mut discovered: Vec<(SystemTime, PathBuf)> = Vec::new();
+            let mut discovered: Vec<(SystemTime, PathBuf, CustomWallpaperKind, String, String)> =
+                Vec::new();
             for entry in entries.flatten() {
                 let path = entry.path();
-                if !is_supported_video_file(&path) {
+                if path.is_dir() {
+                    let modified = entry
+                        .metadata()
+                        .and_then(|m| m.modified())
+                        .unwrap_or(UNIX_EPOCH);
+                    let dir_name = friendly_name_from_path(&path);
+                    let parallax_manifest = path.join("ourwallpaper_parallax.json");
+                    let web_index = path.join("index.html");
+                    let candidate = if parallax_manifest.is_file() {
+                        Some((
+                            parallax_manifest,
+                            CustomWallpaperKind::Parallax3D,
+                            dir_name,
+                            "3D Parallax Scene".to_string(),
+                        ))
+                    } else if web_index.is_file() {
+                        Some((
+                            web_index,
+                            CustomWallpaperKind::Web3D,
+                            dir_name,
+                            "3D WebGL Scene".to_string(),
+                        ))
+                    } else {
+                        find_direct_gltf_in_dir(&path).map(|gltf_file| {
+                            (
+                                gltf_file,
+                                CustomWallpaperKind::Scene3D,
+                                dir_name,
+                                "3D Model Scene".to_string(),
+                            )
+                        })
+                    };
+                    if let Some((entry_path, kind, name, desc)) = candidate {
+                        let key = normalize_path_key(&entry_path.to_string_lossy());
+                        if !known_paths.contains(&key) {
+                            discovered.push((modified, entry_path, kind, name, desc));
+                        }
+                    }
                     continue;
                 }
+
+                let kind_and_desc = if is_supported_video_file(&path) {
+                    Some((
+                        CustomWallpaperKind::Video,
+                        "Synced from Wallpapers folder".to_string(),
+                    ))
+                } else if is_supported_3d_model_file(&path) {
+                    Some((
+                        CustomWallpaperKind::Scene3D,
+                        "3D Model · Synced from Wallpapers folder".to_string(),
+                    ))
+                } else {
+                    None
+                };
+
+                let Some((kind, desc)) = kind_and_desc else {
+                    continue;
+                };
                 let key = normalize_path_key(&path.to_string_lossy());
                 if known_paths.contains(&key) {
                     continue;
@@ -381,22 +483,23 @@ impl AppConfig {
                     .metadata()
                     .and_then(|m| m.modified())
                     .unwrap_or(UNIX_EPOCH);
-                discovered.push((modified, path));
+                let name = friendly_name_from_path(&path);
+                discovered.push((modified, path, kind, name, desc));
             }
 
             if !discovered.is_empty() {
-                // Newest first so freshly added/dropped videos appear at top-left of My Wallpapers.
+                // Newest first so freshly added/dropped wallpapers appear at top-left of My Wallpapers.
                 discovered.sort_by_key(|a| std::cmp::Reverse(a.0));
                 let mut new_entries =
                     Vec::with_capacity(discovered.len() + self.custom_wallpapers.len());
-                for (_, path) in discovered {
+                for (_, path, kind, name, description) in discovered {
                     let path_str = path.to_string_lossy().to_string();
                     new_entries.push(CustomWallpaper {
                         id: deterministic_file_wallpaper_id(&path_str),
-                        name: friendly_name_from_path(&path),
-                        kind: CustomWallpaperKind::Video,
+                        name,
+                        kind,
                         path: path_str,
-                        description: "Synced from Wallpapers folder".to_string(),
+                        description,
                     });
                 }
                 new_entries.append(&mut self.custom_wallpapers);
@@ -409,6 +512,24 @@ impl AppConfig {
     }
 }
 
+fn dir_total_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut sum = 0u64;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                sum = sum.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                sum = sum.saturating_add(dir_total_bytes(&p));
+            }
+        }
+    }
+    sum
+}
+
 pub fn folder_video_stats(dir: &Path) -> (usize, u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return (0, 0);
@@ -417,7 +538,15 @@ pub fn folder_video_stats(dir: &Path) -> (usize, u64) {
     let mut total_bytes = 0u64;
     for entry in entries.flatten() {
         let path = entry.path();
-        if is_supported_video_file(&path)
+        if path.is_dir() {
+            let is_scene_dir = path.join("index.html").is_file()
+                || path.join("ourwallpaper_parallax.json").is_file()
+                || find_direct_gltf_in_dir(&path).is_some();
+            if is_scene_dir {
+                count += 1;
+                total_bytes = total_bytes.saturating_add(dir_total_bytes(&path));
+            }
+        } else if (is_supported_video_file(&path) || is_supported_3d_model_file(&path))
             && let Ok(meta) = entry.metadata()
         {
             count += 1;
@@ -425,6 +554,29 @@ pub fn folder_video_stats(dir: &Path) -> (usize, u64) {
         }
     }
     (count, total_bytes)
+}
+
+fn find_direct_gltf_in_dir(dir: &Path) -> Option<PathBuf> {
+    let entries = std::fs::read_dir(dir).ok()?;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if is_supported_3d_model_file(&p) {
+            return Some(p);
+        }
+    }
+    None
+}
+
+pub fn is_supported_3d_model_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() || meta.len() < 64 {
+        return false;
+    }
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
 }
 
 pub fn normalize_path_key(path: &str) -> String {

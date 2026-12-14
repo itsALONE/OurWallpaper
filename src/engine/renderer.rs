@@ -1,12 +1,18 @@
 use crate::config::{AppConfig, CustomWallpaperKind, MonitorLayout, VideoScaling};
+use crate::engine::scene3d::{
+    GpuParallaxSceneState, GpuScene3DState, ParallaxPipelines, Scene3DPipelines, Scene3DSource,
+    find_builtin_3d,
+};
 use crate::engine::shaders::{VIDEO_BLIT_WGSL, ValidatedWgslProgram, find_builtin, validate_wgsl};
 use crate::engine::uniforms::{ShaderUniforms, VideoUniforms};
 use crate::engine::video::{VideoFrameBuffer, VideoPixelFormat};
+use crate::engine::webview3d::WebViewWallpaperHost;
 use crate::platform::win32_desktop::{
     DesktopAttachMode, DesktopHost, MonitorDesc, WallpaperWindow, create_wallpaper_window,
     cursor_position, enumerate_monitors, monitor_topology_signature, virtual_desktop_rect,
 };
 use anyhow::{Context, Result, bail};
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Instant;
 use wgpu::util::DeviceExt;
@@ -15,6 +21,9 @@ use wgpu::util::DeviceExt;
 pub enum WallpaperSource {
     Wgsl(String),
     Video { path: String },
+    Scene3D(Scene3DSource),
+    Parallax3D { manifest_path: PathBuf },
+    Web3D { html_path: String },
 }
 
 pub struct ResolvedWallpaper {
@@ -44,6 +53,9 @@ struct VideoSurfaceState {
 enum SurfaceContent {
     Shader(ShaderSurfaceState),
     Video(VideoSurfaceState),
+    Scene3D(Box<GpuScene3DState>),
+    Parallax3D(Box<GpuParallaxSceneState>),
+    Web3D(Box<WebViewWallpaperHost>),
 }
 
 pub struct RenderSurface {
@@ -65,6 +77,9 @@ pub struct Renderer {
     video_bgl: wgpu::BindGroupLayout,
     video_pipeline: wgpu::RenderPipeline,
     video_sampler: wgpu::Sampler,
+    scene3d_pipelines: Scene3DPipelines,
+    parallax_pipelines: ParallaxPipelines,
+    host: DesktopHost,
     pub surfaces: Vec<RenderSurface>,
     pub monitors: Vec<MonitorDesc>,
     monitor_sig: Vec<(String, i32, i32, u32, u32)>,
@@ -274,6 +289,9 @@ impl Renderer {
             ..Default::default()
         });
 
+        let scene3d_pipelines = Scene3DPipelines::new(&device, &queue, surface_format);
+        let parallax_pipelines = ParallaxPipelines::new(&device, surface_format);
+
         let monitor_sig = monitor_topology_signature(&monitors);
         let mut renderer = Self {
             _instance: instance,
@@ -285,6 +303,9 @@ impl Renderer {
             video_bgl,
             video_pipeline,
             video_sampler,
+            scene3d_pipelines,
+            parallax_pipelines,
+            host: *host,
             surfaces: Vec::new(),
             monitors,
             monitor_sig,
@@ -314,7 +335,9 @@ impl Renderer {
             let wp_id = config.wallpaper_for_monitor(&name).to_string();
             let resolved = resolve_wallpaper(&wp_id, config)
                 .or_else(|_| resolve_wallpaper(crate::config::DEFAULT_WALLPAPER_ID, config))?;
-            let content = renderer.build_surface_content(&resolved, win.width, win.height)?;
+            let content = renderer.build_surface_content(&resolved, &win, &name)?;
+            let is_web = matches!(content, SurfaceContent::Web3D(_));
+            win.set_visible(!is_web);
 
             renderer.surfaces.push(RenderSurface {
                 window: win,
@@ -350,16 +373,17 @@ impl Renderer {
             log::info!("Display topology changed (hot-plug or resolution change); rebuilding surfaces...");
             return false;
         }
-        self.surfaces
-            .iter()
-            .all(|s| s.window.ensure_visible_behind_icons(host))
+        self.surfaces.iter().all(|s| match &s.content {
+            SurfaceContent::Web3D(wv) => wv.ensure_visible_behind_icons(host),
+            _ => s.window.ensure_visible_behind_icons(host),
+        })
     }
 
     /// Return the active video path for a surface, if it is currently playing a video wallpaper.
     pub fn surface_video_path(&self, surface_idx: usize) -> Option<&str> {
         self.surfaces.get(surface_idx).and_then(|s| match &s.content {
             SurfaceContent::Video(v) => Some(v.video_path.as_str()),
-            SurfaceContent::Shader(_) => None,
+            _ => None,
         })
     }
 
@@ -384,11 +408,19 @@ impl Renderer {
         }
 
         for idx in indices {
-            let w = self.surfaces[idx].config.width;
-            let h = self.surfaces[idx].config.height;
-            let content = self.build_surface_content(&resolved, w, h)?;
+            let win = Arc::clone(&self.surfaces[idx].window);
+            let mon_name = self.surfaces[idx].monitor_name.clone();
+            let content = self.build_surface_content(&resolved, &win, &mon_name)?;
+            let is_web = matches!(content, SurfaceContent::Web3D(_));
+            // Drop any previous WebView2 host BEFORE showing the wgpu window (zero flicker / zombie WebView2).
             self.surfaces[idx].content = content;
             self.surfaces[idx].wallpaper_id = resolved.id.clone();
+            if is_web {
+                win.set_visible(false);
+            } else {
+                win.set_visible(true);
+                let _ = win.ensure_visible_behind_icons(&self.host);
+            }
         }
         self.vram_released = false;
         Ok(())
@@ -486,6 +518,15 @@ impl Renderer {
                     vs.uv_texture = None;
                     vs.has_frame = false;
                 }
+                SurfaceContent::Scene3D(s3d) => {
+                    s3d.release_vram();
+                }
+                SurfaceContent::Parallax3D(par) => {
+                    par.release_vram();
+                }
+                SurfaceContent::Web3D(wv) => {
+                    wv.set_paused(true);
+                }
             }
         }
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
@@ -494,13 +535,15 @@ impl Renderer {
         log::info!("VRAM resources released for low-overhead pause state");
     }
 
-    /// Recreate shader pipelines (and let video decoder upload fresh textures) upon resume.
+    /// Recreate shader/3D pipelines (and wake WebView2 / video decoders) upon resume.
     pub fn resume_from_pause(&mut self) -> Result<()> {
         if !self.vram_released {
             return Ok(());
         }
         let t0 = Instant::now();
         for idx in 0..self.surfaces.len() {
+            let w = self.surfaces[idx].config.width;
+            let h = self.surfaces[idx].config.height;
             let compiled_clone = match &self.surfaces[idx].content {
                 SurfaceContent::Shader(ss) if ss.pipeline.is_none() => Some(ss.compiled.clone()),
                 _ => None,
@@ -510,6 +553,25 @@ impl Renderer {
                 if let SurfaceContent::Shader(ss) = &mut self.surfaces[idx].content {
                     ss.pipeline = Some(pipe);
                 }
+                continue;
+            }
+            match &mut self.surfaces[idx].content {
+                SurfaceContent::Scene3D(s3d) => {
+                    s3d.reload_if_released(
+                        &self.device,
+                        &self.queue,
+                        &self.scene3d_pipelines,
+                        w,
+                        h,
+                    )?;
+                }
+                SurfaceContent::Parallax3D(par) => {
+                    par.reload_if_released(&self.device, &self.queue, &self.parallax_pipelines)?;
+                }
+                SurfaceContent::Web3D(wv) => {
+                    wv.set_paused(false);
+                }
+                _ => {}
             }
         }
         self.vram_released = false;
@@ -553,7 +615,14 @@ impl Renderer {
         let mut drew_video = false;
 
         for surf in &mut self.surfaces {
-            if paused_monitors.contains(&surf.monitor_name) {
+            let is_mon_paused = paused_monitors.contains(&surf.monitor_name);
+
+            if let SurfaceContent::Web3D(wv) = &mut surf.content {
+                wv.update_live_state(global_cursor, brightness, is_mon_paused);
+                continue;
+            }
+
+            if is_mon_paused {
                 continue;
             }
             let frame = match surf.surface.get_current_texture() {
@@ -685,6 +754,58 @@ impl Renderer {
                         drew_video = true;
                     }
                 }
+                SurfaceContent::Scene3D(s3d) => {
+                    let w = surf.config.width.max(1);
+                    let h = surf.config.height.max(1);
+                    let (nx, ny) = if let Some((cx, cy)) = global_cursor {
+                        let lx = (cx - surf.window.screen_x) as f32;
+                        let ly = (cy - surf.window.screen_y) as f32;
+                        ((lx / w as f32).clamp(0.0, 1.0), (ly / h as f32).clamp(0.0, 1.0))
+                    } else {
+                        (0.5, 0.5)
+                    };
+                    s3d.render(
+                        &self.device,
+                        &self.queue,
+                        &self.scene3d_pipelines,
+                        &mut encoder,
+                        &view,
+                        w,
+                        h,
+                        elapsed,
+                        dt,
+                        nx,
+                        ny,
+                        brightness,
+                    );
+                    drew_shader = true;
+                }
+                SurfaceContent::Parallax3D(par) => {
+                    let w = surf.config.width.max(1);
+                    let h = surf.config.height.max(1);
+                    let (nx, ny) = if let Some((cx, cy)) = global_cursor {
+                        let lx = (cx - surf.window.screen_x) as f32;
+                        let ly = (cy - surf.window.screen_y) as f32;
+                        ((lx / w as f32).clamp(0.0, 1.0), (ly / h as f32).clamp(0.0, 1.0))
+                    } else {
+                        (0.5, 0.5)
+                    };
+                    par.render(
+                        &self.queue,
+                        &self.parallax_pipelines,
+                        &mut encoder,
+                        &view,
+                        w,
+                        h,
+                        elapsed,
+                        dt,
+                        nx,
+                        ny,
+                        brightness,
+                    );
+                    drew_shader = true;
+                }
+                SurfaceContent::Web3D(_) => {}
             }
 
             self.queue.submit(Some(encoder.finish()));
@@ -704,9 +825,11 @@ impl Renderer {
     fn build_surface_content(
         &self,
         resolved: &ResolvedWallpaper,
-        width: u32,
-        height: u32,
+        window: &WallpaperWindow,
+        monitor_name: &str,
     ) -> Result<SurfaceContent> {
+        let width = window.width.max(1);
+        let height = window.height.max(1);
         match &resolved.source {
             WallpaperSource::Wgsl(src) => {
                 let compiled = validate_wgsl(src)?;
@@ -714,7 +837,7 @@ impl Renderer {
             }
             WallpaperSource::Video { path } => {
                 let vu = VideoUniforms {
-                    screen_size: [width.max(1) as f32, height.max(1) as f32],
+                    screen_size: [width as f32, height as f32],
                     video_size: [1920.0, 1080.0],
                     scaling_mode: 0,
                     pixel_format: VideoPixelFormat::Nv12.uniform_code(),
@@ -739,6 +862,38 @@ impl Renderer {
                     uniform_buffer,
                     has_frame: false,
                 }))
+            }
+            WallpaperSource::Scene3D(src) => {
+                let state = GpuScene3DState::from_source(
+                    &self.device,
+                    &self.queue,
+                    &self.scene3d_pipelines,
+                    src.clone(),
+                    width,
+                    height,
+                )?;
+                Ok(SurfaceContent::Scene3D(Box::new(state)))
+            }
+            WallpaperSource::Parallax3D { manifest_path } => {
+                let state = GpuParallaxSceneState::load(
+                    &self.device,
+                    &self.queue,
+                    &self.parallax_pipelines,
+                    manifest_path,
+                )?;
+                Ok(SurfaceContent::Parallax3D(Box::new(state)))
+            }
+            WallpaperSource::Web3D { html_path } => {
+                let wv = WebViewWallpaperHost::new(
+                    &self.host,
+                    monitor_name,
+                    window.screen_x,
+                    window.screen_y,
+                    width,
+                    height,
+                    html_path,
+                )?;
+                Ok(SurfaceContent::Web3D(Box::new(wv)))
             }
         }
     }
@@ -1116,12 +1271,19 @@ impl HeadlessVideoUploader {
     }
 }
 
-/// Resolve a wallpaper ID to either one of the 5 built-in showcase shaders or a custom video entry.
+/// Resolve a wallpaper ID to a built-in shader, built-in 3D showcase, or custom video/3D/Web/Parallax entry.
 pub fn resolve_wallpaper(id: &str, config: &AppConfig) -> Result<ResolvedWallpaper> {
     if let Some(builtin) = find_builtin(id) {
         return Ok(ResolvedWallpaper {
             id: builtin.id.to_string(),
             source: WallpaperSource::Wgsl(builtin.wgsl_source.to_string()),
+        });
+    }
+
+    if let Some(builtin3d) = find_builtin_3d(id) {
+        return Ok(ResolvedWallpaper {
+            id: builtin3d.id.to_string(),
+            source: WallpaperSource::Scene3D(Scene3DSource::BuiltinObsidianCrystal),
         });
     }
 
@@ -1132,6 +1294,30 @@ pub fn resolve_wallpaper(id: &str, config: &AppConfig) -> Result<ResolvedWallpap
                     id: custom.id.clone(),
                     source: WallpaperSource::Video {
                         path: custom.path.clone(),
+                    },
+                });
+            }
+            CustomWallpaperKind::Scene3D => {
+                return Ok(ResolvedWallpaper {
+                    id: custom.id.clone(),
+                    source: WallpaperSource::Scene3D(Scene3DSource::GltfPath(PathBuf::from(
+                        &custom.path,
+                    ))),
+                });
+            }
+            CustomWallpaperKind::Parallax3D => {
+                return Ok(ResolvedWallpaper {
+                    id: custom.id.clone(),
+                    source: WallpaperSource::Parallax3D {
+                        manifest_path: PathBuf::from(&custom.path),
+                    },
+                });
+            }
+            CustomWallpaperKind::Web3D => {
+                return Ok(ResolvedWallpaper {
+                    id: custom.id.clone(),
+                    source: WallpaperSource::Web3D {
+                        html_path: custom.path.clone(),
                     },
                 });
             }

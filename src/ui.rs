@@ -1,13 +1,20 @@
 use crate::config::{
     AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MAX_BRIGHTNESS,
     MAX_PLAYBACK_SPEED, MIN_BRIGHTNESS, MIN_PLAYBACK_SPEED, MonitorLayout, PauseMode,
-    VideoScaling, deterministic_file_wallpaper_id, normalize_path_key,
+    VideoScaling, deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path,
+    normalize_path_key,
 };
+use crate::engine::scene3d::{BUILTIN_3D_SCENES, Builtin3DScene, find_builtin_3d};
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
-use crate::engine::steam_workshop::{download_steam_workshop_wallpaper, is_steam_workshop_url};
+use crate::engine::steam_workshop::{
+    WorkshopItemType, download_steam_workshop_wallpaper, is_steam_workshop_url,
+};
 use crate::engine::thumbnail::{
-    THUMB_HEIGHT, THUMB_WIDTH, extract_video_thumbnail_rgba,
-    render_builtin_shader_thumbnails_headless, render_builtin_shader_thumbnails_streaming,
+    BUILTIN_THUMB_COUNT, THUMB_HEIGHT, THUMB_WIDTH, extract_video_thumbnail_rgba,
+    extract_web3d_thumbnail_rgba, render_3d_model_thumbnail_headless,
+    render_3d_model_thumbnail_rgba, render_builtin_shader_thumbnails_headless,
+    render_builtin_shader_thumbnails_streaming, render_parallax_thumbnail_headless,
+    render_parallax_thumbnail_rgba,
 };
 use crate::engine::youtube::{
     DownloadUpdate, ProbeUpdate, QualityTier, VideoProbeInfo, download_youtube_wallpaper,
@@ -54,6 +61,7 @@ const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 44, 64); // #222C40
 const BORDER_PANEL: Color32 = Color32::from_rgb(26, 34, 52);
 const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248); // #38BDF8
 const ACCENT_INDIGO: Color32 = Color32::from_rgb(129, 140, 248); // #818CF8
+const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250); // #A78BFA (3D accent)
 const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129); // #10B981
 const ACCENT_ROSE: Color32 = Color32::from_rgb(244, 63, 94); // #F43F5E
 const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 251);
@@ -71,6 +79,7 @@ enum ActiveView {
 enum LibraryFilter {
     All,
     MyVideos,
+    Scenes3D,
     Shaders,
 }
 
@@ -206,8 +215,8 @@ fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
             report.right_rect.width()
         );
         println!(
-            "[3/3] Async GPU Thumbnails    : {}/5 built-in shader previews loaded smoothly (zero UI freeze)",
-            report.thumbs_loaded
+            "[3/3] Async GPU Thumbnails    : {}/{} built-in shader & 3D previews loaded smoothly (zero UI freeze)",
+            report.thumbs_loaded, BUILTIN_THUMB_COUNT
         );
         println!("============================================================");
         println!("  3-PANE STUDIO UI SMOKE TEST PASSED (Exit Code 0)");
@@ -325,6 +334,7 @@ enum UiIpcCmd {
         path: String,
         from_youtube: bool,
         source_label: Option<String>,
+        kind: Option<CustomWallpaperKind>,
         apply: bool,
     },
     DeleteWallpaper {
@@ -464,6 +474,7 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                         path,
                         from_youtube,
                         source_label,
+                        kind,
                         apply,
                     } => {
                         match send_or_autostart_daemon(IpcRequest::ImportVideo {
@@ -471,6 +482,7 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             path,
                             from_youtube,
                             source_label,
+                            kind,
                             apply,
                         }) {
                             Ok(IpcResponse::Imported { .. }) => {
@@ -609,7 +621,8 @@ struct ControlPanelApp {
     poll_in_flight: bool,
     last_poll: Instant,
 
-    // Real GPU shader & first-frame video thumbnails loaded asynchronously (240x135)
+    // Real GPU shader, 3D model & first-frame video thumbnails loaded asynchronously (240x135)
+    shared_wgpu: Option<(wgpu::Device, wgpu::Queue)>,
     thumbnails: HashMap<String, TextureHandle>,
     video_thumb_in_flight: HashSet<String>,
     thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
@@ -646,13 +659,14 @@ impl ControlPanelApp {
             .wgpu_render_state
             .as_ref()
             .map(|rs| (rs.device.clone(), rs.queue.clone()));
+        let shared_wgpu_bg = shared_wgpu.clone();
         let bg_tx = thumb_tx.clone();
         let bg_ctx = cc.egui_ctx.clone();
         let _ = std::thread::Builder::new()
             .name("ourwallpaper-shader-thumbs".to_string())
             .spawn(move || {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    if let Some((device, queue)) = shared_wgpu {
+                    if let Some((device, queue)) = shared_wgpu_bg {
                         render_builtin_shader_thumbnails_streaming(&device, &queue, |id, rgba| {
                             let _ = bg_tx.send((id, Some(rgba)));
                             bg_ctx.request_repaint();
@@ -706,6 +720,7 @@ impl ControlPanelApp {
             mutation_seq: 0,
             poll_in_flight: false,
             last_poll: Instant::now() - Duration::from_secs(5),
+            shared_wgpu,
             thumbnails: HashMap::new(),
             video_thumb_in_flight: HashSet::new(),
             thumb_rx,
@@ -796,6 +811,7 @@ impl ControlPanelApp {
             let valid_ids: HashSet<&str> = BUILTIN_SHADERS
                 .iter()
                 .map(|s| s.id)
+                .chain(BUILTIN_3D_SCENES.iter().map(|s| s.id))
                 .chain(
                     self.local_config
                         .custom_wallpapers
@@ -823,13 +839,38 @@ impl ControlPanelApp {
             self.video_thumb_in_flight.insert(cw.id.clone());
             let id = cw.id.clone();
             let path = cw.path.clone();
+            let kind = cw.kind.clone();
+            let shared_wgpu = self.shared_wgpu.clone();
             let tx = self.thumb_tx.clone();
             let bg_ctx = ctx.clone();
             let _ = std::thread::Builder::new()
-                .name("ourwallpaper-video-thumb".to_string())
+                .name("ourwallpaper-custom-thumb".to_string())
                 .spawn(move || {
                     let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        extract_video_thumbnail_rgba(&path).ok()
+                        match kind {
+                            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => {
+                                extract_video_thumbnail_rgba(&path).ok()
+                            }
+                            CustomWallpaperKind::Scene3D => {
+                                let p = Path::new(&path);
+                                if let Some((dev, queue)) = shared_wgpu {
+                                    render_3d_model_thumbnail_rgba(&dev, &queue, p).ok()
+                                } else {
+                                    render_3d_model_thumbnail_headless(p).ok()
+                                }
+                            }
+                            CustomWallpaperKind::Parallax3D => {
+                                let p = Path::new(&path);
+                                if let Some((dev, queue)) = shared_wgpu {
+                                    render_parallax_thumbnail_rgba(&dev, &queue, p).ok()
+                                } else {
+                                    render_parallax_thumbnail_headless(p).ok()
+                                }
+                            }
+                            CustomWallpaperKind::Web3D => {
+                                extract_web3d_thumbnail_rgba(Path::new(&path)).ok()
+                            }
+                        }
                     }))
                     .ok()
                     .flatten();
@@ -991,11 +1032,12 @@ impl ControlPanelApp {
 
             let path_str = video.path.to_string_lossy().to_string();
             let source_label = video.source_label.clone();
+            let kind = video.kind.clone();
 
             self.insert_local_custom_wallpaper(
                 final_name.clone(),
                 path_str.clone(),
-                true,
+                kind.clone(),
                 source_label.clone(),
                 true,
             );
@@ -1014,6 +1056,7 @@ impl ControlPanelApp {
                 path: path_str,
                 from_youtube: true,
                 source_label: Some(source_label),
+                kind: Some(kind),
                 apply: true,
             });
         }
@@ -1023,7 +1066,7 @@ impl ControlPanelApp {
         &mut self,
         name: String,
         path: String,
-        from_url: bool,
+        kind: CustomWallpaperKind,
         description: String,
         make_active: bool,
     ) {
@@ -1037,11 +1080,7 @@ impl ControlPanelApp {
             let mut existing = self.local_config.custom_wallpapers.remove(pos);
             existing.name = name;
             existing.description = description;
-            existing.kind = if from_url {
-                CustomWallpaperKind::YouTubeVideo
-            } else {
-                CustomWallpaperKind::Video
-            };
+            existing.kind = kind;
             let id = existing.id.clone();
             self.local_config.custom_wallpapers.insert(0, existing);
             id
@@ -1052,11 +1091,7 @@ impl ControlPanelApp {
                 CustomWallpaper {
                     id: new_id.clone(),
                     name,
-                    kind: if from_url {
-                        CustomWallpaperKind::YouTubeVideo
-                    } else {
-                        CustomWallpaperKind::Video
-                    },
+                    kind,
                     path,
                     description,
                 },
@@ -1365,9 +1400,22 @@ impl ControlPanelApp {
         ui.add_space(20.0);
 
         // 3. Quick Library Filters with live counts
-        let custom_count = self.local_config.custom_wallpapers.len();
+        let video_count = self
+            .local_config
+            .custom_wallpapers
+            .iter()
+            .filter(|w| w.kind.is_video())
+            .count();
+        let user_3d_count = self
+            .local_config
+            .custom_wallpapers
+            .iter()
+            .filter(|w| w.kind.is_3d())
+            .count();
+        let scenes_3d_count = BUILTIN_3D_SCENES.len() + user_3d_count;
         let shader_count = BUILTIN_SHADERS.len();
-        let total_count = custom_count + shader_count;
+        let total_count =
+            self.local_config.custom_wallpapers.len() + BUILTIN_3D_SCENES.len() + shader_count;
 
         ui.label(
             RichText::new("COLLECTIONS")
@@ -1393,12 +1441,24 @@ impl ControlPanelApp {
             ui,
             "flt_videos",
             "My Videos",
-            custom_count,
+            video_count,
             self.view == ActiveView::Library && self.library_filter == LibraryFilter::MyVideos,
             ACCENT_EMERALD,
         ) {
             self.view = ActiveView::Library;
             self.library_filter = LibraryFilter::MyVideos;
+        }
+        ui.add_space(3.0);
+        if sidebar_filter_row(
+            ui,
+            "flt_3d",
+            "3D Scenes",
+            scenes_3d_count,
+            self.view == ActiveView::Library && self.library_filter == LibraryFilter::Scenes3D,
+            ACCENT_VIOLET,
+        ) {
+            self.view = ActiveView::Library;
+            self.library_filter = LibraryFilter::Scenes3D;
         }
         ui.add_space(3.0);
         if sidebar_filter_row(
@@ -1481,8 +1541,22 @@ impl ControlPanelApp {
                 let col = match cw.kind {
                     CustomWallpaperKind::YouTubeVideo => ACCENT_CYAN,
                     CustomWallpaperKind::Video => ACCENT_EMERALD,
+                    CustomWallpaperKind::Scene3D | CustomWallpaperKind::Parallax3D => ACCENT_VIOLET,
+                    CustomWallpaperKind::Web3D => ACCENT_CYAN,
                 };
-                (cw.name.clone(), cw.description.clone(), "VIDEO", col)
+                (
+                    cw.name.clone(),
+                    cw.description.clone(),
+                    cw.kind.badge_label(),
+                    col,
+                )
+            } else if let Some(s3d) = find_builtin_3d(&active_id) {
+                (
+                    s3d.name.to_string(),
+                    s3d.subtitle.to_string(),
+                    "3D",
+                    ACCENT_VIOLET,
+                )
             } else if let Some(sh) = find_builtin(&active_id) {
                 (
                     sh.name.to_string(),
@@ -1854,25 +1928,42 @@ impl ControlPanelApp {
     // =========================================================================
     fn render_library_stage(&mut self, ui: &mut egui::Ui) {
         let query = self.search_query.trim().to_ascii_lowercase();
-        let show_videos = matches!(
+        let show_builtin_3d = matches!(
             self.library_filter,
-            LibraryFilter::All | LibraryFilter::MyVideos
+            LibraryFilter::All | LibraryFilter::Scenes3D
         );
         let show_shaders = matches!(
             self.library_filter,
             LibraryFilter::All | LibraryFilter::Shaders
         );
 
-        let filtered_custom: Vec<CustomWallpaper> = if show_videos {
-            self.local_config
-                .custom_wallpapers
+        let filtered_custom: Vec<CustomWallpaper> = self
+            .local_config
+            .custom_wallpapers
+            .iter()
+            .filter(|cw| match self.library_filter {
+                LibraryFilter::All => true,
+                LibraryFilter::MyVideos => cw.kind.is_video(),
+                LibraryFilter::Scenes3D => cw.kind.is_3d(),
+                LibraryFilter::Shaders => false,
+            })
+            .filter(|cw| {
+                query.is_empty()
+                    || cw.name.to_ascii_lowercase().contains(&query)
+                    || cw.description.to_ascii_lowercase().contains(&query)
+            })
+            .cloned()
+            .collect();
+
+        let filtered_builtin_3d: Vec<&Builtin3DScene> = if show_builtin_3d {
+            BUILTIN_3D_SCENES
                 .iter()
-                .filter(|cw| {
+                .filter(|s| {
                     query.is_empty()
-                        || cw.name.to_ascii_lowercase().contains(&query)
-                        || cw.description.to_ascii_lowercase().contains(&query)
+                        || s.name.to_ascii_lowercase().contains(&query)
+                        || s.subtitle.to_ascii_lowercase().contains(&query)
+                        || "3d".contains(&query)
                 })
-                .cloned()
                 .collect()
         } else {
             Vec::new()
@@ -1891,10 +1982,12 @@ impl ControlPanelApp {
             Vec::new()
         };
 
-        let total_shown = filtered_custom.len() + filtered_shaders.len();
+        let total_shown =
+            filtered_custom.len() + filtered_builtin_3d.len() + filtered_shaders.len();
         let filter_heading = match self.library_filter {
             LibraryFilter::All => "All Wallpapers",
             LibraryFilter::MyVideos => "My Videos",
+            LibraryFilter::Scenes3D => "3D Scenes",
             LibraryFilter::Shaders => "Built-In Shaders",
         };
 
@@ -2068,7 +2161,40 @@ impl ControlPanelApp {
                 });
         }
 
-        // Section 2: Built-In Shaders
+        // Section 2: Built-In 3D Showcase (`Obsidian Crystal`)
+        if !filtered_builtin_3d.is_empty() {
+            ui.horizontal(|ui| {
+                ui.label(
+                    RichText::new("Built-In 3D Showcase")
+                        .font(FontId::proportional(14.0))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.label(
+                    RichText::new(format!("({})", filtered_builtin_3d.len()))
+                        .font(FontId::proportional(12.0))
+                        .color(TEXT_MUTED),
+                );
+            });
+            ui.add_space(8.0);
+
+            for row in filtered_builtin_3d.chunks(cols) {
+                ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = spacing;
+                    for scene3d in row {
+                        let is_active = active_id == scene3d.id;
+                        let thumb = self.thumbnails.get(scene3d.id);
+                        if draw_studio_builtin_3d_card(ui, scene3d, thumb, card_w, is_active) {
+                            clicked_apply = Some(scene3d.id.to_string());
+                        }
+                    }
+                });
+                ui.add_space(spacing);
+            }
+            ui.add_space(6.0);
+        }
+
+        // Section 3: Built-In Shaders
         if !filtered_shaders.is_empty() {
             ui.horizontal(|ui| {
                 ui.label(
@@ -2101,7 +2227,11 @@ impl ControlPanelApp {
         }
 
         // Empty search state
-        if filtered_custom.is_empty() && filtered_shaders.is_empty() && !query.is_empty() {
+        if filtered_custom.is_empty()
+            && filtered_builtin_3d.is_empty()
+            && filtered_shaders.is_empty()
+            && !query.is_empty()
+        {
             ui.add_space(28.0);
             ui.vertical_centered(|ui| {
                 ui.label(
@@ -2308,8 +2438,19 @@ impl ControlPanelApp {
                                         );
                                     });
                                 ui.add_space(8.0);
+                                let ready_hint = match ws.item_type {
+                                    WorkshopItemType::Video => {
+                                        "Ready to download & extract video wallpaper"
+                                    }
+                                    WorkshopItemType::Web => {
+                                        "Ready to import interactive 3D WebGL wallpaper"
+                                    }
+                                    WorkshopItemType::Scene => {
+                                        "Ready to unpack 3D model, video, or depth-parallax scene"
+                                    }
+                                };
                                 ui.label(
-                                    RichText::new("Ready to download & extract video wallpaper")
+                                    RichText::new(ready_hint)
                                         .font(FontId::proportional(11.5))
                                         .color(TEXT_MUTED),
                                 );
@@ -2574,7 +2715,7 @@ impl ControlPanelApp {
 
         ui.add_space(14.0);
 
-        // Card 2: Import Local Video File
+        // Card 2: Import Local Video or 3D Scene
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
@@ -2584,7 +2725,7 @@ impl ControlPanelApp {
                 ui.set_width((ui.available_width() - 42.0).max(320.0));
 
                 ui.label(
-                    RichText::new("Import Local Video File")
+                    RichText::new("Import Local Video or 3D Scene")
                         .font(FontId::proportional(16.0))
                         .strong()
                         .color(TEXT_PRIMARY),
@@ -2592,7 +2733,7 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Select any local .mp4, .mkv, .webm, or .mov video file for smooth, hardware-accelerated looping playback.",
+                        "Select any local video (.mp4 / .webm / .mkv / .mov), native 3D model (.glb / .gltf), or interactive 3D WebGL scene (.html).",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -2600,29 +2741,51 @@ impl ControlPanelApp {
                 ui.add_space(14.0);
 
                 let pick_btn = egui::Button::new(
-                    RichText::new("Browse Video File (.mp4 / .mkv / .webm / .mov)")
+                    RichText::new("Browse Video or 3D Scene (.mp4 / .webm / .glb / .gltf / .html)")
                         .strong()
                         .color(TEXT_PRIMARY),
                 )
-                .min_size(Vec2::new(300.0, 36.0))
+                .min_size(Vec2::new(360.0, 36.0))
                 .corner_radius(CornerRadius::same(8));
 
                 if ui.add(pick_btn).clicked()
                     && let Some(path) = rfd::FileDialog::new()
-                        .add_filter("Video Files", &["mp4", "mkv", "webm", "mov"])
+                        .add_filter(
+                            "Videos & 3D Scenes",
+                            &["mp4", "mkv", "webm", "mov", "avi", "glb", "gltf", "html", "htm"],
+                        )
+                        .add_filter("Video Files", &["mp4", "mkv", "webm", "mov", "avi"])
+                        .add_filter("3D Models (.glb / .gltf)", &["glb", "gltf"])
+                        .add_filter("3D WebGL Scenes (.html)", &["html", "htm"])
                         .pick_file()
                 {
-                    let name = path
-                        .file_stem()
-                        .and_then(|s| s.to_str())
-                        .unwrap_or("Local Video")
-                        .to_string();
+                    let kind = infer_wallpaper_kind_from_path(&path, false);
+                    let default_name = match kind {
+                        CustomWallpaperKind::Web3D => path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("3D Web Scene")
+                            .to_string(),
+                        _ => path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Local Wallpaper")
+                            .to_string(),
+                    };
+                    let desc = match kind {
+                        CustomWallpaperKind::Scene3D => "Local 3D Model (.glb/.gltf)".to_string(),
+                        CustomWallpaperKind::Web3D => "Interactive 3D WebGL Scene".to_string(),
+                        CustomWallpaperKind::Parallax3D => "3D Parallax Scene".to_string(),
+                        _ => "Local hardware-accelerated video".to_string(),
+                    };
                     let path_str = path.to_string_lossy().to_string();
                     self.insert_local_custom_wallpaper(
-                        name.clone(),
+                        default_name.clone(),
                         path_str.clone(),
-                        false,
-                        "Local hardware-accelerated video".to_string(),
+                        kind.clone(),
+                        desc.clone(),
                         true,
                     );
                     self.queue_missing_video_thumbnails(ui.ctx().clone());
@@ -2634,10 +2797,11 @@ impl ControlPanelApp {
                     self.mutation_seq = self.mutation_seq.wrapping_add(1);
                     let _ = self.ipc_tx.send(UiIpcCmd::ImportVideo {
                         seq: self.mutation_seq,
-                        name,
+                        name: default_name,
                         path: path_str,
                         from_youtube: false,
-                        source_label: None,
+                        source_label: Some(desc),
+                        kind: Some(kind),
                         apply: true,
                     });
                 }
@@ -2956,7 +3120,11 @@ impl ControlPanelApp {
                     st.thumbs_loaded = BUILTIN_SHADERS
                         .iter()
                         .filter(|s| self.thumbnails.contains_key(s.id))
-                        .count();
+                        .count()
+                        + BUILTIN_3D_SCENES
+                            .iter()
+                            .filter(|s| self.thumbnails.contains_key(s.id))
+                            .count();
 
                     let panes_valid = st.left_rect.width() >= (LEFT_RAIL_W - 10.0)
                         && st.right_rect.width() >= (RIGHT_INSPECTOR_W - 10.0)
@@ -3013,7 +3181,7 @@ impl eframe::App for ControlPanelApp {
         let repaint_ms = if self.is_url_busy()
             || self.pending_config_push
             || self.smoke_test
-            || self.thumbnails.len() < BUILTIN_SHADERS.len()
+            || self.thumbnails.len() < BUILTIN_THUMB_COUNT
         {
             60
         } else {
@@ -3768,6 +3936,7 @@ fn placeholder_gradient_colors(id: &str) -> (Color32, Color32) {
         "cyber_horizon" => (Color32::from_rgb(66, 16, 56), Color32::from_rgb(76, 42, 22)),
         "starfield_nebula" => (Color32::from_rgb(14, 24, 52), Color32::from_rgb(56, 20, 48)),
         "reactive_ripples" => (Color32::from_rgb(14, 34, 52), Color32::from_rgb(28, 22, 56)),
+        "obsidian_crystal_3d" => (Color32::from_rgb(16, 24, 48), Color32::from_rgb(44, 24, 78)),
         _ => (Color32::from_rgb(16, 22, 36), Color32::from_rgb(24, 34, 54)),
     }
 }
@@ -3933,6 +4102,119 @@ fn paint_kind_pill_bottom_right(
         FontId::proportional(9.0),
         accent,
     );
+}
+
+/// Full-bleed 16:9 Studio card for built-in 3D showcase scenes with `3D` badge & smooth hover glow.
+fn draw_studio_builtin_3d_card(
+    ui: &mut egui::Ui,
+    scene: &Builtin3DScene,
+    thumb: Option<&TextureHandle>,
+    card_w: f32,
+    is_active: bool,
+) -> bool {
+    let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+    let (g1, g2) = placeholder_gradient_colors(scene.id);
+    let rounding = CornerRadius::same(10);
+
+    let mut clicked = false;
+
+    ui.allocate_ui_with_layout(
+        Vec2::new(card_w, card_h),
+        Layout::top_down(Align::Min),
+        |ui| {
+            let (card_rect, card_resp) =
+                ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+            let hovered = card_resp.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if card_resp.clicked() {
+                clicked = true;
+            }
+
+            let anim_id = ui.scope_id().with("studio_3d_card").with(scene.id);
+            let hov_t = ui.ctx().animate_bool_with_time(anim_id, hovered, 0.14);
+            let act_t = ui
+                .ctx()
+                .animate_bool_with_time(anim_id.with("act"), is_active, 0.16);
+
+            let glow = (hov_t * 0.72).max(act_t);
+            if glow > 0.02 {
+                let glow_col = Color32::from_rgba_unmultiplied(
+                    ACCENT_VIOLET.r(),
+                    ACCENT_VIOLET.g(),
+                    ACCENT_VIOLET.b(),
+                    (glow * 56.0) as u8,
+                );
+                ui.painter().rect_stroke(
+                    card_rect.expand(1.5),
+                    CornerRadius::same(11),
+                    Stroke::new(2.2, glow_col),
+                    StrokeKind::Outside,
+                );
+            }
+
+            paint_fullbleed_thumbnail(
+                ui.painter(),
+                card_rect,
+                thumb,
+                g1,
+                g2,
+                "Rendering 3D preview...",
+                rounding,
+            );
+            paint_bottom_scrim(ui.painter(), card_rect);
+
+            let border = lerp_color(
+                lerp_color(BORDER_SUBTLE, ACCENT_VIOLET, hov_t),
+                ACCENT_CYAN,
+                act_t.max(hov_t * 0.55),
+            );
+            ui.painter().rect_stroke(
+                card_rect,
+                rounding,
+                Stroke::new(1.0 + act_t * 0.9 + hov_t * 0.35, border),
+                StrokeKind::Inside,
+            );
+
+            if is_active {
+                paint_active_badge(ui.painter(), card_rect);
+            }
+            paint_kind_pill_bottom_right(ui.painter(), card_rect, "3D", ACCENT_VIOLET);
+
+            let text_rect = Rect::from_min_max(
+                pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
+                pos2(card_rect.right() - 56.0, card_rect.bottom() - 6.0),
+            );
+            let mut text_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(text_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            text_ui.spacing_mut().item_spacing.y = 1.0;
+            text_ui.add(
+                egui::Label::new(
+                    RichText::new(scene.name)
+                        .font(FontId::proportional(13.5))
+                        .strong()
+                        .color(Color32::WHITE),
+                )
+                .truncate()
+                .selectable(false),
+            );
+            text_ui.add(
+                egui::Label::new(
+                    RichText::new(scene.subtitle)
+                        .font(FontId::proportional(10.5))
+                        .color(TEXT_SECONDARY),
+                )
+                .truncate()
+                .selectable(false),
+            );
+        },
+    );
+
+    clicked
 }
 
 /// Full-bleed 16:9 Studio card for built-in shaders with bottom gradient scrim & smooth hover glow.
@@ -4135,15 +4417,22 @@ fn draw_studio_video_card(
                 );
             }
 
-            paint_fullbleed_thumbnail(
-                ui.painter(),
-                card_rect,
-                thumb,
-                g1,
-                g2,
-                "Loading video frame...",
-                rounding,
-            );
+                let loading_hint = match cw.kind {
+                    CustomWallpaperKind::Scene3D | CustomWallpaperKind::Parallax3D => {
+                        "Rendering 3D preview..."
+                    }
+                    CustomWallpaperKind::Web3D => "Loading 3D Web preview...",
+                    _ => "Loading video frame...",
+                };
+                paint_fullbleed_thumbnail(
+                    ui.painter(),
+                    card_rect,
+                    thumb,
+                    g1,
+                    g2,
+                    loading_hint,
+                    rounding,
+                );
 
             if is_confirming_delete {
                 ui.painter().rect_filled(
@@ -4167,10 +4456,14 @@ fn draw_studio_video_card(
                 let top_pad = ((overlay_rect.height() - 62.0) * 0.5).max(8.0);
                 overlay_ui.add_space(top_pad);
                 overlay_ui.label(
-                    RichText::new("Delete video from disk?")
-                        .font(FontId::proportional(13.0))
-                        .strong()
-                        .color(TEXT_PRIMARY),
+                    RichText::new(if cw.kind.is_3d() {
+                        "Delete 3D scene from disk?"
+                    } else {
+                        "Delete video from disk?"
+                    })
+                    .font(FontId::proportional(13.0))
+                    .strong()
+                    .color(TEXT_PRIMARY),
                 );
                 overlay_ui.add_space(12.0);
                 overlay_ui.horizontal(|ui| {
@@ -4222,8 +4515,11 @@ fn draw_studio_video_card(
                 let kind_col = match cw.kind {
                     CustomWallpaperKind::YouTubeVideo => ACCENT_CYAN,
                     CustomWallpaperKind::Video => ACCENT_EMERALD,
+                    CustomWallpaperKind::Scene3D | CustomWallpaperKind::Parallax3D => ACCENT_VIOLET,
+                    CustomWallpaperKind::Web3D => ACCENT_CYAN,
                 };
-                paint_kind_pill_bottom_right(ui.painter(), card_rect, "VIDEO", kind_col);
+                let badge_lbl = cw.kind.badge_label();
+                paint_kind_pill_bottom_right(ui.painter(), card_rect, badge_lbl, kind_col);
 
                 // Crisp top-right `×` delete button
                 let del_bg = lerp_color(
@@ -4252,13 +4548,18 @@ fn draw_studio_video_card(
                     lerp_color(TEXT_PRIMARY, Color32::WHITE, del_hov_t),
                 );
                 if let Some(r) = del_resp {
-                    r.on_hover_text("Delete video wallpaper");
+                    r.on_hover_text(if cw.kind.is_3d() {
+                        "Delete 3D wallpaper"
+                    } else {
+                        "Delete video wallpaper"
+                    });
                 }
 
                 // Overlay title + source over bottom-left scrim
+                let right_pad = if badge_lbl.len() > 5 { 68.0 } else { 58.0 };
                 let text_rect = Rect::from_min_max(
                     pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
-                    pos2(card_rect.right() - 58.0, card_rect.bottom() - 6.0),
+                    pos2(card_rect.right() - right_pad, card_rect.bottom() - 6.0),
                 );
                 let mut text_ui = ui.new_child(
                     egui::UiBuilder::new()

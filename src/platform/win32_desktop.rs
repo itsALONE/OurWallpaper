@@ -147,6 +147,18 @@ pub fn monitor_topology_signature(monitors: &[MonitorDesc]) -> Vec<(String, i32,
 }
 
 impl WallpaperWindow {
+    /// Show or hide this desktop-attached wallpaper surface cleanly without activating it.
+    pub fn set_visible(&self, visible: bool) {
+        unsafe {
+            if IsWindow(Some(self.hwnd)).as_bool() {
+                let _ = ShowWindow(
+                    self.hwnd,
+                    if visible { SW_SHOWNOACTIVATE } else { SW_HIDE },
+                );
+            }
+        }
+    }
+
     /// Query current client dimensions `(width, height)` for safe swapchain reconfiguration.
     pub fn current_client_size(&self) -> (u32, u32) {
         unsafe {

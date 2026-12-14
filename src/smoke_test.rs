@@ -1,6 +1,9 @@
-use crate::config::{AppConfig, DEFAULT_WALLPAPER_ID};
+use crate::config::{AppConfig, CustomWallpaperKind, DEFAULT_WALLPAPER_ID};
 use crate::engine::renderer::Renderer;
-use crate::engine::thumbnail::{THUMB_HEIGHT, THUMB_WIDTH, render_builtin_shader_thumbnails_headless};
+use crate::engine::scene3d::BUILTIN_3D_OBSIDIAN_CRYSTAL_ID;
+use crate::engine::thumbnail::{
+    BUILTIN_THUMB_COUNT, THUMB_HEIGHT, THUMB_WIDTH, render_builtin_shader_thumbnails_headless,
+};
 use crate::engine::youtube::{DownloadUpdate, QualityTier, download_youtube_wallpaper};
 use crate::ipc::{EngineRunState, IpcRequest, IpcResponse, send_request};
 use crate::platform::win32_desktop::{
@@ -79,14 +82,15 @@ pub fn run_smoke_test() -> Result<()> {
         elapsed_90, fps_90, mem_active.working_set_mb, mem_active.private_mb
     );
 
-    // Step 4: Live shader hot-switching across all 5 built-in showcase shaders + offscreen 240x135 preview verification
-    for shader_id in [
+    // Step 4: Live hot-switching across all 5 built-in shaders + built-in 3D Obsidian Crystal + offscreen previews
+    for wp_id in [
         "neon_plasma",
         "cyber_horizon",
         "starfield_nebula",
         "reactive_ripples",
+        BUILTIN_3D_OBSIDIAN_CRYSTAL_ID,
     ] {
-        renderer.apply_wallpaper(None, shader_id, &config)?;
+        renderer.apply_wallpaper(None, wp_id, &config)?;
         for _ in 0..10 {
             pump_win32_messages();
             renderer.render_frame(&config, &no_paused)?;
@@ -95,8 +99,9 @@ pub fn run_smoke_test() -> Result<()> {
     let thumbs = render_builtin_shader_thumbnails_headless()
         .context("Offscreen 240x135 GPU thumbnail generation failed")?;
     println!(
-        "[4/6] Shaders & GPU Previews  : Switched all 5 shaders + rendered {} offscreen {}x{} GPU thumbnails",
+        "[4/6] 3D, Shaders & Previews  : Switched 5 shaders + 3D Obsidian Crystal & rendered {}/{} offscreen {}x{} GPU thumbnails",
         thumbs.len(),
+        BUILTIN_THUMB_COUNT,
         THUMB_WIDTH,
         THUMB_HEIGHT
     );
@@ -244,6 +249,7 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         path: video.path.to_string_lossy().to_string(),
         from_youtube: true,
         source_label: Some(video.source_label.clone()),
+        kind: Some(CustomWallpaperKind::YouTubeVideo),
         apply: true,
     })? {
         IpcResponse::Imported { id, .. } => id,

@@ -1,4 +1,7 @@
-use crate::config::bin_dir;
+use crate::config::{CustomWallpaperKind, bin_dir};
+use crate::engine::scene3d::{
+    PARALLAX_MANIFEST_FILENAME, ParallaxLayerSpec, ParallaxManifest, verify_gltf_loads,
+};
 use crate::engine::video::verify_video_decodes;
 use crate::engine::youtube::{
     DownloadUpdate, DownloadedVideo, find_ffmpeg_on_path, sanitize_video_title,
@@ -24,6 +27,24 @@ const MIN_VIDEO_BYTES: u64 = 4_096;
 const STEAMCMD_IDLE_TIMEOUT: Duration = Duration::from_secs(120);
 
 const VIDEO_EXTENSIONS: &[&str] = &["mp4", "webm", "mkv", "mov", "avi"];
+const IMAGE_EXTENSIONS: &[&str] = &["png", "jpg", "jpeg", "webp"];
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkshopItemType {
+    Video,
+    Web,
+    Scene,
+}
+
+impl WorkshopItemType {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Video => "Video",
+            Self::Web => "3D Web",
+            Self::Scene => "3D Scene",
+        }
+    }
+}
 
 #[derive(Debug, Clone)]
 pub struct SteamWorkshopDetails {
@@ -35,12 +56,16 @@ pub struct SteamWorkshopDetails {
     pub preview_url: Option<String>,
     pub tags: Vec<String>,
     pub resolution_label: Option<String>,
+    pub item_type: WorkshopItemType,
 }
 
 impl SteamWorkshopDetails {
-    /// Clean UI metadata badge, e.g. `Steam Workshop · 3840×2160 · 153.0 MB` or `Steam Workshop · 153.0 MB`.
+    /// Clean UI metadata badge, e.g. `Steam Workshop · Video · 3840×2160 · 153.0 MB` or `Steam Workshop · 3D Web · 12.4 MB`.
     pub fn badge_label(&self) -> String {
-        let mut parts = vec!["Steam Workshop".to_string()];
+        let mut parts = vec![
+            "Steam Workshop".to_string(),
+            self.item_type.label().to_string(),
+        ];
         if let Some(ref res) = self.resolution_label {
             parts.push(res.clone());
         }
@@ -258,18 +283,23 @@ pub fn parse_workshop_details_json(
         let lower = t.to_ascii_lowercase();
         lower == "video" || lower.contains("video")
     });
-    let has_non_video_type_tag = tags.iter().any(|t| {
+    let has_web_tag = tags
+        .iter()
+        .any(|t| t.eq_ignore_ascii_case("web"));
+    let has_scene_tag = tags.iter().any(|t| {
         let lower = t.to_ascii_lowercase();
-        lower == "scene" || lower == "web" || lower == "application" || lower == "preset"
+        lower == "scene" || lower == "preset" || lower == "application"
     });
     let desc_lower = description.to_ascii_lowercase();
-    let desc_explicit_non_video = desc_lower.contains("type: scene")
-        || desc_lower.contains("type: web")
-        || desc_lower.contains("type: application");
-
-    if (has_non_video_type_tag || desc_explicit_non_video) && !has_video_tag {
-        bail!("This Steam Workshop item is an interactive 3D/Web scene, not a Video wallpaper.");
-    }
+    let item_type = if has_video_tag {
+        WorkshopItemType::Video
+    } else if has_web_tag || desc_lower.contains("type: web") {
+        WorkshopItemType::Web
+    } else if has_scene_tag || desc_lower.contains("type: scene") {
+        WorkshopItemType::Scene
+    } else {
+        WorkshopItemType::Video
+    };
 
     let resolution_label = extract_resolution_from_tags(&tags);
 
@@ -282,6 +312,7 @@ pub fn parse_workshop_details_json(
         preview_url,
         tags,
         resolution_label,
+        item_type,
     })
 }
 
@@ -1147,7 +1178,8 @@ fn cleanup_steamcmd_item_dirs(steamcmd_dir: &Path, app_id: &str, item_id: &str) 
 }
 
 // =========================================================================
-// Video Discovery & Pure-Rust Wallpaper Engine `.pkg` Archive Unpacker
+// Asset Discovery & Pure-Rust Wallpaper Engine `.pkg` Archive Unpacker
+// Supports Video, 3D `.glb`/`.gltf`, Web (`index.html`), and `.png`/`.jpg`/`.tex` Parallax Layers
 // =========================================================================
 
 fn is_video_ext(path: &Path) -> bool {
@@ -1163,11 +1195,43 @@ fn is_video_name(name: &str) -> bool {
         .is_some_and(|ext| VIDEO_EXTENSIONS.iter().any(|v| ext.eq_ignore_ascii_case(v)))
 }
 
+fn is_model_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
+}
+
+fn is_model_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
+}
+
+fn is_image_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| IMAGE_EXTENSIONS.iter().any(|v| ext.eq_ignore_ascii_case(v)))
+}
+
+fn is_image_name(name: &str) -> bool {
+    Path::new(name)
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| IMAGE_EXTENSIONS.iter().any(|v| ext.eq_ignore_ascii_case(v)))
+}
+
+fn is_html_ext(path: &Path) -> bool {
+    path.extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("html") || ext.eq_ignore_ascii_case("htm"))
+}
+
 fn is_preview_filename(name: &str) -> bool {
     Path::new(name)
         .file_stem()
         .and_then(|s| s.to_str())
-        .is_some_and(|stem| stem.eq_ignore_ascii_case("preview"))
+        .is_some_and(|stem| stem.eq_ignore_ascii_case("preview") || stem.eq_ignore_ascii_case("thumbnail"))
 }
 
 fn read_u32_le<R: Read>(r: &mut R) -> Result<u32> {
@@ -1183,21 +1247,91 @@ struct PkgEntry {
     size: u64,
 }
 
-/// Pure-Rust Wallpaper Engine `.pkg` (`PKGV0001` / `PKGV0002`) extractor:
-/// Parses the length-prefixed header table and extracts the largest embedded video file
-/// (`.mp4`, `.webm`, `.mkv`, `.mov`, `.avi`) into `out_dir`.
-pub fn extract_video_from_pkg(pkg_path: &Path, out_dir: &Path) -> Result<Option<PathBuf>> {
+#[derive(Debug, Clone, Default)]
+pub struct ExtractedPkgAssets {
+    pub videos: Vec<PathBuf>,
+    pub models: Vec<PathBuf>,
+    pub web_entry: Option<PathBuf>,
+    pub images: Vec<PathBuf>,
+}
+
+/// Extract an embedded standard PNG or JPEG payload out of a Wallpaper Engine `.tex` container.
+fn extract_embedded_image_from_tex(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
+    // Look for PNG signature (`\x89PNG\r\n\x1a\n`) through `IEND` chunk + 4-byte CRC.
+    const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
+    if let Some(start) = bytes.windows(PNG_SIG.len()).position(|w| w == PNG_SIG) {
+        let slice = &bytes[start..];
+        let end = slice
+            .windows(4)
+            .position(|w| w == b"IEND")
+            .map(|p| (p + 8).min(slice.len()))
+            .unwrap_or(slice.len());
+        let candidate = &slice[..end];
+        if image::load_from_memory(candidate).is_ok() {
+            return Some(("png", candidate.to_vec()));
+        }
+    }
+
+    // Look for JPEG SOI (`FF D8 FF`) through EOI (`FF D9`).
+    if let Some(start) = bytes.windows(3).position(|w| w == [0xFF, 0xD8, 0xFF]) {
+        let slice = &bytes[start..];
+        let end = slice
+            .windows(2)
+            .rposition(|w| w == [0xFF, 0xD9])
+            .map(|p| p + 2)
+            .unwrap_or(slice.len());
+        let candidate = &slice[..end];
+        if image::load_from_memory(candidate).is_ok() {
+            return Some(("jpg", candidate.to_vec()));
+        }
+    }
+
+    None
+}
+
+fn sanitize_pkg_relative_path(raw: &str) -> PathBuf {
+    let mut rel = PathBuf::new();
+    for seg in raw.split(['/', '\\']) {
+        let clean = seg.trim();
+        if clean.is_empty() || clean == "." || clean == ".." {
+            continue;
+        }
+        let safe: String = clean
+            .chars()
+            .map(|c| {
+                if matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*') || c.is_control() {
+                    '_'
+                } else {
+                    c
+                }
+            })
+            .collect();
+        if !safe.is_empty() {
+            rel.push(safe);
+        }
+    }
+    if rel.as_os_str().is_empty() {
+        rel.push("asset.bin");
+    }
+    rel
+}
+
+/// Pure-Rust Wallpaper Engine `.pkg` (`PKGV0001` / `PKGV0002`) multi-asset extractor:
+/// Parses the length-prefixed header table and unpacks embedded 3D models (`.glb`/`.gltf`),
+/// videos (`.mp4`/`.webm`/`.mkv`/`.mov`/`.avi`), web assets (`index.html`), and layered
+/// images (`.png`/`.jpg`/`.webp` + embedded PNG/JPEG payloads inside `.tex` files).
+pub fn extract_assets_from_pkg(pkg_path: &Path, out_dir: &Path) -> Result<ExtractedPkgAssets> {
     let mut file = std::fs::File::open(pkg_path)
         .with_context(|| format!("Failed to open package {}", pkg_path.display()))?;
     let file_len = file.metadata()?.len();
-    extract_video_from_pkg_reader(&mut file, file_len, out_dir)
+    extract_assets_from_pkg_reader(&mut file, file_len, out_dir)
 }
 
-pub fn extract_video_from_pkg_reader<R: Read + Seek>(
+pub fn extract_assets_from_pkg_reader<R: Read + Seek>(
     reader: &mut R,
     file_len: u64,
     out_dir: &Path,
-) -> Result<Option<PathBuf>> {
+) -> Result<ExtractedPkgAssets> {
     let magic_len = read_u32_le(reader)? as usize;
     if !(4..=32).contains(&magic_len) {
         bail!("Unsupported package header length ({magic_len})");
@@ -1229,52 +1363,111 @@ pub fn extract_video_from_pkg_reader<R: Read + Seek>(
     }
 
     let data_base = reader.stream_position()?;
+    std::fs::create_dir_all(out_dir)?;
 
-    // Filter to embedded video entries and select the largest (preferring non-preview files).
-    let mut video_entries: Vec<&PkgEntry> = entries
-        .iter()
-        .filter(|e| e.size >= 1024 && is_video_name(&e.name))
-        .collect();
-
-    if video_entries.is_empty() {
-        return Ok(None);
-    }
-
-    video_entries.sort_by(|a, b| {
-        let a_prev = is_preview_filename(&a.name);
-        let b_prev = is_preview_filename(&b.name);
-        a_prev.cmp(&b_prev).then_with(|| b.size.cmp(&a.size))
+    let has_gltf_or_html = entries.iter().any(|e| {
+        let lower = e.name.to_ascii_lowercase();
+        lower.ends_with(".gltf") || lower.ends_with(".html") || lower.ends_with(".htm")
     });
 
-    let chosen = video_entries[0];
-    let abs_start = data_base
-        .checked_add(chosen.offset)
-        .context("Package entry offset overflow")?;
-    let abs_end = abs_start
-        .checked_add(chosen.size)
-        .context("Package entry size overflow")?;
-    if abs_end > file_len {
-        bail!(
-            "Package entry '{}' exceeds archive bounds ({abs_end} > {file_len})",
-            chosen.name
-        );
+    let mut assets = ExtractedPkgAssets::default();
+
+    for entry in &entries {
+        if entry.size == 0 {
+            continue;
+        }
+        let lower = entry.name.to_ascii_lowercase();
+        let is_vid = entry.size >= 1024 && is_video_name(&lower);
+        let is_mdl = entry.size >= 64 && is_model_name(&lower);
+        let is_img = entry.size >= 512 && is_image_name(&lower);
+        let is_tex = entry.size >= 512 && lower.ends_with(".tex") && entry.size <= 32 * 1024 * 1024;
+        let is_html = lower.ends_with(".html") || lower.ends_with(".htm");
+        let is_companion = has_gltf_or_html
+            && (lower.ends_with(".bin")
+                || lower.ends_with(".js")
+                || lower.ends_with(".mjs")
+                || lower.ends_with(".css")
+                || lower.ends_with(".json")
+                || lower.ends_with(".wasm")
+                || lower.ends_with(".glsl")
+                || lower.ends_with(".svg"));
+
+        if !(is_vid || is_mdl || is_img || is_tex || is_html || is_companion) {
+            continue;
+        }
+
+        let abs_start = data_base
+            .checked_add(entry.offset)
+            .context("Package entry offset overflow")?;
+        let abs_end = abs_start
+            .checked_add(entry.size)
+            .context("Package entry size overflow")?;
+        if abs_end > file_len {
+            continue;
+        }
+
+        reader.seek(SeekFrom::Start(abs_start))?;
+
+        if is_tex {
+            let mut raw = vec![0u8; entry.size as usize];
+            if reader.read_exact(&mut raw).is_ok()
+                && let Some((ext, img_bytes)) = extract_embedded_image_from_tex(&raw)
+            {
+                let mut rel = sanitize_pkg_relative_path(&entry.name);
+                rel.set_extension(ext);
+                let dest = out_dir.join(rel);
+                if let Some(p) = dest.parent() {
+                    let _ = std::fs::create_dir_all(p);
+                }
+                if std::fs::write(&dest, &img_bytes).is_ok() {
+                    assets.images.push(dest);
+                }
+            }
+            continue;
+        }
+
+        let rel = sanitize_pkg_relative_path(&entry.name);
+        let dest = out_dir.join(rel);
+        if let Some(p) = dest.parent() {
+            let _ = std::fs::create_dir_all(p);
+        }
+        let mut out_file = std::fs::File::create(&dest)?;
+        let mut limited = reader.take(entry.size);
+        std::io::copy(&mut limited, &mut out_file)?;
+        out_file.flush()?;
+
+        if is_vid {
+            assets.videos.push(dest);
+        } else if is_mdl {
+            assets.models.push(dest);
+        } else if is_html {
+            let prefer_index = lower.ends_with("index.html");
+            if assets.web_entry.is_none() || prefer_index {
+                assets.web_entry = Some(dest);
+            }
+        } else if is_img {
+            assets.images.push(dest);
+        }
     }
 
-    let ext = Path::new(&chosen.name)
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4")
-        .to_ascii_lowercase();
-    std::fs::create_dir_all(out_dir)?;
-    let out_path = out_dir.join(format!("extracted_pkg_video.{ext}"));
+    Ok(assets)
+}
 
-    reader.seek(SeekFrom::Start(abs_start))?;
-    let mut out_file = std::fs::File::create(&out_path)?;
-    let mut limited = reader.take(chosen.size);
-    std::io::copy(&mut limited, &mut out_file)?;
-    out_file.flush()?;
-
-    Ok(Some(out_path))
+#[derive(Debug, Clone)]
+pub enum ResolvedWorkshopPayload {
+    Video(PathBuf),
+    Model3D {
+        entry_path: PathBuf,
+        source_dir: PathBuf,
+        is_single_glb: bool,
+    },
+    Web3D {
+        entry_html: PathBuf,
+        root_dir: PathBuf,
+    },
+    Parallax3D {
+        image_paths: Vec<PathBuf>,
+    },
 }
 
 fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
@@ -1293,15 +1486,27 @@ fn collect_files_recursive(dir: &Path, out: &mut Vec<(PathBuf, u64)>) {
     }
 }
 
-fn try_extract_video_from_zip(zip_path: &Path, extract_dir: &Path) -> Result<Option<PathBuf>> {
+fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
+    std::fs::create_dir_all(dst)?;
+    for entry in std::fs::read_dir(src)? {
+        let entry = entry?;
+        let src_path = entry.path();
+        let dst_path = dst.join(entry.file_name());
+        if src_path.is_dir() {
+            copy_dir_recursive(&src_path, &dst_path)?;
+        } else if src_path.is_file() {
+            std::fs::copy(&src_path, &dst_path)?;
+        }
+    }
+    Ok(())
+}
+
+fn unpack_zip_to_dir(zip_path: &Path, out_dir: &Path) -> Result<bool> {
     let f = std::fs::File::open(zip_path)?;
     let Ok(mut archive) = zip::ZipArchive::new(f) else {
-        return Ok(None);
+        return Ok(false);
     };
-
-    let zip_out = extract_dir.join("zip_unpacked");
-    std::fs::create_dir_all(&zip_out)?;
-
+    std::fs::create_dir_all(out_dir)?;
     let mut extracted_any = false;
     for i in 0..archive.len() {
         let mut entry = archive.by_index(i)?;
@@ -1309,45 +1514,103 @@ fn try_extract_video_from_zip(zip_path: &Path, extract_dir: &Path) -> Result<Opt
             continue;
         }
         let raw_name = entry.name()?.into_owned();
-        let lower = raw_name.to_ascii_lowercase();
-        let keep = is_video_name(&lower) || lower.ends_with(".pkg");
-        if !keep {
-            continue;
+        let rel = sanitize_pkg_relative_path(&raw_name);
+        let dest = out_dir.join(rel);
+        if let Some(p) = dest.parent() {
+            let _ = std::fs::create_dir_all(p);
         }
-        let file_name = Path::new(&raw_name)
-            .file_name()
-            .and_then(|n| n.to_str())
-            .unwrap_or("payload.bin");
-        let dest = zip_out.join(format!("{i}_{file_name}"));
         let mut out = std::fs::File::create(&dest)?;
         std::io::copy(&mut entry, &mut out)?;
         out.flush()?;
         extracted_any = true;
     }
-
-    if !extracted_any {
-        return Ok(None);
-    }
-    find_or_extract_workshop_video_inner(&zip_out, extract_dir, false)
+    Ok(extracted_any)
 }
 
-fn find_or_extract_workshop_video(root_dir: &Path, extract_dir: &Path) -> Result<PathBuf> {
-    if let Some(found) = find_or_extract_workshop_video_inner(root_dir, extract_dir, true)? {
-        Ok(found)
-    } else {
-        bail!("This Steam Workshop item is an interactive 3D/Web scene, not a Video wallpaper.")
-    }
-}
-
-fn find_or_extract_workshop_video_inner(
+/// Inspect a Workshop folder (including any `.pkg` or `.zip` archives inside it) and route to:
+/// 1. Native Video (`.mp4`/`.webm`/`.mkv`/`.mov`/`.avi`)
+/// 2. Native 3D Model (`.glb`/`.gltf`)
+/// 3. Interactive WebGL / Three.js 3D Web Scene (`index.html` + assets)
+/// 4. 2.5D/3D Multi-Layer Depth Parallax Scene (`.png`/`.jpg`/`.webp` or `.tex` image layers)
+pub fn resolve_workshop_payload(
     root_dir: &Path,
     extract_dir: &Path,
-    allow_zip: bool,
-) -> Result<Option<PathBuf>> {
+    hint_type: WorkshopItemType,
+) -> Result<ResolvedWorkshopPayload> {
     let mut files = Vec::new();
     collect_files_recursive(root_dir, &mut files);
 
-    // 1. Prefer loose video files (largest non-preview video first).
+    // Unpack any `.zip` archives first so their contents participate in normal discovery.
+    let mut zip_dirs = Vec::new();
+    for (idx, (path, len)) in files.iter().enumerate() {
+        if *len >= 32
+            && (path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
+                || is_zip_magic(path))
+        {
+            let z_out = extract_dir.join(format!("zip_{idx}"));
+            if unpack_zip_to_dir(path, &z_out).unwrap_or(false) {
+                zip_dirs.push(z_out);
+            }
+        }
+    }
+    for zd in &zip_dirs {
+        collect_files_recursive(zd, &mut files);
+    }
+
+    // Check for `project.json` Web entry hint (`"type": "web"`, `"file": "index.html"`).
+    let mut project_web_html: Option<PathBuf> = None;
+    for (path, _) in &files {
+        if path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n.eq_ignore_ascii_case("project.json"))
+            && let Ok(text) = std::fs::read_to_string(path)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        {
+            let ptype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
+            if ptype.eq_ignore_ascii_case("web")
+                && let Some(file_rel) = val.get("file").and_then(|v| v.as_str())
+            {
+                let candidate = path
+                    .parent()
+                    .unwrap_or(root_dir)
+                    .join(file_rel);
+                if candidate.is_file() {
+                    project_web_html = Some(candidate);
+                }
+            }
+        }
+    }
+
+    // 1. If explicitly a `Web` item (or project.json says `web`) and `index.html` exists -> Web3D!
+    let loose_html = project_web_html.or_else(|| {
+        files
+            .iter()
+            .filter(|(p, _)| is_html_ext(p))
+            .min_by_key(|(p, _)| {
+                let is_index = p
+                    .file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|n| n.eq_ignore_ascii_case("index.html"));
+                let depth = p.components().count();
+                (!is_index, depth)
+            })
+            .map(|(p, _)| p.clone())
+    });
+
+    if hint_type == WorkshopItemType::Web
+        && let Some(ref html_path) = loose_html
+    {
+        return Ok(ResolvedWorkshopPayload::Web3D {
+            root_dir: html_path.parent().unwrap_or(root_dir).to_path_buf(),
+            entry_html: html_path.clone(),
+        });
+    }
+
+    // 2. Loose video files (largest non-preview video first)
     let mut videos: Vec<(PathBuf, u64)> = files
         .iter()
         .filter(|(p, len)| *len >= MIN_VIDEO_BYTES && is_video_ext(p))
@@ -1359,52 +1622,134 @@ fn find_or_extract_workshop_video_inner(
             let b_prev = is_preview_filename(&b.0.to_string_lossy());
             a_prev.cmp(&b_prev).then_with(|| b.1.cmp(&a.1))
         });
-        return Ok(Some(videos[0].0.clone()));
+        return Ok(ResolvedWorkshopPayload::Video(videos[0].0.clone()));
     }
 
-    // 2. Unpack Wallpaper Engine `.pkg` archives (largest first).
+    // 3. Loose 3D models (`.glb` / `.gltf`, largest first)
+    let mut models: Vec<(PathBuf, u64)> = files
+        .iter()
+        .filter(|(p, len)| *len >= 64 && is_model_ext(p))
+        .cloned()
+        .collect();
+    if !models.is_empty() {
+        models.sort_by_key(|a| std::cmp::Reverse(a.1));
+        let entry = models[0].0.clone();
+        let is_glb = entry
+            .extension()
+            .and_then(|e| e.to_str())
+            .is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+        return Ok(ResolvedWorkshopPayload::Model3D {
+            source_dir: entry.parent().unwrap_or(root_dir).to_path_buf(),
+            entry_path: entry,
+            is_single_glb: is_glb,
+        });
+    }
+
+    // 4. Loose HTML5 / Three.js `index.html`
+    if let Some(html_path) = loose_html {
+        return Ok(ResolvedWorkshopPayload::Web3D {
+            root_dir: html_path.parent().unwrap_or(root_dir).to_path_buf(),
+            entry_html: html_path,
+        });
+    }
+
+    // 5. Unpack Wallpaper Engine `.pkg` archives (scanning for 3D models, videos, web, and image/.tex layers!)
     let mut pkgs: Vec<(PathBuf, u64)> = files
         .iter()
         .filter(|(p, len)| {
             *len >= 32
-                && p.extension()
+                && (p
+                    .extension()
                     .and_then(|e| e.to_str())
                     .is_some_and(|e| e.eq_ignore_ascii_case("pkg"))
+                    || is_pkg_magic(p))
         })
         .cloned()
         .collect();
     pkgs.sort_by_key(|a| std::cmp::Reverse(a.1));
 
-    for (pkg_path, _) in pkgs {
-        match extract_video_from_pkg(&pkg_path, extract_dir) {
-            Ok(Some(extracted)) => return Ok(Some(extracted)),
-            Ok(None) => {}
+    let mut collected_images: Vec<PathBuf> = Vec::new();
+    for (idx, (pkg_path, _)) in pkgs.iter().enumerate() {
+        let pkg_out = extract_dir.join(format!("pkg_{idx}"));
+        match extract_assets_from_pkg(pkg_path, &pkg_out) {
+            Ok(mut pkg_assets) => {
+                if !pkg_assets.videos.is_empty() {
+                    pkg_assets.videos.sort_by(|a, b| {
+                        let sa = std::fs::metadata(a).map(|m| m.len()).unwrap_or(0);
+                        let sb = std::fs::metadata(b).map(|m| m.len()).unwrap_or(0);
+                        is_preview_filename(&a.to_string_lossy())
+                            .cmp(&is_preview_filename(&b.to_string_lossy()))
+                            .then_with(|| sb.cmp(&sa))
+                    });
+                    return Ok(ResolvedWorkshopPayload::Video(pkg_assets.videos[0].clone()));
+                }
+                if !pkg_assets.models.is_empty() {
+                    let entry = pkg_assets.models[0].clone();
+                    let is_glb = entry
+                        .extension()
+                        .and_then(|e| e.to_str())
+                        .is_some_and(|e| e.eq_ignore_ascii_case("glb"));
+                    return Ok(ResolvedWorkshopPayload::Model3D {
+                        source_dir: entry.parent().unwrap_or(&pkg_out).to_path_buf(),
+                        entry_path: entry,
+                        is_single_glb: is_glb,
+                    });
+                }
+                if let Some(html_path) = pkg_assets.web_entry {
+                    return Ok(ResolvedWorkshopPayload::Web3D {
+                        root_dir: html_path.parent().unwrap_or(&pkg_out).to_path_buf(),
+                        entry_html: html_path,
+                    });
+                }
+                collected_images.extend(pkg_assets.images);
+            }
             Err(err) => {
                 log::warn!("Skipping unreadable .pkg '{}': {err}", pkg_path.display());
             }
         }
     }
 
-    // 3. If Tier 1 CDN served a `.zip` archive (or untyped binary with ZIP magic), inspect it.
-    if allow_zip {
-        for (path, len) in &files {
-            if *len < 32 {
-                continue;
-            }
-            let looks_zip = path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|e| e.eq_ignore_ascii_case("zip"))
-                || is_zip_magic(path);
-            if looks_zip
-                && let Ok(Some(found)) = try_extract_video_from_zip(path, extract_dir)
-            {
-                return Ok(Some(found));
+    // Also include any loose non-preview high-res images in the Workshop folder (if `.pkg` had none)
+    for (p, len) in &files {
+        if *len >= 4096 && is_image_ext(p) && !is_preview_filename(&p.to_string_lossy()) {
+            collected_images.push(p.clone());
+        }
+    }
+
+    // 6. Assemble readable background/foreground images into a 2.5D/3D Multi-Layer Parallax Scene!
+    let mut ranked_layers: Vec<(PathBuf, u64, bool)> = Vec::new();
+    for img_path in collected_images {
+        if is_preview_filename(&img_path.to_string_lossy()) {
+            continue;
+        }
+        if let Ok(img) = image::open(&img_path) {
+            let (w, h) = (img.width() as u64, img.height() as u64);
+            if w >= 256 && h >= 128 {
+                let rgba = img.to_rgba8();
+                let total_px = (w * h).max(1);
+                let transparent_px = rgba
+                    .pixels()
+                    .step_by(17)
+                    .filter(|p| p.0[3] < 245)
+                    .count() as u64;
+                let has_alpha_cutout = transparent_px * 17 * 20 > total_px; // >5% transparent => foreground layer
+                ranked_layers.push((img_path, w * h, has_alpha_cutout));
             }
         }
     }
 
-    Ok(None)
+    if !ranked_layers.is_empty() {
+        // Background opaque largest layers first, alpha-cutout foreground layers on top!
+        ranked_layers.sort_by(|a, b| a.2.cmp(&b.2).then_with(|| b.1.cmp(&a.1)));
+        let layer_paths: Vec<PathBuf> = ranked_layers.into_iter().take(6).map(|(p, _, _)| p).collect();
+        return Ok(ResolvedWorkshopPayload::Parallax3D {
+            image_paths: layer_paths,
+        });
+    }
+
+    bail!(
+        "This Steam Workshop package uses proprietary compiled shaders with no usable video, 3D model, web scene, or image layers."
+    )
 }
 
 fn is_zip_magic(path: &Path) -> bool {
@@ -1610,62 +1955,15 @@ where
         }
     };
 
-    // Extract or locate the video file inside the downloaded Workshop folder.
+    // Extract & route the Workshop payload (Video / 3D .glb/.gltf / 3D Web / 3D Parallax Scene).
     on_update(DownloadUpdate::Status(
-        "Extracting Workshop video...".to_string(),
+        "Unpacking Workshop wallpaper...".to_string(),
     ));
-    let mut video_path = match find_or_extract_workshop_video(&content_dir, &extract_dir) {
+    let payload = match resolve_workshop_payload(&content_dir, &extract_dir, details.item_type) {
         Ok(p) => p,
         Err(err) => {
             cleanup_extra();
             return Err(err);
-        }
-    };
-
-    // Verify frame-0 decoding via Windows Media Foundation.
-    on_update(DownloadUpdate::Status(
-        "Verifying video playback...".to_string(),
-    ));
-    let mut decoded_dims = verify_video_decodes(&video_path.to_string_lossy());
-    if decoded_dims.is_err() && find_ffmpeg_on_path().is_some() {
-        on_update(DownloadUpdate::Status(
-            "Preparing video for native hardware playback...".to_string(),
-        ));
-        // Copy into temp extract dir before remuxing so we never touch a user's Steam library folder.
-        let staged_copy = extract_dir.join(
-            video_path
-                .file_name()
-                .unwrap_or_else(|| std::ffi::OsStr::new("workshop_video.mp4")),
-        );
-        let ffmpeg_input = if video_path.starts_with(&temp_root) {
-            video_path.clone()
-        } else if std::fs::copy(&video_path, &staged_copy).is_ok() {
-            staged_copy
-        } else {
-            video_path.clone()
-        };
-        if let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&ffmpeg_input, &cancel) {
-            let check = verify_video_decodes(&fixed.to_string_lossy());
-            if check.is_ok() {
-                video_path = fixed;
-                decoded_dims = check;
-            }
-        }
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        cleanup_extra();
-        on_update(DownloadUpdate::Cancelled);
-        return Ok(());
-    }
-
-    let (w, h, decoder_desc) = match decoded_dims {
-        Ok(res) => res,
-        Err(err) => {
-            cleanup_extra();
-            bail!(
-                "This Steam Workshop video could not be decoded on this PC ({err})."
-            );
         }
     };
 
@@ -1674,35 +1972,218 @@ where
         .filter(|s| !s.is_empty())
         .map(sanitize_video_title)
         .unwrap_or_else(|| sanitize_video_title(&details.title));
-
-    let ext = video_path
-        .extension()
-        .and_then(|e| e.to_str())
-        .unwrap_or("mp4")
-        .to_ascii_lowercase();
     let stem = sanitize_windows_filename_stem(&display_title, "Steam_Workshop_Wallpaper");
-    let dest_path = out_dir.join(format!("{stem} [steam_{}].{ext}", details.published_file_id));
 
-    copy_file_atomic(&video_path, &dest_path)?;
-    cleanup_extra();
+    match payload {
+        ResolvedWorkshopPayload::Video(mut video_path) => {
+            on_update(DownloadUpdate::Status(
+                "Verifying video playback...".to_string(),
+            ));
+            let mut decoded_dims = verify_video_decodes(&video_path.to_string_lossy());
+            if decoded_dims.is_err() && find_ffmpeg_on_path().is_some() {
+                on_update(DownloadUpdate::Status(
+                    "Preparing video for native hardware playback...".to_string(),
+                ));
+                let staged_copy = extract_dir.join(
+                    video_path
+                        .file_name()
+                        .unwrap_or_else(|| std::ffi::OsStr::new("workshop_video.mp4")),
+                );
+                let ffmpeg_input = if video_path.starts_with(&temp_root) {
+                    video_path.clone()
+                } else if std::fs::copy(&video_path, &staged_copy).is_ok() {
+                    staged_copy
+                } else {
+                    video_path.clone()
+                };
+                if let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&ffmpeg_input, &cancel) {
+                    let check = verify_video_decodes(&fixed.to_string_lossy());
+                    if check.is_ok() {
+                        video_path = fixed;
+                        decoded_dims = check;
+                    }
+                }
+            }
 
-    log::info!(
-        "Imported Steam Workshop item {} ('{}') -> {} ({}x{} via {})",
-        details.published_file_id,
-        display_title,
-        dest_path.display(),
-        w,
-        h,
-        decoder_desc
-    );
+            if cancel.load(Ordering::Relaxed) {
+                cleanup_extra();
+                on_update(DownloadUpdate::Cancelled);
+                return Ok(());
+            }
 
-    on_update(DownloadUpdate::Status("Applying wallpaper...".to_string()));
-    on_update(DownloadUpdate::Completed(DownloadedVideo {
-        title: display_title,
-        path: dest_path,
-        quality_label: format!("{w}×{h}"),
-        source_label: "Imported from Steam Workshop".to_string(),
-    }));
+            let (w, h, decoder_desc) = match decoded_dims {
+                Ok(res) => res,
+                Err(err) => {
+                    cleanup_extra();
+                    bail!("This Steam Workshop video could not be decoded on this PC ({err}).");
+                }
+            };
+
+            let ext = video_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .unwrap_or("mp4")
+                .to_ascii_lowercase();
+            let dest_path =
+                out_dir.join(format!("{stem} [steam_{}].{ext}", details.published_file_id));
+
+            copy_file_atomic(&video_path, &dest_path)?;
+            cleanup_extra();
+
+            log::info!(
+                "Imported Steam Workshop video {} ('{}') -> {} ({}x{} via {})",
+                details.published_file_id,
+                display_title,
+                dest_path.display(),
+                w,
+                h,
+                decoder_desc
+            );
+
+            on_update(DownloadUpdate::Status("Applying wallpaper...".to_string()));
+            on_update(DownloadUpdate::Completed(DownloadedVideo {
+                title: display_title,
+                path: dest_path,
+                quality_label: format!("{w}×{h}"),
+                source_label: "Imported from Steam Workshop".to_string(),
+                kind: CustomWallpaperKind::YouTubeVideo,
+            }));
+        }
+        ResolvedWorkshopPayload::Model3D {
+            entry_path,
+            source_dir: model_dir,
+            is_single_glb,
+        } => {
+            on_update(DownloadUpdate::Status("Validating 3D model...".to_string()));
+            let (meshes, tris) = match verify_gltf_loads(&entry_path.to_string_lossy()) {
+                Ok(stats) => stats,
+                Err(err) => {
+                    cleanup_extra();
+                    bail!("This Steam Workshop 3D model could not be loaded ({err}).");
+                }
+            };
+
+            let dest_path = if is_single_glb {
+                let p = out_dir.join(format!("{stem} [steam_3d_{}].glb", details.published_file_id));
+                copy_file_atomic(&entry_path, &p)?;
+                p
+            } else {
+                let target_dir =
+                    out_dir.join(format!("{stem} [steam_3d_{}]", details.published_file_id));
+                let _ = std::fs::remove_dir_all(&target_dir);
+                copy_dir_recursive(&model_dir, &target_dir)?;
+                let entry_name = entry_path
+                    .file_name()
+                    .unwrap_or_else(|| std::ffi::OsStr::new("scene.gltf"));
+                target_dir.join(entry_name)
+            };
+            cleanup_extra();
+
+            log::info!(
+                "Imported Steam Workshop 3D model {} ('{}') -> {} ({meshes} meshes, {tris} tris)",
+                details.published_file_id,
+                display_title,
+                dest_path.display()
+            );
+
+            on_update(DownloadUpdate::Status("Applying 3D wallpaper...".to_string()));
+            on_update(DownloadUpdate::Completed(DownloadedVideo {
+                title: display_title,
+                path: dest_path,
+                quality_label: format!("3D · {tris} tris"),
+                source_label: "3D Model · Steam Workshop".to_string(),
+                kind: CustomWallpaperKind::Scene3D,
+            }));
+        }
+        ResolvedWorkshopPayload::Web3D {
+            entry_html,
+            root_dir: web_root,
+        } => {
+            let target_dir =
+                out_dir.join(format!("{stem} [steam_web_{}]", details.published_file_id));
+            let _ = std::fs::remove_dir_all(&target_dir);
+            copy_dir_recursive(&web_root, &target_dir)?;
+            let rel_html = entry_html
+                .strip_prefix(&web_root)
+                .unwrap_or_else(|_| Path::new("index.html"));
+            let dest_html = target_dir.join(rel_html);
+            cleanup_extra();
+
+            log::info!(
+                "Imported Steam Workshop 3D Web scene {} ('{}') -> {}",
+                details.published_file_id,
+                display_title,
+                dest_html.display()
+            );
+
+            on_update(DownloadUpdate::Status(
+                "Applying 3D Web wallpaper...".to_string(),
+            ));
+            on_update(DownloadUpdate::Completed(DownloadedVideo {
+                title: display_title,
+                path: dest_html,
+                quality_label: "3D WebGL".to_string(),
+                source_label: "3D Web · Steam Workshop".to_string(),
+                kind: CustomWallpaperKind::Web3D,
+            }));
+        }
+        ResolvedWorkshopPayload::Parallax3D { image_paths } => {
+            let target_dir =
+                out_dir.join(format!("{stem} [steam_scene_{}]", details.published_file_id));
+            let _ = std::fs::remove_dir_all(&target_dir);
+            std::fs::create_dir_all(&target_dir)?;
+
+            let count = image_paths.len().max(1);
+            let mut layer_specs = Vec::with_capacity(image_paths.len());
+            for (idx, src_img) in image_paths.iter().enumerate() {
+                let ext = src_img
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("png")
+                    .to_ascii_lowercase();
+                let fname = format!("layer_{idx:02}.{ext}");
+                let dst_img = target_dir.join(&fname);
+                std::fs::copy(src_img, &dst_img)?;
+                let t = if count == 1 {
+                    0.5
+                } else {
+                    idx as f32 / (count - 1) as f32
+                };
+                layer_specs.push(ParallaxLayerSpec {
+                    path: fname,
+                    depth: 0.18 + t * 0.78,
+                    scale: 1.08 + t * 0.10,
+                });
+            }
+
+            let manifest = ParallaxManifest {
+                layers: layer_specs,
+            };
+            let manifest_path = target_dir.join(PARALLAX_MANIFEST_FILENAME);
+            let json = serde_json::to_string_pretty(&manifest)?;
+            crate::config::atomic_write_text(&manifest_path, &json)?;
+            cleanup_extra();
+
+            log::info!(
+                "Imported Steam Workshop 3D Parallax Scene {} ('{}') -> {} ({} layers)",
+                details.published_file_id,
+                display_title,
+                manifest_path.display(),
+                image_paths.len()
+            );
+
+            on_update(DownloadUpdate::Status(
+                "Applying 3D Parallax Scene...".to_string(),
+            ));
+            on_update(DownloadUpdate::Completed(DownloadedVideo {
+                title: display_title,
+                path: manifest_path,
+                quality_label: format!("3D Parallax · {} layers", image_paths.len()),
+                source_label: "3D Parallax · Steam Workshop".to_string(),
+                kind: CustomWallpaperKind::Parallax3D,
+            }));
+        }
+    }
 
     Ok(())
 }
@@ -1855,7 +2336,7 @@ mod tests {
     }
 
     #[test]
-    fn parses_steam_api_video_and_rejects_interactive_scene_items() {
+    fn parses_steam_api_video_web_and_scene_items() {
         let video_json = r#"{
             "response": {
                 "result": 1,
@@ -1885,13 +2366,17 @@ mod tests {
         assert_eq!(details.consumer_app_id, 4056970);
         assert_eq!(details.file_size, 160_441_796);
         assert_eq!(details.title, "кот кайфует");
+        assert_eq!(details.item_type, WorkshopItemType::Video);
         assert_eq!(details.file_url, None);
         assert_eq!(
             details.preview_url.as_deref(),
             Some("https://images.steamusercontent.com/ugc/preview/")
         );
         assert_eq!(details.resolution_label.as_deref(), Some("3840×2160"));
-        assert_eq!(details.badge_label(), "Steam Workshop · 3840×2160 · 153.0 MB");
+        assert_eq!(
+            details.badge_label(),
+            "Steam Workshop · Video · 3840×2160 · 153.0 MB"
+        );
 
         let scene_json = r#"{
             "response": {
@@ -1911,12 +2396,30 @@ mod tests {
             }
         }"#;
 
-        let err = parse_workshop_details_json("1234567890", scene_json)
-            .expect_err("should reject proprietary Scene wallpaper");
-        assert_eq!(
-            err.to_string(),
-            "This Steam Workshop item is an interactive 3D/Web scene, not a Video wallpaper."
-        );
+        let scene = parse_workshop_details_json("1234567890", scene_json)
+            .expect("should accept 3D Scene item");
+        assert_eq!(scene.item_type, WorkshopItemType::Scene);
+        assert!(scene.badge_label().contains("3D Scene"));
+
+        let web_json = r#"{
+            "response": {
+                "result": 1,
+                "resultcount": 1,
+                "publishedfiledetails": [{
+                    "publishedfileid": "222333444",
+                    "result": 1,
+                    "consumer_app_id": 431960,
+                    "file_size": 12582912,
+                    "title": "Three.js Orbital Planet",
+                    "tags": [{"tag": "Web"}]
+                }]
+            }
+        }"#;
+
+        let web = parse_workshop_details_json("222333444", web_json)
+            .expect("should accept 3D Web item");
+        assert_eq!(web.item_type, WorkshopItemType::Web);
+        assert_eq!(web.badge_label(), "Steam Workshop · 3D Web · 12.0 MB");
     }
 
     #[test]
@@ -1940,50 +2443,95 @@ mod tests {
         assert_eq!(libs[1], PathBuf::from(r"D:\Games\SteamLibrary"));
     }
 
-    #[test]
-    fn extracts_embedded_mp4_from_wallpaper_engine_pkg_archive() {
-        // Build a synthetic PKGV0001 archive containing a small preview.json and a 4 KB video.mp4 payload.
-        let mut blob: Vec<u8> = Vec::new();
+    fn build_synthetic_pkg(entries: &[(&str, &[u8])]) -> Vec<u8> {
+        let mut blob = Vec::new();
         let magic = b"PKGV0001";
         blob.extend_from_slice(&(magic.len() as u32).to_le_bytes());
         blob.extend_from_slice(magic);
+        blob.extend_from_slice(&(entries.len() as u32).to_le_bytes());
+        let mut offset = 0u32;
+        for (name, data) in entries {
+            blob.extend_from_slice(&(name.len() as u32).to_le_bytes());
+            blob.extend_from_slice(name.as_bytes());
+            blob.extend_from_slice(&offset.to_le_bytes());
+            blob.extend_from_slice(&(data.len() as u32).to_le_bytes());
+            offset += data.len() as u32;
+        }
+        for (_, data) in entries {
+            blob.extend_from_slice(data);
+        }
+        blob
+    }
 
-        let entry1_name = b"project.json";
-        let entry1_data = b"{\"type\":\"video\",\"file\":\"scene.mp4\"}";
-        let entry2_name = b"materials/scene.mp4";
-        let mut entry2_data = vec![0xABu8; 4096];
-        entry2_data[..12].copy_from_slice(b"\x00\x00\x00\x18ftypmp42");
-
-        blob.extend_from_slice(&2u32.to_le_bytes()); // 2 entries
-        // Entry 1
-        blob.extend_from_slice(&(entry1_name.len() as u32).to_le_bytes());
-        blob.extend_from_slice(entry1_name);
-        blob.extend_from_slice(&0u32.to_le_bytes()); // offset 0
-        blob.extend_from_slice(&(entry1_data.len() as u32).to_le_bytes());
-        // Entry 2
-        blob.extend_from_slice(&(entry2_name.len() as u32).to_le_bytes());
-        blob.extend_from_slice(entry2_name);
-        blob.extend_from_slice(&(entry1_data.len() as u32).to_le_bytes()); // offset after entry 1
-        blob.extend_from_slice(&(entry2_data.len() as u32).to_le_bytes());
-        // Data section
-        blob.extend_from_slice(entry1_data);
-        blob.extend_from_slice(&entry2_data);
-
+    #[test]
+    fn extracts_video_3d_glb_and_parallax_tex_layers_from_pkg_archives() {
+        // 1. Embedded MP4 inside PKGV0001
+        let mut mp4_data = vec![0xABu8; 4096];
+        mp4_data[..12].copy_from_slice(b"\x00\x00\x00\x18ftypmp42");
+        let pkg_vid = build_synthetic_pkg(&[
+            ("project.json", br#"{"type":"video"}"#),
+            ("materials/scene.mp4", &mp4_data),
+        ]);
         let out_dir = std::env::temp_dir().join(format!(
-            "ourwallpaper_pkg_test_{}",
+            "ourwallpaper_pkg_multi_{}",
             std::process::id()
         ));
         let _guard = TempDirGuard(out_dir.clone());
-        let len = blob.len() as u64;
-        let mut cursor = Cursor::new(blob);
+        let vid_len = pkg_vid.len() as u64;
+        let mut cursor = Cursor::new(pkg_vid);
+        let assets = extract_assets_from_pkg_reader(&mut cursor, vid_len, &out_dir.join("v"))
+            .expect("should unpack video pkg");
+        assert_eq!(assets.videos.len(), 1);
+        assert_eq!(std::fs::read(&assets.videos[0]).unwrap().len(), 4096);
 
-        let extracted = extract_video_from_pkg_reader(&mut cursor, len, &out_dir)
-            .expect("should parse PKGV0001")
-            .expect("should find embedded .mp4");
+        // 2. Embedded 3D `.glb` inside PKGV0001
+        let glb_payload = vec![0x67u8; 256];
+        let pkg_glb = build_synthetic_pkg(&[("models/hero.glb", &glb_payload)]);
+        let glb_len = pkg_glb.len() as u64;
+        let mut cur_glb = Cursor::new(pkg_glb);
+        let assets_glb = extract_assets_from_pkg_reader(&mut cur_glb, glb_len, &out_dir.join("g"))
+            .expect("should unpack glb pkg");
+        assert_eq!(assets_glb.models.len(), 1);
+        assert!(assets_glb.models[0].to_string_lossy().ends_with("hero.glb"));
 
-        let bytes = std::fs::read(&extracted).expect("should read extracted mp4");
-        assert_eq!(bytes.len(), entry2_data.len());
-        assert_eq!(&bytes[..12], b"\x00\x00\x00\x18ftypmp42");
+        // 3. Embedded `.tex` containing PNG image -> routed to Parallax3D!
+        let mut png_bytes = Vec::new();
+        {
+            let img = image::RgbaImage::from_pixel(320, 180, image::Rgba([20, 120, 210, 255]));
+            img.write_to(&mut Cursor::new(&mut png_bytes), image::ImageFormat::Png)
+                .unwrap();
+        }
+        let mut tex_blob = b"TEXV0005\0TEXB0003\0".to_vec();
+        tex_blob.extend_from_slice(&png_bytes);
+        let pkg_tex = build_synthetic_pkg(&[("materials/bg_layer.tex", &tex_blob)]);
+        let scene_dir = out_dir.join("scene_root");
+        std::fs::create_dir_all(&scene_dir).unwrap();
+        std::fs::write(scene_dir.join("scene.pkg"), &pkg_tex).unwrap();
+
+        let payload = resolve_workshop_payload(
+            &scene_dir,
+            &out_dir.join("scene_extract"),
+            WorkshopItemType::Scene,
+        )
+        .expect("should resolve .tex pkg into Parallax3D");
+        match payload {
+            ResolvedWorkshopPayload::Parallax3D { image_paths } => {
+                assert_eq!(image_paths.len(), 1);
+            }
+            other => panic!("Expected Parallax3D payload, got {other:?}"),
+        }
+
+        // 4. Web3D routing when `index.html` is present
+        let web_dir = out_dir.join("web_root");
+        std::fs::create_dir_all(&web_dir).unwrap();
+        std::fs::write(web_dir.join("index.html"), "<!doctype html><canvas></canvas>").unwrap();
+        let web_payload = resolve_workshop_payload(
+            &web_dir,
+            &out_dir.join("web_extract"),
+            WorkshopItemType::Web,
+        )
+        .expect("should resolve Web3D payload");
+        assert!(matches!(web_payload, ResolvedWorkshopPayload::Web3D { .. }));
     }
 
     #[test]
