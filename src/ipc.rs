@@ -1,0 +1,248 @@
+use crate::config::AppConfig;
+use crate::platform::win32_desktop::{DesktopAttachMode, MonitorDesc};
+use anyhow::{Context, Result, bail};
+use serde::{Deserialize, Serialize};
+use std::io::{BufRead, BufReader, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct IpcEndpoint {
+    pub port: u16,
+    pub pid: u32,
+    pub token: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineRunState {
+    Rendering,
+    Paused,
+}
+
+impl EngineRunState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Rendering => "Active",
+            Self::Paused => "Paused (0% GPU)",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DaemonTelemetry {
+    pub ram_mb: f64,
+    pub fps: f32,
+    pub state: EngineRunState,
+    pub pause_reason: String,
+    pub active_wallpaper: String,
+    pub vram_mode: String,
+    pub attach_mode: DesktopAttachMode,
+    pub monitors: Vec<MonitorDesc>,
+    pub audio_level: f32,
+    pub last_error: Option<String>,
+    pub start_with_windows: bool,
+    pub config: AppConfig,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcRequest {
+    Ping,
+    OpenUi,
+    GetStatus,
+    SetWallpaper {
+        monitor: Option<String>,
+        wallpaper_id: String,
+    },
+    NextWallpaper,
+    TogglePause,
+    SetPaused {
+        paused: bool,
+    },
+    UpdateConfig {
+        config: AppConfig,
+    },
+    SetStartWithWindows {
+        enabled: bool,
+    },
+    ImportShader {
+        name: String,
+        source: String,
+        is_glsl: bool,
+        apply: bool,
+    },
+    ImportVideo {
+        name: String,
+        path: String,
+        apply: bool,
+    },
+    RemoveCustomWallpaper {
+        id: String,
+    },
+    Shutdown,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum IpcResponse {
+    Ok,
+    Status { telemetry: Box<DaemonTelemetry> },
+    Imported { id: String, message: String },
+    Error { message: String },
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+struct Envelope {
+    token: String,
+    request: IpcRequest,
+}
+
+pub struct InboundIpcCommand {
+    pub request: IpcRequest,
+    pub reply_tx: Sender<IpcResponse>,
+}
+
+pub fn endpoint_file_path() -> PathBuf {
+    crate::config::app_data_dir().join("ipc.json")
+}
+
+fn generate_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let pid = std::process::id();
+    format!("{:016x}-{:08x}", nanos, pid)
+}
+
+/// Start the daemon's local TCP IPC server on `127.0.0.1:0` and write discovery metadata to `%APPDATA%\LumenWall\ipc.json`.
+pub struct IpcServer {
+    pub rx: Receiver<InboundIpcCommand>,
+    endpoint_path: PathBuf,
+}
+
+impl IpcServer {
+    pub fn start() -> Result<Self> {
+        let listener =
+            TcpListener::bind("127.0.0.1:0").context("Failed to bind local IPC listener")?;
+        let port = listener.local_addr()?.port();
+        let token = generate_token();
+        let endpoint = IpcEndpoint {
+            port,
+            pid: std::process::id(),
+            token: token.clone(),
+        };
+
+        let endpoint_path = endpoint_file_path();
+        if let Some(parent) = endpoint_path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let json = serde_json::to_string_pretty(&endpoint)?;
+        std::fs::write(&endpoint_path, json)?;
+
+        let (tx, rx) = mpsc::channel::<InboundIpcCommand>();
+
+        std::thread::Builder::new()
+            .name("lumenwall-ipc".to_string())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    let Ok(mut stream) = incoming else {
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
+                    let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
+
+                    let mut line = String::new();
+                    let read_ok = {
+                        let mut reader = BufReader::new(&stream);
+                        reader.read_line(&mut line).is_ok()
+                    };
+                    if !read_ok || line.trim().is_empty() {
+                        continue;
+                    }
+
+                    let response = match serde_json::from_str::<Envelope>(&line) {
+                        Ok(env) if env.token == token => {
+                            let (reply_tx, reply_rx) = mpsc::channel();
+                            if tx
+                                .send(InboundIpcCommand {
+                                    request: env.request,
+                                    reply_tx,
+                                })
+                                .is_ok()
+                            {
+                                reply_rx
+                                    .recv_timeout(Duration::from_secs(5))
+                                    .unwrap_or_else(|_| IpcResponse::Error {
+                                        message: "Daemon timed out handling IPC request".to_string(),
+                                    })
+                            } else {
+                                break;
+                            }
+                        }
+                        Ok(_) => IpcResponse::Error {
+                            message: "Invalid IPC auth token".to_string(),
+                        },
+                        Err(err) => IpcResponse::Error {
+                            message: format!("Malformed IPC request: {err}"),
+                        },
+                    };
+
+                    if let Ok(encoded) = serde_json::to_string(&response) {
+                        let _ = stream.write_all(encoded.as_bytes());
+                        let _ = stream.write_all(b"\n");
+                        let _ = stream.flush();
+                    }
+                }
+            })
+            .context("Failed to spawn IPC listener thread")?;
+
+        log::info!("IPC listener bound on 127.0.0.1:{port}");
+
+        Ok(Self { rx, endpoint_path })
+    }
+}
+
+impl Drop for IpcServer {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.endpoint_path);
+    }
+}
+
+/// Send a synchronous request from the `--ui` client (or second exe launch) to the running daemon.
+pub fn send_request(request: IpcRequest) -> Result<IpcResponse> {
+    let path = endpoint_file_path();
+    let raw = std::fs::read_to_string(&path)
+        .with_context(|| format!("LumenWall daemon is not reachable ({})", path.display()))?;
+    let endpoint: IpcEndpoint =
+        serde_json::from_str(&raw).context("Corrupted ipc.json endpoint file")?;
+
+    let addr: SocketAddr = format!("127.0.0.1:{}", endpoint.port).parse()?;
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
+        .context("Failed to connect to LumenWall daemon IPC port")?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(4)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+
+    let env = Envelope {
+        token: endpoint.token,
+        request,
+    };
+    let line = serde_json::to_string(&env)?;
+    stream.write_all(line.as_bytes())?;
+    stream.write_all(b"\n")?;
+    stream.flush()?;
+
+    let mut reply_line = String::new();
+    let mut reader = BufReader::new(&stream);
+    let bytes = reader.read_line(&mut reply_line)?;
+    if bytes == 0 {
+        bail!("Daemon closed IPC connection without a response");
+    }
+
+    let response: IpcResponse =
+        serde_json::from_str(&reply_line).context("Failed to decode daemon IPC response")?;
+    Ok(response)
+}

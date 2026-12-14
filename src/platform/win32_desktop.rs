@@ -1,0 +1,753 @@
+use anyhow::{Context, Result, bail};
+use raw_window_handle::{
+    DisplayHandle, HandleError, HasDisplayHandle, HasWindowHandle, RawDisplayHandle,
+    RawWindowHandle, Win32WindowHandle, WindowHandle, WindowsDisplayHandle,
+};
+use serde::{Deserialize, Serialize};
+use std::ffi::c_void;
+use std::num::NonZeroIsize;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Mutex, OnceLock};
+use windows::Win32::Foundation::{
+    COLORREF, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, WPARAM,
+};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect, MONITORINFO,
+    MONITORINFOEXW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
+    RedrawWindow, ScreenToClient,
+};
+use windows::Win32::System::Console::{
+    FreeConsole, GetConsoleProcessList, GetConsoleWindow, SetConsoleCtrlHandler,
+};
+use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+use windows::Win32::System::ProcessStatus::{
+    EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
+};
+use windows::Win32::System::Threading::GetCurrentProcess;
+use windows::Win32::UI::HiDpi::{
+    DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
+};
+use windows::Win32::UI::WindowsAndMessaging::{
+    CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
+    DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GWL_EXSTYLE, GWL_STYLE,
+    GetCursorPos, GetSystemMetrics, GetWindowLongPtrW, HWND_BOTTOM, LWA_ALPHA, MSG, PM_REMOVE,
+    PeekMessageW, RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
+    SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
+    SW_HIDE, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetLayeredWindowAttributes,
+    SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow, SystemParametersInfoW,
+    TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND, WNDCLASSEXW, WS_CHILD,
+    WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WS_POPUP, WS_VISIBLE,
+};
+use windows::core::{BOOL, PCWSTR, w};
+
+const WINDOW_CLASS_NAME: PCWSTR = w!("LumenWallSurfaceHost");
+const WM_SPAWN_WORKERW: u32 = 0x052C;
+
+static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+static TRACKED_WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
+static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
+static CLEANED_UP: AtomicBool = AtomicBool::new(false);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum DesktopAttachMode {
+    /// Windows 11 24H2+ raised desktop: SHELLDLL_DefView remains a direct child of Progman,
+    /// with a layered/child WorkerW hosted behind SHELLDLL_DefView inside Progman.
+    Win11RaisedDesktop24H2,
+    /// Classic Windows 10 / Windows 11 (<= 23H2): SHELLDLL_DefView moves into a top-level WorkerW,
+    /// and wallpaper attaches to the sibling WorkerW immediately after it.
+    ClassicWorkerW,
+    /// Fallback attachment directly inside Progman at HWND_BOTTOM.
+    ProgmanFallback,
+}
+
+impl DesktopAttachMode {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Win11RaisedDesktop24H2 => "Windows 11 24H2+ Raised Desktop (Progman -> WorkerW)",
+            Self::ClassicWorkerW => "Classic Win10/Win11 WorkerW",
+            Self::ProgmanFallback => "Progman Direct Fallback",
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MonitorDesc {
+    pub device_name: String,
+    pub index: usize,
+    pub is_primary: bool,
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct VirtualDesktopRect {
+    pub x: i32,
+    pub y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct DesktopHost {
+    pub parent_hwnd: HWND,
+    pub progman_hwnd: HWND,
+    pub defview_hwnd: Option<HWND>,
+    pub mode: DesktopAttachMode,
+    pub parent_is_layered: bool,
+}
+
+/// Wrapper around a desktop-attached Win32 HWND implementing raw-window-handle 0.6
+/// so `wgpu::Instance::create_surface` can bind directly with zero winit overhead.
+pub struct WallpaperWindow {
+    hwnd: HWND,
+    hinstance: HINSTANCE,
+    pub screen_x: i32,
+    pub screen_y: i32,
+    pub width: u32,
+    pub height: u32,
+}
+
+// HWND is an OS handle safe to pass across threads as long as Win32 messages are pumped on creator thread.
+unsafe impl Send for WallpaperWindow {}
+unsafe impl Sync for WallpaperWindow {}
+
+impl HasWindowHandle for WallpaperWindow {
+    fn window_handle(&self) -> std::result::Result<WindowHandle<'_>, HandleError> {
+        let hwnd = NonZeroIsize::new(self.hwnd.0 as isize).ok_or(HandleError::Unavailable)?;
+        let mut handle = Win32WindowHandle::new(hwnd);
+        handle.hinstance = NonZeroIsize::new(self.hinstance.0 as isize);
+        Ok(unsafe { WindowHandle::borrow_raw(RawWindowHandle::Win32(handle)) })
+    }
+}
+
+impl HasDisplayHandle for WallpaperWindow {
+    fn display_handle(&self) -> std::result::Result<DisplayHandle<'_>, HandleError> {
+        let handle = WindowsDisplayHandle::new();
+        Ok(unsafe { DisplayHandle::borrow_raw(RawDisplayHandle::Windows(handle)) })
+    }
+}
+
+impl Drop for WallpaperWindow {
+    fn drop(&mut self) {
+        let raw = self.hwnd.0 as isize;
+        if raw != 0 {
+            if let Ok(mut list) = TRACKED_WINDOWS.lock() {
+                list.retain(|&h| h != raw);
+            }
+            unsafe {
+                let _ = ShowWindow(self.hwnd, SW_HIDE);
+                let _ = DestroyWindow(self.hwnd);
+            }
+        }
+    }
+}
+
+/// Enable Per-Monitor DPI Awareness V2 before creating any windows or querying monitor bounds.
+pub fn enable_dpi_awareness() {
+    unsafe {
+        let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Detach an auto-created console window when launched by double-click or Windows Startup
+/// (only if this process is the sole owner of the console; preserves parent terminal for CLI runs).
+pub fn detach_console_if_owned() {
+    unsafe {
+        let console = GetConsoleWindow();
+        if console.is_invalid() {
+            return;
+        }
+        let mut pids = [0u32; 4];
+        let count = GetConsoleProcessList(&mut pids);
+        if count == 1 {
+            let _ = ShowWindow(console, SW_HIDE);
+            let _ = FreeConsole();
+        }
+    }
+}
+
+pub fn shutdown_requested() -> bool {
+    SHUTDOWN_REQUESTED.load(Ordering::SeqCst)
+}
+
+pub fn request_shutdown() {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+}
+
+unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+    SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    BOOL(1)
+}
+
+/// Install Ctrl+C / console close handler and panic hook so desktop wallpaper is ALWAYS restored cleanly.
+pub fn install_safety_hooks() {
+    unsafe {
+        let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
+    }
+    let prev = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        log::error!("LumenWall panic detected: {info}. Cleaning up desktop windows...");
+        cleanup_desktop_and_restore_wallpaper();
+        prev(info);
+    }));
+}
+
+/// Destroy all tracked wallpaper windows and force Windows Explorer to repaint the native desktop wallpaper.
+pub fn cleanup_desktop_and_restore_wallpaper() {
+    if CLEANED_UP.swap(true, Ordering::SeqCst) {
+        return;
+    }
+
+    let hwnds: Vec<isize> = if let Ok(mut list) = TRACKED_WINDOWS.lock() {
+        std::mem::take(&mut *list)
+    } else {
+        Vec::new()
+    };
+
+    unsafe {
+        for raw in hwnds {
+            if raw != 0 {
+                let hwnd = HWND(raw as *mut c_void);
+                let _ = ShowWindow(hwnd, SW_HIDE);
+                let _ = DestroyWindow(hwnd);
+            }
+        }
+    }
+
+    refresh_native_wallpaper();
+}
+
+/// Refresh the native Windows desktop wallpaper via `SystemParametersInfoW` so no ghost frame remains.
+pub fn refresh_native_wallpaper() {
+    unsafe {
+        let mut path_buf = [0u16; 520];
+        let got_path = SystemParametersInfoW(
+            SPI_GETDESKWALLPAPER,
+            path_buf.len() as u32,
+            Some(path_buf.as_mut_ptr() as *mut c_void),
+            SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS(0),
+        )
+        .is_ok();
+
+        let has_non_empty = got_path && path_buf[0] != 0;
+        let param_ptr = if has_non_empty {
+            Some(path_buf.as_mut_ptr() as *mut c_void)
+        } else {
+            None
+        };
+
+        let res = SystemParametersInfoW(SPI_SETDESKWALLPAPER, 0, param_ptr, SPIF_SENDCHANGE);
+        if let Err(err) = res {
+            log::debug!("SPI_SETDESKWALLPAPER returned warning: {err}");
+        }
+
+        if let Ok(progman) = FindWindowW(w!("Progman"), PCWSTR::null())
+            && !progman.is_invalid()
+        {
+            let _ = InvalidateRect(Some(progman), None, true);
+            let _ = RedrawWindow(
+                Some(progman),
+                None,
+                None,
+                RDW_INVALIDATE | RDW_ERASE | RDW_FRAME | RDW_ALLCHILDREN | RDW_UPDATENOW,
+            );
+        }
+    }
+}
+
+/// Query virtual desktop bounding box across all monitors.
+pub fn virtual_desktop_rect() -> VirtualDesktopRect {
+    unsafe {
+        let x = GetSystemMetrics(SM_XVIRTUALSCREEN);
+        let y = GetSystemMetrics(SM_YVIRTUALSCREEN);
+        let width = GetSystemMetrics(SM_CXVIRTUALSCREEN).max(1) as u32;
+        let height = GetSystemMetrics(SM_CYVIRTUALSCREEN).max(1) as u32;
+        VirtualDesktopRect {
+            x,
+            y,
+            width,
+            height,
+        }
+    }
+}
+
+/// Enumerate all active physical monitors using `EnumDisplayMonitors`.
+pub fn enumerate_monitors() -> Vec<MonitorDesc> {
+    struct EnumState {
+        monitors: Vec<MonitorDesc>,
+    }
+
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        lparam: LPARAM,
+    ) -> BOOL {
+        unsafe {
+            let state = &mut *(lparam.0 as *mut EnumState);
+            let mut info = MONITORINFOEXW::default();
+            info.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
+            if GetMonitorInfoW(hmon, &mut info as *mut MONITORINFOEXW as *mut MONITORINFO).as_bool()
+            {
+                let rc = info.monitorInfo.rcMonitor;
+                let width = (rc.right - rc.left).max(1) as u32;
+                let height = (rc.bottom - rc.top).max(1) as u32;
+                let nul_pos = info
+                    .szDevice
+                    .iter()
+                    .position(|&c| c == 0)
+                    .unwrap_or(info.szDevice.len());
+                let device_name = String::from_utf16_lossy(&info.szDevice[..nul_pos]);
+                let is_primary = (info.monitorInfo.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
+                let index = state.monitors.len();
+                state.monitors.push(MonitorDesc {
+                    device_name,
+                    index,
+                    is_primary,
+                    x: rc.left,
+                    y: rc.top,
+                    width,
+                    height,
+                });
+            }
+            BOOL(1)
+        }
+    }
+
+    let mut state = EnumState {
+        monitors: Vec::new(),
+    };
+    unsafe {
+        let _ = EnumDisplayMonitors(
+            None,
+            None,
+            Some(enum_proc),
+            LPARAM(&mut state as *mut EnumState as isize),
+        );
+    }
+
+    if state.monitors.is_empty() {
+        let vd = virtual_desktop_rect();
+        state.monitors.push(MonitorDesc {
+            device_name: r"\\.\DISPLAY1".to_string(),
+            index: 0,
+            is_primary: true,
+            x: vd.x,
+            y: vd.y,
+            width: vd.width,
+            height: vd.height,
+        });
+    }
+
+    state.monitors
+}
+
+/// Locate the Windows desktop host window, supporting BOTH:
+/// 1. Windows 11 24H2+ raised desktop (SHELLDLL_DefView inside Progman + child WorkerW behind it)
+/// 2. Classic Windows 10 / Windows 11 (<= 23H2) WorkerW sibling behind SHELLDLL_DefView
+pub fn discover_desktop_host() -> Result<DesktopHost> {
+    unsafe {
+        let progman = FindWindowW(w!("Progman"), PCWSTR::null())
+            .context("Failed to locate Windows Progman desktop window")?;
+        if progman.is_invalid() {
+            bail!("Progman handle is invalid");
+        }
+
+        // Trigger Explorer to spawn the background WorkerW layer.
+        // 0xD / 0x1 is required on Windows 11; fallback to 0 / 0 ensures classic Win10 behavior.
+        let mut msg_result: usize = 0;
+        let _ = SendMessageTimeoutW(
+            progman,
+            WM_SPAWN_WORKERW,
+            WPARAM(0x0000_000D),
+            LPARAM(0x0000_0001),
+            SMTO_NORMAL,
+            1000,
+            Some(&mut msg_result),
+        );
+
+        let defview_in_progman =
+            FindWindowExW(Some(progman), None, w!("SHELLDLL_DefView"), PCWSTR::null()).ok();
+
+        if let Some(defview) = defview_in_progman.filter(|h| !h.is_invalid()) {
+            // Windows 11 24H2+ Raised Desktop architecture:
+            // SHELLDLL_DefView remains a direct child of Progman, and Explorer creates a child
+            // WorkerW inside Progman positioned behind SHELLDLL_DefView.
+            let mut workerw_child =
+                FindWindowExW(Some(progman), None, w!("WorkerW"), PCWSTR::null()).ok();
+
+            if workerw_child.as_ref().is_none_or(|h| h.is_invalid()) {
+                // Retry with fallback 0, 0 params if WorkerW child wasn't created on first ping.
+                let _ = SendMessageTimeoutW(
+                    progman,
+                    WM_SPAWN_WORKERW,
+                    WPARAM(0),
+                    LPARAM(0),
+                    SMTO_NORMAL,
+                    1000,
+                    Some(&mut msg_result),
+                );
+                workerw_child =
+                    FindWindowExW(Some(progman), None, w!("WorkerW"), PCWSTR::null()).ok();
+            }
+
+            let progman_ex = GetWindowLongPtrW(progman, GWL_EXSTYLE) as u32;
+            let progman_layered = (progman_ex & WS_EX_LAYERED.0) != 0;
+
+            if let Some(workerw) = workerw_child.filter(|h| !h.is_invalid()) {
+                let worker_ex = GetWindowLongPtrW(workerw, GWL_EXSTYLE) as u32;
+                let worker_layered = (worker_ex & WS_EX_LAYERED.0) != 0;
+
+                // Ensure the child WorkerW stays strictly behind SHELLDLL_DefView so desktop icons
+                // remain crisp, visible, and fully clickable.
+                let _ = SetWindowPos(
+                    workerw,
+                    Some(defview),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_SHOWWINDOW,
+                );
+                let _ = ShowWindow(workerw, SW_SHOWNOACTIVATE);
+
+                log::info!(
+                    "Detected Windows 11 24H2+ raised desktop: Progman={:?} (layered={}), DefView={:?}, ChildWorkerW={:?} (layered={})",
+                    progman.0,
+                    progman_layered,
+                    defview.0,
+                    workerw.0,
+                    worker_layered
+                );
+
+                return Ok(DesktopHost {
+                    parent_hwnd: workerw,
+                    progman_hwnd: progman,
+                    defview_hwnd: Some(defview),
+                    mode: DesktopAttachMode::Win11RaisedDesktop24H2,
+                    parent_is_layered: worker_layered || progman_layered,
+                });
+            }
+
+            log::info!(
+                "Detected Windows 11 24H2+ raised desktop (no child WorkerW yet): attaching behind DefView={:?} inside Progman={:?} (layered={})",
+                defview.0,
+                progman.0,
+                progman_layered
+            );
+
+            return Ok(DesktopHost {
+                parent_hwnd: progman,
+                progman_hwnd: progman,
+                defview_hwnd: Some(defview),
+                mode: DesktopAttachMode::Win11RaisedDesktop24H2,
+                parent_is_layered: progman_layered,
+            });
+        }
+
+        // Classic Windows 10 / Windows 11 (<= 23H2) layout:
+        // Send fallback 0,0 as well to guarantee WorkerW sibling creation, then locate the
+        // top-level WorkerW containing SHELLDLL_DefView and grab the WorkerW directly after it.
+        let _ = SendMessageTimeoutW(
+            progman,
+            WM_SPAWN_WORKERW,
+            WPARAM(0),
+            LPARAM(0),
+            SMTO_NORMAL,
+            1000,
+            Some(&mut msg_result),
+        );
+
+        struct SearchCtx {
+            workerw: Option<HWND>,
+            defview: Option<HWND>,
+        }
+
+        unsafe extern "system" fn find_worker_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
+            unsafe {
+                let ctx = &mut *(lparam.0 as *mut SearchCtx);
+                if let Ok(defview) =
+                    FindWindowExW(Some(hwnd), None, w!("SHELLDLL_DefView"), PCWSTR::null())
+                    && !defview.is_invalid()
+                {
+                    ctx.defview = Some(defview);
+                    if let Ok(sibling) =
+                        FindWindowExW(None, Some(hwnd), w!("WorkerW"), PCWSTR::null())
+                        && !sibling.is_invalid()
+                    {
+                        ctx.workerw = Some(sibling);
+                    }
+                    return BOOL(0);
+                }
+                BOOL(1)
+            }
+        }
+
+        let mut search = SearchCtx {
+            workerw: None,
+            defview: None,
+        };
+        let _ = EnumWindows(
+            Some(find_worker_proc),
+            LPARAM(&mut search as *mut SearchCtx as isize),
+        );
+
+        if let Some(workerw) = search.workerw {
+            let worker_ex = GetWindowLongPtrW(workerw, GWL_EXSTYLE) as u32;
+            let worker_layered = (worker_ex & WS_EX_LAYERED.0) != 0;
+            let _ = ShowWindow(workerw, SW_SHOWNOACTIVATE);
+            log::info!(
+                "Detected Classic WorkerW desktop: WorkerW={:?} (layered={}), DefView={:?}",
+                workerw.0,
+                worker_layered,
+                search.defview.map(|h| h.0)
+            );
+            return Ok(DesktopHost {
+                parent_hwnd: workerw,
+                progman_hwnd: progman,
+                defview_hwnd: search.defview,
+                mode: DesktopAttachMode::ClassicWorkerW,
+                parent_is_layered: worker_layered,
+            });
+        }
+
+        let progman_ex = GetWindowLongPtrW(progman, GWL_EXSTYLE) as u32;
+        log::warn!(
+            "Could not locate WorkerW; falling back to Progman={:?}",
+            progman.0
+        );
+        Ok(DesktopHost {
+            parent_hwnd: progman,
+            progman_hwnd: progman,
+            defview_hwnd: search.defview,
+            mode: DesktopAttachMode::ProgmanFallback,
+            parent_is_layered: (progman_ex & WS_EX_LAYERED.0) != 0,
+        })
+    }
+}
+
+unsafe extern "system" fn wallpaper_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    match msg {
+        WM_ERASEBKGND => LRESULT(1), // Prevent GDI background flicker; wgpu owns every pixel.
+        _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+    }
+}
+
+fn ensure_window_class_registered(hinstance: HINSTANCE) {
+    CLASS_REGISTERED.get_or_init(|| unsafe {
+        let wc = WNDCLASSEXW {
+            cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+            style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,
+            lpfnWndProc: Some(wallpaper_wnd_proc),
+            hInstance: hinstance,
+            lpszClassName: WINDOW_CLASS_NAME,
+            ..Default::default()
+        };
+        let _ = RegisterClassExW(&wc);
+        true
+    });
+}
+
+/// Create a desktop-attached wallpaper window covering `(screen_x, screen_y, width, height)` in
+/// virtual desktop coordinates, strictly behind desktop icons and excluded from Taskbar / Alt+Tab.
+pub fn create_wallpaper_window(
+    host: &DesktopHost,
+    monitor_name: String,
+    screen_x: i32,
+    screen_y: i32,
+    width: u32,
+    height: u32,
+) -> Result<WallpaperWindow> {
+    unsafe {
+        let hmodule = GetModuleHandleW(None).context("GetModuleHandleW failed")?;
+        let hinstance = HINSTANCE(hmodule.0);
+        ensure_window_class_registered(hinstance);
+
+        // Convert screen coordinates into parent-relative client coordinates.
+        // Handles negative monitor coordinates (monitors left/above primary) automatically.
+        let mut origin = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        let _ = ScreenToClient(host.parent_hwnd, &mut origin);
+
+        let ex_style = WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW | WS_EX_TRANSPARENT;
+        let initial_style = WS_POPUP | WS_CLIPSIBLINGS;
+
+        let hwnd = CreateWindowExW(
+            ex_style,
+            WINDOW_CLASS_NAME,
+            w!("LumenWall Surface"),
+            initial_style,
+            origin.x,
+            origin.y,
+            width as i32,
+            height as i32,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .context("CreateWindowExW failed for wallpaper surface")?;
+
+        // Reparent into the desktop host (WorkerW or Progman) and apply child style so it
+        // survives Win+D (Show Desktop), stays out of Alt+Tab/Taskbar, and never steals focus.
+        let _ = SetParent(hwnd, Some(host.parent_hwnd));
+
+        let child_style = (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS).0 as isize;
+        let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, child_style);
+
+        // Preserve layered check compatibility on Win11 24H2+ raised desktop if parent is layered.
+        let mut final_ex = ex_style;
+        if host.mode == DesktopAttachMode::Win11RaisedDesktop24H2 && host.parent_is_layered {
+            // Check whether parent WorkerW/Progman uses WS_EX_LAYERED; keep icons crisp above us.
+            let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if (current_ex & WS_EX_LAYERED.0) != 0 {
+                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+            }
+            final_ex = WINDOW_EX_STYLE(final_ex.0);
+        }
+        let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, final_ex.0 as isize);
+
+        // Enforce strict Z-order behind desktop icons (SHELLDLL_DefView).
+        let insert_after = if host.parent_hwnd == host.progman_hwnd {
+            host.defview_hwnd.unwrap_or(HWND_BOTTOM)
+        } else {
+            HWND_BOTTOM
+        };
+
+        let _ = SetWindowPos(
+            hwnd,
+            Some(insert_after),
+            origin.x,
+            origin.y,
+            width as i32,
+            height as i32,
+            SWP_NOACTIVATE | SWP_SHOWWINDOW,
+        );
+
+        // On Win11 24H2+, re-assert that child WorkerW stays below SHELLDLL_DefView inside Progman.
+        if host.mode == DesktopAttachMode::Win11RaisedDesktop24H2
+            && host.parent_hwnd != host.progman_hwnd
+            && let Some(defview) = host.defview_hwnd
+        {
+            let _ = SetWindowPos(
+                host.parent_hwnd,
+                Some(defview),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+
+        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+
+        if let Ok(mut list) = TRACKED_WINDOWS.lock() {
+            list.push(hwnd.0 as isize);
+        }
+
+        log::info!(
+            "Created desktop wallpaper window {:?} for '{}' at screen ({},{}) -> client ({},{}) size {}x{} [mode: {}]",
+            hwnd.0,
+            monitor_name,
+            screen_x,
+            screen_y,
+            origin.x,
+            origin.y,
+            width,
+            height,
+            host.mode.label()
+        );
+
+        Ok(WallpaperWindow {
+            hwnd,
+            hinstance,
+            screen_x,
+            screen_y,
+            width,
+            height,
+        })
+    }
+}
+
+/// Non-blocking Win32 message pump for tray-icon + wallpaper windows.
+pub fn pump_win32_messages() {
+    unsafe {
+        let mut msg = MSG::default();
+        while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            let _ = TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}
+
+/// Non-intrusive global cursor position via `GetCursorPos` (screen pixels).
+pub fn cursor_position() -> Option<(i32, i32)> {
+    unsafe {
+        let mut pt = POINT::default();
+        if GetCursorPos(&mut pt).is_ok() {
+            Some((pt.x, pt.y))
+        } else {
+            None
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy)]
+pub struct ProcessMemoryStats {
+    pub working_set_mb: f64,
+    pub private_mb: f64,
+}
+
+/// Measure current process Working Set and Private Bytes (Commit) in MB via `GetProcessMemoryInfo`.
+pub fn current_process_memory_stats() -> ProcessMemoryStats {
+    unsafe {
+        let proc: HANDLE = GetCurrentProcess();
+        let mut counters = PROCESS_MEMORY_COUNTERS_EX::default();
+        counters.cb = std::mem::size_of::<PROCESS_MEMORY_COUNTERS_EX>() as u32;
+        if GetProcessMemoryInfo(
+            proc,
+            &mut counters as *mut PROCESS_MEMORY_COUNTERS_EX as *mut _,
+            counters.cb,
+        )
+        .is_ok()
+        {
+            ProcessMemoryStats {
+                working_set_mb: counters.WorkingSetSize as f64 / (1024.0 * 1024.0),
+                private_mb: counters.PrivateUsage as f64 / (1024.0 * 1024.0),
+            }
+        } else {
+            ProcessMemoryStats {
+                working_set_mb: 0.0,
+                private_mb: 0.0,
+            }
+        }
+    }
+}
+
+/// Measure current process working set RAM in megabytes via `GetProcessMemoryInfo`.
+pub fn current_process_ram_mb() -> f64 {
+    current_process_memory_stats().working_set_mb
+}
+
+/// Hint Windows memory manager to trim cold initialization / shader-compiler pages when entering pause.
+pub fn trim_working_set() {
+    unsafe {
+        let _ = EmptyWorkingSet(GetCurrentProcess());
+    }
+}
+
+/// Suppress unused warnings for `WINDOW_STYLE` imports if any.
+#[allow(dead_code)]
+fn _keep_types(_: WINDOW_STYLE) {}
