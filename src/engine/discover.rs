@@ -951,6 +951,38 @@ fn purge_legacy_lowres_discover_cache(cache_dir: &Path) {
     });
 }
 
+/// Translate raw `ureq` transport / HTTP status errors into calm, human-friendly messages
+/// so internal Rust debug strings never leak into user-facing UI banners.
+pub fn friendly_network_error(err: &ureq::Error) -> String {
+    match err {
+        ureq::Error::StatusCode(429) => {
+            "Catalog is temporarily rate-limited. Wait a moment and click Retry.".to_string()
+        }
+        ureq::Error::StatusCode(500..=599) => {
+            "Wallpaper catalog is temporarily unavailable (server error). Please click Retry in a moment.".to_string()
+        }
+        ureq::Error::StatusCode(404) => {
+            "This wallpaper or catalog page is no longer available.".to_string()
+        }
+        ureq::Error::StatusCode(code) => {
+            format!("Catalog returned an unexpected response (HTTP {code}). Please try again.")
+        }
+        ureq::Error::Timeout(_) => {
+            "Connection timed out. Check your internet connection and click Retry.".to_string()
+        }
+        ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => {
+            "Unable to connect — you appear to be offline or the catalog is unreachable.".to_string()
+        }
+        ureq::Error::Tls(_) => {
+            "Secure connection failed. Check your system clock or network proxy and try again.".to_string()
+        }
+        ureq::Error::Io(_) => {
+            "Network connection was interrupted. Please check your connection and click Retry.".to_string()
+        }
+        _ => "Unable to reach the wallpaper catalog right now. Please check your connection and click Retry.".to_string(),
+    }
+}
+
 /// Fetch a page of live wallpapers from `motionbgs.com` (category, search, or explicit `next_page_url`).
 pub fn fetch_discover_page(url: &str) -> Result<DiscoverPage> {
     let agent = build_http_agent(20);
@@ -968,13 +1000,17 @@ pub fn fetch_discover_page(url: &str) -> Result<DiscoverPage> {
             });
         }
         Err(err) => {
-            return Err(err).with_context(|| format!("Unable to reach Discover catalog ({url})"));
+            log::warn!("Discover catalog request failed ({url}): {err}");
+            bail!("{}", friendly_network_error(&err));
         }
     };
     let html = resp
         .body_mut()
         .read_to_string()
-        .context("Failed to read Discover catalog response")?;
+        .map_err(|err| {
+            log::warn!("Discover catalog response read failed ({url}): {err}");
+            anyhow::anyhow!("Connection interrupted while loading wallpapers. Click Retry to try again.")
+        })?;
     let page = parse_motionbgs_listing_html(&html);
     Ok(page)
 }
@@ -1248,7 +1284,10 @@ where
         .header("User-Agent", USER_AGENT)
         .header("Referer", referer)
         .call()
-        .context("Failed to start wallpaper download")?;
+        .map_err(|err| {
+            log::warn!("Discover stream request failed ({url}): {err}");
+            anyhow::anyhow!("{}", friendly_network_error(&err))
+        })?;
 
     let stream_total = resp
         .headers()
@@ -1487,8 +1526,7 @@ where
         return Ok(());
     }
 
-    std::fs::create_dir_all(out_dir)
-        .with_context(|| format!("Failed to create {}", out_dir.display()))?;
+    crate::config::check_destination_writable_and_space(out_dir, 64 * 1024 * 1024)?;
 
     let stem = sanitize_filename_stem(&item.title, "Live_Wallpaper");
     let mut dest_path = out_dir.join(format!("{stem} [discover_{}].mp4", item.id));
@@ -1785,6 +1823,27 @@ mod tests {
         let page = parse_motionbgs_listing_html(no_results_html);
         assert!(page.items.is_empty(), "suggestion grid must not be shown as search results");
         assert!(page.next_page_url.is_none());
+    }
+
+    #[test]
+    fn formats_offline_dns_500_and_malformed_html_cleanly() {
+        let offline = friendly_network_error(&ureq::Error::HostNotFound);
+        assert!(offline.contains("offline") && !offline.contains("ureq"));
+        let srv = friendly_network_error(&ureq::Error::StatusCode(503));
+        assert!(srv.contains("server error") && !srv.contains("StatusCode"));
+        let rate = friendly_network_error(&ureq::Error::StatusCode(429));
+        assert!(rate.contains("rate-limited"));
+
+        // Malformed / truncated / garbage HTML must never panic and returns empty cleanly
+        for bad in [
+            "",
+            "<html><div class=tmb><a href=/broken",
+            "<<<not html at all>>> \0 \u{FFFD}",
+            "<main><div class=tmb><a href=\"/x\"><img src=\"/media/\"></a></div></main>",
+        ] {
+            let p = parse_motionbgs_listing_html(bad);
+            assert!(p.items.is_empty());
+        }
     }
 
     #[test]

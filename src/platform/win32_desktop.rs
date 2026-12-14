@@ -12,6 +12,9 @@ use windows::Win32::Foundation::{
     COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, STILL_ACTIVE,
     WPARAM,
 };
+use windows::Win32::Graphics::Dwm::{
+    DWMWA_CAPTION_COLOR, DWMWA_USE_IMMERSIVE_DARK_MODE, DwmSetWindowAttribute,
+};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, InvalidateRect, MONITORINFO,
     MONITORINFOEXW, RDW_ALLCHILDREN, RDW_ERASE, RDW_FRAME, RDW_INVALIDATE, RDW_UPDATENOW,
@@ -38,14 +41,14 @@ use windows::Win32::UI::WindowsAndMessaging::{
     GWL_EXSTYLE, GWL_STYLE, GetClientRect, GetCursorPos, GetParent,
     GetSystemMetrics, GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_BOTTOM, IsIconic,
     IsWindow, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW,
-    RegisterClassExW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE,
-    SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetForegroundWindow,
-    SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
-    SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE, WM_ERASEBKGND,
-    WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
+    RegisterClassExW, RegisterWindowMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
+    SPIF_SENDCHANGE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE,
+    SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
+    SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WNDCLASSEXW, WS_CHILD, WS_CLIPSIBLINGS,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
 
@@ -53,6 +56,9 @@ const WINDOW_CLASS_NAME: PCWSTR = w!("OurWallpaperSurfaceHost");
 const WM_SPAWN_WORKERW: u32 = 0x052C;
 
 static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
+static DESKTOP_REATTACH_SIGNAL: AtomicBool = AtomicBool::new(false);
+static TRAY_REBUILD_SIGNAL: AtomicBool = AtomicBool::new(false);
 static TRACKED_WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CLEANED_UP: AtomicBool = AtomicBool::new(false);
@@ -745,14 +751,65 @@ pub fn discover_desktop_host() -> Result<DesktopHost> {
     }
 }
 
+/// Consume a real-time shell event signal (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`, or `TaskbarCreated`)
+/// requesting immediate monitor topology / desktop-host re-verification.
+pub fn take_desktop_reattach_signal() -> bool {
+    DESKTOP_REATTACH_SIGNAL.swap(false, Ordering::AcqRel)
+}
+
+/// Consume a `TaskbarCreated` (`explorer.exe` restart) signal requesting System Tray reconstruction.
+pub fn take_tray_rebuild_signal() -> bool {
+    TRAY_REBUILD_SIGNAL.swap(false, Ordering::AcqRel)
+}
+
+fn taskbar_created_msg() -> u32 {
+    *TASKBAR_CREATED_MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
+/// Apply native Windows 11 dark immersive titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`) and
+/// obsidian caption color (`#080B11`) to a top-level window matched by exact title.
+pub fn apply_dark_titlebar_to_window(title: &str) {
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr()))
+            && !hwnd.is_invalid()
+        {
+            let dark: u32 = 1;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_USE_IMMERSIVE_DARK_MODE,
+                &dark as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+            // COLORREF is 0x00BBGGRR -> RGB(8, 11, 17) deep obsidian matching BG_LEFT_RAIL.
+            let caption_color: u32 = 0x0011_0B08;
+            let _ = DwmSetWindowAttribute(
+                hwnd,
+                DWMWA_CAPTION_COLOR,
+                &caption_color as *const u32 as *const c_void,
+                std::mem::size_of::<u32>() as u32,
+            );
+        }
+    }
+}
+
 unsafe extern "system" fn wallpaper_wnd_proc(
     hwnd: HWND,
     msg: u32,
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> LRESULT {
+    let tb_msg = taskbar_created_msg();
+    if tb_msg != 0 && msg == tb_msg {
+        DESKTOP_REATTACH_SIGNAL.store(true, Ordering::Release);
+        TRAY_REBUILD_SIGNAL.store(true, Ordering::Release);
+    }
     match msg {
         WM_ERASEBKGND => LRESULT(1), // Prevent GDI background flicker; wgpu owns every pixel.
+        WM_DISPLAYCHANGE | WM_DPICHANGED => {
+            DESKTOP_REATTACH_SIGNAL.store(true, Ordering::Release);
+            unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+        }
         _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
     }
 }

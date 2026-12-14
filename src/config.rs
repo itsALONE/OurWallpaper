@@ -509,6 +509,42 @@ impl AppConfig {
         self.sync_wallpapers_folder_in(&dir)
     }
 
+    /// Cleanly transition the wallpaper library when the user switches `wallpapers_dir` from
+    /// `old_dir` to `new_dir`: prunes entries that lived inside `old_dir` (while keeping external
+    /// files outside `old_dir`), falls back active selections to `starfield_nebula` if pruned,
+    /// and registers wallpapers inside `new_dir`.
+    pub fn switch_wallpapers_dir(&mut self, old_dir: &Path, new_dir: &Path) -> bool {
+        let old_key = normalize_path_key(&old_dir.to_string_lossy());
+        let new_key = normalize_path_key(&new_dir.to_string_lossy());
+        let mut changed = false;
+
+        if !old_key.is_empty() && old_key != new_key {
+            let old_prefix = format!("{}\\", old_key.trim_end_matches('\\'));
+            let mut removed_ids = HashSet::new();
+            self.custom_wallpapers.retain(|cw| {
+                let p_key = normalize_path_key(&cw.path);
+                let in_old = p_key.starts_with(&old_prefix);
+                if in_old {
+                    removed_ids.insert(cw.id.clone());
+                    changed = true;
+                }
+                !in_old
+            });
+            if !removed_ids.is_empty() {
+                self.per_monitor_wallpapers
+                    .retain(|_, v| !removed_ids.contains(v));
+                if removed_ids.contains(&self.active_wallpaper) {
+                    self.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
+                }
+            }
+        }
+
+        if self.sync_wallpapers_folder_in(new_dir) {
+            changed = true;
+        }
+        changed
+    }
+
     pub fn sync_wallpapers_folder_in(&mut self, dir: &Path) -> bool {
         let mut changed = false;
 
@@ -909,6 +945,85 @@ fn friendly_name_from_path(path: &Path) -> String {
     }
 }
 
+/// Query available free bytes on the volume containing `dir` via Win32 `GetDiskFreeSpaceExW`.
+pub fn available_disk_space_bytes(dir: &Path) -> Option<u64> {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lp_directory_name: *const u16,
+            lp_free_bytes_available_to_caller: *mut u64,
+            lp_total_number_of_bytes: *mut u64,
+            lp_total_number_of_free_bytes: *mut u64,
+        ) -> i32;
+    }
+
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .to_string_lossy()
+        .encode_utf16()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free_avail = 0u64;
+    let mut total = 0u64;
+    let mut total_free = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(wide.as_ptr(), &mut free_avail, &mut total, &mut total_free)
+    };
+    if ok != 0 { Some(free_avail) } else { None }
+}
+
+/// Verify that `dir` can be created/written and has at least `min_bytes` of free disk space,
+/// returning a calm, actionable user-facing error instead of raw OS error codes.
+pub fn check_destination_writable_and_space(dir: &Path, min_bytes: u64) -> Result<()> {
+    if let Err(err) = std::fs::create_dir_all(dir) {
+        anyhow::bail!(
+            "Cannot access your Wallpapers folder ({}). Choose a writable folder in Settings ({}).",
+            dir.display(),
+            friendly_io_error_hint(&err)
+        );
+    }
+
+    if let Some(free) = available_disk_space_bytes(dir)
+        && free < min_bytes
+    {
+        let need_mb = (min_bytes as f64) / (1024.0 * 1024.0);
+        let free_mb = (free as f64) / (1024.0 * 1024.0);
+        anyhow::bail!(
+            "Not enough free disk space in your Wallpapers folder ({free_mb:.0} MB free, need at least {need_mb:.0} MB). Free up space or pick another drive in Settings."
+        );
+    }
+
+    let probe = dir.join(format!(
+        ".ourwallpaper_write_probe_{}_{}.tmp",
+        std::process::id(),
+        ATOMIC_WRITE_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    match std::fs::File::create(&probe) {
+        Ok(f) => {
+            drop(f);
+            let _ = std::fs::remove_file(&probe);
+            Ok(())
+        }
+        Err(err) => {
+            anyhow::bail!(
+                "Cannot write to your Wallpapers folder ({}). Choose a writable folder in Settings ({}).",
+                dir.display(),
+                friendly_io_error_hint(&err)
+            );
+        }
+    }
+}
+
+fn friendly_io_error_hint(err: &std::io::Error) -> &'static str {
+    match err.kind() {
+        std::io::ErrorKind::PermissionDenied => "permission denied",
+        std::io::ErrorKind::NotFound => "path not found",
+        std::io::ErrorKind::StorageFull => "disk is full",
+        std::io::ErrorKind::ReadOnlyFilesystem => "drive is read-only",
+        _ => "folder is not writable",
+    }
+}
+
 /// Preserve a corrupted `config.toml` as `<name>.corrupt.bak` before falling back to defaults.
 fn backup_corrupt_config(path: &Path) {
     let bak = path.with_extension("toml.corrupt.bak");
@@ -1100,5 +1215,61 @@ mod tests {
             normalize_path_key(r"C:/Wallpapers/Кот/Äpfel.MP4"),
             normalize_path_key(r"c:\wallpapers\кот\äpfel.mp4")
         );
+    }
+
+    #[test]
+    fn switching_wallpapers_dir_prunes_old_folder_and_syncs_new_folder_cleanly() {
+        let base = std::env::temp_dir().join(format!(
+            "ourwallpaper_switch_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let dir_a = base.join("folder_a");
+        let dir_b = base.join("folder_b");
+        let external = base.join("external");
+        std::fs::create_dir_all(&dir_a).unwrap();
+        std::fs::create_dir_all(&dir_b).unwrap();
+        std::fs::create_dir_all(&external).unwrap();
+
+        let vid_a = dir_a.join("Clip_A.mp4");
+        let vid_b = dir_b.join("Clip_B.mp4");
+        let vid_ext = external.join("External_Pick.mp4");
+        std::fs::write(&vid_a, vec![1u8; 4096]).unwrap();
+        std::fs::write(&vid_b, vec![2u8; 8192]).unwrap();
+        std::fs::write(&vid_ext, vec![3u8; 4096]).unwrap();
+
+        let mut cfg = AppConfig::default();
+        assert!(cfg.sync_wallpapers_folder_in(&dir_a));
+        cfg.custom_wallpapers.push(CustomWallpaper {
+            id: deterministic_file_wallpaper_id(&vid_ext.to_string_lossy()),
+            name: "External Pick".to_string(),
+            kind: CustomWallpaperKind::Video,
+            path: vid_ext.to_string_lossy().to_string(),
+            description: "Local".to_string(),
+            video_width: None,
+            video_height: None,
+            video_fps: None,
+            file_size_bytes: Some(4096),
+        });
+        cfg.active_wallpaper = cfg.custom_wallpapers[0].id.clone();
+
+        // Switch folder_a -> folder_b: Clip_A pruned, active resets to default, Clip_B synced, External preserved
+        assert!(cfg.switch_wallpapers_dir(&dir_a, &dir_b));
+        assert_eq!(cfg.active_wallpaper, DEFAULT_WALLPAPER_ID);
+        assert!(cfg.custom_wallpapers.iter().any(|w| w.name == "Clip B"));
+        assert!(cfg.custom_wallpapers.iter().any(|w| w.name == "External Pick"));
+        assert!(!cfg.custom_wallpapers.iter().any(|w| w.name == "Clip A"));
+        assert_eq!(folder_video_stats(&dir_b), (1, 8192));
+
+        // Switch back folder_b -> folder_a
+        assert!(cfg.switch_wallpapers_dir(&dir_b, &dir_a));
+        assert!(cfg.custom_wallpapers.iter().any(|w| w.name == "Clip A"));
+        assert!(!cfg.custom_wallpapers.iter().any(|w| w.name == "Clip B"));
+
+        // Disk space & write probe sanity
+        assert!(check_destination_writable_and_space(&dir_a, 1024).is_ok());
+        assert!(check_destination_writable_and_space(&dir_a, u64::MAX / 2).is_err());
+
+        let _ = std::fs::remove_dir_all(&base);
     }
 }

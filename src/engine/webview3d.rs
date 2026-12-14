@@ -281,6 +281,10 @@ impl Drop for LocalWebAssetServer {
 }
 
 fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
+    // On Windows Winsock, accepted sockets inherit the listener's non-blocking flag (`FIONBIO`).
+    // Switch explicitly back to blocking mode so `read_line` obeys our read/write timeouts instead
+    // of spuriously failing with `WouldBlock` and sending TCP RST (10053) to WebView2.
+    let _ = stream.set_nonblocking(false);
     let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
 

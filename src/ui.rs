@@ -26,8 +26,8 @@ use crate::engine::youtube::{
 };
 use crate::ipc::{DaemonTelemetry, IpcRequest, IpcResponse, send_request};
 use crate::platform::win32_desktop::{
-    MonitorDesc, bring_window_to_foreground, enumerate_monitors, inspect_window_by_title,
-    primary_monitor_bounds, virtual_desktop_rect,
+    MonitorDesc, apply_dark_titlebar_to_window, bring_window_to_foreground, enumerate_monitors,
+    inspect_window_by_title, primary_monitor_bounds, virtual_desktop_rect,
 };
 use crate::tray::generate_app_icon_rgba;
 use anyhow::{Result, bail};
@@ -334,6 +334,7 @@ fn apply_studio_theme(ctx: &egui::Context) {
 
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 44);
     visuals.selection.stroke = Stroke::new(1.0, ACCENT_CYAN);
+    visuals.interact_cursor = Some(CursorIcon::PointingHand);
 
     ctx.set_visuals(visuals);
 }
@@ -892,6 +893,7 @@ struct ControlPanelApp {
     discover_active_query: String,
     discover_items: Vec<DiscoverItem>,
     discover_next_page: Option<String>,
+    discover_failed_next_page: Option<String>,
     discover_loading: bool,
     discover_loading_more: bool,
     discover_error: Option<String>,
@@ -1031,6 +1033,7 @@ impl ControlPanelApp {
             discover_active_query: String::new(),
             discover_items: Vec::new(),
             discover_next_page: None,
+            discover_failed_next_page: None,
             discover_loading: false,
             discover_loading_more: false,
             discover_error: None,
@@ -1537,11 +1540,13 @@ impl ControlPanelApp {
         self.discover_error = None;
         if append {
             self.discover_loading_more = true;
+            self.discover_failed_next_page = Some(url.clone());
         } else {
             self.discover_loading = true;
             self.discover_loading_more = false;
             self.discover_items.clear();
             self.discover_next_page = None;
+            self.discover_failed_next_page = None;
             for failed_id in self.discover_thumbs_failed.drain() {
                 self.discover_thumbs_queued.remove(&failed_id);
             }
@@ -1646,6 +1651,7 @@ impl ControlPanelApp {
             match res {
                 Ok(page) => {
                     self.discover_error = None;
+                    self.discover_failed_next_page = None;
                     if append {
                         let mut existing: HashSet<String> =
                             self.discover_items.iter().map(|i| i.id.clone()).collect();
@@ -1662,6 +1668,9 @@ impl ControlPanelApp {
                 }
                 Err(err) => {
                     self.discover_error = Some(err);
+                    if !append {
+                        self.discover_failed_next_page = None;
+                    }
                 }
             }
         }
@@ -3550,7 +3559,7 @@ impl ControlPanelApp {
                             .color(TEXT_MUTED),
                         );
                         ui.add_space(12.0);
-                        ui.horizontal(|ui| {
+                        ui.horizontal_wrapped(|ui| {
                             if self.discover_4k_only
                                 && ui.button("Turn Off 4K Only").clicked()
                             {
@@ -3709,13 +3718,20 @@ impl ControlPanelApp {
                 self.request_discover_page(ui.ctx(), url, false);
             }
         } else if trigger_retry {
-            let url = if self.discover_active_query.is_empty() {
-                self.discover_category
-                    .page_url_with_4k_filter(1, self.discover_4k_only)
+            if let Some(failed_next) = self.discover_failed_next_page.clone()
+                && !self.discover_items.is_empty()
+            {
+                // Preserve already-loaded cards and retry only the failed `Load More` page.
+                self.request_discover_page(ui.ctx(), failed_next, true);
             } else {
-                search_url(&self.discover_active_query)
-            };
-            self.request_discover_page(ui.ctx(), url, false);
+                let url = if self.discover_active_query.is_empty() {
+                    self.discover_category
+                        .page_url_with_4k_filter(1, self.discover_4k_only)
+                } else {
+                    search_url(&self.discover_active_query)
+                };
+                self.request_discover_page(ui.ctx(), url, false);
+            }
         } else if let Some(next_url) = trigger_load_more {
             self.request_discover_page(ui.ctx(), next_url, true);
         } else if let Some(cancel_id) = clicked_cancel_id
@@ -4157,11 +4173,13 @@ impl ControlPanelApp {
 
                 ui.add_space(12.0);
                 ui.horizontal_wrapped(|ui| {
+                    let save_path_str = save_dir.display().to_string();
                     ui.label(
-                        RichText::new(format!("Saving to: {}", save_dir.display()))
+                        RichText::new(format!("Saving to: {save_path_str}"))
                             .font(FontId::proportional(11.0))
                             .color(TEXT_MUTED),
-                    );
+                    )
+                    .on_hover_text(&save_path_str);
                     if ui
                         .small_button(RichText::new("Open Folder").size(11.0))
                         .clicked()
@@ -4795,11 +4813,16 @@ impl ControlPanelApp {
                 );
                 ui.add_space(6.0);
                 let active_dir = self.local_config.resolved_wallpapers_dir();
-                ui.label(
-                    RichText::new(active_dir.display().to_string())
-                        .font(FontId::proportional(12.0))
-                        .color(ACCENT_CYAN),
-                );
+                let active_dir_str = active_dir.display().to_string();
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(&active_dir_str)
+                            .font(FontId::proportional(12.0))
+                            .color(ACCENT_CYAN),
+                    )
+                    .wrap(),
+                )
+                .on_hover_text(&active_dir_str);
                 ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
@@ -4810,6 +4833,19 @@ impl ControlPanelApp {
                     {
                         self.local_config.wallpapers_dir =
                             Some(folder.to_string_lossy().to_string());
+                        let _ = self.local_config.switch_wallpapers_dir(&active_dir, &folder);
+                        self.folder_stats = self.local_config.wallpapers_folder_stats();
+                        let valid_ids: HashSet<&str> = self
+                            .local_config
+                            .custom_wallpapers
+                            .iter()
+                            .map(|w| w.id.as_str())
+                            .chain(BUILTIN_SHADERS.iter().map(|s| s.id))
+                            .collect();
+                        self.thumbnails.retain(|id, _| valid_ids.contains(id.as_str()));
+                        self.video_thumb_in_flight
+                            .retain(|id| valid_ids.contains(id.as_str()));
+                        self.queue_missing_video_thumbnails();
                         dirty = true;
                     }
 
@@ -5070,6 +5106,7 @@ impl eframe::App for ControlPanelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if !self.focused_once {
             self.focused_once = true;
+            apply_dark_titlebar_to_window(CONTROL_PANEL_TITLE);
             bring_window_to_foreground(CONTROL_PANEL_TITLE);
         }
 

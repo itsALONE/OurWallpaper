@@ -205,6 +205,20 @@ impl SystemTray {
             .set_text(if paused { "Resume Wallpaper" } else { "Pause Wallpaper" });
     }
 
+    /// Keep the System Tray hover tooltip synced with active wallpaper name and pause state.
+    pub fn set_status_tooltip(&self, active_name: &str, paused: bool, pause_reason: &str) {
+        let tip = if paused {
+            if pause_reason.is_empty() {
+                "OurWallpaper — Paused".to_string()
+            } else {
+                format!("OurWallpaper — Paused ({})", truncate_menu_label(pause_reason, 48))
+            }
+        } else {
+            format!("OurWallpaper — {}", truncate_menu_label(active_name, 52))
+        };
+        let _ = self._tray.set_tooltip(Some(tip));
+    }
+
     pub fn set_startup_checked(&self, checked: bool) {
         self.item_startup.set_checked(checked);
     }

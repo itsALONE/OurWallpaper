@@ -845,6 +845,117 @@ pub fn run_chaos_torture_suite() -> Result<()> {
     println!("  [2D] Delete-While-Playing stress across Video, GLB & WebView2 completed");
 
     // Cleanly stop daemon before Pillar 3 & Pillar 4
+    // 2E. Round 3 Live Storage Folder Switch (`Change Folder`), Rapid Speed/Fit/Brightness Sweep,
+    //     Offline Friendly Error Check, & Windows Startup Registry Round-Trip (Exact Prior Restore)
+    {
+        // Live storage folder switch via real IPC
+        let folder_b = temp_dir.join("storage_folder_b");
+        std::fs::create_dir_all(&folder_b)?;
+        let vid_b = folder_b.join("FolderSwitchClip.mp4");
+        std::fs::copy(&video_path, &vid_b)?;
+        if let Ok(IpcResponse::Status { telemetry }) = send_request(IpcRequest::GetStatus) {
+            let orig_dir = telemetry.config.wallpapers_dir.clone();
+            let mut switched_cfg = telemetry.config.clone();
+            switched_cfg.wallpapers_dir = Some(folder_b.to_string_lossy().to_string());
+            let _ = send_request(IpcRequest::UpdateConfig {
+                config: switched_cfg.clone(),
+            });
+            if let Ok(IpcResponse::Status { telemetry: after_sw }) =
+                send_request(IpcRequest::GetStatus)
+            {
+                let has_b = after_sw
+                    .config
+                    .custom_wallpapers
+                    .iter()
+                    .any(|w| w.name == "FolderSwitchClip");
+                let (cnt, bytes) = after_sw.config.wallpapers_folder_stats();
+                if !has_b || cnt != 1 || bytes == 0 {
+                    failures.push(format!(
+                        "Pillar 2E: Storage folder switch failed live sync (has_b={has_b}, stats=({cnt},{bytes}))"
+                    ));
+                }
+            }
+            // Restore original folder cleanly
+            let mut restore_cfg = switched_cfg;
+            restore_cfg.wallpapers_dir = orig_dir;
+            let _ = send_request(IpcRequest::UpdateConfig {
+                config: restore_cfg,
+            });
+        }
+
+        // Rapid live Playback Speed (0.25x <-> 2.0x) + Fit Mode + Brightness sweep on playing video
+        let _ = send_request(IpcRequest::SetWallpaper {
+            monitor: None,
+            wallpaper_id: id_video.clone(),
+        });
+        std::thread::sleep(Duration::from_millis(250));
+        let vf_start = match send_request(IpcRequest::GetStatus) {
+            Ok(IpcResponse::Status { telemetry }) => telemetry.video_frames_rendered,
+            _ => 0,
+        };
+        if let Ok(IpcResponse::Status { telemetry }) = send_request(IpcRequest::GetStatus) {
+            let mut cfg = telemetry.config;
+            for (spd, fit, br) in [
+                (0.25f32, VideoScaling::Fit, 0.35f32),
+                (2.00, VideoScaling::Stretch, 0.85),
+                (0.50, VideoScaling::Fill, 0.50),
+                (1.00, VideoScaling::Fill, 1.00),
+            ] {
+                cfg.playback_speed = spd;
+                cfg.video_scaling = fit;
+                cfg.brightness = br;
+                let _ = send_request(IpcRequest::UpdateConfig {
+                    config: cfg.clone(),
+                });
+                std::thread::sleep(Duration::from_millis(160));
+            }
+        }
+        let vf_end = match send_request(IpcRequest::GetStatus) {
+            Ok(IpcResponse::Status { telemetry }) => telemetry.video_frames_rendered,
+            _ => 0,
+        };
+        if vf_end <= vf_start {
+            failures.push(format!(
+                "Pillar 2E: Video stalled during rapid speed/fit/brightness sweep ({vf_start}->{vf_end})"
+            ));
+        }
+
+        // Offline / unreachable host must return calm human-friendly message (never raw ureq debug text)
+        match fetch_discover_page("https://nonexistent.ourwallpaper-offline.invalid/") {
+            Ok(_) => failures.push("Pillar 2E: Offline invalid host unexpectedly succeeded".to_string()),
+            Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("ureq") || msg.contains("StatusCode(") || msg.contains("Os {") {
+                    failures.push(format!(
+                        "Pillar 2E: Offline error leaked raw technical debug text: {msg}"
+                    ));
+                }
+            }
+        }
+
+        // Windows Startup registry round-trip (always restoring user's exact prior value!)
+        let prior_startup = crate::platform::startup::read_start_with_windows_command();
+        let startup_res = (|| -> Result<()> {
+            crate::platform::startup::set_start_with_windows(true)?;
+            if !crate::platform::startup::is_start_with_windows_enabled() {
+                bail!("Startup registry did not read back as enabled");
+            }
+            crate::platform::startup::set_start_with_windows(false)?;
+            if crate::platform::startup::is_start_with_windows_enabled() {
+                bail!("Startup registry did not read back as disabled");
+            }
+            Ok(())
+        })();
+        let _ = crate::platform::startup::write_start_with_windows_command(prior_startup.as_deref());
+        if let Err(err) = startup_res {
+            failures.push(format!("Pillar 2E: Windows Startup registry round-trip failed: {err}"));
+        }
+        println!(
+            "  [2E] Folder switch, rapid speed/fit sweep (+{} video frames), offline error UX & startup registry round-trip passed",
+            vf_end.saturating_sub(vf_start)
+        );
+    }
+
     // Leave a WebView2 scene active at shutdown to verify exit tears down the Edge browser process tree.
     if let Ok(IpcResponse::Imported { .. }) = send_request(IpcRequest::ImportVideo {
         name: "Exit WebView2".to_string(),

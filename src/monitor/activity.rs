@@ -43,6 +43,76 @@ impl ActivityDecision {
     }
 }
 
+/// Coordinates user manual `Pause / Resume` (from System Tray or IPC) with Smart Auto-Pause
+/// (`Fullscreen`, `Maximized`, `Battery / Power Saver`) so manual Resume never fights auto-pause
+/// and the tray label always reflects the true effective engine state.
+#[derive(Debug, Default, Clone)]
+pub struct PauseStateMachine {
+    manual_paused: bool,
+    suppressed_auto_reason: Option<String>,
+}
+
+impl PauseStateMachine {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Clear manual pause (e.g., when the user actively applies a new wallpaper).
+    pub fn clear_manual_pause(&mut self) {
+        self.manual_paused = false;
+    }
+
+    /// Toggle pause state from Tray or IPC:
+    /// - If currently paused (manually OR by auto-pause), resume immediately (suppressing the
+    ///   active auto-pause condition until it clears and triggers fresh).
+    /// - If currently active, enter manual pause.
+    pub fn toggle(&mut self, auto_pause_all: bool, auto_reason: &str) -> bool {
+        let (currently_paused, _) = self.evaluate(auto_pause_all, auto_reason);
+        if currently_paused {
+            self.manual_paused = false;
+            if auto_pause_all && !auto_reason.is_empty() {
+                self.suppressed_auto_reason = Some(auto_reason.to_string());
+            }
+            false
+        } else {
+            self.manual_paused = true;
+            self.suppressed_auto_reason = None;
+            true
+        }
+    }
+
+    /// Explicitly set manual pause state (used by `IpcRequest::SetPaused`).
+    pub fn set_manual(&mut self, paused: bool, auto_pause_all: bool, auto_reason: &str) {
+        self.manual_paused = paused;
+        if paused {
+            self.suppressed_auto_reason = None;
+        } else if auto_pause_all && !auto_reason.is_empty() {
+            self.suppressed_auto_reason = Some(auto_reason.to_string());
+        } else {
+            self.suppressed_auto_reason = None;
+        }
+    }
+
+    /// Evaluate effective `(should_pause_all, reason)` for the current frame.
+    /// Once a suppressed auto-pause condition clears, suppression resets automatically so future
+    /// fullscreen/battery events pause as expected.
+    pub fn evaluate(&mut self, auto_pause_all: bool, auto_reason: &str) -> (bool, String) {
+        if !auto_pause_all {
+            self.suppressed_auto_reason = None;
+        }
+        if self.manual_paused {
+            return (true, "Manually paused".to_string());
+        }
+        if auto_pause_all {
+            if self.suppressed_auto_reason.as_deref() == Some(auto_reason) {
+                return (false, String::new());
+            }
+            return (true, auto_reason.to_string());
+        }
+        (false, String::new())
+    }
+}
+
 /// Polls Windows shell notification state and per-monitor window geometry every 250ms.
 ///
 /// Key Windows 11 reliability rules:
@@ -493,5 +563,40 @@ mod tests {
             evaluate_power_pause(true, 1, 1, 1),
             Some("Windows Power Saver active")
         );
+    }
+
+    #[test]
+    fn pause_state_machine_handles_manual_override_and_auto_pause_transitions() {
+        let mut sm = PauseStateMachine::new();
+
+        // 1. Desktop active -> running
+        assert_eq!(sm.evaluate(false, ""), (false, String::new()));
+
+        // 2. Fullscreen game starts -> auto-paused
+        assert_eq!(
+            sm.evaluate(true, "Fullscreen active (game.exe)"),
+            (true, "Fullscreen active (game.exe)".to_string())
+        );
+
+        // 3. User clicks Tray "Resume Wallpaper" while auto-paused -> overrides cleanly without fighting!
+        assert!(!sm.toggle(true, "Fullscreen active (game.exe)"));
+        assert_eq!(
+            sm.evaluate(true, "Fullscreen active (game.exe)"),
+            (false, String::new())
+        );
+
+        // 4. Game exits (auto-pause clears), then a NEW fullscreen app opens -> auto-pause re-arms!
+        assert_eq!(sm.evaluate(false, ""), (false, String::new()));
+        assert_eq!(
+            sm.evaluate(true, "Fullscreen active (vlc.exe)"),
+            (true, "Fullscreen active (vlc.exe)".to_string())
+        );
+
+        // 5. Desktop visible -> user manually pauses from Tray -> stays paused until toggled back
+        assert_eq!(sm.evaluate(false, ""), (false, String::new()));
+        assert!(sm.toggle(false, ""));
+        assert_eq!(sm.evaluate(false, ""), (true, "Manually paused".to_string()));
+        sm.clear_manual_pause();
+        assert_eq!(sm.evaluate(false, ""), (false, String::new()));
     }
 }

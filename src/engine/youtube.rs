@@ -1280,8 +1280,7 @@ where
         }
     };
 
-    std::fs::create_dir_all(out_dir)
-        .with_context(|| format!("Failed to create {}", out_dir.display()))?;
+    crate::config::check_destination_writable_and_space(out_dir, 64 * 1024 * 1024)?;
 
     let primary_sel = build_format_selector(tier.height(), max_fps);
     let mut selectors = vec![(primary_sel, None)];

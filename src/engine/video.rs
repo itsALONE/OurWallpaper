@@ -150,6 +150,8 @@ pub struct PtsPacer {
     synthetic_pts_100ns: i64,
     last_published_wall_offset: Duration,
     last_effective_pts_100ns: i64,
+    last_present_instant: Option<Instant>,
+    loop_floor_instant: Option<Instant>,
     frame_duration: Duration,
     speed: f64,
 }
@@ -175,6 +177,8 @@ impl PtsPacer {
             synthetic_pts_100ns: 0,
             last_published_wall_offset: Duration::ZERO,
             last_effective_pts_100ns: 0,
+            last_present_instant: None,
+            loop_floor_instant: None,
             frame_duration: frame_duration.max(Duration::from_millis(2)),
             speed: 1.0,
         }
@@ -204,7 +208,17 @@ impl PtsPacer {
     }
 
     pub fn reset_for_loop(&mut self, now: Instant) {
-        self.playback_start = now;
+        // Hold the final frame of the previous loop for one full effective frame interval
+        // (`frame_duration / speed`) so loop wrap-around never cuts the last frame short at 0.25x..2.0x.
+        let eff_frame = Duration::from_secs_f64(
+            (self.frame_duration.as_secs_f64() / self.speed).max(0.002),
+        );
+        let floor = self
+            .last_present_instant
+            .map(|prev| prev + eff_frame)
+            .filter(|&f| f > now && f <= now + Duration::from_secs(1));
+        self.loop_floor_instant = floor;
+        self.playback_start = floor.unwrap_or(now);
         self.base_pts_100ns = None;
         self.prev_raw_pts_100ns = None;
         self.synthetic_pts_100ns = 0;
@@ -213,6 +227,7 @@ impl PtsPacer {
     }
 
     pub fn on_resume(&mut self, now: Instant) {
+        self.loop_floor_instant = None;
         if self.base_pts_100ns.is_some() {
             self.playback_start = now
                 .checked_sub(self.last_published_wall_offset)
@@ -222,6 +237,7 @@ impl PtsPacer {
 
     pub fn on_presented(&mut self, wall_offset: Duration) {
         self.last_published_wall_offset = wall_offset;
+        self.last_present_instant = Some(self.playback_start + wall_offset);
     }
 
     pub fn evaluate(
@@ -237,7 +253,12 @@ impl PtsPacer {
                 self.prev_raw_pts_100ns = Some(raw_pts_100ns);
                 self.synthetic_pts_100ns = raw_pts_100ns;
                 self.last_effective_pts_100ns = raw_pts_100ns;
-                self.playback_start = now;
+                let anchor = self
+                    .loop_floor_instant
+                    .take()
+                    .map(|f| f.max(now))
+                    .unwrap_or(now);
+                self.playback_start = anchor;
                 raw_pts_100ns
             }
             Some(_) => {
@@ -295,6 +316,7 @@ struct SharedVideoState {
     dropped_frames: AtomicU64,
     /// Fixed-point live playback speed (`speed * 1000`, e.g. `1000` = `1.00x`, range `250..=2000`).
     speed_x1000: AtomicU32,
+    speed_gen: AtomicU32,
     paused: AtomicBool,
     stop: AtomicBool,
     wake_mutex: Mutex<()>,
@@ -323,6 +345,7 @@ impl VideoDecoder {
             decoder_label: Mutex::new(String::new()),
             dropped_frames: AtomicU64::new(0),
             speed_x1000: AtomicU32::new(clamped_x1000),
+            speed_gen: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             wake_mutex: Mutex::new(()),
@@ -348,9 +371,12 @@ impl VideoDecoder {
 
     pub fn set_playback_speed(&self, speed: f32) {
         let clamped_x1000 = ((speed.clamp(0.25, 2.0) * 1000.0).round() as u32).clamp(250, 2000);
-        self.shared
-            .speed_x1000
-            .store(clamped_x1000, Ordering::Relaxed);
+        let prev = self.shared.speed_x1000.swap(clamped_x1000, Ordering::SeqCst);
+        if prev != clamped_x1000 {
+            self.shared.speed_gen.fetch_add(1, Ordering::SeqCst);
+            let _g = self.shared.wake_mutex.lock();
+            self.shared.wake_cvar.notify_all();
+        }
     }
 
     pub fn set_paused(&self, paused: bool) {
@@ -454,9 +480,17 @@ struct OpenedReader {
     mode_label: &'static str,
 }
 
-fn sleep_until_or_interrupt(sleeper: &HighResSleeper, target: Instant, shared: &SharedVideoState) {
+fn sleep_until_or_interrupt(
+    sleeper: &HighResSleeper,
+    target: Instant,
+    shared: &SharedVideoState,
+    speed_gen_snapshot: u32,
+) {
     loop {
-        if shared.stop.load(Ordering::Relaxed) || shared.paused.load(Ordering::Relaxed) {
+        if shared.stop.load(Ordering::Relaxed)
+            || shared.paused.load(Ordering::Relaxed)
+            || shared.speed_gen.load(Ordering::Relaxed) != speed_gen_snapshot
+        {
             return;
         }
         let now = Instant::now();
@@ -464,7 +498,7 @@ fn sleep_until_or_interrupt(sleeper: &HighResSleeper, target: Instant, shared: &
             return;
         }
         let remaining = target.saturating_duration_since(now);
-        sleeper.sleep(remaining.min(Duration::from_millis(40)));
+        sleeper.sleep(remaining.min(Duration::from_millis(25)));
     }
 }
 
@@ -614,6 +648,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
 
         if let Some(sample) = sample_opt {
             consecutive_eos = 0;
+            let gen_before_sleep = shared.speed_gen.load(Ordering::Relaxed);
             match pacer.evaluate(timestamp_100ns, Instant::now(), seq > 0) {
                 PacerAction::DropStale { .. } => {
                     shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
@@ -625,7 +660,12 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                     wall_offset,
                 } => {
                     if extract_sample_to_aligned_planes(&sample, &opened, &mut work_buf).is_ok() {
-                        sleep_until_or_interrupt(&sleeper, target_instant, shared);
+                        sleep_until_or_interrupt(
+                            &sleeper,
+                            target_instant,
+                            shared,
+                            gen_before_sleep,
+                        );
                         if shared.stop.load(Ordering::Relaxed)
                             || shared.paused.load(Ordering::Relaxed)
                         {
@@ -1664,5 +1704,61 @@ mod tests {
         // Fit on 16:9 screen + 9:16 video pillarboxes horizontally (out-of-range X -> black bars)
         let (fu0, fv0) = compute_uv((2560.0, 1440.0), (1080.0, 1920.0), 1, (0.0, 0.0));
         assert!(fu0 < 0.0 && (fv0 - 0.0).abs() < 1e-5);
+
+        // Ultrawide 21:9 video (2560x1080) on 16:9 monitor (2560x1440):
+        // - Fill crops X symmetrically while keeping Y in [0..1]
+        let (uw_u0, uw_v0) = compute_uv((2560.0, 1440.0), (2560.0, 1080.0), 0, (0.0, 0.0));
+        let (uw_u1, uw_v1) = compute_uv((2560.0, 1440.0), (2560.0, 1080.0), 0, (1.0, 1.0));
+        assert!(uw_u0 > 0.1 && uw_u1 < 0.9 && (uw_v0 - 0.0).abs() < 1e-5 && (uw_v1 - 1.0).abs() < 1e-5);
+        // - Fit letterboxes top & bottom (out-of-range Y -> clean black bars, X exact [0..1])
+        let (uf_u0, uf_v0) = compute_uv((2560.0, 1440.0), (2560.0, 1080.0), 1, (0.0, 0.0));
+        assert!((uf_u0 - 0.0).abs() < 1e-5 && uf_v0 < 0.0);
+        // - Stretch maps corners cleanly to [0..1]
+        let (us_u0, us_v0) = compute_uv((2560.0, 1440.0), (2560.0, 1080.0), 2, (0.0, 0.0));
+        let (us_u1, us_v1) = compute_uv((2560.0, 1440.0), (2560.0, 1080.0), 2, (1.0, 1.0));
+        assert!((us_u0 - 0.0).abs() < 1e-5 && (us_v0 - 0.0).abs() < 1e-5);
+        assert!((us_u1 - 1.0).abs() < 1e-5 && (us_v1 - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn pts_pacer_multi_loop_wrap_around_preserves_last_frame_duration_across_speeds() {
+        let base_t = Instant::now();
+        let frame_dur = Duration::from_nanos(33_333_333); // 30 fps
+        for speed in [0.25f64, 1.0, 2.0] {
+            let mut pacer = PtsPacer::new(frame_dur, base_t);
+            let mut cursor = base_t;
+            pacer.set_speed(speed, cursor);
+            let eff_ms = (frame_dur.as_secs_f64() / speed) * 1000.0;
+
+            // Simulate 4 complete 5-frame loops (3 loop wrap-arounds)
+            let mut prev_target: Option<Instant> = None;
+            for _loop_idx in 0..4 {
+                for f in 0..5i64 {
+                    let pts = f * 333_333;
+                    match pacer.evaluate(pts, cursor, prev_target.is_some()) {
+                        PacerAction::Present {
+                            target_instant,
+                            wall_offset,
+                            ..
+                        } => {
+                            if let Some(prev) = prev_target {
+                                let gap_ms =
+                                    target_instant.duration_since(prev).as_secs_f64() * 1000.0;
+                                assert!(
+                                    (gap_ms - eff_ms).abs() < 1.5,
+                                    "loop wrap stutter at speed={speed}x (expected ~{eff_ms:.1}ms, got {gap_ms:.1}ms)"
+                                );
+                            }
+                            prev_target = Some(target_instant);
+                            cursor = target_instant + Duration::from_millis(2);
+                            pacer.on_presented(wall_offset);
+                        }
+                        other => panic!("Unexpected DropStale during clean loop at {speed}x: {other:?}"),
+                    }
+                }
+                // EOS reached right after last frame -> seek to 0 & reset_for_loop
+                pacer.reset_for_loop(cursor);
+            }
+        }
     }
 }

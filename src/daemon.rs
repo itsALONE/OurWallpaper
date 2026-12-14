@@ -13,12 +13,12 @@ use crate::engine::video::{
 use crate::ipc::{
     DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, IpcServer, current_build_id,
 };
-use crate::monitor::activity::ActivityMonitor;
+use crate::monitor::activity::{ActivityMonitor, PauseStateMachine};
 use crate::platform::startup::{is_start_with_windows_enabled, set_start_with_windows};
 use crate::platform::win32_desktop::{
     DesktopHost, bring_window_to_foreground, cleanup_desktop_and_restore_wallpaper,
     current_process_ram_mb, discover_desktop_host, pump_win32_messages, request_shutdown,
-    shutdown_requested, trim_working_set,
+    shutdown_requested, take_desktop_reattach_signal, take_tray_rebuild_signal, trim_working_set,
 };
 use crate::tray::{SystemTray, TrayAction};
 use crate::ui::CONTROL_PANEL_TITLE;
@@ -208,6 +208,19 @@ fn ensure_desktop_attached(
     }
 }
 
+fn active_wallpaper_display_name(config: &AppConfig) -> String {
+    if let Some(cw) = config
+        .custom_wallpapers
+        .iter()
+        .find(|w| w.id == config.active_wallpaper)
+    {
+        return cw.name.clone();
+    }
+    find_builtin(&config.active_wallpaper)
+        .map(|b| b.name.to_string())
+        .unwrap_or_else(|| "Starfield Nebula".to_string())
+}
+
 pub fn run_daemon() -> Result<()> {
     let mut config = AppConfig::load();
     let mut cfg_dirty = config.sync_wallpapers_folder();
@@ -244,12 +257,18 @@ pub fn run_daemon() -> Result<()> {
     sync_video_decoders(&renderer, &mut video_slots, config.playback_speed);
 
     let mut ui_child: Option<Child> = None;
-    let mut manual_paused = false;
+    let mut pause_sm = PauseStateMachine::new();
+    let mut last_auto_pause_all = false;
+    let mut last_auto_reason = String::new();
     let mut effective_paused = false;
     let mut pause_reason = String::new();
     let mut last_error: Option<String> = None;
     let mut last_zorder_check = Instant::now();
     let mut last_folder_sync = Instant::now();
+
+    if let Some(ref t) = tray {
+        t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
+    }
 
     let mut smoothed_fps = 0.0f32;
     let mut fps_frames = 0u32;
@@ -269,8 +288,25 @@ pub fn run_daemon() -> Result<()> {
         // 1. Pump Win32 window & tray messages.
         pump_win32_messages();
 
-        // 2. Periodic lightweight Explorer-restart, display hot-plug & Z-order check (every 3s).
-        if last_zorder_check.elapsed() >= Duration::from_secs(3) {
+        // 2. Real-time shell event (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`, `TaskbarCreated`)
+        // plus periodic lightweight Explorer-restart, display hot-plug & Z-order check (every 3s).
+        if take_tray_rebuild_signal() {
+            log::info!("Explorer taskbar recreated; rebuilding System Tray icon...");
+            if let Ok(new_tray) = SystemTray::new(
+                is_start_with_windows_enabled(),
+                &config.custom_wallpapers,
+                &config.active_wallpaper,
+            ) {
+                new_tray.set_paused_label(effective_paused);
+                new_tray.set_status_tooltip(
+                    &active_wallpaper_display_name(&config),
+                    effective_paused,
+                    &pause_reason,
+                );
+                tray = Some(new_tray);
+            }
+        }
+        if take_desktop_reattach_signal() || last_zorder_check.elapsed() >= Duration::from_secs(3) {
             last_zorder_check = Instant::now();
             ensure_desktop_attached(&mut host, &mut renderer, &config, &mut video_slots);
             if effective_paused && !renderer.is_vram_released() {
@@ -292,15 +328,15 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 TrayAction::TogglePause => {
-                    manual_paused = !manual_paused;
+                    let now_paused = pause_sm.toggle(last_auto_pause_all, &last_auto_reason);
                     if let Some(ref t) = tray {
-                        t.set_paused_label(manual_paused);
+                        t.set_paused_label(now_paused);
                     }
                 }
                 TrayAction::SelectWallpaper(wp_id) => {
                     let prev_active = config.active_wallpaper.clone();
                     let prev_per_mon = config.per_monitor_wallpapers.clone();
-                    manual_paused = false;
+                    pause_sm.clear_manual_pause();
                     if let Some(ref t) = tray {
                         t.set_paused_label(false);
                     }
@@ -322,6 +358,7 @@ pub fn run_daemon() -> Result<()> {
                         activity.invalidate();
                         if let Some(ref mut t) = tray {
                             t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
+                            t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
                         }
                         let _ = config.save();
                     }
@@ -337,7 +374,7 @@ pub fn run_daemon() -> Result<()> {
                         let next = ids[(cur + 1) % ids.len()].clone();
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
-                        manual_paused = false;
+                        pause_sm.clear_manual_pause();
                         if let Some(ref t) = tray {
                             t.set_paused_label(false);
                         }
@@ -481,7 +518,7 @@ pub fn run_daemon() -> Result<()> {
                 } => {
                     let prev_active = config.active_wallpaper.clone();
                     let prev_per_mon = config.per_monitor_wallpapers.clone();
-                    manual_paused = false;
+                    pause_sm.clear_manual_pause();
                     if let Some(ref t) = tray {
                         t.set_paused_label(false);
                     }
@@ -508,6 +545,11 @@ pub fn run_daemon() -> Result<()> {
                                 t.sync_wallpapers(
                                     &config.custom_wallpapers,
                                     &config.active_wallpaper,
+                                );
+                                t.set_status_tooltip(
+                                    &active_wallpaper_display_name(&config),
+                                    false,
+                                    "",
                                 );
                             }
                             let _ = config.save();
@@ -542,7 +584,7 @@ pub fn run_daemon() -> Result<()> {
                     } {
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
-                        manual_paused = false;
+                        pause_sm.clear_manual_pause();
                         if let Some(ref t) = tray {
                             t.set_paused_label(false);
                         }
@@ -590,16 +632,16 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 IpcRequest::TogglePause => {
-                    manual_paused = !manual_paused;
+                    let now_paused = pause_sm.toggle(last_auto_pause_all, &last_auto_reason);
                     if let Some(ref t) = tray {
-                        t.set_paused_label(manual_paused);
+                        t.set_paused_label(now_paused);
                     }
                     IpcResponse::Ok
                 }
                 IpcRequest::SetPaused { paused } => {
-                    manual_paused = paused;
+                    pause_sm.set_manual(paused, last_auto_pause_all, &last_auto_reason);
                     if let Some(ref t) = tray {
-                        t.set_paused_label(manual_paused);
+                        t.set_paused_label(paused);
                     }
                     IpcResponse::Ok
                 }
@@ -618,17 +660,42 @@ pub fn run_daemon() -> Result<()> {
                 }
                 IpcRequest::UpdateConfig { config: mut new_cfg } => {
                     let layout_changed = new_cfg.monitor_layout != config.monitor_layout;
+                    let old_dir = config.resolved_wallpapers_dir();
+                    let new_dir = new_cfg.resolved_wallpapers_dir();
                     let folder_changed = new_cfg.wallpapers_dir != config.wallpapers_dir;
+                    let prev_active = config.active_wallpaper.clone();
+                    let prev_per_mon = config.per_monitor_wallpapers.clone();
                     new_cfg.sanitize_and_migrate();
                     if folder_changed {
-                        let _ = new_cfg.sync_wallpapers_folder();
+                        let _ = new_cfg.switch_wallpapers_dir(&old_dir, &new_dir);
                     }
                     config = new_cfg;
                     for slot in video_slots.values() {
                         slot.decoder.set_playback_speed(config.playback_speed);
                     }
+                    if folder_changed
+                        && !layout_changed
+                        && (config.active_wallpaper != prev_active
+                            || config.per_monitor_wallpapers != prev_per_mon)
+                    {
+                        let mons: Vec<String> = renderer
+                            .surfaces
+                            .iter()
+                            .map(|s| s.monitor_name.clone())
+                            .collect();
+                        for mon in mons {
+                            let want = config.wallpaper_for_monitor(&mon).to_string();
+                            let _ = renderer.apply_wallpaper(Some(&mon), &want, &config);
+                        }
+                        sync_video_decoders(&renderer, &mut video_slots, config.playback_speed);
+                    }
                     if let Some(ref mut t) = tray {
                         t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
+                        t.set_status_tooltip(
+                            &active_wallpaper_display_name(&config),
+                            effective_paused,
+                            &pause_reason,
+                        );
                     }
                     activity.invalidate();
                     if let Err(err) = config.save() {
@@ -757,9 +824,10 @@ pub fn run_daemon() -> Result<()> {
                         };
 
                         if apply {
-                            manual_paused = false;
+                            pause_sm.clear_manual_pause();
                             if let Some(ref t) = tray {
                                 t.set_paused_label(false);
+                                t.set_status_tooltip(&clean_name, false, "");
                             }
                             if let Some(ref mon) = monitor {
                                 config
@@ -920,18 +988,23 @@ pub fn run_daemon() -> Result<()> {
                 renderer.monitors.len(),
             )
             .clone();
-        let should_pause_all = manual_paused || decision.pause_all;
-        let next_reason = if manual_paused {
-            "Manually paused".to_string()
-        } else if decision.pause_all {
-            decision.reason.clone()
-        } else {
-            String::new()
-        };
+        last_auto_pause_all = decision.pause_all;
+        last_auto_reason = decision.reason.clone();
+        let (should_pause_all, next_reason) =
+            pause_sm.evaluate(decision.pause_all, &decision.reason);
 
         if should_pause_all != effective_paused {
             effective_paused = should_pause_all;
             pause_reason = next_reason;
+
+            if let Some(ref t) = tray {
+                t.set_paused_label(effective_paused);
+                t.set_status_tooltip(
+                    &active_wallpaper_display_name(&config),
+                    effective_paused,
+                    &pause_reason,
+                );
+            }
 
             if effective_paused {
                 log::info!("Pausing OurWallpaper ({pause_reason})");
