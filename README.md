@@ -3,7 +3,7 @@
 **Ultra-lightweight, open-source live wallpaper engine for Windows 10 & Windows 11 (including 24H2+) written in pure Rust and `wgpu`.**
 
 > **Zero WebView2. Zero Electron. Zero Chromium. Zero external DLLs.**  
-> Pure native GPU rendering (`DX12` / `Vulkan`), native Windows Media Foundation hardware video decoding with **zero-overhead GPU NV12 BT.709 conversion & wall-clock PTS sync** (locked `1.00x` up to **4K 60 FPS**), multi-platform Video URL importing (YouTube, X, Instagram, TikTok & more), live folder sync, and an instant non-blocking dark obsidian Control Panel that exits completely when closed.
+> Pure native GPU rendering (`DX12` / `Vulkan`), native Windows Media Foundation hardware video decoding with **zero-overhead GPU NV12 BT.709 conversion & wall-clock PTS sync** (locked `1.00x` up to **4K 60 FPS**), multi-platform Video URL importing (**YouTube, Steam Workshop, X, Instagram, TikTok & more**), live folder sync, and an instant non-blocking dark obsidian Control Panel that exits completely when closed.
 
 ---
 
@@ -14,7 +14,7 @@
   - **Daemon Mode (`--daemon` / default):** Runs headlessly behind your desktop with a lightweight Win32 message loop, system tray icon, local TCP IPC, and single-instance Windows Named Mutex.
   - **Control Panel Mode (`--ui`):** Spawned on demand from the tray icon (or by re-launching `ourwallpaper.exe`). Closing the window terminates the UI process completely so background RAM returns to bare daemon levels.
 - **5 Built-In 60+ FPS Showcase Wallpapers with Real GPU Previews:** Embedded directly in the binary with click-to-apply cards and async offscreen `240×135` `wgpu` snapshot previews.
-- **Multi-Platform Video URL Importer (480p → 4K 60 FPS · 8× Multi-Connection Downloads):** Paste links from **YouTube, X (Twitter), Instagram, TikTok, Reddit, Vimeo** & more in **Add Wallpaper**. Inspect available resolutions (`480p`, `720p`, `1080p`, `2K`, `4K` — supporting both landscape and vertical Reels/TikToks) and frame rates (`30 FPS` / `60 FPS`), customize the display name, and click **Download & Apply** across 8 parallel fragment streams with live `MB` + `MB/s` + `ETA` progress, instant cancel, and automatic playback verification.
+- **Multi-Platform Video URL & Steam Workshop Importer (480p → 4K 60 FPS · 8× Multi-Connection Downloads):** Paste links from **YouTube, Steam Workshop (`steamcommunity.com/sharedfiles/filedetails/?id=...`), X (Twitter), Instagram, TikTok, Reddit, Vimeo** & more in **Add Wallpaper**. YouTube/social links inspect resolutions (`480p`–`4K`, landscape & vertical) and frame rates (`30`/`60 FPS`) with 8-stream parallel downloads and live `MB` + `MB/s` + `ETA` progress; Steam Workshop links query Valve's public metadata API, filter out non-video 3D/Web scenes, import via direct Steam CDN, local Steam library cache, or silent anonymous Workshop fetch, and unpack Wallpaper Engine `.pkg` archives in pure Rust.
 - **Zero-Overhead GPU `NV12` Pipeline & Real-Time Wall-Clock PTS Sync (`1.00x` at 4K 60 FPS):** Plays `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) via **Windows Media Foundation** (`IMFSourceReader`), uploading native `Y` (`R8Unorm`) + `UV` (`Rg8Unorm`) planes directly to the GPU (62.5% less PCIe bandwidth than BGRA) with GPU BT.709 color conversion, pre-allocated reusable buffers, high-resolution waitable timer pacing, and stale-frame catch-up so 2K/4K 60fps always plays at true `1.00x` speed.
 - **Live Wallpaper Folder Sync & Safe Delete Confirmation:** Videos downloaded or dropped into your Wallpapers folder automatically appear at the top of **Library** under **My Wallpapers** (newest first) with auto-generated thumbnails, and removed files are pruned automatically. Clicking `×` on any user video card opens an inline **Confirm Delete / Cancel** prompt before removing it from disk.
 - **Wallpaper Engine-Style 3-Pane Studio Interface (`1180×740`):** Left Studio navigation sidebar with custom vector icons & collection counts, full-bleed `16:9` gallery cards with bottom gradient scrims, and an always-visible right **Active Wallpaper Inspector** featuring a live preview card, visual mini-monitor selector, and live **Brightness (`30%–100%`)**, **Playback Speed (`0.25×–2.00×`)**, **Fit Mode**, and **Auto-Pause** controls.
@@ -73,6 +73,9 @@ cargo build --release
 
 # Automated 9-tier (480p30 -> 4K60) download + GPU NV12 upload & 1.00x speed check (cleans up temp files)
 .\target\release\ourwallpaper.exe --test-youtube-qualities "https://www.youtube.com/watch?v=7fmW9faGDDI"
+
+# Automated Steam Workshop metadata probe, 3-tier video fetch/extract & decode check (cleans up temp files)
+.\target\release\ourwallpaper.exe --test-steam-workshop "https://steamcommunity.com/sharedfiles/filedetails/?id=3737783343"
 ```
 
 ---

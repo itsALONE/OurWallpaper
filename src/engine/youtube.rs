@@ -1,5 +1,9 @@
 use crate::config::bin_dir;
 use crate::engine::renderer::HeadlessVideoUploader;
+use crate::engine::steam_workshop::{
+    SteamWorkshopDetails, download_steam_workshop_wallpaper, extract_steam_workshop_id,
+    fetch_workshop_details, is_steam_workshop_url,
+};
 use crate::engine::video::{HighResSleeper, VideoDecoder, VideoFrameBuffer, verify_video_decodes};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
@@ -81,6 +85,7 @@ pub struct VideoProbeInfo {
     pub tiers: [TierAvailability; 5],
     pub default_tier: QualityTier,
     pub default_fps: u32,
+    pub steam_workshop: Option<SteamWorkshopDetails>,
 }
 
 impl VideoProbeInfo {
@@ -107,6 +112,9 @@ pub struct DownloadedVideo {
 
 /// Return a clean user-facing source label based on the video URL host.
 pub fn detect_source_platform(url: &str) -> &'static str {
+    if is_steam_workshop_url(url) {
+        return "Steam Workshop";
+    }
     let lower = url.to_ascii_lowercase();
     if lower.contains("youtube.com") || lower.contains("youtu.be") {
         "YouTube"
@@ -130,7 +138,7 @@ pub fn detect_source_platform(url: &str) -> &'static str {
 pub enum ProbeUpdate {
     Status(String),
     Progress { fraction: f32, message: String },
-    Ready(VideoProbeInfo),
+    Ready(Box<VideoProbeInfo>),
     Cancelled,
     Failed(String),
 }
@@ -156,7 +164,9 @@ pub fn validate_video_url(raw: &str) -> Result<String> {
         bail!("Please paste a video link first.");
     }
     if !(trimmed.starts_with("https://") || trimmed.starts_with("http://")) {
-        bail!("URL must start with https:// or http:// (e.g. YouTube, X, Instagram, TikTok)");
+        bail!(
+            "URL must start with https:// or http:// (e.g. YouTube, Steam Workshop, X, Instagram, TikTok)"
+        );
     }
     if trimmed.chars().any(|c| c.is_whitespace()) {
         bail!("URL cannot contain spaces.");
@@ -444,6 +454,8 @@ pub fn is_url_or_placeholder_title(s: &str) -> bool {
         || lower.contains("://")
         || lower.contains("youtube.com/watch")
         || lower.contains("youtu.be/")
+        || lower.contains("steamcommunity.com/sharedfiles")
+        || lower.contains("steamcommunity.com/workshop")
 }
 
 pub fn sanitize_video_title(candidate: &str) -> String {
@@ -567,6 +579,7 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
         tiers,
         default_tier,
         default_fps,
+        steam_workshop: None,
     })
 }
 
@@ -645,7 +658,7 @@ pub fn find_existing_yt_dlp() -> Option<PathBuf> {
     None
 }
 
-fn find_ffmpeg_on_path() -> Option<PathBuf> {
+pub(crate) fn find_ffmpeg_on_path() -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("ffmpeg.exe");
@@ -823,8 +836,8 @@ where
     Ok(BackendOutcome::Ready(dest))
 }
 
-/// Step 1: Probe available resolutions (`480p`..`4K`) and FPS (`30`/`60`) for a YouTube URL
-/// with a strict 20-second timeout and instant cancellation support.
+/// Step 1: Probe available resolutions (`480p`..`4K`) and FPS (`30`/`60`) for a video URL,
+/// or fetch Steam Workshop item details directly via Steam's public Web API.
 pub fn probe_video_qualities<F>(
     raw_url: &str,
     cancel: Arc<AtomicBool>,
@@ -834,6 +847,49 @@ where
     F: FnMut(ProbeUpdate),
 {
     let url = validate_video_url(raw_url)?;
+
+    if let Some(workshop_id) = extract_steam_workshop_id(&url) {
+        on_update(ProbeUpdate::Status(
+            "Fetching Steam Workshop details...".to_string(),
+        ));
+        match fetch_workshop_details(&workshop_id, &cancel) {
+            Ok(details) => {
+                if cancel.load(Ordering::Relaxed) {
+                    on_update(ProbeUpdate::Cancelled);
+                    return Ok(());
+                }
+                let title = details.title.clone();
+                let mut tiers = [TierAvailability {
+                    tier: QualityTier::P480,
+                    available: false,
+                    has_60fps: false,
+                }; 5];
+                for (idx, tier) in QualityTier::ALL.iter().copied().enumerate() {
+                    tiers[idx] = TierAvailability {
+                        tier,
+                        available: tier == QualityTier::P1080,
+                        has_60fps: tier == QualityTier::P1080,
+                    };
+                }
+                on_update(ProbeUpdate::Ready(Box::new(VideoProbeInfo {
+                    url,
+                    title,
+                    tiers,
+                    default_tier: QualityTier::P1080,
+                    default_fps: 60,
+                    steam_workshop: Some(details),
+                })));
+                return Ok(());
+            }
+            Err(err) => {
+                if cancel.load(Ordering::Relaxed) {
+                    on_update(ProbeUpdate::Cancelled);
+                    return Ok(());
+                }
+                return Err(err);
+            }
+        }
+    }
 
     let engine_path = match ensure_video_backend(&cancel, &mut |frac, msg| {
         if let Some(f) = frac {
@@ -915,7 +971,7 @@ where
     }
 
     let info = parse_video_metadata_json(&url, &json_text)?;
-    on_update(ProbeUpdate::Ready(info));
+    on_update(ProbeUpdate::Ready(Box::new(info)));
     Ok(())
 }
 
@@ -1063,7 +1119,10 @@ where
 
 /// Fast lossless remux (`-c:v copy -movflags +faststart`) for fragmented DASH MP4s (~50ms, zero re-encoding),
 /// falling back to H.264 transcode only if the remuxed stream still cannot be decoded natively.
-fn try_remux_or_transcode_with_ffmpeg(src_path: &Path, cancel: &AtomicBool) -> Option<PathBuf> {
+pub(crate) fn try_remux_or_transcode_with_ffmpeg(
+    src_path: &Path,
+    cancel: &AtomicBool,
+) -> Option<PathBuf> {
     let ffmpeg = find_ffmpeg_on_path()?;
     let stem = src_path.file_stem()?.to_string_lossy();
     let remux_path = src_path.with_file_name(format!("{stem}_ready.mp4"));
@@ -1164,6 +1223,14 @@ where
     F: FnMut(DownloadUpdate),
 {
     let url = validate_video_url(raw_url)?;
+
+    if let Some(workshop_id) = extract_steam_workshop_id(&url) {
+        on_update(DownloadUpdate::Status(
+            "Fetching Steam Workshop details...".to_string(),
+        ));
+        let details = fetch_workshop_details(&workshop_id, &cancel)?;
+        return download_steam_workshop_wallpaper(&details, out_dir, custom_name, cancel, on_update);
+    }
 
     let engine_path = match ensure_video_backend(&cancel, &mut |frac, msg| {
         if let Some(f) = frac {

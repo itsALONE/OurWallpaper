@@ -445,6 +445,7 @@ pub fn is_supported_video_file(path: &Path) -> bool {
                 || ext.eq_ignore_ascii_case("webm")
                 || ext.eq_ignore_ascii_case("mkv")
                 || ext.eq_ignore_ascii_case("mov")
+                || ext.eq_ignore_ascii_case("avi")
         })
 }
 

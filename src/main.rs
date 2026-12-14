@@ -28,6 +28,7 @@ fn print_usage() {
            ourwallpaper.exe --ui-smoke-test             Launch Control Panel for 2s & verify Win32 window & layout\n\
            ourwallpaper.exe --e2e-live-test URL         Full live E2E test: daemon + 2K 60fps video + shader + UI\n\
            ourwallpaper.exe --test-youtube-qualities U  Test 480p->4K 60fps download & decode with cleanup\n\
+           ourwallpaper.exe --test-steam-workshop URL   Probe & download a Steam Workshop video with cleanup\n\
            ourwallpaper.exe --version                   Print version information\n\
            ourwallpaper.exe --help                      Show this help message",
         env!("CARGO_PKG_VERSION")
@@ -94,6 +95,14 @@ fn main() -> Result<()> {
         return engine::youtube::run_all_qualities_decode_test(url);
     }
 
+    // Automated Steam Workshop probe, 3-tier download/extraction, and Media Foundation decode test with cleanup.
+    if let Some(pos) = args.iter().position(|a| a == "--test-steam-workshop")
+        && let Some(url) = args.get(pos + 1)
+    {
+        logging::init(true, debug_logs);
+        return engine::steam_workshop::run_steam_workshop_live_test(url);
+    }
+
     // CLI helper to verify video quality/FPS metadata discovery cleanly without hanging.
     if let Some(pos) = args.iter().position(|a| a == "--probe-url")
         && let Some(url) = args.get(pos + 1)
@@ -108,26 +117,35 @@ fn main() -> Result<()> {
                 println!("  [{:>3}%] {message}", (fraction * 100.0).round() as u32);
             }
             engine::youtube::ProbeUpdate::Ready(info) => {
-                probed = Some(info);
+                probed = Some(*info);
             }
             engine::youtube::ProbeUpdate::Cancelled => println!("  [cancelled]"),
             engine::youtube::ProbeUpdate::Failed(e) => eprintln!("  [error] {e}"),
         })?;
         if let Some(info) = probed {
-            println!(
-                "Probed '{}' in {:.2}s | Default: {} @ {} FPS",
-                info.title,
-                t0.elapsed().as_secs_f64(),
-                info.default_tier.label(),
-                info.default_fps
-            );
-            for t in info.tiers {
+            if let Some(ref ws) = info.steam_workshop {
                 println!(
-                    "  - {:<5}: available={}, 60fps={}",
-                    t.tier.label(),
-                    t.available,
-                    t.has_60fps
+                    "Probed Steam Workshop '{}' in {:.2}s | {}",
+                    info.title,
+                    t0.elapsed().as_secs_f64(),
+                    ws.badge_label()
                 );
+            } else {
+                println!(
+                    "Probed '{}' in {:.2}s | Default: {} @ {} FPS",
+                    info.title,
+                    t0.elapsed().as_secs_f64(),
+                    info.default_tier.label(),
+                    info.default_fps
+                );
+                for t in info.tiers {
+                    println!(
+                        "  - {:<5}: available={}, 60fps={}",
+                        t.tier.label(),
+                        t.available,
+                        t.has_60fps
+                    );
+                }
             }
         }
         return Ok(());

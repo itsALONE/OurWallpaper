@@ -4,6 +4,7 @@ use crate::config::{
     VideoScaling, deterministic_file_wallpaper_id, normalize_path_key,
 };
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
+use crate::engine::steam_workshop::{download_steam_workshop_wallpaper, is_steam_workshop_url};
 use crate::engine::thumbnail::{
     THUMB_HEIGHT, THUMB_WIDTH, extract_video_thumbnail_rgba,
     render_builtin_shader_thumbnails_headless, render_builtin_shader_thumbnails_streaming,
@@ -880,6 +881,7 @@ impl ControlPanelApp {
                         *progress = Some(fraction);
                     }
                     Ok(ProbeUpdate::Ready(info)) => {
+                        let info = *info;
                         let tier = info.default_tier;
                         let fps = info.default_fps;
                         let custom_name = sanitize_video_title(&info.title);
@@ -1083,11 +1085,17 @@ impl ControlPanelApp {
         let (tx, rx) = mpsc::channel();
         let bg_ctx = ctx.clone();
 
+        let initial_status = if is_steam_workshop_url(&url) {
+            "Fetching Steam Workshop details...".to_string()
+        } else {
+            "Checking available qualities...".to_string()
+        };
+
         self.url_error = None;
         self.url_flow = VideoUrlFlowState::Probing {
             cancel,
             rx,
-            status: "Checking available qualities...".to_string(),
+            status: initial_status,
             progress: None,
         };
 
@@ -1131,6 +1139,7 @@ impl ControlPanelApp {
         }
 
         let url = info.url.clone();
+        let steam_workshop = info.steam_workshop.clone();
         let out_dir = self.local_config.resolved_wallpapers_dir();
         let clean_name = sanitize_video_title(&custom_name);
         let name_clone = clean_name.clone();
@@ -1138,6 +1147,12 @@ impl ControlPanelApp {
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
         let bg_ctx = ctx.clone();
+
+        let initial_status = if steam_workshop.is_some() {
+            "Downloading Workshop wallpaper...".to_string()
+        } else {
+            "Connecting across 8 parallel streams...".to_string()
+        };
 
         self.url_error = None;
         self.url_flow = VideoUrlFlowState::Downloading {
@@ -1147,7 +1162,7 @@ impl ControlPanelApp {
             selected_fps,
             cancel,
             rx,
-            status: "Connecting across 8 parallel streams...".to_string(),
+            status: initial_status,
             progress: 0.0,
         };
 
@@ -1157,18 +1172,31 @@ impl ControlPanelApp {
                 let tx_u = tx.clone();
                 let ctx_u = bg_ctx.clone();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    download_youtube_wallpaper(
-                        &url,
-                        &out_dir,
-                        Some(&name_clone),
-                        selected_tier,
-                        selected_fps,
-                        cancel_bg,
-                        move |u| {
-                            let _ = tx_u.send(u);
-                            ctx_u.request_repaint();
-                        },
-                    )
+                    if let Some(ws_details) = steam_workshop {
+                        download_steam_workshop_wallpaper(
+                            &ws_details,
+                            &out_dir,
+                            Some(&name_clone),
+                            cancel_bg,
+                            move |u| {
+                                let _ = tx_u.send(u);
+                                ctx_u.request_repaint();
+                            },
+                        )
+                    } else {
+                        download_youtube_wallpaper(
+                            &url,
+                            &out_dir,
+                            Some(&name_clone),
+                            selected_tier,
+                            selected_fps,
+                            cancel_bg,
+                            move |u| {
+                                let _ = tx_u.send(u);
+                                ctx_u.request_repaint();
+                            },
+                        )
+                    }
                 }));
                 match res {
                     Ok(Ok(())) => {}
@@ -2019,7 +2047,7 @@ impl ControlPanelApp {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(
-                                "Paste a link from YouTube, X, Instagram, or TikTok — or drop .mp4/.webm files into your Wallpapers folder.",
+                                "Paste a link from YouTube, Steam Workshop, X, Instagram, or TikTok — or drop .mp4/.webm files into your Wallpapers folder.",
                             )
                             .font(FontId::proportional(12.0))
                             .color(TEXT_MUTED),
@@ -2161,7 +2189,7 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Supports YouTube, X (Twitter), Instagram, TikTok, Reddit & more — accelerated multi-stream download.",
+                        "Supports YouTube, Steam Workshop, X, Instagram, TikTok & more — Up to 4K · 60 FPS",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -2179,7 +2207,7 @@ impl ControlPanelApp {
                                     egui::TextEdit::singleline(&mut self.video_url_input)
                                         .id_salt("studio_url_input")
                                         .hint_text(
-                                            "Paste link from YouTube, X (Twitter), Instagram, TikTok...",
+                                            "Paste link from YouTube, Steam Workshop, X, Instagram, TikTok...",
                                         )
                                         .desired_width(input_w)
                                         .margin(Margin::symmetric(10, 8)),
@@ -2261,77 +2289,105 @@ impl ControlPanelApp {
 
                         ui.add_space(12.0);
 
-                        // Row 1 — Quality pills (480p | 720p | 1080p | 2K | 4K)
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Quality:")
-                                    .strong()
-                                    .color(TEXT_MUTED)
-                                    .size(12.5),
-                            );
-                            ui.add_space(6.0);
-                            for t_info in info.tiers {
-                                let is_sel = *selected_tier == t_info.tier;
-                                let pill_resp = animated_pill(
-                                    ui,
-                                    ("tier_pill", t_info.tier.height()),
-                                    t_info.tier.label(),
-                                    is_sel,
-                                    t_info.available,
-                                    ACCENT_CYAN,
+                        if let Some(ref ws) = info.steam_workshop {
+                            ui.horizontal(|ui| {
+                                Frame::new()
+                                    .fill(Color32::from_rgba_unmultiplied(129, 140, 248, 28))
+                                    .corner_radius(CornerRadius::same(10))
+                                    .stroke(Stroke::new(
+                                        1.0,
+                                        Color32::from_rgba_unmultiplied(129, 140, 248, 120),
+                                    ))
+                                    .inner_margin(Margin::symmetric(10, 4))
+                                    .show(ui, |ui| {
+                                        ui.label(
+                                            RichText::new(ws.badge_label())
+                                                .font(FontId::proportional(11.5))
+                                                .strong()
+                                                .color(ACCENT_INDIGO),
+                                        );
+                                    });
+                                ui.add_space(8.0);
+                                ui.label(
+                                    RichText::new("Ready to download & extract video wallpaper")
+                                        .font(FontId::proportional(11.5))
+                                        .color(TEXT_MUTED),
                                 );
-                                if t_info.available && pill_resp.clicked() {
-                                    *selected_tier = t_info.tier;
-                                    *selected_fps = if t_info.has_60fps { 60 } else { 30 };
-                                } else if !t_info.available {
-                                    pill_resp.on_disabled_hover_text("Not available for this video");
+                            });
+                        } else {
+                            // Row 1 — Quality pills (480p | 720p | 1080p | 2K | 4K)
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Quality:")
+                                        .strong()
+                                        .color(TEXT_MUTED)
+                                        .size(12.5),
+                                );
+                                ui.add_space(6.0);
+                                for t_info in info.tiers {
+                                    let is_sel = *selected_tier == t_info.tier;
+                                    let pill_resp = animated_pill(
+                                        ui,
+                                        ("tier_pill", t_info.tier.height()),
+                                        t_info.tier.label(),
+                                        is_sel,
+                                        t_info.available,
+                                        ACCENT_CYAN,
+                                    );
+                                    if t_info.available && pill_resp.clicked() {
+                                        *selected_tier = t_info.tier;
+                                        *selected_fps = if t_info.has_60fps { 60 } else { 30 };
+                                    } else if !t_info.available {
+                                        pill_resp
+                                            .on_disabled_hover_text("Not available for this video");
+                                    }
                                 }
-                            }
-                        });
+                            });
 
-                        ui.add_space(8.0);
+                            ui.add_space(8.0);
 
-                        // Row 2 — Frame Rate pills (30 FPS | 60 FPS)
-                        let cur_tier_info = info.tier_info(*selected_tier);
-                        if !cur_tier_info.has_60fps && *selected_fps > 30 {
-                            *selected_fps = 30;
-                        }
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Frame Rate:")
-                                    .strong()
-                                    .color(TEXT_MUTED)
-                                    .size(12.5),
-                            );
-                            ui.add_space(6.0);
-                            if animated_pill(
-                                ui,
-                                "fps_pill_30",
-                                "30 FPS",
-                                *selected_fps == 30,
-                                true,
-                                ACCENT_CYAN,
-                            )
-                            .clicked()
-                            {
+                            // Row 2 — Frame Rate pills (30 FPS | 60 FPS)
+                            let cur_tier_info = info.tier_info(*selected_tier);
+                            if !cur_tier_info.has_60fps && *selected_fps > 30 {
                                 *selected_fps = 30;
                             }
-                            let p60 = animated_pill(
-                                ui,
-                                "fps_pill_60",
-                                "60 FPS",
-                                *selected_fps == 60,
-                                cur_tier_info.has_60fps,
-                                ACCENT_CYAN,
-                            );
-                            if cur_tier_info.has_60fps && p60.clicked() {
-                                *selected_fps = 60;
-                            } else if !cur_tier_info.has_60fps {
-                                p60.on_disabled_hover_text(
-                                    "60 FPS is not available at this resolution",
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Frame Rate:")
+                                        .strong()
+                                        .color(TEXT_MUTED)
+                                        .size(12.5),
                                 );
-                            }
-                        });
+                                ui.add_space(6.0);
+                                if animated_pill(
+                                    ui,
+                                    "fps_pill_30",
+                                    "30 FPS",
+                                    *selected_fps == 30,
+                                    true,
+                                    ACCENT_CYAN,
+                                )
+                                .clicked()
+                                {
+                                    *selected_fps = 30;
+                                }
+                                let p60 = animated_pill(
+                                    ui,
+                                    "fps_pill_60",
+                                    "60 FPS",
+                                    *selected_fps == 60,
+                                    cur_tier_info.has_60fps,
+                                    ACCENT_CYAN,
+                                );
+                                if cur_tier_info.has_60fps && p60.clicked() {
+                                    *selected_fps = 60;
+                                } else if !cur_tier_info.has_60fps {
+                                    p60.on_disabled_hover_text(
+                                        "60 FPS is not available at this resolution",
+                                    );
+                                }
+                            });
+                        }
 
                         ui.add_space(14.0);
 
@@ -2366,6 +2422,7 @@ impl ControlPanelApp {
                         });
                     }
                     VideoUrlFlowState::Downloading {
+                        info,
                         custom_name,
                         selected_tier,
                         selected_fps,
@@ -2374,6 +2431,13 @@ impl ControlPanelApp {
                         progress,
                         ..
                     } => {
+                        let right_badge = info
+                            .steam_workshop
+                            .as_ref()
+                            .map(|ws| ws.badge_label())
+                            .unwrap_or_else(|| {
+                                format!("{} · {} FPS", selected_tier.label(), selected_fps)
+                            });
                         ui.horizontal(|ui| {
                             ui.label(
                                 RichText::new("Name:")
@@ -2381,21 +2445,26 @@ impl ControlPanelApp {
                                     .color(TEXT_MUTED)
                                     .size(12.0),
                             );
+                            let badge_reserve = if info.steam_workshop.is_some() {
+                                250.0
+                            } else {
+                                170.0
+                            };
                             ui.add(
                                 egui::TextEdit::singleline(custom_name)
                                     .id_salt("studio_name_dl")
-                                    .desired_width((inner_w - 170.0).max(180.0))
+                                    .desired_width((inner_w - badge_reserve).max(160.0))
                                     .margin(Margin::symmetric(8, 5)),
                             );
                             ui.label(
-                                RichText::new(format!(
-                                    "{} · {} FPS",
-                                    selected_tier.label(),
-                                    selected_fps
-                                ))
-                                .font(FontId::proportional(11.5))
-                                .strong()
-                                .color(ACCENT_CYAN),
+                                RichText::new(right_badge)
+                                    .font(FontId::proportional(11.5))
+                                    .strong()
+                                    .color(if info.steam_workshop.is_some() {
+                                        ACCENT_INDIGO
+                                    } else {
+                                        ACCENT_CYAN
+                                    }),
                             );
                         });
                         ui.add_space(10.0);
@@ -2443,6 +2512,18 @@ impl ControlPanelApp {
                 });
 
                 if let Some(ref err_msg) = self.url_error {
+                    let steam_item_id = match &self.url_flow {
+                        VideoUrlFlowState::Selecting { info, .. } => info
+                            .steam_workshop
+                            .as_ref()
+                            .map(|ws| ws.published_file_id.clone()),
+                        _ => crate::engine::steam_workshop::extract_steam_workshop_id(
+                            &self.video_url_input,
+                        ),
+                    };
+                    let show_open_in_steam = steam_item_id.is_some()
+                        && err_msg.contains("Subscribe in Steam");
+
                     ui.add_space(10.0);
                     Frame::new()
                         .fill(Color32::from_rgb(20, 14, 24))
@@ -2450,7 +2531,34 @@ impl ControlPanelApp {
                         .stroke(Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.75)))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.label(RichText::new(err_msg).color(ACCENT_ROSE).size(12.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(RichText::new(err_msg).color(ACCENT_ROSE).size(12.0));
+                                if show_open_in_steam
+                                    && let Some(ref item_id) = steam_item_id
+                                    && ui
+                                        .add(
+                                            egui::Button::new(
+                                                RichText::new("Open in Steam")
+                                                    .size(11.5)
+                                                    .strong()
+                                                    .color(Color32::from_rgb(8, 12, 20)),
+                                            )
+                                            .fill(ACCENT_INDIGO)
+                                            .corner_radius(CornerRadius::same(6)),
+                                        )
+                                        .clicked()
+                                {
+                                    let _ = Command::new("cmd")
+                                        .args([
+                                            "/C",
+                                            "start",
+                                            "",
+                                            &format!("steam://url/CommunityFilePage/{item_id}"),
+                                        ])
+                                        .creation_flags(CREATE_NO_WINDOW)
+                                        .spawn();
+                                }
+                            });
                         });
                 }
             });
