@@ -9,6 +9,7 @@ mod platform;
 mod smoke_test;
 mod tray;
 mod ui;
+mod ui_studio;
 
 use anyhow::Result;
 use platform::single_instance::{InstanceCheck, SingleInstanceGuard};

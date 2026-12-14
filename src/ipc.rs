@@ -83,10 +83,16 @@ pub enum IpcRequest {
         monitor: Option<String>,
         apply: bool,
     },
+    RenameCustomWallpaper {
+        id: String,
+        new_name: String,
+    },
     RemoveCustomWallpaper {
         id: String,
         #[serde(default)]
         delete_file: bool,
+        #[serde(default)]
+        use_recycle_bin: bool,
     },
     Shutdown,
 }

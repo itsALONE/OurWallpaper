@@ -881,7 +881,32 @@ pub fn run_daemon() -> Result<()> {
                         }
                     }
                 }
-                IpcRequest::RemoveCustomWallpaper { id, delete_file } => {
+                IpcRequest::RenameCustomWallpaper { id, new_name } => {
+                    match config.rename_custom_wallpaper(&id, &new_name) {
+                        Ok(clean_name) => {
+                            if let Some(ref mut t) = tray {
+                                t.sync_wallpapers(
+                                    &config.custom_wallpapers,
+                                    &config.active_wallpaper,
+                                );
+                                t.set_status_tooltip(
+                                    &active_wallpaper_display_name(&config),
+                                    effective_paused,
+                                    &pause_reason,
+                                );
+                            }
+                            let _ = config.save();
+                            log::info!("Renamed wallpaper '{id}' -> '{clean_name}'");
+                            IpcResponse::Ok
+                        }
+                        Err(message) => IpcResponse::Error { message },
+                    }
+                }
+                IpcRequest::RemoveCustomWallpaper {
+                    id,
+                    delete_file,
+                    use_recycle_bin,
+                } => {
                     let target_entry = config
                         .custom_wallpapers
                         .iter()
@@ -924,6 +949,11 @@ pub fn run_daemon() -> Result<()> {
                     }
                     if let Some(ref mut t) = tray {
                         t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
+                        t.set_status_tooltip(
+                            &active_wallpaper_display_name(&config),
+                            effective_paused,
+                            &pause_reason,
+                        );
                     }
 
                     let mut delete_err: Option<String> = None;
@@ -940,23 +970,49 @@ pub fn run_daemon() -> Result<()> {
                             .is_some_and(|par| par != managed_dir && par.starts_with(&managed_dir));
 
                         if is_folder_bundle && let Some(bundle_dir) = p.parent() {
-                            if let Err(err) =
-                                crate::config::remove_path_with_retry(bundle_dir, true)
-                            {
-                                log::warn!(
-                                    "Failed to delete folder '{}': {err}",
-                                    bundle_dir.display()
-                                );
-                                delete_err = Some(format!("Could not delete scene folder: {err}"));
-                            } else {
-                                log::info!("Deleted 3D scene folder '{}'", bundle_dir.display());
+                            match crate::config::delete_path_for_user(
+                                bundle_dir,
+                                true,
+                                use_recycle_bin,
+                            ) {
+                                Ok(recycled) => {
+                                    log::info!(
+                                        "{} 3D scene folder '{}'",
+                                        if recycled {
+                                            "Moved to Recycle Bin"
+                                        } else {
+                                            "Deleted"
+                                        },
+                                        bundle_dir.display()
+                                    );
+                                }
+                                Err(err) => {
+                                    log::warn!(
+                                        "Failed to delete folder '{}': {err}",
+                                        bundle_dir.display()
+                                    );
+                                    delete_err =
+                                        Some(format!("Could not delete scene folder: {err}"));
+                                }
                             }
                         } else if p.is_file() {
-                            if let Err(err) = crate::config::remove_path_with_retry(p, false) {
-                                log::warn!("Failed to delete '{}': {err}", p.display());
-                                delete_err = Some(format!("Could not delete wallpaper file: {err}"));
-                            } else {
-                                log::info!("Deleted wallpaper file '{}'", p.display());
+                            match crate::config::delete_path_for_user(p, false, use_recycle_bin) {
+                                Ok(recycled) => {
+                                    log::info!(
+                                        "{} wallpaper file '{}'",
+                                        if recycled {
+                                            "Moved to Recycle Bin"
+                                        } else {
+                                            "Deleted"
+                                        },
+                                        p.display()
+                                    );
+                                }
+                                Err(err) => {
+                                    log::warn!("Failed to delete '{}': {err}", p.display());
+                                    delete_err =
+                                        Some(format!("Could not delete wallpaper file: {err}"));
+                                }
                             }
                         }
                     }

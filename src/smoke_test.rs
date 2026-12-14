@@ -159,6 +159,7 @@ impl E2eDaemonGuard {
             let _ = send_request(IpcRequest::RemoveCustomWallpaper {
                 id,
                 delete_file: true,
+                use_recycle_bin: false,
             });
         }
         if let Some(prev_wp) = self.restore_active_wp.take() {
@@ -365,6 +366,7 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         let _ = send_request(IpcRequest::RemoveCustomWallpaper {
             id,
             delete_file: true,
+            use_recycle_bin: false,
         });
     }
     if let Some(prev_wp) = daemon_guard.restore_active_wp.take() {

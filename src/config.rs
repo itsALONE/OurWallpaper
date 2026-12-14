@@ -472,6 +472,29 @@ impl AppConfig {
     }
 
     /// Return `(video_file_count, total_bytes)` for all supported video files in the active wallpapers folder.
+    /// Rename a custom wallpaper entry in-place with safe whitespace/control-char sanitization.
+    pub fn rename_custom_wallpaper(&mut self, id: &str, new_name: &str) -> Result<String, String> {
+        let clean: String = new_name
+            .chars()
+            .filter(|c| !c.is_control())
+            .collect::<String>()
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+            .chars()
+            .take(100)
+            .collect();
+        let clean = clean.trim().to_string();
+        if clean.is_empty() {
+            return Err("Wallpaper name cannot be empty.".to_string());
+        }
+        let Some(entry) = self.custom_wallpapers.iter_mut().find(|w| w.id == id) else {
+            return Err("Wallpaper not found in library.".to_string());
+        };
+        entry.name = clean.clone();
+        Ok(clean)
+    }
+
     pub fn wallpapers_folder_stats(&self) -> (usize, u64) {
         folder_video_stats(&self.resolved_wallpapers_dir())
     }
@@ -891,6 +914,101 @@ pub fn remove_path_with_retry(path: &Path, is_dir: bool) -> std::io::Result<()> 
     Err(last_err.unwrap_or_else(|| std::io::Error::other("Failed to remove path")))
 }
 
+/// Normalize a path for Win32 `SHFileOperationW`: absolute path, backslashes only,
+/// and no `\\?\` extended-length verbatim prefix (which `SHFileOperationW` rejects).
+fn normalize_shell_op_path(path: &Path) -> PathBuf {
+    let abs = if path.is_absolute() {
+        path.to_path_buf()
+    } else if let Ok(cwd) = std::env::current_dir() {
+        cwd.join(path)
+    } else {
+        path.to_path_buf()
+    };
+    let s = abs.to_string_lossy().replace('/', "\\");
+    let stripped = if let Some(unc) = s.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{unc}")
+    } else if let Some(rest) = s.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        s
+    };
+    PathBuf::from(stripped)
+}
+
+/// Move a file or directory safely to the Windows Recycle Bin via `SHFileOperationW`
+/// (`FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI`) with short retry backoff.
+pub fn move_to_recycle_bin_with_retry(path: &Path) -> std::io::Result<()> {
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::UI::Shell::{
+        FO_DELETE, FOF_ALLOWUNDO, FOF_NOCONFIRMATION, FOF_NOERRORUI, FOF_SILENT, SHFILEOPSTRUCTW,
+        SHFileOperationW,
+    };
+    use windows::core::PCWSTR;
+
+    let norm = normalize_shell_op_path(path);
+    let mut last_code = 0i32;
+
+    for attempt in 0..10u64 {
+        if !norm.exists() {
+            return Ok(());
+        }
+        let wide: Vec<u16> = norm
+            .as_os_str()
+            .to_string_lossy()
+            .encode_utf16()
+            .chain([0u16, 0u16])
+            .collect();
+        let mut op = SHFILEOPSTRUCTW {
+            hwnd: HWND::default(),
+            wFunc: FO_DELETE,
+            pFrom: PCWSTR(wide.as_ptr()),
+            pTo: PCWSTR::null(),
+            fFlags: (FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI).0 as u16,
+            ..Default::default()
+        };
+        let code = unsafe { SHFileOperationW(&mut op) };
+        if code == 0 && !op.fAnyOperationsAborted.as_bool() && !norm.exists() {
+            return Ok(());
+        }
+        last_code = code;
+        std::thread::sleep(Duration::from_millis(45 + attempt * 15));
+    }
+
+    Err(std::io::Error::other(format!(
+        "Recycle Bin operation failed (code 0x{last_code:x})"
+    )))
+}
+
+/// Delete a user wallpaper file or bundle folder.
+/// - When `use_recycle_bin` is `true`, safely moves the target to the Windows Recycle Bin first,
+///   falling back to direct removal only if the Recycle Bin rejects the path.
+/// - When `use_recycle_bin` is `false` (automated tests / temp cleanup), permanently deletes
+///   directly so tests never pollute the user's Windows Recycle Bin.
+///
+/// Returns `Ok(true)` if moved to the Recycle Bin, `Ok(false)` if deleted directly.
+pub fn delete_path_for_user(
+    path: &Path,
+    is_dir: bool,
+    use_recycle_bin: bool,
+) -> std::io::Result<bool> {
+    if !path.exists() {
+        return Ok(use_recycle_bin);
+    }
+    if use_recycle_bin {
+        match move_to_recycle_bin_with_retry(path) {
+            Ok(()) => return Ok(true),
+            Err(err) => {
+                log::warn!(
+                    "Recycle Bin move failed for '{}' ({err}); falling back to direct delete",
+                    path.display()
+                );
+            }
+        }
+    }
+    remove_path_with_retry(path, is_dir)?;
+    Ok(false)
+}
+
 pub fn is_supported_video_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
@@ -1271,5 +1389,66 @@ mod tests {
         assert!(check_destination_writable_and_space(&dir_a, u64::MAX / 2).is_err());
 
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn rename_custom_wallpaper_sanitizes_persists_and_rejects_empty() {
+        let mut cfg = AppConfig::default();
+        cfg.custom_wallpapers.push(CustomWallpaper {
+            id: "wp_rename_1".to_string(),
+            name: "Original Name".to_string(),
+            kind: CustomWallpaperKind::Video,
+            path: r"C:\dummy\clip.mp4".to_string(),
+            description: "Video".to_string(),
+            video_width: None,
+            video_height: None,
+            video_fps: None,
+            file_size_bytes: None,
+        });
+
+        assert!(cfg.rename_custom_wallpaper("wp_rename_1", "   \t\n  ").is_err());
+        assert!(cfg.rename_custom_wallpaper("missing_id", "Valid").is_err());
+
+        let renamed = cfg
+            .rename_custom_wallpaper("wp_rename_1", "  Neon   خلفية\u{0007} 4K  ")
+            .expect("rename should succeed");
+        assert_eq!(renamed, "Neon خلفية 4K");
+        assert_eq!(cfg.custom_wallpapers[0].name, "Neon خلفية 4K");
+
+        // Round-trip through TOML serialization to confirm persistence
+        let serialized = toml::to_string_pretty(&cfg).unwrap();
+        let reloaded: AppConfig = toml::from_str(&serialized).unwrap();
+        assert_eq!(reloaded.custom_wallpapers[0].name, "Neon خلفية 4K");
+    }
+
+    #[test]
+    fn delete_path_for_user_routes_permanent_delete_and_normalizes_verbatim_paths() {
+        assert_eq!(
+            normalize_shell_op_path(Path::new(r"\\?\C:\Users\Demo/video.mp4")),
+            PathBuf::from(r"C:\Users\Demo\video.mp4")
+        );
+        assert_eq!(
+            normalize_shell_op_path(Path::new(r"\\?\UNC\server\share\clip.mp4")),
+            PathBuf::from(r"\\server\share\clip.mp4")
+        );
+
+        let dir = std::env::temp_dir().join(format!(
+            "ourwallpaper_del_route_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let f = dir.join("temp_perm.mp4");
+        std::fs::write(&f, vec![0u8; 2048]).unwrap();
+
+        // use_recycle_bin=false must permanently delete directly and report Ok(false)
+        let recycled = delete_path_for_user(&f, false, false).expect("permanent delete");
+        assert!(!recycled);
+        assert!(!f.exists());
+
+        // Non-existent path is a clean no-op
+        assert!(delete_path_for_user(&f, false, true).is_ok());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

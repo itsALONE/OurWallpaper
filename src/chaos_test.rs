@@ -617,6 +617,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
                 let _ = send_request(IpcRequest::RemoveCustomWallpaper {
                     id,
                     delete_file: false,
+                    use_recycle_bin: false,
                 });
             }
             other => {
@@ -657,6 +658,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
             let _ = send_request(IpcRequest::RemoveCustomWallpaper {
                 id: uni_id,
                 delete_file: false,
+                use_recycle_bin: false,
             });
         }
         other => failures.push(format!("Pillar 2A: Arabic+emoji video import failed: {other:?}")),
@@ -815,6 +817,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
         let del_resp = send_request(IpcRequest::RemoveCustomWallpaper {
             id,
             delete_file: true,
+            use_recycle_bin: false,
         });
         let _ = thumb_handle.join();
 
@@ -883,11 +886,33 @@ pub fn run_chaos_torture_suite() -> Result<()> {
             });
         }
 
-        // Rapid live Playback Speed (0.25x <-> 2.0x) + Fit Mode + Brightness sweep on playing video
+        // Rapid live Playback Speed (0.25x <-> 2.0x) + Fit Mode + Brightness sweep + Live Rename on playing video
         let _ = send_request(IpcRequest::SetWallpaper {
             monitor: None,
             wallpaper_id: id_video.clone(),
         });
+        if let Ok(IpcResponse::Ok) = send_request(IpcRequest::RenameCustomWallpaper {
+            id: id_video.clone(),
+            new_name: "Chaos Renamed 4K".to_string(),
+        }) {
+            let renamed_ok = match send_request(IpcRequest::GetStatus) {
+                Ok(IpcResponse::Status { telemetry }) => telemetry
+                    .config
+                    .custom_wallpapers
+                    .iter()
+                    .any(|w| w.id == id_video && w.name == "Chaos Renamed 4K"),
+                _ => false,
+            };
+            if !renamed_ok {
+                failures.push("Pillar 2E: RenameCustomWallpaper did not persist in daemon config".to_string());
+            }
+            let _ = send_request(IpcRequest::RenameCustomWallpaper {
+                id: id_video.clone(),
+                new_name: "Chaos Video".to_string(),
+            });
+        } else {
+            failures.push("Pillar 2E: RenameCustomWallpaper IPC returned error".to_string());
+        }
         std::thread::sleep(Duration::from_millis(250));
         let vf_start = match send_request(IpcRequest::GetStatus) {
             Ok(IpcResponse::Status { telemetry }) => telemetry.video_frames_rendered,
