@@ -10,7 +10,7 @@ use crate::engine::youtube::{
     DownloadUpdate, ProbeUpdate, QualityTier, VideoProbeInfo, download_youtube_wallpaper,
     probe_video_qualities,
 };
-use crate::ipc::{DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, send_request};
+use crate::ipc::{DaemonTelemetry, IpcRequest, IpcResponse, send_request};
 use crate::platform::win32_desktop::{
     bring_window_to_foreground, inspect_window_by_title, primary_monitor_bounds,
     virtual_desktop_rect,
@@ -18,11 +18,13 @@ use crate::platform::win32_desktop::{
 use crate::tray::generate_app_icon_rgba;
 use anyhow::{Result, bail};
 use eframe::egui::{
-    self, Align, Color32, ColorImage, CornerRadius, FontId, Frame, IconData, Layout, Margin,
-    RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2, ViewportBuilder,
-    ViewportCommand,
+    self, Align, Align2, Color32, ColorImage, CornerRadius, CursorIcon, FontId, Frame, IconData,
+    Layout, Margin, Rect, RichText, Sense, Stroke, StrokeKind, TextureHandle, TextureOptions, Vec2,
+    ViewportBuilder, ViewportCommand, pos2,
 };
 use std::collections::{HashMap, HashSet};
+use std::path::Path;
+use std::process::Command;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver};
@@ -39,7 +41,6 @@ const BG_CARD: Color32 = Color32::from_rgb(19, 23, 36);
 const BG_CARD_ACTIVE: Color32 = Color32::from_rgb(24, 31, 49);
 const BORDER_SUBTLE: Color32 = Color32::from_rgb(38, 46, 68);
 const ACCENT_CYAN: Color32 = Color32::from_rgb(34, 211, 238);
-const ACCENT_VIOLET: Color32 = Color32::from_rgb(139, 92, 246);
 const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
 const ACCENT_AMBER: Color32 = Color32::from_rgb(245, 158, 11);
 const ACCENT_ROSE: Color32 = Color32::from_rgb(244, 63, 94);
@@ -87,13 +88,10 @@ fn build_native_options() -> eframe::NativeOptions {
         height: 64,
     };
 
-    // Explicitly center on the primary monitor so dual-monitor negative-coordinate layouts
-    // never spawn the Control Panel off-screen or minimized.
     let (pm_x, pm_y, pm_w, pm_h) = primary_monitor_bounds();
     let pos_x = pm_x as f32 + ((pm_w as f32 - DEFAULT_WIN_W) * 0.5).max(24.0);
     let pos_y = pm_y as f32 + ((pm_h as f32 - DEFAULT_WIN_H) * 0.5).max(24.0);
 
-    // Configure eframe's wgpu renderer cleanly with DX12 (FXC) + Vulkan fallback and no debug layer.
     let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
     if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
         setup.instance_descriptor.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
@@ -118,9 +116,7 @@ fn build_native_options() -> eframe::NativeOptions {
 }
 
 fn run_control_panel_inner(smoke_test: bool) -> Result<()> {
-    log::info!(
-        "Launching OurWallpaper Control Panel UI (smoke_test={smoke_test})..."
-    );
+    log::info!("Launching OurWallpaper Control Panel UI (smoke_test={smoke_test})...");
 
     let smoke_state = Arc::new(std::sync::Mutex::new(UiSmokeVerification {
         verified: false,
@@ -229,11 +225,13 @@ enum YouTubeFlowState {
     },
     Selecting {
         info: VideoProbeInfo,
+        custom_name: String,
         selected_tier: QualityTier,
         selected_fps: u32,
     },
     Downloading {
         info: VideoProbeInfo,
+        custom_name: String,
         selected_tier: QualityTier,
         selected_fps: u32,
         cancel: Arc<AtomicBool>,
@@ -264,9 +262,6 @@ struct ControlPanelApp {
     yt_flow: YouTubeFlowState,
     yt_feedback: Option<(String, bool)>,
 
-    // Performance tab state
-    new_blocklist_entry: String,
-
     // Optional `--ui-smoke-test` automated visibility check state
     smoke_test: bool,
     smoke_started: Instant,
@@ -283,9 +278,6 @@ impl ControlPanelApp {
     ) -> Self {
         let (thumb_tx, thumb_rx) = mpsc::channel();
 
-        // Decoupled async offscreen GPU preview rendering:
-        // Never block window creation — open immediately with instant gradient placeholders
-        // while rendering genuine 240x135 snapshots on a panic-safe background worker thread.
         let shared_wgpu = cc
             .wgpu_render_state
             .as_ref()
@@ -340,7 +332,6 @@ impl ControlPanelApp {
             youtube_url_input: String::new(),
             yt_flow: YouTubeFlowState::Idle,
             yt_feedback: None,
-            new_blocklist_entry: String::new(),
             smoke_test,
             smoke_started: Instant::now(),
             smoke_state,
@@ -415,6 +406,7 @@ impl ControlPanelApp {
     fn poll_youtube_flow(&mut self) {
         let mut next_state: Option<YouTubeFlowState> = None;
         let mut completed_video = None;
+        let mut completed_custom_name: Option<String> = None;
 
         match &mut self.yt_flow {
             YouTubeFlowState::Probing {
@@ -435,9 +427,11 @@ impl ControlPanelApp {
                     Ok(ProbeUpdate::Ready(info)) => {
                         let tier = info.default_tier;
                         let fps = info.default_fps;
+                        let custom_name = info.title.clone();
                         self.yt_feedback = None;
                         next_state = Some(YouTubeFlowState::Selecting {
                             info,
+                            custom_name,
                             selected_tier: tier,
                             selected_fps: fps,
                         });
@@ -466,6 +460,7 @@ impl ControlPanelApp {
             },
             YouTubeFlowState::Downloading {
                 info,
+                custom_name,
                 selected_tier,
                 selected_fps,
                 rx,
@@ -484,6 +479,7 @@ impl ControlPanelApp {
                     Ok(DownloadUpdate::Completed(video)) => {
                         *progress = 1.0;
                         *status = "Applying wallpaper...".to_string();
+                        completed_custom_name = Some(custom_name.clone());
                         completed_video = Some(video);
                         next_state = Some(YouTubeFlowState::Idle);
                         break;
@@ -492,6 +488,7 @@ impl ControlPanelApp {
                         self.yt_feedback = Some(("Download cancelled.".to_string(), false));
                         next_state = Some(YouTubeFlowState::Selecting {
                             info: info.clone(),
+                            custom_name: custom_name.clone(),
                             selected_tier: *selected_tier,
                             selected_fps: *selected_fps,
                         });
@@ -502,6 +499,7 @@ impl ControlPanelApp {
                         self.toast = Some((err, true));
                         next_state = Some(YouTubeFlowState::Selecting {
                             info: info.clone(),
+                            custom_name: custom_name.clone(),
                             selected_tier: *selected_tier,
                             selected_fps: *selected_fps,
                         });
@@ -514,6 +512,7 @@ impl ControlPanelApp {
                         self.toast = Some((msg, true));
                         next_state = Some(YouTubeFlowState::Selecting {
                             info: info.clone(),
+                            custom_name: custom_name.clone(),
                             selected_tier: *selected_tier,
                             selected_fps: *selected_fps,
                         });
@@ -529,18 +528,23 @@ impl ControlPanelApp {
         }
 
         if let Some(video) = completed_video {
+            let final_name = completed_custom_name
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .unwrap_or_else(|| video.title.clone());
+
             let path_str = video.path.to_string_lossy().to_string();
             match send_request(IpcRequest::ImportVideo {
-                name: video.title.clone(),
+                name: final_name.clone(),
                 path: path_str,
                 from_youtube: true,
                 apply: true,
             }) {
                 Ok(IpcResponse::Imported { message, .. }) => {
-                    self.yt_feedback = Some((
-                        format!("{} ({})", message, video.quality_label),
-                        false,
-                    ));
+                    self.yt_feedback =
+                        Some((format!("{} ({})", message, video.quality_label), false));
                     self.toast = Some((message, false));
                     self.youtube_url_input.clear();
                     self.refresh_status();
@@ -553,7 +557,7 @@ impl ControlPanelApp {
                 Err(err) => {
                     let msg = format!(
                         "Saved '{}' to your wallpapers folder, but the background engine was offline: {err}",
-                        video.title
+                        final_name
                     );
                     self.yt_feedback = Some((msg.clone(), true));
                     self.toast = Some((msg, true));
@@ -569,10 +573,7 @@ impl ControlPanelApp {
         }
         let url = self.youtube_url_input.trim().to_string();
         if url.is_empty() {
-            self.yt_feedback = Some((
-                "Please paste a YouTube link first.".to_string(),
-                true,
-            ));
+            self.yt_feedback = Some(("Please paste a YouTube link first.".to_string(), true));
             return;
         }
 
@@ -614,6 +615,7 @@ impl ControlPanelApp {
     fn start_youtube_download(
         &mut self,
         info: VideoProbeInfo,
+        custom_name: String,
         selected_tier: QualityTier,
         selected_fps: u32,
     ) {
@@ -622,6 +624,8 @@ impl ControlPanelApp {
         }
 
         let url = info.url.clone();
+        let out_dir = self.local_config.resolved_wallpapers_dir();
+        let name_clone = custom_name.clone();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
@@ -629,11 +633,12 @@ impl ControlPanelApp {
         self.yt_feedback = None;
         self.yt_flow = YouTubeFlowState::Downloading {
             info,
+            custom_name,
             selected_tier,
             selected_fps,
             cancel,
             rx,
-            status: "Downloading video (0%)...".to_string(),
+            status: "Downloading: 0.0 MB (0%)...".to_string(),
             progress: 0.0,
         };
 
@@ -642,9 +647,17 @@ impl ControlPanelApp {
             .spawn(move || {
                 let tx_u = tx.clone();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
-                    download_youtube_wallpaper(&url, selected_tier, selected_fps, cancel_bg, move |u| {
-                        let _ = tx_u.send(u);
-                    })
+                    download_youtube_wallpaper(
+                        &url,
+                        &out_dir,
+                        Some(&name_clone),
+                        selected_tier,
+                        selected_fps,
+                        cancel_bg,
+                        move |u| {
+                            let _ = tx_u.send(u);
+                        },
+                    )
                 }));
                 match res {
                     Ok(Ok(())) => {}
@@ -684,7 +697,7 @@ impl ControlPanelApp {
             wallpaper_id: id.to_string(),
         }) {
             Ok(IpcResponse::Ok) => {
-                self.toast = Some((format!("Applied wallpaper '{id}'"), false));
+                self.toast = None;
                 self.refresh_status();
             }
             Ok(IpcResponse::Error { message }) => {
@@ -697,79 +710,41 @@ impl ControlPanelApp {
         }
     }
 
+    /// Clean, minimal header: title + subtitle on the left, 3 navigation tabs below.
     fn render_header(&mut self, ui: &mut egui::Ui) {
         Frame::new()
             .fill(BG_HEADER)
             .inner_margin(Margin::symmetric(18, 12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .show(ui, |ui| {
-                ui.horizontal(|ui| {
-                    ui.vertical(|ui| {
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("OurWallpaper")
-                                    .font(FontId::proportional(20.0))
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            );
-                            ui.label(
-                                RichText::new("v0.1")
-                                    .font(FontId::proportional(11.0))
-                                    .color(ACCENT_CYAN),
-                            );
-                        });
-                        if self.daemon_connected {
-                            ui.label(
-                                RichText::new("Ultra-Light GPU Live Wallpaper Engine")
-                                    .font(FontId::proportional(11.5))
-                                    .color(TEXT_MUTED),
-                            );
-                        } else {
-                            ui.label(
-                                RichText::new(
-                                    "Engine offline — launch ourwallpaper.exe to start rendering",
-                                )
+                ui.vertical(|ui| {
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("OurWallpaper")
+                                .font(FontId::proportional(20.0))
+                                .strong()
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.label(
+                            RichText::new("v0.1")
+                                .font(FontId::proportional(11.0))
+                                .color(ACCENT_CYAN),
+                        );
+                    });
+                    if self.daemon_connected {
+                        ui.label(
+                            RichText::new("Ultra-Light GPU Live Wallpaper Engine")
                                 .font(FontId::proportional(11.5))
-                                .color(ACCENT_AMBER),
-                            );
-                        }
-                    });
-
-                    let mut need_refresh = false;
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if let Some(ref t) = self.telemetry {
-                            let is_paused = t.state == EngineRunState::Paused;
-
-                            if ui
-                                .button(if is_paused { "Resume" } else { "Pause" })
-                                .clicked()
-                            {
-                                let _ = send_request(IpcRequest::TogglePause);
-                                need_refresh = true;
-                            }
-
-                            if ui.button("Next").clicked() {
-                                let _ = send_request(IpcRequest::NextWallpaper);
-                                need_refresh = true;
-                            }
-
-                            ui.add_space(6.0);
-
-                            let badge_color = if is_paused {
-                                ACCENT_AMBER
-                            } else {
-                                ACCENT_EMERALD
-                            };
-                            telemetry_pill(ui, badge_color, t.state.label());
-                            telemetry_pill(ui, ACCENT_CYAN, &format!("{:.0} FPS", t.fps));
-                            telemetry_pill(ui, ACCENT_VIOLET, &format!("{:.1} MB RAM", t.ram_mb));
-                            telemetry_pill(ui, TEXT_MUTED, &format!("VRAM: {}", t.vram_mode));
-                        } else {
-                            telemetry_pill(ui, ACCENT_ROSE, "Disconnected");
-                        }
-                    });
-                    if need_refresh {
-                        self.refresh_status();
+                                .color(TEXT_MUTED),
+                        );
+                    } else {
+                        ui.label(
+                            RichText::new(
+                                "Engine offline — launch ourwallpaper.exe to start rendering",
+                            )
+                            .font(FontId::proportional(11.5))
+                            .color(ACCENT_AMBER),
+                        );
                     }
                 });
 
@@ -865,31 +840,26 @@ impl ControlPanelApp {
             .cloned()
             .unwrap_or_else(|| self.local_config.active_wallpaper.clone());
 
-        let gap = 12.0;
-        let avail_w = (ui.available_width() - 14.0).max(400.0);
-        let cols: usize = if avail_w >= 820.0 {
-            3
-        } else if avail_w >= 520.0 {
-            2
-        } else {
-            1
-        };
-        let card_outer_w = ((avail_w - gap * (cols as f32 - 1.0)) / cols as f32).floor();
+        // Strict 3-column responsive grid inside ScrollArea with zero horizontal overflow.
+        let spacing = 12.0;
+        let avail_w = (ui.available_width() - 4.0).max(360.0);
+        let cols: usize = if avail_w >= 620.0 { 3 } else { 2 };
+        let card_w = ((avail_w - spacing * (cols as f32 - 1.0)) / cols as f32).floor();
 
         let mut clicked_apply: Option<String> = None;
 
         for row in BUILTIN_SHADERS.chunks(cols) {
             ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = gap;
+                ui.spacing_mut().item_spacing.x = spacing;
                 for shader in row {
                     let is_active = active_id == shader.id;
                     let thumb = self.thumbnails.get(shader.id);
-                    if draw_builtin_shader_card(ui, shader, thumb, card_outer_w, is_active) {
+                    if draw_builtin_shader_card(ui, shader, thumb, card_w, is_active) {
                         clicked_apply = Some(shader.id.to_string());
                     }
                 }
             });
-            ui.add_space(gap);
+            ui.add_space(spacing);
         }
 
         if !self.local_config.custom_wallpapers.is_empty() {
@@ -907,18 +877,18 @@ impl ControlPanelApp {
 
             for row in custom_list.chunks(cols) {
                 ui.horizontal(|ui| {
-                    ui.spacing_mut().item_spacing.x = gap;
+                    ui.spacing_mut().item_spacing.x = spacing;
                     for cw in row {
                         let is_active = active_id == cw.id;
                         let thumb = self.thumbnails.get(&cw.id);
-                        match draw_video_wallpaper_card(ui, cw, thumb, card_outer_w, is_active) {
+                        match draw_video_wallpaper_card(ui, cw, thumb, card_w, is_active) {
                             VideoCardAction::Apply => clicked_apply = Some(cw.id.clone()),
                             VideoCardAction::Remove => to_remove = Some(cw.id.clone()),
                             VideoCardAction::None => {}
                         }
                     }
                 });
-                ui.add_space(gap);
+                ui.add_space(spacing);
             }
 
             if let Some(rm_id) = to_remove {
@@ -936,8 +906,9 @@ impl ControlPanelApp {
 
     fn render_add_wallpaper_tab(&mut self, ui: &mut egui::Ui) {
         let mut trigger_probe = false;
-        let mut trigger_download: Option<(VideoProbeInfo, QualityTier, u32)> = None;
+        let mut trigger_download: Option<(VideoProbeInfo, String, QualityTier, u32)> = None;
         let mut trigger_reset = false;
+        let save_dir = self.local_config.resolved_wallpapers_dir();
 
         // Card 1: Two-Step YouTube URL Quality & FPS Picker
         Frame::new()
@@ -946,7 +917,8 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 42.0).max(360.0));
+                let inner_w = (ui.available_width() - 42.0).max(360.0);
+                ui.set_width(inner_w);
 
                 ui.horizontal(|ui| {
                     ui.label(
@@ -975,7 +947,7 @@ impl ControlPanelApp {
                     YouTubeFlowState::Idle => {
                         ui.horizontal(|ui| {
                             let button_w = 128.0;
-                            let input_w = (ui.available_width() - button_w - 12.0).max(240.0);
+                            let input_w = (inner_w - button_w - 12.0).max(240.0);
 
                             let enter_pressed = ui
                                 .add(
@@ -1039,24 +1011,27 @@ impl ControlPanelApp {
                     }
                     YouTubeFlowState::Selecting {
                         info,
+                        custom_name,
                         selected_tier,
                         selected_fps,
                     } => {
-                        // Video title header
-                        Frame::new()
-                            .fill(Color32::from_rgb(14, 18, 30))
-                            .corner_radius(CornerRadius::same(8))
-                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                            .inner_margin(Margin::symmetric(12, 8))
-                            .show(ui, |ui| {
-                                ui.set_width((ui.available_width() - 26.0).max(260.0));
-                                ui.label(
-                                    RichText::new(&info.title)
-                                        .font(FontId::proportional(13.5))
-                                        .strong()
-                                        .color(TEXT_PRIMARY),
-                                );
-                            });
+                        // Editable wallpaper display name pre-filled with the video title
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Name:")
+                                    .strong()
+                                    .color(TEXT_MUTED)
+                                    .size(12.5),
+                            );
+                            ui.add_space(6.0);
+                            let name_w = (inner_w - 64.0).max(240.0);
+                            ui.add(
+                                egui::TextEdit::singleline(custom_name)
+                                    .hint_text("Wallpaper display name")
+                                    .desired_width(name_w)
+                                    .margin(Margin::symmetric(10, 7)),
+                            );
+                        });
 
                         ui.add_space(12.0);
 
@@ -1121,7 +1096,6 @@ impl ControlPanelApp {
 
                         ui.add_space(14.0);
 
-                        // Action buttons: Download & Apply + Reset / Change Link
                         ui.horizontal(|ui| {
                             let dl_btn = egui::Button::new(
                                 RichText::new("Download & Apply")
@@ -1132,8 +1106,12 @@ impl ControlPanelApp {
                             .corner_radius(CornerRadius::same(8))
                             .min_size(Vec2::new(164.0, 36.0));
                             if ui.add(dl_btn).clicked() {
-                                trigger_download =
-                                    Some((info.clone(), *selected_tier, *selected_fps));
+                                trigger_download = Some((
+                                    info.clone(),
+                                    custom_name.clone(),
+                                    *selected_tier,
+                                    *selected_fps,
+                                ));
                             }
 
                             ui.add_space(6.0);
@@ -1149,7 +1127,7 @@ impl ControlPanelApp {
                         });
                     }
                     YouTubeFlowState::Downloading {
-                        info,
+                        custom_name,
                         selected_tier,
                         selected_fps,
                         cancel,
@@ -1159,10 +1137,15 @@ impl ControlPanelApp {
                     } => {
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new(&info.title)
-                                    .font(FontId::proportional(13.5))
+                                RichText::new("Name:")
                                     .strong()
-                                    .color(TEXT_PRIMARY),
+                                    .color(TEXT_MUTED)
+                                    .size(12.0),
+                            );
+                            ui.add(
+                                egui::TextEdit::singleline(custom_name)
+                                    .desired_width((inner_w - 170.0).max(200.0))
+                                    .margin(Margin::symmetric(8, 5)),
                             );
                             ui.label(
                                 RichText::new(format!(
@@ -1203,8 +1186,24 @@ impl ControlPanelApp {
                     }
                 }
 
+                // Compact download folder indicator
+                ui.add_space(12.0);
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new(format!("Saving to: {}", save_dir.display()))
+                            .font(FontId::proportional(11.0))
+                            .color(TEXT_MUTED),
+                    );
+                    if ui
+                        .small_button(RichText::new("Open Folder").size(11.0))
+                        .clicked()
+                    {
+                        open_folder_in_explorer(&save_dir);
+                    }
+                });
+
                 if let Some((ref status, is_err)) = self.yt_feedback {
-                    ui.add_space(12.0);
+                    ui.add_space(10.0);
                     let color = if is_err { ACCENT_ROSE } else { ACCENT_EMERALD };
                     Frame::new()
                         .fill(Color32::from_rgb(13, 16, 26))
@@ -1219,8 +1218,8 @@ impl ControlPanelApp {
 
         if trigger_probe {
             self.start_youtube_probe();
-        } else if let Some((info, tier, fps)) = trigger_download {
-            self.start_youtube_download(info, tier, fps);
+        } else if let Some((info, custom_name, tier, fps)) = trigger_download {
+            self.start_youtube_download(info, custom_name, tier, fps);
         } else if trigger_reset {
             self.yt_flow = YouTubeFlowState::Idle;
             self.yt_feedback = None;
@@ -1299,12 +1298,14 @@ impl ControlPanelApp {
     fn render_performance_tab(&mut self, ui: &mut egui::Ui) {
         let mut dirty = false;
 
+        // Card 1: Rendering & Frame Pacing
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(10))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
+                ui.set_width((ui.available_width() - 34.0).max(360.0));
                 ui.label(
                     RichText::new("Rendering & Frame Pacing")
                         .font(FontId::proportional(15.0))
@@ -1359,96 +1360,45 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
+        // Card 2: Clean Smart Fullscreen / Game Pause (3 policy pills only; VRAM release is always automatic)
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(10))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
+                ui.set_width((ui.available_width() - 34.0).max(360.0));
                 ui.label(
-                    RichText::new("Smart Fullscreen / Game Pause & Memory Management")
+                    RichText::new("Smart Fullscreen / Game Pause")
                         .font(FontId::proportional(15.0))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
-                ui.add_space(8.0);
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Automatically pauses rendering and frees GPU video memory when games or fullscreen videos are active.",
+                    )
+                    .font(FontId::proportional(12.0))
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
-                    ui.label("Auto-Pause Policy:");
                     for mode in [
                         PauseMode::Fullscreen,
                         PauseMode::Maximized,
                         PauseMode::AlwaysRun,
                     ] {
-                        if ui
-                            .selectable_label(self.local_config.pause_mode == mode, mode.label())
-                            .clicked()
+                        if selectable_pill(
+                            ui,
+                            mode.label(),
+                            self.local_config.pause_mode == mode,
+                            true,
+                        )
+                        .clicked()
                         {
                             self.local_config.pause_mode = mode;
-                            dirty = true;
-                        }
-                    }
-                });
-
-                ui.add_space(6.0);
-                if ui
-                    .checkbox(
-                        &mut self.local_config.release_vram_on_pause,
-                        "Free GPU video memory (VRAM) when paused for zero gaming impact",
-                    )
-                    .changed()
-                {
-                    dirty = true;
-                }
-
-                ui.add_space(10.0);
-                ui.label(
-                    RichText::new("Process Blocklist (auto-pause whenever these apps are open):")
-                        .color(TEXT_MUTED)
-                        .size(12.0),
-                );
-                ui.add_space(4.0);
-
-                ui.horizontal_wrapped(|ui| {
-                    let mut remove_idx = None;
-                    for (i, proc_name) in self.local_config.process_blocklist.iter().enumerate() {
-                        Frame::new()
-                            .fill(Color32::from_rgb(26, 33, 52))
-                            .corner_radius(CornerRadius::same(6))
-                            .inner_margin(Margin::symmetric(8, 4))
-                            .show(ui, |ui| {
-                                ui.horizontal(|ui| {
-                                    ui.label(proc_name);
-                                    if ui.small_button("×").clicked() {
-                                        remove_idx = Some(i);
-                                    }
-                                });
-                            });
-                    }
-                    if let Some(idx) = remove_idx {
-                        self.local_config.process_blocklist.remove(idx);
-                        dirty = true;
-                    }
-                });
-
-                ui.add_space(6.0);
-                ui.horizontal(|ui| {
-                    ui.add(
-                        egui::TextEdit::singleline(&mut self.new_blocklist_entry)
-                            .hint_text("e.g. photoshop.exe")
-                            .desired_width(200.0),
-                    );
-                    if ui.button("Add Process").clicked() {
-                        let clean = self.new_blocklist_entry.trim().to_string();
-                        if !clean.is_empty()
-                            && !self
-                                .local_config
-                                .process_blocklist
-                                .iter()
-                                .any(|p| p.eq_ignore_ascii_case(&clean))
-                        {
-                            self.local_config.process_blocklist.push(clean);
-                            self.new_blocklist_entry.clear();
                             dirty = true;
                         }
                     }
@@ -1457,50 +1407,68 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
+        // Card 3: Wallpaper Storage Folder
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(10))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
+                ui.set_width((ui.available_width() - 34.0).max(360.0));
                 ui.label(
-                    RichText::new("Interactivity & System Startup")
+                    RichText::new("Wallpaper Storage Folder")
+                        .font(FontId::proportional(15.0))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                let active_dir = self.local_config.resolved_wallpapers_dir();
+                ui.label(
+                    RichText::new(active_dir.display().to_string())
+                        .font(FontId::proportional(12.0))
+                        .color(ACCENT_CYAN),
+                );
+                ui.add_space(10.0);
+
+                ui.horizontal(|ui| {
+                    if ui.button("Change Folder...").clicked()
+                        && let Some(folder) = rfd::FileDialog::new()
+                            .set_directory(&active_dir)
+                            .pick_folder()
+                    {
+                        self.local_config.wallpapers_dir =
+                            Some(folder.to_string_lossy().to_string());
+                        dirty = true;
+                        self.toast = Some((
+                            format!("Wallpaper folder updated to {}", folder.display()),
+                            false,
+                        ));
+                    }
+
+                    if ui.button("Open Folder").clicked() {
+                        open_folder_in_explorer(&active_dir);
+                    }
+                });
+            });
+
+        ui.add_space(12.0);
+
+        // Card 4: Controls & Windows Startup (Mouse Reactivity + Start with Windows only)
+        Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(10))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width((ui.available_width() - 34.0).max(360.0));
+                ui.label(
+                    RichText::new("Controls & Startup")
                         .font(FontId::proportional(15.0))
                         .strong()
                         .color(TEXT_PRIMARY),
                 );
                 ui.add_space(8.0);
 
-                if ui
-                    .checkbox(
-                        &mut self.local_config.audio_reactive,
-                        "Enable Audio Reactivity (reacts live to system music & audio)",
-                    )
-                    .changed()
-                {
-                    dirty = true;
-                }
-
-                ui.add_enabled_ui(self.local_config.audio_reactive, |ui| {
-                    if ui
-                        .add(
-                            egui::Slider::new(&mut self.local_config.audio_sensitivity, 0.1..=2.5)
-                                .text("Audio Reactivity Sensitivity"),
-                        )
-                        .changed()
-                    {
-                        dirty = true;
-                    }
-                    if let Some(ref t) = self.telemetry {
-                        ui.add(
-                            egui::ProgressBar::new(t.audio_level)
-                                .desired_height(8.0)
-                                .fill(ACCENT_CYAN),
-                        );
-                    }
-                });
-
-                ui.add_space(6.0);
                 if ui
                     .checkbox(
                         &mut self.local_config.mouse_reactive,
@@ -1593,7 +1561,8 @@ impl ControlPanelApp {
             } else if elapsed >= Duration::from_secs(2)
                 && let Ok(mut st) = self.smoke_state.lock()
             {
-                st.error = Some("FindWindowW could not locate OurWallpaper Control Panel".to_string());
+                st.error =
+                    Some("FindWindowW could not locate OurWallpaper Control Panel".to_string());
             }
         }
 
@@ -1626,7 +1595,8 @@ impl eframe::App for ControlPanelApp {
         } else {
             500
         };
-        ui.ctx().request_repaint_after(Duration::from_millis(repaint_ms));
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(repaint_ms));
 
         egui::Panel::top("ourwallpaper_header")
             .frame(Frame::NONE)
@@ -1675,20 +1645,9 @@ impl eframe::App for ControlPanelApp {
     }
 }
 
-fn telemetry_pill(ui: &mut egui::Ui, accent: Color32, text: &str) {
-    Frame::new()
-        .fill(Color32::from_rgb(20, 26, 42))
-        .corner_radius(CornerRadius::same(14))
-        .stroke(Stroke::new(1.0, accent.linear_multiply(0.55)))
-        .inner_margin(Margin::symmetric(10, 4))
-        .show(ui, |ui| {
-            ui.label(
-                RichText::new(text)
-                    .font(FontId::proportional(11.5))
-                    .strong()
-                    .color(accent),
-            );
-        });
+fn open_folder_in_explorer(path: &Path) {
+    let _ = std::fs::create_dir_all(path);
+    let _ = Command::new("explorer.exe").arg(path).spawn();
 }
 
 fn selectable_pill(ui: &mut egui::Ui, label: &str, selected: bool, enabled: bool) -> egui::Response {
@@ -1753,83 +1712,108 @@ fn placeholder_gradient_colors(id: &str) -> (Color32, Color32) {
     }
 }
 
+/// Strictly bounded click-to-apply built-in wallpaper card (zero layout expansion).
 fn draw_builtin_shader_card(
     ui: &mut egui::Ui,
     shader: &BuiltinShader,
     thumb: Option<&TextureHandle>,
-    outer_width: f32,
+    card_w: f32,
     is_active: bool,
 ) -> bool {
-    let mut clicked = false;
-    let border = if is_active { ACCENT_CYAN } else { BORDER_SUBTLE };
-    let content_w = (outer_width - 24.0).max(160.0);
-    let thumb_h = (content_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+    let pad = 8.0;
+    let inner_w = (card_w - pad * 2.0 - 2.0).max(120.0);
+    let thumb_h = (inner_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+    let card_h = thumb_h + 74.0;
     let (g1, g2) = placeholder_gradient_colors(shader.id);
 
-    Frame::new()
-        .fill(if is_active { BG_CARD_ACTIVE } else { BG_CARD })
-        .corner_radius(CornerRadius::same(12))
-        .stroke(Stroke::new(if is_active { 1.6 } else { 1.0 }, border))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width(content_w);
-            ui.set_max_width(content_w);
+    let mut clicked = false;
 
-            if draw_thumbnail_box(
-                ui,
-                thumb,
-                Vec2::new(content_w, thumb_h),
-                g1,
-                g2,
-                "Loading preview...",
-            ) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(card_w, card_h),
+        Layout::top_down(Align::Min),
+        |ui| {
+            let (card_rect, card_resp) =
+                ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+            let hovered = card_resp.hovered();
+            if hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if card_resp.clicked() {
                 clicked = true;
             }
 
-            ui.add_space(8.0);
-            ui.horizontal(|ui| {
-                ui.set_max_width(content_w);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if is_active {
-                        ui.label(
-                            RichText::new("ACTIVE")
-                                .font(FontId::proportional(10.5))
-                                .strong()
-                                .color(ACCENT_CYAN),
-                        );
-                    } else if ui.small_button("Apply").clicked() {
-                        clicked = true;
-                    }
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(shader.name)
-                                    .font(FontId::proportional(13.5))
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .truncate(),
-                        );
-                    });
-                });
-            });
+            let fill = if is_active {
+                BG_CARD_ACTIVE
+            } else if hovered {
+                Color32::from_rgb(24, 29, 46)
+            } else {
+                BG_CARD
+            };
+            let border = if is_active || hovered {
+                ACCENT_CYAN
+            } else {
+                BORDER_SUBTLE
+            };
+            let stroke_w = if is_active { 1.8 } else { 1.0 };
 
-            ui.add_space(3.0);
-            ui.allocate_ui_with_layout(
-                Vec2::new(content_w, 30.0),
-                Layout::top_down(Align::LEFT),
-                |ui| {
-                    ui.add(
-                        egui::Label::new(
-                            RichText::new(shader.subtitle)
-                                .font(FontId::proportional(11.5))
-                                .color(TEXT_MUTED),
-                        )
-                        .wrap(),
-                    );
-                },
+            ui.painter()
+                .rect_filled(card_rect, CornerRadius::same(12), fill);
+            ui.painter().rect_stroke(
+                card_rect,
+                CornerRadius::same(12),
+                Stroke::new(stroke_w, border),
+                StrokeKind::Inside,
             );
-        });
+
+            // 16:9 preview thumbnail
+            let thumb_rect = Rect::from_min_size(
+                pos2(card_rect.left() + pad, card_rect.top() + pad),
+                Vec2::new(inner_w, thumb_h),
+            );
+            paint_thumbnail_image(
+                ui.painter(),
+                thumb_rect,
+                thumb,
+                g1,
+                g2,
+                "Loading preview...",
+                is_active,
+                None,
+            );
+
+            // Title & wrapped 2-line subtitle strictly constrained inside `card_rect`
+            let text_top = thumb_rect.bottom() + 8.0;
+            let text_rect = Rect::from_min_max(
+                pos2(card_rect.left() + pad + 2.0, text_top),
+                pos2(card_rect.right() - pad - 2.0, card_rect.bottom() - pad),
+            );
+            let mut text_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(text_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            text_ui.add(
+                egui::Label::new(
+                    RichText::new(shader.name)
+                        .font(FontId::proportional(13.5))
+                        .strong()
+                        .color(TEXT_PRIMARY),
+                )
+                .truncate()
+                .selectable(false),
+            );
+            text_ui.add_space(2.0);
+            text_ui.add(
+                egui::Label::new(
+                    RichText::new(shader.subtitle)
+                        .font(FontId::proportional(11.0))
+                        .color(TEXT_MUTED),
+                )
+                .wrap()
+                .selectable(false),
+            );
+        },
+    );
 
     clicked
 }
@@ -1840,138 +1824,240 @@ enum VideoCardAction {
     Remove,
 }
 
+/// Strictly bounded click-to-apply imported video card with compact ACTIVE badge & unobtrusive `×` delete button.
 fn draw_video_wallpaper_card(
     ui: &mut egui::Ui,
     cw: &CustomWallpaper,
     thumb: Option<&TextureHandle>,
-    outer_width: f32,
+    card_w: f32,
     is_active: bool,
 ) -> VideoCardAction {
-    let mut action = VideoCardAction::None;
-    let border = if is_active { ACCENT_CYAN } else { BORDER_SUBTLE };
-    let content_w = (outer_width - 24.0).max(160.0);
-    let thumb_h = (content_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+    let pad = 8.0;
+    let inner_w = (card_w - pad * 2.0 - 2.0).max(120.0);
+    let thumb_h = (inner_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+    let card_h = thumb_h + 62.0;
     let (g1, g2) = placeholder_gradient_colors(&cw.id);
 
-    Frame::new()
-        .fill(if is_active { BG_CARD_ACTIVE } else { BG_CARD })
-        .corner_radius(CornerRadius::same(12))
-        .stroke(Stroke::new(if is_active { 1.6 } else { 1.0 }, border))
-        .inner_margin(Margin::same(10))
-        .show(ui, |ui| {
-            ui.set_min_width(content_w);
-            ui.set_max_width(content_w);
+    let mut action = VideoCardAction::None;
 
-            if draw_thumbnail_box(
-                ui,
-                thumb,
-                Vec2::new(content_w, thumb_h),
-                g1,
-                g2,
-                "Loading video frame...",
-            ) {
+    ui.allocate_ui_with_layout(
+        Vec2::new(card_w, card_h),
+        Layout::top_down(Align::Min),
+        |ui| {
+            let (card_rect, card_resp) =
+                ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+
+            let thumb_rect = Rect::from_min_size(
+                pos2(card_rect.left() + pad, card_rect.top() + pad),
+                Vec2::new(inner_w, thumb_h),
+            );
+
+            // Small unobtrusive delete (`×`) button in top-right corner of the thumbnail
+            let del_size = 22.0;
+            let del_rect = Rect::from_min_size(
+                pos2(thumb_rect.right() - del_size - 6.0, thumb_rect.top() + 6.0),
+                Vec2::splat(del_size),
+            );
+            let del_resp = ui.interact(
+                del_rect,
+                ui.scope_id().with("del_wp").with(&cw.id),
+                Sense::click(),
+            );
+
+            let del_hovered = del_resp.hovered();
+            let card_hovered = card_resp.hovered() && !del_hovered;
+
+            if del_resp.clicked() {
+                action = VideoCardAction::Remove;
+            } else if card_resp.clicked() {
                 action = VideoCardAction::Apply;
             }
 
-            ui.add_space(8.0);
-            let (badge, badge_col) = match cw.kind {
-                CustomWallpaperKind::YouTubeVideo => ("YOUTUBE", ACCENT_ROSE),
-                CustomWallpaperKind::Video => ("VIDEO", ACCENT_EMERALD),
+            if del_hovered || card_hovered {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+
+            let fill = if is_active {
+                BG_CARD_ACTIVE
+            } else if card_hovered {
+                Color32::from_rgb(24, 29, 46)
+            } else {
+                BG_CARD
             };
+            let border = if is_active || card_hovered {
+                ACCENT_CYAN
+            } else {
+                BORDER_SUBTLE
+            };
+            let stroke_w = if is_active { 1.8 } else { 1.0 };
 
-            ui.horizontal(|ui| {
-                ui.set_max_width(content_w);
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    ui.label(
-                        RichText::new(badge)
-                            .font(FontId::proportional(10.0))
-                            .strong()
-                            .color(badge_col),
-                    );
-                    ui.with_layout(Layout::left_to_right(Align::Center), |ui| {
-                        ui.add(
-                            egui::Label::new(
-                                RichText::new(&cw.name)
-                                    .font(FontId::proportional(13.5))
-                                    .strong()
-                                    .color(TEXT_PRIMARY),
-                            )
-                            .truncate(),
-                        )
-                        .on_hover_text(&cw.name);
-                    });
-                });
-            });
+            ui.painter()
+                .rect_filled(card_rect, CornerRadius::same(12), fill);
+            ui.painter().rect_stroke(
+                card_rect,
+                CornerRadius::same(12),
+                Stroke::new(stroke_w, border),
+                StrokeKind::Inside,
+            );
 
-            ui.add_space(4.0);
-            ui.horizontal(|ui| {
-                if is_active {
-                    ui.label(
-                        RichText::new("ACTIVE")
-                            .font(FontId::proportional(10.5))
+            let kind_tag = match cw.kind {
+                CustomWallpaperKind::YouTubeVideo => Some(("YT", ACCENT_ROSE)),
+                CustomWallpaperKind::Video => Some(("VIDEO", ACCENT_EMERALD)),
+            };
+            paint_thumbnail_image(
+                ui.painter(),
+                thumb_rect,
+                thumb,
+                g1,
+                g2,
+                "Loading video frame...",
+                is_active,
+                kind_tag,
+            );
+
+            // Paint subtle `×` delete pill on top-right corner of thumbnail
+            let del_bg = if del_hovered {
+                Color32::from_rgba_unmultiplied(244, 63, 94, 225)
+            } else {
+                Color32::from_rgba_unmultiplied(10, 12, 20, 175)
+            };
+            ui.painter()
+                .rect_filled(del_rect, CornerRadius::same(6), del_bg);
+            ui.painter().text(
+                del_rect.center(),
+                Align2::CENTER_CENTER,
+                "×",
+                FontId::proportional(14.0),
+                if del_hovered {
+                    Color32::WHITE
+                } else {
+                    TEXT_MUTED
+                },
+            );
+            del_resp.on_hover_text("Remove from library");
+
+            let text_top = thumb_rect.bottom() + 8.0;
+            let text_rect = Rect::from_min_max(
+                pos2(card_rect.left() + pad + 2.0, text_top),
+                pos2(card_rect.right() - pad - 2.0, card_rect.bottom() - pad),
+            );
+            let mut text_ui = ui.new_child(
+                egui::UiBuilder::new()
+                    .max_rect(text_rect)
+                    .layout(Layout::top_down(Align::Min)),
+            );
+            text_ui
+                .add(
+                    egui::Label::new(
+                        RichText::new(&cw.name)
+                            .font(FontId::proportional(13.0))
                             .strong()
-                            .color(ACCENT_CYAN),
-                    );
-                } else if ui.small_button("Apply").clicked() {
-                    action = VideoCardAction::Apply;
-                }
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button(RichText::new("Remove").color(ACCENT_ROSE))
-                        .clicked()
-                    {
-                        action = VideoCardAction::Remove;
-                    }
-                });
-            });
-        });
+                            .color(TEXT_PRIMARY),
+                    )
+                    .truncate()
+                    .selectable(false),
+                )
+                .on_hover_text(&cw.name);
+            text_ui.add_space(2.0);
+            text_ui.add(
+                egui::Label::new(
+                    RichText::new(&cw.description)
+                        .font(FontId::proportional(11.0))
+                        .color(TEXT_MUTED),
+                )
+                .truncate()
+                .selectable(false),
+            );
+        },
+    );
 
     action
 }
 
-fn draw_thumbnail_box(
-    ui: &mut egui::Ui,
+#[allow(clippy::too_many_arguments)]
+fn paint_thumbnail_image(
+    painter: &egui::Painter,
+    rect: Rect,
     thumb: Option<&TextureHandle>,
-    size: Vec2,
     grad_a: Color32,
     grad_b: Color32,
     fallback_label: &str,
-) -> bool {
-    let (rect, resp) = ui.allocate_exact_size(size, Sense::click());
+    is_active: bool,
+    corner_tag: Option<(&str, Color32)>,
+) {
     let rounding = CornerRadius::same(8);
 
     if let Some(tex) = thumb {
-        ui.painter().image(
+        painter.image(
             tex.id(),
             rect,
-            egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+            Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
             Color32::WHITE,
         );
     } else {
-        // Instant smooth placeholder gradient while async GPU/video preview loads.
-        ui.painter().rect_filled(rect, rounding, grad_a);
-        let right_half = egui::Rect::from_min_max(
-            egui::pos2(rect.center().x, rect.top()),
-            rect.max,
-        );
-        ui.painter()
-            .rect_filled(right_half, rounding, grad_b.gamma_multiply(0.75));
-        ui.painter().text(
+        painter.rect_filled(rect, rounding, grad_a);
+        let right_half = Rect::from_min_max(pos2(rect.center().x, rect.top()), rect.max);
+        painter.rect_filled(right_half, rounding, grad_b.gamma_multiply(0.75));
+        painter.text(
             rect.center(),
-            egui::Align2::CENTER_CENTER,
+            Align2::CENTER_CENTER,
             fallback_label,
             FontId::proportional(11.0),
             TEXT_MUTED,
         );
     }
 
-    let stroke_col = if resp.hovered() {
-        ACCENT_CYAN
-    } else {
-        BORDER_SUBTLE
-    };
-    ui.painter()
-        .rect_stroke(rect, rounding, Stroke::new(1.0, stroke_col), StrokeKind::Inside);
+    painter.rect_stroke(
+        rect,
+        rounding,
+        Stroke::new(1.0, BORDER_SUBTLE),
+        StrokeKind::Inside,
+    );
 
-    resp.clicked()
+    // Compact ACTIVE badge in top-left corner of thumbnail
+    if is_active {
+        let badge_rect = Rect::from_min_size(
+            pos2(rect.left() + 6.0, rect.top() + 6.0),
+            Vec2::new(54.0, 18.0),
+        );
+        painter.rect_filled(
+            badge_rect,
+            CornerRadius::same(5),
+            Color32::from_rgba_unmultiplied(10, 16, 28, 220),
+        );
+        painter.rect_stroke(
+            badge_rect,
+            CornerRadius::same(5),
+            Stroke::new(1.0, ACCENT_CYAN),
+            StrokeKind::Inside,
+        );
+        painter.text(
+            badge_rect.center(),
+            Align2::CENTER_CENTER,
+            "ACTIVE",
+            FontId::proportional(9.5),
+            ACCENT_CYAN,
+        );
+    }
+
+    // Small source tag in bottom-left corner of video thumbnails
+    if let Some((label, accent)) = corner_tag {
+        let tag_w = if label.len() <= 2 { 26.0 } else { 44.0 };
+        let tag_rect = Rect::from_min_size(
+            pos2(rect.left() + 6.0, rect.bottom() - 22.0),
+            Vec2::new(tag_w, 16.0),
+        );
+        painter.rect_filled(
+            tag_rect,
+            CornerRadius::same(4),
+            Color32::from_rgba_unmultiplied(10, 12, 20, 205),
+        );
+        painter.text(
+            tag_rect.center(),
+            Align2::CENTER_CENTER,
+            label,
+            FontId::proportional(9.0),
+            accent,
+        );
+    }
 }

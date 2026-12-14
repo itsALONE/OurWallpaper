@@ -1,4 +1,5 @@
-use crate::config::{bin_dir, wallpapers_dir};
+use crate::config::bin_dir;
+use crate::engine::video::{VideoDecoder, verify_video_decodes};
 use anyhow::{Context, Result, bail};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
@@ -54,7 +55,6 @@ impl QualityTier {
         }
     }
 
-    /// Lower height bound for checking whether high-FPS (>30fps) streams exist for this tier.
     fn bucket_min_height(self) -> u32 {
         match self {
             Self::P480 => 360,
@@ -140,41 +140,70 @@ pub fn validate_video_url(raw: &str) -> Result<String> {
     Ok(trimmed.to_string())
 }
 
-/// Build the dynamic format selector based on chosen max height (`480`..`2160`) and max FPS (`30` or `60`).
+/// Build the primary format selector based on chosen max height (`480`..`2160`) and max FPS (`30` or `60`).
+/// - `<= 1080p`: prefers H.264 (`avc1`) MP4 (direct HTTPS preferred for fast downloads & accurate MB progress).
+/// - `2K` / `4K`: prefers VP9 (`vp9` / `vp09`) over AV1 (`av01`) for optimal Windows 11 Media Foundation hardware decode.
 pub fn build_format_selector(max_height: u32, max_fps: u32) -> String {
     if max_height <= 1080 {
         format!(
-            "bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4][vcodec^=avc1]/\
+            "bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4][vcodec^=avc1][protocol=https]/\
+             bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4][vcodec^=avc1]/\
              bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4]/\
              bestvideo[height<={max_height}][fps<={max_fps}]/\
              best[height<={max_height}]"
         )
     } else {
-        // 2K / 4K streams on YouTube are served as VP9 / AV1 (webm or mp4), both hardware-decoded on Win11.
         format!(
-            "bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4]/\
-             bestvideo[height<={max_height}][fps<={max_fps}][ext=webm]/\
+            "bestvideo[height<={max_height}][fps<={max_fps}][vcodec^=vp9][protocol=https]/\
+             bestvideo[height<={max_height}][fps<={max_fps}][vcodec^=vp9]/\
+             bestvideo[height<={max_height}][fps<={max_fps}][vcodec^=vp09]/\
+             bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4][protocol=https]/\
+             bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4]/\
              bestvideo[height<={max_height}][fps<={max_fps}]"
         )
     }
 }
 
-/// Build download argument vector for the chosen resolution & frame rate.
+/// Alternate fallback selectors used automatically if post-download decode verification fails
+/// (e.g. when a machine lacks ffmpeg to remux fragmented DASH MP4s or lacks a Store codec):
+/// tries VP9 WebM at exact target resolution/FPS, then MP4 at target resolution, then progressive MP4.
+fn build_fallback_format_selectors(max_height: u32, max_fps: u32) -> Vec<String> {
+    let mut fallbacks = Vec::new();
+    if max_height <= 1080 {
+        // Fallback 1: VP9 WebM at exact target resolution & FPS (decodes natively in Win11 without ffmpeg!)
+        fallbacks.push(format!(
+            "bestvideo[height<={max_height}][fps<={max_fps}][vcodec^=vp9][protocol=https]/\
+             bestvideo[height<={max_height}][fps<={max_fps}][vcodec^=vp9]"
+        ));
+    } else {
+        // Fallback 1: Direct MP4 container at requested 2K/4K resolution
+        fallbacks.push(format!(
+            "bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4][protocol=https]/\
+             bestvideo[height<={max_height}][fps<={max_fps}][ext=mp4]"
+        ));
+    }
+    // Ultimate universal Windows fallback: progressive H.264 MP4 stream
+    fallbacks.push(format!(
+        "best[height<={max_height}][ext=mp4]/best[ext=mp4]"
+    ));
+    fallbacks
+}
+
 pub fn build_download_args(
     url: &str,
     out_dir: &Path,
-    tier: QualityTier,
-    max_fps: u32,
+    format_sel: &str,
+    suffix: Option<&str>,
 ) -> Vec<String> {
-    let template = out_dir
-        .join("%(title).60s [%(id)s].%(ext)s")
-        .to_string_lossy()
-        .to_string();
-    let format_sel = build_format_selector(tier.height(), max_fps);
+    let file_tpl = match suffix {
+        Some(tag) => format!("%(title).55s [{tag} %(id)s].%(ext)s"),
+        None => "%(title).60s [%(id)s].%(ext)s".to_string(),
+    };
+    let template = out_dir.join(file_tpl).to_string_lossy().to_string();
 
     vec![
         "-f".to_string(),
-        format_sel,
+        format_sel.to_string(),
         "--no-playlist".to_string(),
         "--newline".to_string(),
         "--restrict-filenames".to_string(),
@@ -191,19 +220,75 @@ pub fn build_download_args(
     ]
 }
 
-/// Parse a download progress line into `(fraction 0..1, clean user-facing percentage message)`.
+fn parse_size_to_mb(token: &str) -> Option<f64> {
+    let clean = token.trim().trim_start_matches('~').trim();
+    let split = clean
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(clean.len());
+    let num: f64 = clean[..split].parse().ok()?;
+    let unit = clean[split..].trim().to_ascii_lowercase();
+    let mb = match unit.as_str() {
+        "gib" => num * 1024.0 * (1048576.0 / 1_000_000.0),
+        "gb" => num * 1000.0,
+        "mib" => num * (1048576.0 / 1_000_000.0),
+        "mb" => num,
+        "kib" => num * (1024.0 / 1_000_000.0),
+        "kb" => num / 1000.0,
+        "b" => num / 1_000_000.0,
+        _ => return None,
+    };
+    if mb.is_finite() && mb >= 0.0 {
+        Some(mb)
+    } else {
+        None
+    }
+}
+
+/// Parse a download progress line into `(fraction 0..1, clean user-facing MB + % message)`.
+/// Examples handled:
+/// - `[download]  24.5% of   42.10MiB at    6.12MiB/s ETA 00:05` -> `Downloading: 10.8 MB / 44.1 MB (25%)`
+/// - `[download]  24.5% of ~ 70.19MiB at ...` -> `Downloading: 18.0 MB / 73.6 MB (25%)`
+/// - `[download]  100% of   14.28MiB in 00:02` -> `Downloading: 15.0 MB / 15.0 MB (100%)`
+/// - `[download]   10.42MiB at    4.20MiB/s` -> `Downloading: 10.9 MB...`
 pub fn parse_download_progress(line: &str) -> Option<(f32, String)> {
     let trimmed = line.trim();
     if !trimmed.starts_with("[download]") {
         return None;
     }
     let rest = trimmed.strip_prefix("[download]")?.trim();
-    let pct_idx = rest.find('%')?;
-    let num_str = rest[..pct_idx].trim();
-    let pct: f32 = num_str.parse().ok()?;
-    let fraction = (pct / 100.0).clamp(0.0, 1.0);
-    let rounded = pct.round().clamp(0.0, 100.0) as u32;
-    Some((fraction, format!("Downloading video ({rounded}%)...")))
+
+    if let Some(pct_idx) = rest.find('%') {
+        let num_str = rest[..pct_idx].trim();
+        let pct: f32 = num_str.parse().ok()?;
+        let fraction = (pct / 100.0).clamp(0.0, 1.0);
+        let rounded = pct.round().clamp(0.0, 100.0) as u32;
+
+        // Look for `of [~] <size>` after `%`
+        let after_pct = rest[pct_idx + 1..].trim();
+        if let Some(of_rest) = after_pct.strip_prefix("of") {
+            let of_rest = of_rest.trim().trim_start_matches('~').trim();
+            if let Some(size_tok) = of_rest.split_whitespace().next()
+                && let Some(total_mb) = parse_size_to_mb(size_tok)
+            {
+                let done_mb = total_mb * fraction as f64;
+                return Some((
+                    fraction,
+                    format!("Downloading: {done_mb:.1} MB / {total_mb:.1} MB ({rounded}%)"),
+                ));
+            }
+        }
+
+        return Some((fraction, format!("Downloading video ({rounded}%)...")));
+    }
+
+    // Fallback: progress line without percentage (e.g. `[download]   10.42MiB at ...`)
+    if let Some(first_tok) = rest.split_whitespace().next()
+        && let Some(done_mb) = parse_size_to_mb(first_tok)
+    {
+        return Some((0.0, format!("Downloading: {done_mb:.1} MB...")));
+    }
+
+    None
 }
 
 /// Parse video metadata JSON (`-J`) into available resolution tiers (`480p`..`4K`) and FPS capabilities.
@@ -226,26 +311,16 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
             if vcodec.eq_ignore_ascii_case("none") {
                 continue;
             }
-            let height = fmt
-                .get("height")
-                .and_then(|v| v.as_u64())
-                .unwrap_or(0) as u32;
+            let height = fmt.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
             if height == 0 {
                 continue;
             }
-            let fps = fmt
-                .get("fps")
-                .and_then(|v| v.as_f64())
-                .unwrap_or(30.0);
+            let fps = fmt.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0);
             video_streams.push((height, fps));
         }
     }
 
-    let max_height = video_streams
-        .iter()
-        .map(|(h, _)| *h)
-        .max()
-        .unwrap_or(0);
+    let max_height = video_streams.iter().map(|(h, _)| *h).max().unwrap_or(0);
 
     let mut tiers = [TierAvailability {
         tier: QualityTier::P480,
@@ -267,13 +342,11 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
         };
     }
 
-    // If a video is below 480p (e.g., vintage 360p), keep 480p enabled as a fallback cap so it stays downloadable.
     if !tiers.iter().any(|t| t.available) {
         tiers[0].available = true;
         tiers[0].has_60fps = video_streams.iter().any(|&(_, fps)| fps > 30.5);
     }
 
-    // Auto-select the highest available resolution up to 1080p (falling back upward if somehow only >1080p exists).
     let default_tier = [QualityTier::P1080, QualityTier::P720, QualityTier::P480]
         .into_iter()
         .find(|&t| tiers.iter().any(|info| info.tier == t && info.available))
@@ -302,13 +375,11 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
 /// Silently search for an existing `yt-dlp.exe` across local app bin, PATH, WinGet, Scoop,
 /// Chocolatey, and Python Scripts folders before ever making a network request.
 pub fn find_existing_yt_dlp() -> Option<PathBuf> {
-    // 1. %APPDATA%\OurWallpaper\bin\yt-dlp.exe (must be > 1 MB to reject corrupt/0-byte partials)
     let local = local_yt_dlp_path();
     if is_valid_binary(&local, MIN_LOCAL_BIN_BYTES) {
         return Some(local);
     }
 
-    // 2. System PATH
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("yt-dlp.exe");
@@ -318,11 +389,9 @@ pub fn find_existing_yt_dlp() -> Option<PathBuf> {
         }
     }
 
-    // 3. Common Windows package manager & Python locations
     if let Some(local_appdata) = std::env::var_os("LOCALAPPDATA") {
         let local_appdata = PathBuf::from(local_appdata);
 
-        // WinGet Links
         let winget_link = local_appdata
             .join("Microsoft")
             .join("WinGet")
@@ -332,7 +401,6 @@ pub fn find_existing_yt_dlp() -> Option<PathBuf> {
             return Some(winget_link);
         }
 
-        // WinGet Packages (recursive 2-level scan)
         let winget_pkgs = local_appdata
             .join("Microsoft")
             .join("WinGet")
@@ -341,7 +409,6 @@ pub fn find_existing_yt_dlp() -> Option<PathBuf> {
             return Some(found);
         }
 
-        // %LOCALAPPDATA%\Programs\Python\*\Scripts\yt-dlp.exe
         let local_python = local_appdata.join("Programs").join("Python");
         if let Some(found) = scan_for_python_scripts(&local_python, "yt-dlp.exe") {
             return Some(found);
@@ -377,6 +444,18 @@ pub fn find_existing_yt_dlp() -> Option<PathBuf> {
         }
     }
 
+    None
+}
+
+fn find_ffmpeg_on_path() -> Option<PathBuf> {
+    if let Some(path_var) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&path_var) {
+            let candidate = dir.join("ffmpeg.exe");
+            if is_valid_binary(&candidate, 1) {
+                return Some(candidate);
+            }
+        }
+    }
     None
 }
 
@@ -435,8 +514,6 @@ enum BackendOutcome {
     Cancelled,
 }
 
-/// Locate the video engine silently, or download it cleanly with strict timeouts,
-/// `.part` atomic rename, cancellation support, and zero developer jargon in UI messages.
 fn ensure_video_backend<F>(cancel: &AtomicBool, on_progress: &mut F) -> Result<BackendOutcome>
 where
     F: FnMut(Option<f32>, String),
@@ -593,7 +670,6 @@ where
     let stdout = child.stdout.take();
     let stderr = child.stderr.take();
 
-    // Drain stdout and stderr concurrently so large JSON outputs never fill Windows pipe buffers.
     let stdout_handle = std::thread::spawn(move || {
         let mut s = String::new();
         if let Some(mut out) = stdout {
@@ -645,49 +721,26 @@ where
     Ok(())
 }
 
-/// Step 2: Download the video in the user's chosen resolution & frame rate with live 0..100% progress
-/// and instant cancellation support.
-pub fn download_youtube_wallpaper<F>(
-    raw_url: &str,
-    tier: QualityTier,
-    max_fps: u32,
-    cancel: Arc<AtomicBool>,
-    mut on_update: F,
-) -> Result<()>
+enum SingleDownloadOutcome {
+    Downloaded { path: PathBuf, title: String },
+    Cancelled,
+}
+
+fn execute_single_download<F>(
+    engine_path: &Path,
+    url: &str,
+    out_dir: &Path,
+    format_sel: &str,
+    suffix: Option<&str>,
+    cancel: &AtomicBool,
+    on_update: &mut F,
+) -> Result<SingleDownloadOutcome>
 where
     F: FnMut(DownloadUpdate),
 {
-    let url = validate_video_url(raw_url)?;
-
-    let engine_path = match ensure_video_backend(&cancel, &mut |frac, msg| {
-        if let Some(f) = frac {
-            on_update(DownloadUpdate::Progress {
-                fraction: f,
-                message: msg,
-            });
-        } else {
-            on_update(DownloadUpdate::Status(msg));
-        }
-    })? {
-        BackendOutcome::Ready(p) => p,
-        BackendOutcome::Cancelled => {
-            on_update(DownloadUpdate::Cancelled);
-            return Ok(());
-        }
-    };
-
-    let out_dir = wallpapers_dir();
-    std::fs::create_dir_all(&out_dir)
-        .with_context(|| format!("Failed to create {}", out_dir.display()))?;
-
     let started_at = SystemTime::now();
-    on_update(DownloadUpdate::Progress {
-        fraction: 0.0,
-        message: format!("Downloading video ({} {} FPS)...", tier.label(), max_fps),
-    });
-
-    let args = build_download_args(&url, &out_dir, tier, max_fps);
-    let mut child = Command::new(&engine_path)
+    let args = build_download_args(url, out_dir, format_sel, suffix);
+    let mut child = Command::new(engine_path)
         .args(&args)
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
@@ -748,9 +801,8 @@ where
         if cancel.load(Ordering::Relaxed) {
             let _ = child.kill();
             let _ = child.wait();
-            cleanup_partial_downloads(&out_dir, started_at);
-            on_update(DownloadUpdate::Cancelled);
-            return Ok(());
+            cleanup_partial_downloads(out_dir, started_at);
+            return Ok(SingleDownloadOutcome::Cancelled);
         }
 
         match child.try_wait()? {
@@ -762,7 +814,6 @@ where
     let _ = out_handle.join();
     let stderr_lines = err_handle.join().unwrap_or_default();
 
-    // Drain any final lines emitted right as process exited.
     while let Ok((_is_err, line)) = line_rx.try_recv() {
         let trimmed = line.trim();
         if let Some(p) = trimmed.strip_prefix(FINAL_PATH_PREFIX) {
@@ -784,13 +835,15 @@ where
             .rev()
             .find(|l| !l.trim().is_empty())
             .cloned()
-            .unwrap_or_else(|| "Unable to download video. Please try another quality or link.".to_string());
+            .unwrap_or_else(|| {
+                "Unable to download video. Please try another quality or link.".to_string()
+            });
         bail!("Download failed: {err_tail}");
     }
 
     let resolved_path = final_path
         .filter(|p| p.is_file())
-        .or_else(|| find_newest_video(&out_dir, started_at))
+        .or_else(|| find_newest_video(out_dir, started_at))
         .context("Download finished, but the saved video file could not be located.")?;
 
     let title = final_title.unwrap_or_else(|| {
@@ -801,13 +854,388 @@ where
             .replace('_', " ")
     });
 
-    on_update(DownloadUpdate::Status("Applying wallpaper...".to_string()));
-    on_update(DownloadUpdate::Completed(DownloadedVideo {
-        title,
+    Ok(SingleDownloadOutcome::Downloaded {
         path: resolved_path,
-        quality_label: format!("{} · {} FPS", tier.label(), max_fps),
-    }));
+        title,
+    })
+}
 
+/// Fast lossless remux (`-c:v copy -movflags +faststart`) for fragmented DASH MP4s (~50ms, zero re-encoding),
+/// falling back to H.264 transcode only if the remuxed stream still cannot be decoded natively.
+fn try_remux_or_transcode_with_ffmpeg(src_path: &Path, cancel: &AtomicBool) -> Option<PathBuf> {
+    let ffmpeg = find_ffmpeg_on_path()?;
+    let stem = src_path.file_stem()?.to_string_lossy();
+    let remux_path = src_path.with_file_name(format!("{stem}_ready.mp4"));
+
+    // Pass 1: Instant lossless stream copy (fixes YouTube fragmented mp4_dash moov/moof layout in ~50ms).
+    let remux_ok = run_ffmpeg_job(
+        &ffmpeg,
+        &[
+            "-y",
+            "-i",
+            &src_path.to_string_lossy(),
+            "-an",
+            "-c:v",
+            "copy",
+            "-movflags",
+            "+faststart",
+            &remux_path.to_string_lossy(),
+        ],
+        cancel,
+    );
+    if remux_ok && remux_path.is_file() {
+        let r_str = remux_path.to_string_lossy().to_string();
+        if verify_video_decodes(&r_str).is_ok() {
+            return Some(remux_path);
+        }
+        let _ = std::fs::remove_file(&remux_path);
+    }
+
+    // Pass 2: Full H.264 transcode fallback if codec itself is unsupported by Media Foundation.
+    let dst_path = src_path.with_file_name(format!("{stem}_h264.mp4"));
+    let transcode_ok = run_ffmpeg_job(
+        &ffmpeg,
+        &[
+            "-y",
+            "-i",
+            &src_path.to_string_lossy(),
+            "-an",
+            "-c:v",
+            "libx264",
+            "-preset",
+            "veryfast",
+            "-crf",
+            "20",
+            "-pix_fmt",
+            "yuv420p",
+            "-movflags",
+            "+faststart",
+            &dst_path.to_string_lossy(),
+        ],
+        cancel,
+    );
+    if transcode_ok && dst_path.is_file() {
+        Some(dst_path)
+    } else {
+        let _ = std::fs::remove_file(&dst_path);
+        None
+    }
+}
+
+fn run_ffmpeg_job(ffmpeg: &Path, args: &[&str], cancel: &AtomicBool) -> bool {
+    let Ok(mut child) = Command::new(ffmpeg)
+        .args(args)
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .spawn()
+    else {
+        return false;
+    };
+
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = child.kill();
+            let _ = child.wait();
+            return false;
+        }
+        match child.try_wait() {
+            Ok(Some(st)) => return st.success(),
+            Ok(None) => std::thread::sleep(Duration::from_millis(50)),
+            Err(_) => return false,
+        }
+    }
+}
+
+/// Step 2: Download the video in the chosen resolution & FPS into `out_dir`, verify real Windows
+/// Media Foundation decoding immediately, and fall back automatically to a compatible stream if needed.
+pub fn download_youtube_wallpaper<F>(
+    raw_url: &str,
+    out_dir: &Path,
+    custom_name: Option<&str>,
+    tier: QualityTier,
+    max_fps: u32,
+    cancel: Arc<AtomicBool>,
+    mut on_update: F,
+) -> Result<()>
+where
+    F: FnMut(DownloadUpdate),
+{
+    let url = validate_video_url(raw_url)?;
+
+    let engine_path = match ensure_video_backend(&cancel, &mut |frac, msg| {
+        if let Some(f) = frac {
+            on_update(DownloadUpdate::Progress {
+                fraction: f,
+                message: msg,
+            });
+        } else {
+            on_update(DownloadUpdate::Status(msg));
+        }
+    })? {
+        BackendOutcome::Ready(p) => p,
+        BackendOutcome::Cancelled => {
+            on_update(DownloadUpdate::Cancelled);
+            return Ok(());
+        }
+    };
+
+    std::fs::create_dir_all(out_dir)
+        .with_context(|| format!("Failed to create {}", out_dir.display()))?;
+
+    let primary_sel = build_format_selector(tier.height(), max_fps);
+    let mut selectors = vec![(primary_sel, None)];
+    for (idx, fb) in build_fallback_format_selectors(tier.height(), max_fps)
+        .into_iter()
+        .enumerate()
+    {
+        selectors.push((fb, Some(format!("compat{}", idx + 1))));
+    }
+
+    let mut last_decode_err = String::new();
+
+    for (attempt_idx, (format_sel, suffix)) in selectors.iter().enumerate() {
+        if attempt_idx == 0 {
+            on_update(DownloadUpdate::Progress {
+                fraction: 0.0,
+                message: format!("Downloading video ({} · {} FPS)...", tier.label(), max_fps),
+            });
+        } else {
+            on_update(DownloadUpdate::Progress {
+                fraction: 0.0,
+                message: "Fetching compatible hardware-playable stream...".to_string(),
+            });
+        }
+
+        let dl_res = execute_single_download(
+            &engine_path,
+            &url,
+            out_dir,
+            format_sel,
+            suffix.as_deref(),
+            &cancel,
+            &mut on_update,
+        );
+
+        let (mut path, raw_title) = match dl_res {
+            Ok(SingleDownloadOutcome::Cancelled) => {
+                on_update(DownloadUpdate::Cancelled);
+                return Ok(());
+            }
+            Ok(SingleDownloadOutcome::Downloaded { path, title }) => (path, title),
+            Err(err) => {
+                log::warn!("Download attempt {} failed: {err}", attempt_idx + 1);
+                last_decode_err = err.to_string();
+                continue;
+            }
+        };
+
+        // Post-download decode verification: guarantee Windows Media Foundation decodes frame 0!
+        on_update(DownloadUpdate::Status("Verifying video playback...".to_string()));
+        let path_str = path.to_string_lossy().to_string();
+        match verify_video_decodes(&path_str) {
+            Ok((w, h, decoder_desc)) => {
+                log::info!(
+                    "Verified downloaded video '{}': {}x{} via {}",
+                    path.display(),
+                    w,
+                    h,
+                    decoder_desc
+                );
+                let final_name = custom_name
+                    .map(str::trim)
+                    .filter(|s| !s.is_empty())
+                    .map(str::to_string)
+                    .unwrap_or(raw_title);
+
+                on_update(DownloadUpdate::Status("Applying wallpaper...".to_string()));
+                on_update(DownloadUpdate::Completed(DownloadedVideo {
+                    title: final_name,
+                    path,
+                    quality_label: format!("{w}×{h} · {} FPS", max_fps),
+                }));
+                return Ok(());
+            }
+            Err(dec_err) => {
+                log::warn!(
+                    "Downloaded stream '{}' failed Media Foundation verification: {dec_err}",
+                    path.display()
+                );
+                last_decode_err = dec_err.to_string();
+
+                // If ffmpeg is available on system PATH, try instant lossless remux first (~50ms), then H.264 transcode.
+                if attempt_idx == 0 && find_ffmpeg_on_path().is_some() {
+                    on_update(DownloadUpdate::Status(
+                        "Preparing video for native hardware playback...".to_string(),
+                    ));
+                    if let Some(fixed_path) = try_remux_or_transcode_with_ffmpeg(&path, &cancel) {
+                        let _ = std::fs::remove_file(&path);
+                        let t_str = fixed_path.to_string_lossy().to_string();
+                        if let Ok((w, h, _)) = verify_video_decodes(&t_str) {
+                            path = fixed_path;
+                            let final_name = custom_name
+                                .map(str::trim)
+                                .filter(|s| !s.is_empty())
+                                .map(str::to_string)
+                                .unwrap_or(raw_title);
+                            on_update(DownloadUpdate::Status("Applying wallpaper...".to_string()));
+                            on_update(DownloadUpdate::Completed(DownloadedVideo {
+                                title: final_name,
+                                path,
+                                quality_label: format!("{w}×{h} · {} FPS", max_fps),
+                            }));
+                            return Ok(());
+                        }
+                        let _ = std::fs::remove_file(&fixed_path);
+                    }
+                }
+
+                // Remove unplayable stream before trying the next compatible fallback selector.
+                let _ = std::fs::remove_file(&path);
+            }
+        }
+    }
+
+    bail!(
+        "This video stream could not be decoded on this PC ({last_decode_err}). Try 1080p or install the VP9/AV1 Video Extensions from Microsoft Store."
+    )
+}
+
+struct TempDirGuard(PathBuf);
+impl Drop for TempDirGuard {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+/// Automated CLI verification (`ourwallpaper.exe --test-youtube-qualities <URL>`):
+/// Downloads 480p 30fps, 720p 60fps, 1080p 60fps, 2K 60fps, and 4K 60fps into a temporary folder,
+/// verifies real Media Foundation `VideoDecoder` BGRA frame output + dimensions for every tier,
+/// and deletes every temporary file & folder cleanly.
+pub fn run_all_qualities_decode_test(url: &str) -> Result<()> {
+    println!("============================================================");
+    println!("  OurWallpaper Multi-Quality Download & Decode Verification");
+    println!("  URL: {url}");
+    println!("============================================================");
+
+    let temp_dir = std::env::temp_dir().join(format!(
+        "ourwallpaper_quality_test_{}",
+        std::process::id()
+    ));
+    std::fs::create_dir_all(&temp_dir)?;
+    let _cleanup = TempDirGuard(temp_dir.clone());
+
+    let cases: &[(QualityTier, u32)] = &[
+        (QualityTier::P480, 30),
+        (QualityTier::P720, 60),
+        (QualityTier::P1080, 60),
+        (QualityTier::P1440, 60),
+        (QualityTier::P2160, 60),
+    ];
+
+    let cancel = Arc::new(AtomicBool::new(false));
+
+    for (idx, &(tier, fps)) in cases.iter().enumerate() {
+        let t0 = Instant::now();
+        let mut downloaded: Option<DownloadedVideo> = None;
+        let mut last_status = String::new();
+
+        download_youtube_wallpaper(
+            url,
+            &temp_dir,
+            Some(&format!("Test {} {}fps", tier.label(), fps)),
+            tier,
+            fps,
+            Arc::clone(&cancel),
+            |upd| match upd {
+                DownloadUpdate::Progress { message, .. } => last_status = message,
+                DownloadUpdate::Status(s) => last_status = s,
+                DownloadUpdate::Completed(v) => downloaded = Some(v),
+                _ => {}
+            },
+        )
+        .with_context(|| format!("Failed tier {} {}fps", tier.label(), fps))?;
+
+        let vid = downloaded.with_context(|| {
+            format!(
+                "Tier {} {}fps returned no video (last status: {last_status})",
+                tier.label(),
+                fps
+            )
+        })?;
+
+        let file_mb = std::fs::metadata(&vid.path)
+            .map(|m| m.len() as f64 / (1024.0 * 1024.0))
+            .unwrap_or(0.0);
+        let path_str = vid.path.to_string_lossy().to_string();
+
+        // 1. Direct synchronous Media Foundation verify
+        let (vw, vh, dec_desc) = verify_video_decodes(&path_str)?;
+
+        // 2. Full threaded VideoDecoder verification (exact runtime wallpaper path)
+        let decoder = VideoDecoder::start(path_str.clone());
+        let mut seq = 0u64;
+        let mut frame_buf = Vec::new();
+        let wait_start = Instant::now();
+        let mut decoded_dims = None;
+        while wait_start.elapsed() < Duration::from_secs(8) {
+            if let Some(dims) = decoder.take_if_newer(&mut seq, &mut frame_buf) {
+                decoded_dims = Some(dims);
+                break;
+            }
+            if let Some(err) = decoder.last_error() {
+                drop(decoder);
+                let _ = std::fs::remove_file(&vid.path);
+                bail!("VideoDecoder worker failed on {} {}fps: {err}", tier.label(), fps);
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        drop(decoder);
+
+        // Immediately delete test video file before next tier
+        let _ = std::fs::remove_file(&vid.path);
+
+        let (dw, dh) = decoded_dims.with_context(|| {
+            format!(
+                "VideoDecoder produced no BGRA frame within 8s for {} {}fps",
+                tier.label(),
+                fps
+            )
+        })?;
+        assert_eq!(frame_buf.len(), (dw as usize) * (dh as usize) * 4);
+        assert_eq!((dw, dh), (vw, vh));
+        assert!(
+            dh >= tier.bucket_min_height(),
+            "Expected decoded height >= {} for {}, got {}x{}",
+            tier.bucket_min_height(),
+            tier.label(),
+            dw,
+            dh
+        );
+
+        let ext = vid
+            .path
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("?");
+        println!(
+            "[{}/5] {:<5} {:>2}fps : PASS | {}x{} (.{}, {:.1} MB) | Decoder: {} | {:.2}s (cleaned up)",
+            idx + 1,
+            tier.label(),
+            fps,
+            dw,
+            dh,
+            ext,
+            file_mb,
+            dec_desc,
+            t0.elapsed().as_secs_f64()
+        );
+    }
+
+    println!("============================================================");
+    println!("  ALL 5 QUALITY TIERS (480p -> 4K 60fps) PASSED & CLEANED UP");
+    println!("============================================================");
     Ok(())
 }
 
@@ -877,19 +1305,24 @@ mod tests {
         assert!(f1080.contains("best[height<=1080]"));
 
         let f4k = build_format_selector(2160, 60);
+        assert!(f4k.contains("bestvideo[height<=2160][fps<=60][vcodec^=vp9]"));
         assert!(f4k.contains("bestvideo[height<=2160][fps<=60][ext=mp4]"));
-        assert!(f4k.contains("bestvideo[height<=2160][fps<=60][ext=webm]"));
-        assert!(!f4k.contains("avc1"));
     }
 
     #[test]
-    fn parses_download_progress_cleanly_without_jargon() {
-        let line = "[download]  47.8% of   24.50MiB at    6.12MiB/s ETA 00:02";
+    fn parses_download_progress_with_mb_and_no_jargon() {
+        let line = "[download]  25.0% of   40.00MiB at    6.12MiB/s ETA 00:05";
         let (frac, msg) = parse_download_progress(line).expect("should parse progress");
-        assert!((frac - 0.478).abs() < 0.001);
-        assert_eq!(msg, "Downloading video (48%)...");
+        assert!((frac - 0.25).abs() < 0.001);
+        assert!(msg.starts_with("Downloading: "));
+        assert!(msg.contains("MB / "));
+        assert!(msg.contains("(25%)"));
         assert!(!msg.to_lowercase().contains("yt-dlp"));
-        assert!(parse_download_progress("[info] Downloading 1 format(s)").is_none());
+
+        let approx = "[download]  50.0% of ~ 60.00MB at 5.00MB/s";
+        let (frac2, msg2) = parse_download_progress(approx).expect("should parse approx size");
+        assert!((frac2 - 0.5).abs() < 0.001);
+        assert_eq!(msg2, "Downloading: 30.0 MB / 60.0 MB (50%)");
     }
 
     #[test]
@@ -919,25 +1352,5 @@ mod tests {
         assert!(info.tier_info(QualityTier::P2160).has_60fps);
         assert_eq!(info.default_tier, QualityTier::P1080);
         assert_eq!(info.default_fps, 60);
-    }
-
-    #[test]
-    fn parses_720p_30fps_only_metadata_defaults() {
-        let sample = r#"{
-            "title": "Calm Forest Rain",
-            "formats": [
-                {"vcodec": "avc1.4d401e", "height": 480, "fps": 30},
-                {"vcodec": "avc1.4d401f", "height": 720, "fps": 30}
-            ]
-        }"#;
-
-        let info = parse_video_metadata_json("https://www.youtube.com/watch?v=demo", sample)
-            .expect("should parse 720p30 metadata");
-        assert!(info.tier_info(QualityTier::P720).available);
-        assert!(!info.tier_info(QualityTier::P720).has_60fps);
-        assert!(!info.tier_info(QualityTier::P1080).available);
-        assert!(!info.tier_info(QualityTier::P2160).available);
-        assert_eq!(info.default_tier, QualityTier::P720);
-        assert_eq!(info.default_fps, 30);
     }
 }

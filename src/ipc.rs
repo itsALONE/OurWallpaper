@@ -22,15 +22,6 @@ pub enum EngineRunState {
     Paused,
 }
 
-impl EngineRunState {
-    pub fn label(self) -> &'static str {
-        match self {
-            Self::Rendering => "Active",
-            Self::Paused => "Paused (0% GPU)",
-        }
-    }
-}
-
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DaemonTelemetry {
     pub ram_mb: f64,
@@ -41,7 +32,6 @@ pub struct DaemonTelemetry {
     pub vram_mode: String,
     pub attach_mode: DesktopAttachMode,
     pub monitors: Vec<MonitorDesc>,
-    pub audio_level: f32,
     pub last_error: Option<String>,
     pub start_with_windows: bool,
     pub config: AppConfig,

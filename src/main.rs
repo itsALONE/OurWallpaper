@@ -1,4 +1,3 @@
-mod audio;
 mod config;
 mod daemon;
 mod engine;
@@ -25,10 +24,11 @@ fn print_usage() {
            ourwallpaper.exe                 Start daemon (or open Control Panel if already running)\n\
            ourwallpaper.exe --daemon        Run background wallpaper daemon explicitly\n\
            ourwallpaper.exe --ui            Open on-demand Control Panel UI\n\
-           ourwallpaper.exe --smoke-test    Run automated desktop attachment, GPU render & VRAM check\n\
-           ourwallpaper.exe --ui-smoke-test Launch Control Panel for 2s & verify Win32 window visibility\n\
-           ourwallpaper.exe --version       Print version information\n\
-           ourwallpaper.exe --help          Show this help message",
+           ourwallpaper.exe --smoke-test                Run automated desktop attachment, GPU render & VRAM check\n\
+           ourwallpaper.exe --ui-smoke-test             Launch Control Panel for 2s & verify Win32 window visibility\n\
+           ourwallpaper.exe --test-youtube-qualities U  Test 480p->4K 60fps download & decode with cleanup\n\
+           ourwallpaper.exe --version                   Print version information\n\
+           ourwallpaper.exe --help                      Show this help message",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -73,6 +73,14 @@ fn main() -> Result<()> {
         logging::init(true, debug_logs);
         install_ui_panic_hook();
         return ui::run_ui_smoke_test();
+    }
+
+    // Automated multi-quality YouTube download + Media Foundation decode test (480p -> 4K 60fps) with cleanup.
+    if let Some(pos) = args.iter().position(|a| a == "--test-youtube-qualities")
+        && let Some(url) = args.get(pos + 1)
+    {
+        logging::init(true, debug_logs);
+        return engine::youtube::run_all_qualities_decode_test(url);
     }
 
     // CLI helper to verify video quality/FPS metadata discovery cleanly without hanging.

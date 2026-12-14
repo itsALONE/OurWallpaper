@@ -511,14 +511,7 @@ impl Renderer {
     }
 
     /// Render one frame across all attached desktop surfaces.
-    pub fn render_frame(
-        &mut self,
-        audio_bands: &[f32; 64],
-        bass: f32,
-        mid: f32,
-        high: f32,
-        config: &AppConfig,
-    ) -> Result<()> {
+    pub fn render_frame(&mut self, config: &AppConfig) -> Result<()> {
         if self.vram_released {
             return Ok(());
         }
@@ -536,12 +529,6 @@ impl Renderer {
             cursor_position()
         } else {
             None
-        };
-
-        let sens = if config.audio_reactive {
-            config.audio_sensitivity
-        } else {
-            0.0
         };
 
         for surf in &mut self.surfaces {
@@ -587,16 +574,13 @@ impl Renderer {
                         (w * 0.5, h * 0.5, 0.5, 0.5)
                     };
 
-                    let mut uniforms = ShaderUniforms {
+                    let uniforms = ShaderUniforms {
                         i_resolution: [w, h, w / h, 0.0],
-                        i_time_params: [elapsed, dt, self.frame_counter as f32, sens],
+                        i_time_params: [elapsed, dt, self.frame_counter as f32, 0.0],
                         i_mouse: [mx, my, nx, ny],
                         i_audio_levels: [0.0; 4],
                         i_audio: [[0.0; 4]; 16],
                     };
-                    if config.audio_reactive {
-                        uniforms.set_audio_bands(audio_bands, bass, mid, high);
-                    }
                     self.queue
                         .write_buffer(&ss.uniform_buffer, 0, bytemuck::bytes_of(&uniforms));
 

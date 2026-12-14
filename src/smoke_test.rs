@@ -22,7 +22,6 @@ pub fn run_smoke_test() -> Result<()> {
 
     let mut config = AppConfig::default();
     config.fps_cap = 0; // Uncapped during smoke test to measure raw GPU throughput cleanly
-    config.release_vram_on_pause = true;
 
     // Step 1: Real Windows desktop host discovery
     let host = discover_desktop_host().context("Failed to discover Windows desktop host")?;
@@ -49,8 +48,6 @@ pub fn run_smoke_test() -> Result<()> {
             .join(", ")
     );
 
-    let zero_audio = [0.0f32; 64];
-
     // Trim cold one-time shader compiler pages after initial pipeline creation.
     trim_working_set();
 
@@ -58,7 +55,7 @@ pub fn run_smoke_test() -> Result<()> {
     let t_start = Instant::now();
     for _ in 0..90 {
         pump_win32_messages();
-        renderer.render_frame(&zero_audio, 0.25, 0.18, 0.12, &config)?;
+        renderer.render_frame(&config)?;
     }
     let elapsed_90 = t_start.elapsed().as_secs_f64();
     let fps_90 = 90.0 / elapsed_90.max(0.001);
@@ -78,7 +75,7 @@ pub fn run_smoke_test() -> Result<()> {
         renderer.apply_wallpaper(None, shader_id, &config)?;
         for _ in 0..10 {
             pump_win32_messages();
-            renderer.render_frame(&zero_audio, 0.35, 0.25, 0.15, &config)?;
+            renderer.render_frame(&config)?;
         }
     }
     let thumbs = render_builtin_shader_thumbnails_headless()
@@ -108,7 +105,7 @@ pub fn run_smoke_test() -> Result<()> {
     );
     for _ in 0..15 {
         pump_win32_messages();
-        renderer.render_frame(&zero_audio, 0.1, 0.1, 0.1, &config)?;
+        renderer.render_frame(&config)?;
     }
     let mem_resumed = current_process_memory_stats();
     println!(

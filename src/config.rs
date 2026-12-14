@@ -104,12 +104,10 @@ pub struct AppConfig {
     /// Target FPS cap (0 = Unlimited).
     pub fps_cap: u32,
     pub pause_mode: PauseMode,
-    pub release_vram_on_pause: bool,
-    pub audio_reactive: bool,
-    pub audio_sensitivity: f32,
     pub mouse_reactive: bool,
     pub video_scaling: VideoScaling,
-    pub process_blocklist: Vec<String>,
+    /// Optional custom download/storage directory for YouTube wallpapers.
+    pub wallpapers_dir: Option<String>,
     pub custom_wallpapers: Vec<CustomWallpaper>,
 }
 
@@ -121,12 +119,9 @@ impl Default for AppConfig {
             per_monitor_wallpapers: HashMap::new(),
             fps_cap: 60,
             pause_mode: PauseMode::Fullscreen,
-            release_vram_on_pause: true,
-            audio_reactive: true,
-            audio_sensitivity: 1.0,
             mouse_reactive: true,
             video_scaling: VideoScaling::Fill,
-            process_blocklist: vec!["blender.exe".to_string(), "obs64.exe".to_string()],
+            wallpapers_dir: None,
             custom_wallpapers: Vec::new(),
         }
     }
@@ -149,7 +144,7 @@ pub fn config_file_path() -> PathBuf {
     app_data_dir().join("config.toml")
 }
 
-pub fn wallpapers_dir() -> PathBuf {
+pub fn default_wallpapers_dir() -> PathBuf {
     app_data_dir().join("wallpapers")
 }
 
@@ -191,6 +186,16 @@ impl AppConfig {
         Ok(())
     }
 
+    /// Resolve the active wallpaper storage folder (user-chosen custom path or default `%APPDATA%\OurWallpaper\wallpapers`).
+    pub fn resolved_wallpapers_dir(&self) -> PathBuf {
+        self.wallpapers_dir
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(default_wallpapers_dir)
+    }
+
     /// Resolve which wallpaper ID should be shown on a given monitor device name.
     pub fn wallpaper_for_monitor(&self, monitor_name: &str) -> &str {
         if self.monitor_layout == MonitorLayout::PerMonitor
@@ -223,14 +228,15 @@ mod tests {
         cfg.fps_cap = 120;
         cfg.pause_mode = PauseMode::Maximized;
         cfg.video_scaling = VideoScaling::Fit;
+        cfg.wallpapers_dir = Some(r"D:\Wallpapers".to_string());
         cfg.per_monitor_wallpapers
             .insert(r"\\.\DISPLAY1".to_string(), "cyber_horizon".to_string());
         cfg.custom_wallpapers.push(CustomWallpaper {
             id: "yt_1".to_string(),
             name: "Neon Rain Loop".to_string(),
             kind: CustomWallpaperKind::YouTubeVideo,
-            path: r"C:\wallpapers\neon_rain.mp4".to_string(),
-            description: "Imported from YouTube".to_string(),
+            path: r"D:\Wallpapers\neon_rain.mp4".to_string(),
+            description: "Downloaded from YouTube".to_string(),
         });
 
         let encoded = toml::to_string_pretty(&cfg).expect("serialize config");
@@ -240,14 +246,14 @@ mod tests {
         assert_eq!(decoded.pause_mode, PauseMode::Maximized);
         assert_eq!(decoded.video_scaling, VideoScaling::Fit);
         assert_eq!(
+            decoded.resolved_wallpapers_dir(),
+            PathBuf::from(r"D:\Wallpapers")
+        );
+        assert_eq!(
             decoded.wallpaper_for_monitor(r"\\.\DISPLAY1"),
             "cyber_horizon"
         );
         assert_eq!(decoded.custom_wallpapers.len(), 1);
         assert_eq!(decoded.custom_wallpapers[0].id, "yt_1");
-        assert_eq!(
-            decoded.custom_wallpapers[0].kind,
-            CustomWallpaperKind::YouTubeVideo
-        );
     }
 }

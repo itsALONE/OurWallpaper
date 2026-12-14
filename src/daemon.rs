@@ -1,4 +1,3 @@
-use crate::audio::loopback::{AudioSnapshot, WasapiLoopbackCapture};
 use crate::config::{AppConfig, CustomWallpaper, CustomWallpaperKind};
 use crate::engine::renderer::Renderer;
 use crate::engine::shaders::builtin_ids;
@@ -83,9 +82,6 @@ pub fn run_daemon() -> Result<()> {
             None
         }
     };
-
-    let audio = WasapiLoopbackCapture::start();
-    audio.set_paused(!config.audio_reactive);
 
     let mut activity = ActivityMonitor::new();
     let mut video_slots: HashMap<usize, VideoSlot> = HashMap::new();
@@ -179,11 +175,6 @@ pub fn run_daemon() -> Result<()> {
                             last_error = Some(err);
                         }
                     }
-                    let snap = if effective_paused || !config.audio_reactive {
-                        AudioSnapshot::default()
-                    } else {
-                        audio.snapshot()
-                    };
                     let telemetry = DaemonTelemetry {
                         ram_mb: current_process_ram_mb(),
                         fps: if effective_paused { 0.0 } else { smoothed_fps },
@@ -197,8 +188,6 @@ pub fn run_daemon() -> Result<()> {
                         vram_mode: renderer.vram_mode_label().to_string(),
                         attach_mode: renderer.attach_mode,
                         monitors: renderer.monitors.clone(),
-                        audio_level: (snap.bass * 0.5 + snap.mid * 0.35 + snap.high * 0.15)
-                            .clamp(0.0, 1.0),
                         last_error: last_error.clone(),
                         start_with_windows: is_start_with_windows_enabled(),
                         config: config.clone(),
@@ -293,7 +282,6 @@ pub fn run_daemon() -> Result<()> {
                 IpcRequest::UpdateConfig { config: new_cfg } => {
                     let layout_changed = new_cfg.monitor_layout != config.monitor_layout;
                     config = new_cfg;
-                    audio.set_paused(effective_paused || !config.audio_reactive);
                     if let Err(err) = config.save() {
                         log::warn!("Failed to save config.toml: {err}");
                     }
@@ -405,8 +393,8 @@ pub fn run_daemon() -> Result<()> {
             break;
         }
 
-        // 4. Smart Pause evaluation (Manual pause OR Fullscreen/Maximized/Blocklist).
-        let auto_decision = activity.poll(config.pause_mode, &config.process_blocklist);
+        // 4. Smart Pause evaluation (Manual pause OR Fullscreen/Maximized).
+        let auto_decision = activity.poll(config.pause_mode);
         let should_pause = manual_paused || auto_decision.should_pause;
         let next_reason = if manual_paused {
             "Manually paused".to_string()
@@ -422,13 +410,11 @@ pub fn run_daemon() -> Result<()> {
 
             if effective_paused {
                 log::info!("Pausing OurWallpaper ({pause_reason})");
-                audio.set_paused(true);
                 for slot in video_slots.values() {
                     slot.decoder.set_paused(true);
                 }
-                if config.release_vram_on_pause {
-                    renderer.release_vram_for_pause();
-                }
+                // Always free heavy VRAM buffers automatically when paused.
+                renderer.release_vram_for_pause();
                 smoothed_fps = 0.0;
                 fps_frames = 0;
                 fps_window_start = Instant::now();
@@ -438,7 +424,6 @@ pub fn run_daemon() -> Result<()> {
                     log::error!("Failed to resume renderer: {err}");
                     last_error = Some(err.to_string());
                 }
-                audio.set_paused(!config.audio_reactive);
                 for slot in video_slots.values() {
                     slot.decoder.set_paused(false);
                 }
@@ -467,19 +452,7 @@ pub fn run_daemon() -> Result<()> {
         }
 
         // 7. Render one GPU frame across all desktop surfaces.
-        let audio_snap = if config.audio_reactive {
-            audio.snapshot()
-        } else {
-            AudioSnapshot::default()
-        };
-
-        if let Err(err) = renderer.render_frame(
-            &audio_snap.bands,
-            audio_snap.bass,
-            audio_snap.mid,
-            audio_snap.high,
-            &config,
-        ) {
+        if let Err(err) = renderer.render_frame(&config) {
             log::warn!("Render frame warning: {err}");
         }
 
@@ -508,7 +481,6 @@ pub fn run_daemon() -> Result<()> {
 
     log::info!("Shutting down OurWallpaper daemon and restoring native Windows desktop...");
     video_slots.clear();
-    drop(audio);
     drop(renderer);
     drop(tray);
     cleanup_desktop_and_restore_wallpaper();
