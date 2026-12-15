@@ -1411,7 +1411,7 @@ impl ControlPanelApp {
                 app.discover_items.push(DiscoverItem {
                     id: format!("stress_{i}"),
                     title: format!("Northern Lights Alpine Horizon Wallpaper #{i} 4K Ultra HD"),
-                    category: "Space".to_string(),
+                    category: "Space & Sci-Fi".to_string(),
                     quality_badge: "4K".to_string(),
                     has_4k: true,
                     has_2k: false,
@@ -5189,6 +5189,7 @@ impl ControlPanelApp {
         let mut trigger_probe = false;
         let mut trigger_download: Option<(VideoProbeInfo, String, QualityTier, u32)> = None;
         let mut trigger_url_clear = false;
+        let mut trigger_url_paste = false;
         let mut url_was_edited = false;
         let is_busy = self.is_url_busy();
         let save_dir = self.local_config.resolved_wallpapers_dir();
@@ -5232,19 +5233,20 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Supports YouTube, X, Instagram, TikTok & direct video URLs — Up to 4K · 60 FPS",
+                        "Paste any link from YouTube, X, Instagram, TikTok, or direct video URLs — Up to 4K · 60 FPS",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
                 );
                 ui.add_space(14.0);
 
-                // Permanently visible URL bar with inline `×` clear button (fits cleanly even at 960px)
+                // Permanently visible URL bar with inline `×` clear button + 1-click `Paste` button (0.0px overflow at 960px+)
                 ui.horizontal(|ui| {
-                    let button_w = 136.0;
-                    let box_w = (inner_w - button_w - 16.0).max(160.0);
+                    let paste_w = 56.0;
+                    let button_w = 132.0;
+                    let box_w = (inner_w - paste_w - button_w - 22.0).max(120.0);
                     let show_clear = !self.video_url_input.is_empty() && !is_busy;
-                    let edit_w = (box_w - if show_clear { 42.0 } else { 22.0 }).max(120.0);
+                    let edit_w = (box_w - if show_clear { 42.0 } else { 22.0 }).max(96.0);
 
                     let mut enter_pressed = false;
                     Frame::new()
@@ -5266,7 +5268,7 @@ impl ControlPanelApp {
                                     egui::TextEdit::singleline(&mut self.video_url_input)
                                         .id_salt("studio_url_input")
                                         .hint_text(
-                                            "Paste link from YouTube, X, Instagram, TikTok...",
+                                            "Paste video link from YouTube, X, Instagram, TikTok, or direct MP4 URL...",
                                         )
                                         .frame(Frame::NONE)
                                         .desired_width(edit_w),
@@ -5298,6 +5300,30 @@ impl ControlPanelApp {
                             });
                         });
 
+                    let paste_btn = egui::Button::new(
+                        RichText::new("Paste")
+                            .font(font_semibold(12.0))
+                            .color(if is_busy { TEXT_MUTED } else { TEXT_PRIMARY }),
+                    )
+                    .fill(if is_busy {
+                        Color32::from_rgb(18, 24, 38)
+                    } else {
+                        BG_CARD_HOVER
+                    })
+                    .stroke(Stroke::new(
+                        1.0,
+                        if is_busy { BORDER_PANEL } else { BORDER_SUBTLE },
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(paste_w, 34.0));
+                    if ui
+                        .add_enabled(!is_busy, paste_btn)
+                        .on_hover_text("Paste video link from Windows clipboard")
+                        .clicked()
+                    {
+                        trigger_url_paste = true;
+                    }
+
                     let btn = egui::Button::new(
                         RichText::new("Inspect / Download")
                             .strong()
@@ -5319,6 +5345,15 @@ impl ControlPanelApp {
                         trigger_probe = true;
                     }
                 });
+
+                ui.add_space(7.0);
+                ui.label(
+                    RichText::new(
+                        "Users are solely responsible for the links and media they choose to import.",
+                    )
+                    .font(FontId::proportional(11.0))
+                    .color(TEXT_MUTED),
+                );
 
                 if !matches!(self.url_flow, VideoUrlFlowState::Idle) {
                     ui.add_space(12.0);
@@ -5669,6 +5704,14 @@ impl ControlPanelApp {
         if trigger_url_clear {
             self.video_url_input.clear();
             apply_url_input_edit(&mut self.url_flow, &mut self.url_error);
+        } else if trigger_url_paste {
+            if let Some(pasted) = read_windows_clipboard_text() {
+                self.video_url_input = pasted;
+                apply_url_input_edit(&mut self.url_flow, &mut self.url_error);
+            } else {
+                self.toasts
+                    .push(ToastKind::Info, "Clipboard does not contain a link");
+            }
         } else if url_was_edited {
             apply_url_input_edit(&mut self.url_flow, &mut self.url_error);
         }
@@ -10005,6 +10048,59 @@ fn draw_discover_card(
     );
 
     (action, wants_preview)
+}
+
+/// Safely read Unicode text from the Windows clipboard (trimmed, max 4096 UTF-16 code units).
+fn read_windows_clipboard_text() -> Option<String> {
+    use windows::Win32::Foundation::HGLOBAL;
+    use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+
+    const CF_UNICODETEXT: u32 = 13;
+    const MAX_CHARS: usize = 4096;
+
+    struct ClipboardGuard;
+    impl Drop for ClipboardGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = CloseClipboard();
+            }
+        }
+    }
+
+    unsafe {
+        if OpenClipboard(None).is_err() {
+            return None;
+        }
+        let _guard = ClipboardGuard;
+        let handle = GetClipboardData(CF_UNICODETEXT).ok()?;
+        if handle.is_invalid() || handle.0.is_null() {
+            return None;
+        }
+        let hglobal = HGLOBAL(handle.0);
+        let ptr = GlobalLock(hglobal) as *const u16;
+        if ptr.is_null() {
+            return None;
+        }
+        let mut len = 0usize;
+        while len < MAX_CHARS && *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len);
+        let text = String::from_utf16_lossy(slice);
+        let _ = GlobalUnlock(hglobal);
+        let cleaned = text
+            .lines()
+            .map(str::trim)
+            .find(|l| !l.is_empty())
+            .unwrap_or("")
+            .to_string();
+        if cleaned.is_empty() {
+            None
+        } else {
+            Some(cleaned)
+        }
+    }
 }
 
 fn clear_stale_delete_confirmations(

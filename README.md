@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-2842E2?style=flat-square" alt="Release v1.0.0" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.0.1"><img src="https://img.shields.io/badge/release-v1.0.1-2842E2?style=flat-square" alt="Release v1.0.1" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
   <img src="https://img.shields.io/badge/size-~15%20MB%20Portable-10B981?style=flat-square" alt="~15 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
@@ -18,7 +18,7 @@
 
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.0.0-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.0.1-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ---
@@ -27,13 +27,13 @@
 
 - **4K 60 FPS Hardware Video Engine:** Decodes `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) natively via Windows Media Foundation (`IMFSourceReader`), uploading native `NV12` (`Y` + `UV`) planes directly to the GPU with BT.709 shader conversion and wall-clock PTS pacing locked to `1.00×`.
 - **Native 3D & Interactive WebGL Scenes:** Render `.glb` / `.gltf` 3D models and 2.5D/3D parallax scenes natively in `wgpu` (`Depth32Float`, ACES tone mapping, cursor parallax), or host local interactive Three.js / WebGL `index.html` scenes via on-demand Windows 11 WebView2 (auto-suspended at `0%` GPU on fullscreen apps).
-- **Curated Royalty-Free `Discover` Catalog:** Browse 24 hand-curated, 100% family-friendly royalty-free 4K & 1080p live wallpapers across **All, Nature, Space, Cityscapes, Cars, Rain & Cozy, and Abstract** (powered by [`catalog.json`](catalog.json) with instant offline fallback), featuring the **`[ 4K ] [ 1080p ] | [ Best Quality ]`** quality bar, live hover motion previews (`> 350 ms`), crisp `640×360` thumbnails, 4-connection parallel downloads, and honest Media Foundation ground-truth badges (`TRUE 4K · 3840×2160`).
+- **Curated Royalty-Free `Discover` Catalog (84 Wallpapers):** Browse 84 hand-curated, 100% family-friendly royalty-free 4K & 1080p live wallpapers across **All, Nature, Cars, Movies & TV, Space & Sci-Fi, Gaming, and Abstract** (powered by [`catalog.json`](catalog.json) with instant offline fallback), featuring the **`[ 4K ] [ 1080p ] | [ Best Quality ]`** quality bar, live hover motion previews (`> 350 ms`), crisp `640×360` thumbnails, 4-connection parallel downloads, and honest Media Foundation ground-truth badges (`TRUE 4K · 3840×2160`).
 - **Spatial Multi-Monitor Map:** Assign independent wallpapers per display or span a continuous canvas across mixed-DPI, portrait, or negative-offset virtual desktop layouts with live monitor previews.
 - **Per-Wallpaper Tuning, Favorites & Playlists:** Save custom **Brightness**, **Playback Speed**, and **Fit Mode** (`Fill` / `Fit` / `Stretch`) per wallpaper, star favorites, and enable timed **Auto-Cycle Playlists** (automatically paused during fullscreen games or battery pause).
 - **Keyboard-First Studio Workflow:** Instant **`Ctrl+K`** fuzzy Command Palette, **`Space`** pause/resume toggle, **`Ctrl+1..4`** tab navigation, **`Ctrl+F`** search focus, right-click context menus, and global drag-and-drop import.
 - **Smart Per-Monitor Auto-Pause & Zero-Flash Visible Freeze:** Detects fullscreen games and battery/power-saver states per monitor with a `500 ms` debounce (ignoring Snipping Tool and transient overlays). Frees VRAM and drops GPU usage to **`0.0%`** behind occluded monitors, while Manual and Battery pause freeze the current frame visibly so the static Windows wallpaper never flashes through.
 - **Safe Deletion & Live Folder Sync:** Any video or 3D scene placed in your Wallpapers folder appears automatically under **My Wallpapers**. Deleting a wallpaper uses inline confirmation and moves files safely to the Windows Recycle Bin (never bypassing recovery).
-- **Video URL & Local Library Import:** Import videos from YouTube, X, Instagram, TikTok, and direct video URLs (up to 4K 60 FPS with 8× parallel fragment downloads), drop local `.mp4`/`.glb`/`.html` assets directly onto the window, or use the 1-click **Local Steam Workshop** folder scanner to import wallpapers already stored on your PC.
+- **Paste Any Video Link → 4K Live Wallpaper & Local Library Import:** Click **Paste** in **Add Wallpaper** to turn links from YouTube, X, Instagram, TikTok, or direct MP4 URLs into live 4K 60 FPS wallpapers (with 8× parallel fragment downloads), drop local `.mp4`/`.glb`/`.html` assets directly onto the window, or use the 1-click **Local Steam Workshop** folder scanner to import wallpapers already stored on your PC.
 - **Built-In GitHub Auto-Updater:** Check for and install new GitHub releases directly from **Settings → Updates**, with optional background auto-check, PE binary verification, and rollback-safe self-replacement.
 - **Single-Binary Dual-Mode Footprint:** Closing the Control Panel exits the UI process completely, leaving only the headless `wgpu` daemon behind your Windows 10 or Windows 11 24H2+ desktop (`Starfield Nebula` included as the sole ultra-light built-in fallback).
 
@@ -41,7 +41,7 @@
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.0.0** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.0.1** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | **~16–33 MB** working set | ~60–180 MB | ~150–400+ MB |

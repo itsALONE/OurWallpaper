@@ -39,10 +39,10 @@ static CATALOG_MEM_CACHE: OnceLock<CatalogCache> = OnceLock::new();
 pub enum DiscoverCategory {
     All,
     Nature,
-    Space,
-    Cityscapes,
     Cars,
-    RainCozy,
+    MoviesTv,
+    SpaceSciFi,
+    Gaming,
     Abstract,
 }
 
@@ -50,10 +50,10 @@ impl DiscoverCategory {
     pub const ALL: [DiscoverCategory; 7] = [
         Self::All,
         Self::Nature,
-        Self::Space,
-        Self::Cityscapes,
         Self::Cars,
-        Self::RainCozy,
+        Self::MoviesTv,
+        Self::SpaceSciFi,
+        Self::Gaming,
         Self::Abstract,
     ];
 
@@ -61,10 +61,10 @@ impl DiscoverCategory {
         match self {
             Self::All => "All",
             Self::Nature => "Nature",
-            Self::Space => "Space",
-            Self::Cityscapes => "Cityscapes",
             Self::Cars => "Cars",
-            Self::RainCozy => "Rain & Cozy",
+            Self::MoviesTv => "Movies & TV",
+            Self::SpaceSciFi => "Space & Sci-Fi",
+            Self::Gaming => "Gaming",
             Self::Abstract => "Abstract",
         }
     }
@@ -73,10 +73,10 @@ impl DiscoverCategory {
         match self {
             Self::All => "all",
             Self::Nature => "nature",
-            Self::Space => "space",
-            Self::Cityscapes => "cityscapes",
             Self::Cars => "cars",
-            Self::RainCozy => "rain-cozy",
+            Self::MoviesTv => "movies-tv",
+            Self::SpaceSciFi => "space-scifi",
+            Self::Gaming => "gaming",
             Self::Abstract => "abstract",
         }
     }
@@ -84,10 +84,10 @@ impl DiscoverCategory {
     fn from_slug(slug: &str) -> Self {
         match slug.trim().to_ascii_lowercase().as_str() {
             "nature" => Self::Nature,
-            "space" => Self::Space,
-            "cityscapes" | "city" => Self::Cityscapes,
             "cars" | "car" => Self::Cars,
-            "rain-cozy" | "rain & cozy" | "rain" | "cozy" => Self::RainCozy,
+            "movies-tv" | "movies & tv" | "movies" | "tv" => Self::MoviesTv,
+            "space-scifi" | "space & sci-fi" | "space" | "sci-fi" | "scifi" => Self::SpaceSciFi,
+            "gaming" | "games" => Self::Gaming,
             "abstract" => Self::Abstract,
             _ => Self::All,
         }
@@ -248,6 +248,8 @@ fn url_decode_query(s: &str) -> String {
 
 #[derive(Debug, Clone, Deserialize)]
 struct CatalogDocument {
+    #[serde(default)]
+    version: u32,
     #[serde(default)]
     wallpapers: Vec<CatalogEntry>,
 }
@@ -543,8 +545,8 @@ pub fn friendly_network_error(err: &ureq::Error) -> String {
     }
 }
 
-/// Parse a `catalog.json` document into validated `DiscoverItem` entries.
-pub fn parse_catalog_json(json_str: &str) -> Result<Vec<DiscoverItem>> {
+/// Parse a `catalog.json` document into `(schema_version, items)`.
+fn parse_catalog_document(json_str: &str) -> Result<(u32, Vec<DiscoverItem>)> {
     let doc: CatalogDocument =
         serde_json::from_str(json_str).context("Invalid catalog.json format")?;
     let items: Vec<DiscoverItem> = doc
@@ -555,16 +557,36 @@ pub fn parse_catalog_json(json_str: &str) -> Result<Vec<DiscoverItem>> {
     if items.is_empty() {
         bail!("Catalog JSON contained no valid wallpaper entries");
     }
-    Ok(items)
+    Ok((doc.version, items))
+}
+
+/// Parse a `catalog.json` document into validated `DiscoverItem` entries.
+pub fn parse_catalog_json(json_str: &str) -> Result<Vec<DiscoverItem>> {
+    parse_catalog_document(json_str).map(|(_, items)| items)
 }
 
 /// Load the embedded zero-latency offline curated catalog compiled into the binary.
+#[cfg(test)]
 pub fn embedded_catalog_items() -> Vec<DiscoverItem> {
     parse_catalog_json(EMBEDDED_CATALOG_JSON).unwrap_or_default()
 }
 
+fn select_preferred_catalog(
+    remote: Option<(u32, Vec<DiscoverItem>)>,
+    embedded: (u32, Vec<DiscoverItem>),
+) -> (bool, Vec<DiscoverItem>) {
+    if let Some((r_ver, r_items)) = remote
+        && !r_items.is_empty()
+        && r_ver >= embedded.0
+    {
+        return (true, r_items);
+    }
+    (false, embedded.1)
+}
+
 /// Load the curated catalog from GitHub (`REMOTE_CATALOG_URL`, 6s timeout) with an in-memory
-/// 5-minute cache, falling back silently to the embedded `catalog.json` when offline.
+/// 5-minute cache, falling back seamlessly to the embedded `catalog.json` when offline or when
+/// a cached remote file has an older catalog schema version than the binary's embedded catalog.
 pub fn load_curated_catalog() -> Vec<DiscoverItem> {
     let cache = CATALOG_MEM_CACHE.get_or_init(|| Mutex::new(None));
     if let Ok(guard) = cache.lock()
@@ -575,32 +597,28 @@ pub fn load_curated_catalog() -> Vec<DiscoverItem> {
         return cached.clone();
     }
 
+    let embedded = parse_catalog_document(EMBEDDED_CATALOG_JSON).unwrap_or((0, Vec::new()));
     let agent = build_http_agent(CATALOG_FETCH_TIMEOUT_SECS);
-    let remote_items = agent
+    let remote = agent
         .get(REMOTE_CATALOG_URL)
         .header("User-Agent", USER_AGENT)
         .call()
         .ok()
         .and_then(|mut resp| resp.body_mut().read_to_string().ok())
-        .and_then(|body| parse_catalog_json(&body).ok());
+        .and_then(|body| parse_catalog_document(&body).ok());
 
-    let items = match remote_items {
-        Some(list) if !list.is_empty() => {
-            log::info!(
-                "Loaded live curated Discover catalog ({} wallpapers) from GitHub",
-                list.len()
-            );
-            list
-        }
-        _ => {
-            let fallback = embedded_catalog_items();
-            log::info!(
-                "Using embedded curated Discover catalog ({} wallpapers)",
-                fallback.len()
-            );
-            fallback
-        }
-    };
+    let (used_remote, items) = select_preferred_catalog(remote, embedded);
+    if used_remote {
+        log::info!(
+            "Loaded live curated Discover catalog ({} wallpapers) from GitHub",
+            items.len()
+        );
+    } else {
+        log::info!(
+            "Using embedded curated Discover catalog ({} wallpapers)",
+            items.len()
+        );
+    }
 
     if let Ok(mut guard) = cache.lock() {
         *guard = Some((Instant::now(), items.clone()));
@@ -1388,7 +1406,7 @@ pub fn run_discover_live_test() -> Result<()> {
             .map(|i| format!("'{}' ({})", i.title, i.quality_badge))
             .unwrap_or_else(|| "<empty>".to_string());
         println!(
-            "[{}/{}] {:<12} : {:>2} total ({:>2} 4K) in {:.2}s | sample={}",
+            "[{}/{}] {:<14} : {:>2} total ({:>2} 4K) in {:.2}s | sample={}",
             idx + 1,
             DiscoverCategory::ALL.len(),
             cat.label(),
@@ -1499,28 +1517,47 @@ mod tests {
     fn embedded_curated_catalog_covers_all_categories_with_valid_urls_and_strict_4k_filter() {
         let items = embedded_catalog_items();
         assert!(
-            (18..=32).contains(&items.len()),
-            "Expected 18-32 curated entries, got {}",
+            (80..=95).contains(&items.len()),
+            "Expected 80-95 curated entries, got {}",
             items.len()
         );
 
-        // Every category (All + 6 thematic categories) must be populated
+        // Strict family-friendly blocklist must never match any title or category
+        let blocked = [
+            "girl", "woman", "female", "waifu", "anime", "goddess", "lady", "queen", "princess",
+            "bikini", "sexy", "cute", "maid", "witch", "bride", "cosplay",
+        ];
+
+        // Every category (All + 6 thematic categories) must have 12..=16 vetted entries
         for cat in DiscoverCategory::ALL {
             let matches: Vec<_> = items
                 .iter()
                 .filter(|it| cat.matches_category_label(&it.category))
                 .collect();
-            assert!(
-                !matches.is_empty(),
-                "Curated category '{}' must not be empty",
-                cat.label()
-            );
+            if cat == DiscoverCategory::All {
+                assert_eq!(matches.len(), items.len());
+            } else {
+                assert!(
+                    (12..=16).contains(&matches.len()),
+                    "Curated category '{}' expected 12-16 items, got {}",
+                    cat.label(),
+                    matches.len()
+                );
+            }
         }
 
         // Every item must have valid HTTPS thumbnail + 1080p URL + 4K URL when is_4k == true
         let mut seen_ids = std::collections::HashSet::new();
         for it in &items {
             assert!(seen_ids.insert(it.id.clone()), "Duplicate ID '{}'", it.id);
+            let low = format!("{} {}", it.title.to_lowercase(), it.category.to_lowercase());
+            for bad in blocked {
+                assert!(
+                    !low.contains(bad),
+                    "Blocked keyword '{bad}' matched curated item '{}'",
+                    it.title
+                );
+            }
             assert!(it.thumb_url.starts_with("https://"));
             assert!(it.download_url_hd.starts_with("https://"));
             assert!(it.download_url_hd.ends_with(".mp4"));
@@ -1539,8 +1576,25 @@ mod tests {
         let all_hd = filter_items_for_resolution(&items, DiscoverResolution::Hd1080p);
         assert_eq!(all_hd.len(), items.len());
         assert!(only_4k.iter().all(|it| it.has_4k));
-        assert!(only_4k.len() >= 18);
+        assert!(only_4k.len() >= 65);
         assert!(only_4k.len() < all_hd.len());
+
+        // Stale remote catalog (v1) must never downgrade a newer embedded catalog (v2),
+        // while remote >= embedded upgrades cleanly.
+        let (emb_ver, emb_items) = parse_catalog_document(EMBEDDED_CATALOG_JSON).unwrap();
+        assert!(emb_ver >= 2);
+        let (used_old, chosen_old) = select_preferred_catalog(
+            Some((emb_ver - 1, vec![emb_items[0].clone()])),
+            (emb_ver, emb_items.clone()),
+        );
+        assert!(!used_old);
+        assert_eq!(chosen_old.len(), emb_items.len());
+        let (used_new, chosen_new) = select_preferred_catalog(
+            Some((emb_ver, vec![emb_items[0].clone()])),
+            (emb_ver, emb_items),
+        );
+        assert!(used_new);
+        assert_eq!(chosen_new.len(), 1);
     }
 
     #[test]

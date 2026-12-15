@@ -1343,7 +1343,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
     let race_urls = [
         ("All", DiscoverCategory::All.page_url_with_4k_filter(1, false)),
         ("Nature", DiscoverCategory::Nature.page_url_with_4k_filter(1, false)),
-        ("Space", DiscoverCategory::Space.page_url_with_4k_filter(1, false)),
+        ("SpaceSciFi", DiscoverCategory::SpaceSciFi.page_url_with_4k_filter(1, false)),
         ("4KOnly", DiscoverCategory::All.page_url_with_4k_filter(1, true)),
         ("Cars", DiscoverCategory::Cars.page_url_with_4k_filter(1, false)),
     ];
