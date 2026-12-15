@@ -48,6 +48,8 @@ fn install_ui_panic_hook() {
 
 fn main() -> Result<()> {
     enable_dpi_awareness();
+    // Clean up any leftover `ourwallpaper.exe.old` from a prior built-in self-update.
+    engine::updater::cleanup_stale_old_binary();
 
     let args: Vec<String> = std::env::args().collect();
 

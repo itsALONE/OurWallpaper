@@ -254,7 +254,7 @@ fn fetch_one_light_test_video(dir: &Path) -> Result<(DiscoverItem, PathBuf)> {
     download_discover_wallpaper(
         &item,
         dir,
-        DiscoverQuality::Light1080p,
+        DiscoverQuality::LIGHT_1080P,
         cancel,
         |upd| {
             if let DownloadUpdate::Completed(v) = upd {
@@ -1133,7 +1133,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
     let _ = download_discover_wallpaper(
         &sample_discover_item,
         &cancel_disc_dir,
-        DiscoverQuality::BestTrue4k,
+        DiscoverQuality::BEST_4K,
         cancel_flag,
         move |upd| match upd {
             DownloadUpdate::Progress { fraction, .. } => {
@@ -1314,7 +1314,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
     let dup_res = download_discover_wallpaper(
         &sample_discover_item,
         &dup_dir,
-        DiscoverQuality::Light1080p,
+        DiscoverQuality::LIGHT_1080P,
         Arc::new(AtomicBool::new(false)),
         |u| {
             if matches!(u, DownloadUpdate::Completed(_)) {

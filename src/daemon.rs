@@ -289,6 +289,23 @@ pub fn run_daemon() -> Result<()> {
         t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
     }
 
+    // Optional silent background startup update check when the user opted into Auto-Update.
+    if config.auto_update {
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-auto-update-check".to_string())
+            .spawn(|| {
+                if let Ok(crate::engine::updater::UpdateCheckResult::UpdateAvailable(rel)) =
+                    crate::engine::updater::check_for_updates()
+                {
+                    log::info!(
+                        "New OurWallpaper release v{} available on GitHub ({})",
+                        rel.version,
+                        rel.asset_name
+                    );
+                }
+            });
+    }
+
     let mut smoothed_fps = 0.0f32;
     let mut fps_frames = 0u32;
     let mut fps_window_start = Instant::now();

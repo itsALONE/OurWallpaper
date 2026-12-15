@@ -95,36 +95,86 @@ impl DiscoverCategory {
     }
 }
 
-/// Clear 2-mode Discover download quality target.
+/// Resolution selector for the Discover quality bar (`[ 4K ] [ 1080p ]`).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
-pub enum DiscoverQuality {
-    /// Always selects the highest-resolution, highest-bitrate master stream (4K 3840×2160).
+pub enum DiscoverResolution {
+    /// Strict 4K mode: shows ONLY genuine 4K-capable wallpapers and downloads 4K streams.
     #[default]
-    BestTrue4k,
-    /// Downloads the lighter 1920×1080 stream for faster speed & smaller disk footprint.
-    Light1080p,
+    Uhd4k,
+    /// Full HD mode: shows all matching wallpapers and downloads 1080p streams.
+    Hd1080p,
 }
 
-impl DiscoverQuality {
-    pub const ALL: [DiscoverQuality; 2] = [Self::BestTrue4k, Self::Light1080p];
+impl DiscoverResolution {
+    pub const ALL: [DiscoverResolution; 2] = [Self::Uhd4k, Self::Hd1080p];
 
     pub fn label(self) -> &'static str {
         match self {
-            Self::BestTrue4k => "Best Quality (True 4K)",
-            Self::Light1080p => "1080p (Light)",
+            Self::Uhd4k => "4K",
+            Self::Hd1080p => "1080p",
         }
     }
 
     pub fn helper_text(self) -> &'static str {
         match self {
-            Self::BestTrue4k => {
-                "Always downloads the highest-resolution, highest-bitrate master stream (4K 3840×2160)"
-            }
-            Self::Light1080p => {
-                "Downloads lighter 1920×1080 stream for faster speed & smaller size"
-            }
+            Self::Uhd4k => "Show strictly 4K-capable wallpapers and download 4K (3840×2160) streams",
+            Self::Hd1080p => "Show all wallpapers and download 1080p (1920×1080) streams",
         }
     }
+
+    pub fn is_4k(self) -> bool {
+        matches!(self, Self::Uhd4k)
+    }
+}
+
+/// Complete Discover download quality target combining the resolution choice (`4K` | `1080p`)
+/// with the independent `Best Quality` bitrate preference (`ON` = highest-bitrate master,
+/// `OFF` = lighter / faster variant for the chosen resolution).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct DiscoverQuality {
+    pub resolution: DiscoverResolution,
+    pub best_quality: bool,
+}
+
+impl Default for DiscoverQuality {
+    fn default() -> Self {
+        Self::BEST_4K
+    }
+}
+
+impl DiscoverQuality {
+    pub const BEST_4K: Self = Self {
+        resolution: DiscoverResolution::Uhd4k,
+        best_quality: true,
+    };
+    #[cfg(test)]
+    pub const LIGHT_4K: Self = Self {
+        resolution: DiscoverResolution::Uhd4k,
+        best_quality: false,
+    };
+    #[cfg(test)]
+    pub const BEST_1080P: Self = Self {
+        resolution: DiscoverResolution::Hd1080p,
+        best_quality: true,
+    };
+    pub const LIGHT_1080P: Self = Self {
+        resolution: DiscoverResolution::Hd1080p,
+        best_quality: false,
+    };
+}
+
+/// Strictly filter visible Discover cards according to the selected resolution:
+/// - `DiscoverResolution::Uhd4k`: keeps ONLY genuine 4K-capable listings (`item.has_4k`).
+/// - `DiscoverResolution::Hd1080p`: keeps all matching listings (every item offers 1080p).
+pub fn filter_items_for_resolution(
+    items: &[DiscoverItem],
+    resolution: DiscoverResolution,
+) -> Vec<DiscoverItem> {
+    items
+        .iter()
+        .filter(|it| !resolution.is_4k() || it.has_4k)
+        .cloned()
+        .collect()
 }
 
 fn category_tag_url(slug: &str, page: u32) -> String {
@@ -1046,22 +1096,43 @@ fn resolve_download_candidates_inner(
         fallback
     };
 
-    // If multiple links share the top resolution or resolution/size is ambiguous, run lightweight HTTP HEAD
-    // probes to discover exact `Content-Length` bytes so the highest-bitrate master strictly wins.
+    let bucket_for = |height: u32| -> u8 {
+        match quality.resolution {
+            DiscoverResolution::Uhd4k => match height {
+                2000.. => 0,
+                1400..2000 => 1,
+                900..1400 => 2,
+                _ => 3,
+            },
+            DiscoverResolution::Hd1080p => match height {
+                900..=1200 => 0,
+                1400..=1600 => 1,
+                2000.. => 2,
+                _ => 3,
+            },
+        }
+    };
+
+    // If multiple links share the target resolution bucket or resolution/size is ambiguous, run
+    // lightweight HTTP HEAD probes to discover exact `Content-Length` bytes so `Best Quality ON`
+    // strictly wins the largest/highest-bitrate master (and `OFF` picks the lighter variant).
     if let Some(referer) = head_referer
         && candidates.len() >= 2
     {
-        let max_area = candidates.iter().map(|c| c.area).max().unwrap_or(0);
-        let top_tied_count = candidates.iter().filter(|c| c.area == max_area).count();
-        let has_ambiguous = candidates.iter().any(|c| c.area == 0);
-        let top_missing_size = candidates
+        let best_bucket = candidates.iter().map(|c| bucket_for(c.height)).min().unwrap_or(3);
+        let bucket_count = candidates
             .iter()
-            .filter(|c| c.area == max_area)
+            .filter(|c| bucket_for(c.height) == best_bucket)
+            .count();
+        let has_ambiguous = candidates.iter().any(|c| c.area == 0);
+        let bucket_missing_size = candidates
+            .iter()
+            .filter(|c| bucket_for(c.height) == best_bucket)
             .any(|c| c.bytes == 0);
 
-        if top_tied_count > 1 && top_missing_size || has_ambiguous {
+        if (bucket_count > 1 && bucket_missing_size) || has_ambiguous {
             for c in &mut candidates {
-                if (c.area == max_area || c.area == 0)
+                if (bucket_for(c.height) == best_bucket || c.area == 0)
                     && c.bytes == 0
                     && let Ok((len, _)) = probe_mp4_endpoint(&c.url, referer)
                     && len > 0
@@ -1072,25 +1143,18 @@ fn resolve_download_candidates_inner(
         }
     }
 
-    match quality {
-        DiscoverQuality::BestTrue4k => {
-            // Strict highest resolution first (3840x2160 > 2560x1440 > 1920x1080),
-            // then strictly largest / highest-bitrate master stream.
-            candidates.sort_by_key(|c| std::cmp::Reverse((c.area, c.bytes)));
+    candidates.sort_by_key(|c| {
+        let bucket = bucket_for(c.height);
+        if quality.best_quality {
+            // Highest-bitrate / largest master stream inside the target resolution bucket.
+            (bucket, std::cmp::Reverse(c.area), std::cmp::Reverse(c.bytes))
+        } else {
+            // Lighter, faster-downloading variant inside the target resolution bucket
+            // (known smaller byte sizes first; unknown `0` ordered after known sizes).
+            let light_bytes = if c.bytes == 0 { u64::MAX } else { c.bytes };
+            (bucket, std::cmp::Reverse(c.area), std::cmp::Reverse(u64::MAX - light_bytes))
         }
-        DiscoverQuality::Light1080p => {
-            // Prefer 1920x1080 (highest-bitrate 1080p first), falling back to master if only one exists.
-            candidates.sort_by_key(|c| {
-                let bucket = match c.height {
-                    900..=1200 => 0u8,
-                    1400..=1600 => 1u8,
-                    2000.. => 2u8,
-                    _ => 3u8,
-                };
-                (bucket, std::cmp::Reverse((c.area, c.bytes)))
-            });
-        }
-    }
+    });
 
     let mut seen = HashSet::new();
     candidates
@@ -1980,7 +2044,7 @@ pub fn run_discover_live_test() -> Result<()> {
     download_discover_wallpaper(
         &sample,
         &temp_dir,
-        DiscoverQuality::BestTrue4k,
+        DiscoverQuality::BEST_4K,
         cancel,
         |upd| match upd {
             DownloadUpdate::Progress { message, .. } => last_msg = message,
@@ -2156,15 +2220,60 @@ mod tests {
             download_url_hd: "https://motionbgs.com/dl/hd/972/".into(),
         };
 
-        let ordered_best =
-            order_download_candidates(&links, &dummy_item, DiscoverQuality::BestTrue4k);
-        assert_eq!(ordered_best[0].0, "4K");
-        assert_eq!(ordered_best[0].1, "https://motionbgs.com/dl/4k/972");
+        // Add a second lighter 1080p variant to verify Best Quality ON vs OFF independently on both 4K & 1080p
+        let mut links_multi = links.clone();
+        links_multi.push(DetailDownloadOption {
+            tier_label: "1080p".into(),
+            width: 1920,
+            height: 1080,
+            advertised_size: Some("4.1Mb".into()),
+            advertised_bytes: 4_300_000,
+            url: "https://motionbgs.com/dl/hd-light/972".into(),
+        });
 
-        let ordered_1080 =
-            order_download_candidates(&links, &dummy_item, DiscoverQuality::Light1080p);
-        assert_eq!(ordered_1080[0].0, "1080p");
-        assert_eq!(ordered_1080[0].1, "https://motionbgs.com/dl/hd/972");
+        let ordered_best_4k =
+            order_download_candidates(&links_multi, &dummy_item, DiscoverQuality::BEST_4K);
+        assert_eq!(ordered_best_4k[0].0, "4K");
+        assert_eq!(ordered_best_4k[0].1, "https://motionbgs.com/dl/4k/972");
+
+        let ordered_light_4k =
+            order_download_candidates(&links_multi, &dummy_item, DiscoverQuality::LIGHT_4K);
+        assert_eq!(ordered_light_4k[0].0, "4K");
+        assert_eq!(ordered_light_4k[0].1, "https://motionbgs.com/dl/4k/972-low");
+
+        let ordered_best_1080 =
+            order_download_candidates(&links_multi, &dummy_item, DiscoverQuality::BEST_1080P);
+        assert_eq!(ordered_best_1080[0].0, "1080p");
+        assert_eq!(ordered_best_1080[0].1, "https://motionbgs.com/dl/hd/972");
+
+        let ordered_light_1080 =
+            order_download_candidates(&links_multi, &dummy_item, DiscoverQuality::LIGHT_1080P);
+        assert_eq!(ordered_light_1080[0].0, "1080p");
+        assert_eq!(ordered_light_1080[0].1, "https://motionbgs.com/dl/hd-light/972");
+
+        // Strict 4K resolution filter must exclude 1080p-only cards while 1080p mode keeps all
+        let mixed = vec![
+            dummy_item.clone(),
+            DiscoverItem {
+                id: "501".into(),
+                title: "Conch Street".into(),
+                quality_badge: "1080p".into(),
+                has_4k: false,
+                has_2k: false,
+                has_1080p: true,
+                page_url: "https://motionbgs.com/conch-street".into(),
+                thumb_url: String::new(),
+                preview_url: None,
+                download_url_4k: None,
+                download_url_2k: None,
+                download_url_hd: "https://motionbgs.com/dl/hd/501/".into(),
+            },
+        ];
+        let strict_4k = filter_items_for_resolution(&mixed, DiscoverResolution::Uhd4k);
+        assert_eq!(strict_4k.len(), 1);
+        assert_eq!(strict_4k[0].title, "Ruiner Cyberpunk");
+        let all_1080 = filter_items_for_resolution(&mixed, DiscoverResolution::Hd1080p);
+        assert_eq!(all_1080.len(), 2);
     }
 
     #[test]

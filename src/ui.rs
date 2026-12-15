@@ -6,8 +6,9 @@ use crate::config::{
     sanitize_fps_cap,
 };
 use crate::engine::discover::{
-    DiscoverCategory, DiscoverItem, DiscoverPage, DiscoverQuality, download_discover_wallpaper,
-    fetch_discover_page, load_or_fetch_discover_thumbnail_rgba, search_url,
+    DiscoverCategory, DiscoverItem, DiscoverPage, DiscoverQuality, DiscoverResolution,
+    download_discover_wallpaper, fetch_discover_page, filter_items_for_resolution,
+    load_or_fetch_discover_thumbnail_rgba, search_url,
 };
 use crate::engine::hover_preview::{HoverPreviewController, HoverPreviewTarget};
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
@@ -21,6 +22,10 @@ use crate::engine::thumbnail::{
     render_3d_model_thumbnail_rgba, render_builtin_shader_thumbnails_headless,
     render_builtin_shader_thumbnails_streaming, render_parallax_thumbnail_headless,
     render_parallax_thumbnail_rgba,
+};
+use crate::engine::updater::{
+    CURRENT_VERSION, ReleaseInfo, UpdateCheckResult, UpdateInstallEvent, check_for_updates,
+    download_and_install_update,
 };
 use crate::engine::youtube::{
     DownloadUpdate, DownloadedVideo, ProbeUpdate, QualityTier, VideoProbeInfo,
@@ -999,6 +1004,40 @@ struct DiscoverDownloadTask {
     target_monitor: Option<String>,
 }
 
+enum UpdaterUiState {
+    Idle {
+        status: String,
+        is_error: bool,
+    },
+    Checking {
+        rx: Receiver<Result<UpdateCheckResult, String>>,
+        silent: bool,
+    },
+    UpdateAvailable {
+        release: ReleaseInfo,
+        error: Option<String>,
+    },
+    Installing {
+        release: ReleaseInfo,
+        fraction: f32,
+        status: String,
+        rx: Receiver<UpdateInstallEvent>,
+    },
+}
+
+impl UpdaterUiState {
+    fn default_idle() -> Self {
+        Self::Idle {
+            status: format!("Up to date · v{CURRENT_VERSION}"),
+            is_error: false,
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        matches!(self, Self::Checking { .. } | Self::Installing { .. })
+    }
+}
+
 type DiscoverPageResult = (u64, bool, Result<DiscoverPage, String>);
 type DiscoverThumbChannels = (Sender<(String, String)>, Receiver<(String, Option<Vec<u8>>)>);
 type CustomThumbJob = (String, String, CustomWallpaperKind);
@@ -1164,7 +1203,6 @@ struct ControlPanelApp {
     // Built-In Online 4K Wallpaper Browser (`Discover` tab)
     discover_category: DiscoverCategory,
     discover_quality: DiscoverQuality,
-    discover_4k_only: bool,
     discover_search_input: String,
     discover_active_query: String,
     discover_items: Vec<DiscoverItem>,
@@ -1197,6 +1235,10 @@ struct ControlPanelApp {
     steam_importing_id: Option<String>,
     steam_import_rx: Option<Receiver<(String, Result<DownloadedVideo, String>)>>,
     steam_notice: Option<String>,
+
+    // Built-In GitHub Releases Auto-Updater (`Settings` top card)
+    updater_state: UpdaterUiState,
+    updater_startup_checked: bool,
 
     // Automated `--ui-smoke-test` & `--ui-stress-test` 3-pane geometry verification state
     test_mode: UiTestMode,
@@ -1314,8 +1356,7 @@ impl ControlPanelApp {
             thumb_rx,
             custom_thumb_job_tx,
             discover_category: DiscoverCategory::Trending,
-            discover_quality: DiscoverQuality::BestTrue4k,
-            discover_4k_only: false,
+            discover_quality: DiscoverQuality::default(),
             discover_search_input: String::new(),
             discover_active_query: String::new(),
             discover_items: Vec::new(),
@@ -1344,6 +1385,8 @@ impl ControlPanelApp {
             steam_importing_id: None,
             steam_import_rx: None,
             steam_notice: None,
+            updater_state: UpdaterUiState::default_idle(),
+            updater_startup_checked: false,
             test_mode,
             smoke_started: Instant::now(),
             stress_step: 0,
@@ -2477,6 +2520,137 @@ impl ControlPanelApp {
         });
     }
 
+    fn start_update_check(&mut self, ctx: &egui::Context, silent: bool) {
+        if self.updater_state.is_busy() {
+            return;
+        }
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-update-check".to_string())
+            .spawn(move || {
+                let res = check_for_updates().map_err(|e| e.to_string());
+                let _ = tx.send(res);
+                ctx_bg.request_repaint();
+            });
+        self.updater_state = UpdaterUiState::Checking { rx, silent };
+    }
+
+    fn start_update_install(&mut self, ctx: &egui::Context, release: ReleaseInfo) {
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        let rel_bg = release.clone();
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-update-install".to_string())
+            .spawn(move || {
+                let tx_ev = tx.clone();
+                let ctx_ev = ctx_bg.clone();
+                let res = download_and_install_update(&rel_bg, true, move |ev| {
+                    let _ = tx_ev.send(ev);
+                    ctx_ev.request_repaint();
+                });
+                if let Err(err) = res {
+                    let _ = tx.send(UpdateInstallEvent::Failed(err.to_string()));
+                    ctx_bg.request_repaint();
+                }
+            });
+        self.updater_state = UpdaterUiState::Installing {
+            release,
+            fraction: 0.0,
+            status: "Connecting to GitHub...".to_string(),
+            rx,
+        };
+    }
+
+    fn poll_updater_events(&mut self, ctx: &egui::Context) {
+        let mut next_state: Option<UpdaterUiState> = None;
+        let mut close_for_relaunch = false;
+        let mut toast_to_push: Option<(ToastKind, String)> = None;
+
+        match &mut self.updater_state {
+            UpdaterUiState::Checking { rx, silent } => {
+                if let Ok(res) = rx.try_recv() {
+                    let was_silent = *silent;
+                    match res {
+                        Ok(UpdateCheckResult::UpToDate { message, .. }) => {
+                            next_state = Some(UpdaterUiState::Idle {
+                                status: message,
+                                is_error: false,
+                            });
+                        }
+                        Ok(UpdateCheckResult::UpdateAvailable(rel)) => {
+                            let ver = rel.version.clone();
+                            next_state = Some(UpdaterUiState::UpdateAvailable {
+                                release: rel,
+                                error: None,
+                            });
+                            toast_to_push = Some((
+                                ToastKind::Info,
+                                format!("Update available: v{ver} — open Settings to install"),
+                            ));
+                        }
+                        Err(err) => {
+                            if was_silent {
+                                next_state = Some(UpdaterUiState::default_idle());
+                            } else {
+                                next_state = Some(UpdaterUiState::Idle {
+                                    status: err,
+                                    is_error: true,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            UpdaterUiState::Installing {
+                release,
+                fraction,
+                status,
+                rx,
+            } => {
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        UpdateInstallEvent::Progress {
+                            fraction: f,
+                            message,
+                        } => {
+                            *fraction = f;
+                            *status = message;
+                        }
+                        UpdateInstallEvent::Installing => {
+                            *fraction = 1.0;
+                            *status = "Installing & restarting...".to_string();
+                        }
+                        UpdateInstallEvent::ReadyToRelaunch => {
+                            *fraction = 1.0;
+                            *status = "Restarting OurWallpaper...".to_string();
+                            close_for_relaunch = true;
+                        }
+                        UpdateInstallEvent::Failed(err) => {
+                            toast_to_push = Some((ToastKind::Error, err.clone()));
+                            next_state = Some(UpdaterUiState::UpdateAvailable {
+                                release: release.clone(),
+                                error: Some(err),
+                            });
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+
+        if let Some(st) = next_state {
+            self.updater_state = st;
+        }
+        if let Some((kind, msg)) = toast_to_push {
+            self.toasts.push(kind, msg);
+        }
+        if close_for_relaunch {
+            ctx.send_viewport_cmd(egui::ViewportCommand::Close);
+        }
+    }
+
     fn toggle_pause_async(&mut self) {
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         let _ = self.ipc_tx.send(UiIpcCmd::TogglePause {
@@ -3155,7 +3329,7 @@ impl ControlPanelApp {
             } else if self.view == ActiveView::Discover && !self.discover_loaded_once {
                 let url = self
                     .discover_category
-                    .page_url_with_4k_filter(1, self.discover_4k_only);
+                    .page_url_with_4k_filter(1, self.discover_quality.resolution.is_4k());
                 self.request_discover_page(ui.ctx(), url, false);
             }
         }
@@ -4438,14 +4612,14 @@ impl ControlPanelApp {
         if !self.discover_loaded_once && !self.discover_loading {
             let url = self
                 .discover_category
-                .page_url_with_4k_filter(1, self.discover_4k_only);
+                .page_url_with_4k_filter(1, self.discover_quality.resolution.is_4k());
             self.request_discover_page(ui.ctx(), url, false);
         }
 
         let mut trigger_search = false;
         let mut clear_search = false;
         let mut switch_category: Option<DiscoverCategory> = None;
-        let mut toggle_4k_only = false;
+        let mut switch_resolution: Option<DiscoverResolution> = None;
         let mut trigger_retry = false;
         let mut trigger_load_more: Option<String> = None;
 
@@ -4607,7 +4781,7 @@ impl ControlPanelApp {
 
         ui.add_space(10.0);
 
-        // Row 2: Unified Category Pills + Quality & 4K-Only Controls (tooltips replace verbose helper text)
+        // Row 2: Unified Category Pills + Redesigned `[ 4K ] [ 1080p ]  |  [ Best Quality ]` Quality Bar
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
             for cat in DiscoverCategory::ALL {
@@ -4627,48 +4801,26 @@ impl ControlPanelApp {
                 }
             }
 
-            // Subtle vertical visual divider between browse categories & quality target controls
-            let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(10.0, 24.0), Sense::hover());
-            ui.painter().line_segment(
-                [
-                    pos2(sep_rect.center().x, sep_rect.top() + 4.0),
-                    pos2(sep_rect.center().x, sep_rect.bottom() - 4.0),
-                ],
-                Stroke::new(1.0, BORDER_SUBTLE),
-            );
-
-            for quality in DiscoverQuality::ALL {
-                let is_sel = self.discover_quality == quality;
-                let accent = match quality {
-                    DiscoverQuality::BestTrue4k => ACCENT_CYAN,
-                    DiscoverQuality::Light1080p => ACCENT_EMERALD,
-                };
-                if animated_pill(
-                    ui,
-                    ("discover_dl_qual", quality),
-                    quality.label(),
-                    is_sel,
-                    true,
-                    accent,
-                )
-                .on_hover_text(quality.helper_text())
-                .clicked()
-                {
-                    self.discover_quality = quality;
-                }
+            // Atomic `[ 4K ] [ 1080p ]  |  [ Best Quality ]` quality bar:
+            // Drawn via a single `allocate_exact_size` rect so `horizontal_wrapped` wraps the
+            // whole control cleanly to a new line on narrow windows (0.0px overflow, no split `|`).
+            let bar_w = discover_quality_bar_width(ui, self.discover_quality.best_quality);
+            if ui.available_width() >= bar_w + 16.0 {
+                let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 28.0), Sense::hover());
+                ui.painter().line_segment(
+                    [
+                        pos2(sep_rect.center().x, sep_rect.top() + 5.0),
+                        pos2(sep_rect.center().x, sep_rect.bottom() - 5.0),
+                    ],
+                    Stroke::new(1.0, BORDER_SUBTLE),
+                );
             }
-
-            if animated_check_pill(
-                ui,
-                "discover_4k_only_toggle",
-                "4K Only",
-                self.discover_4k_only,
-                ACCENT_INDIGO,
-            )
-            .on_hover_text("Filter catalog strictly to genuine 4K listings")
-            .clicked()
-            {
-                toggle_4k_only = true;
+            let (new_res, toggled_best) = discover_quality_bar(ui, self.discover_quality);
+            if let Some(res) = new_res {
+                switch_resolution = Some(res);
+            }
+            if toggled_best {
+                self.discover_quality.best_quality = !self.discover_quality.best_quality;
             }
         });
 
@@ -4726,12 +4878,9 @@ impl ControlPanelApp {
         let mut reveal_path: Option<String> = None;
         let mut toggle_fav_id: Option<String> = None;
 
-        let filtered_items: Vec<DiscoverItem> = self
-            .discover_items
-            .iter()
-            .filter(|it| !self.discover_4k_only || it.has_4k)
-            .cloned()
-            .collect();
+        let strict_4k = self.discover_quality.resolution.is_4k();
+        let filtered_items =
+            filter_items_for_resolution(&self.discover_items, self.discover_quality.resolution);
 
         if self.discover_loading && self.discover_items.is_empty() {
             // Smooth animated loading skeletons while fetching catalog page asynchronously
@@ -4757,8 +4906,8 @@ impl ControlPanelApp {
                 .show(ui, |ui| {
                     ui.set_min_width((ui.available_width() - 58.0).max(320.0));
                     ui.vertical_centered(|ui| {
-                        let empty_title = if !self.discover_items.is_empty() && self.discover_4k_only {
-                            "No 4K-only wallpapers in this page".to_string()
+                        let empty_title = if !self.discover_items.is_empty() && strict_4k {
+                            "No 4K wallpapers in this page".to_string()
                         } else {
                             "No wallpapers found for this search".to_string()
                         };
@@ -4771,17 +4920,15 @@ impl ControlPanelApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Try turning off 4K Only, loading another page, or picking another category.",
+                                "Try switching to 1080p, loading another page, or picking another category.",
                             )
                             .font(FontId::proportional(12.0))
                             .color(TEXT_MUTED),
                         );
                         ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
-                            if self.discover_4k_only
-                                && ui.button("Turn Off 4K Only").clicked()
-                            {
-                                toggle_4k_only = true;
+                            if strict_4k && ui.button("Switch to 1080p").clicked() {
+                                switch_resolution = Some(DiscoverResolution::Hd1080p);
                             }
                             if !self.discover_active_query.is_empty()
                                 && ui.button("Back to Trending").clicked()
@@ -4958,7 +5105,7 @@ impl ControlPanelApp {
             self.discover_active_query.clear();
             let url = self
                 .discover_category
-                .page_url_with_4k_filter(1, self.discover_4k_only);
+                .page_url_with_4k_filter(1, self.discover_quality.resolution.is_4k());
             self.request_discover_page(ui.ctx(), url, false);
         } else if trigger_search {
             self.discover_confirm_delete_id = None;
@@ -4966,7 +5113,7 @@ impl ControlPanelApp {
             self.discover_active_query = q.clone();
             let url = if q.is_empty() {
                 self.discover_category
-                    .page_url_with_4k_filter(1, self.discover_4k_only)
+                    .page_url_with_4k_filter(1, self.discover_quality.resolution.is_4k())
             } else {
                 search_url(&q)
             };
@@ -4976,18 +5123,18 @@ impl ControlPanelApp {
             self.discover_category = cat;
             self.discover_search_input.clear();
             self.discover_active_query.clear();
-            let url = cat.page_url_with_4k_filter(1, self.discover_4k_only);
+            let url = cat.page_url_with_4k_filter(1, self.discover_quality.resolution.is_4k());
             self.request_discover_page(ui.ctx(), url, false);
-        } else if toggle_4k_only {
+        } else if let Some(new_res) = switch_resolution {
             self.discover_confirm_delete_id = None;
-            self.discover_4k_only = !self.discover_4k_only;
-            // When browsing Trending (no active search), toggling 4K Only switches cleanly between `/4k/` and `/`
+            self.discover_quality.resolution = new_res;
+            // When browsing Trending (no active search), switching 4K <-> 1080p switches cleanly between `/4k/` and `/`.
             if self.discover_active_query.is_empty()
                 && self.discover_category == DiscoverCategory::Trending
             {
                 let url = self
                     .discover_category
-                    .page_url_with_4k_filter(1, self.discover_4k_only);
+                    .page_url_with_4k_filter(1, new_res.is_4k());
                 self.request_discover_page(ui.ctx(), url, false);
             }
         } else if trigger_retry {
@@ -4999,7 +5146,7 @@ impl ControlPanelApp {
             } else {
                 let url = if self.discover_active_query.is_empty() {
                     self.discover_category
-                        .page_url_with_4k_filter(1, self.discover_4k_only)
+                        .page_url_with_4k_filter(1, self.discover_quality.resolution.is_4k())
                 } else {
                     search_url(&self.discover_active_query)
                 };
@@ -5887,6 +6034,189 @@ impl ControlPanelApp {
         ui.add_space(14.0);
 
         let mut dirty = false;
+        let mut trigger_update_check = false;
+        let mut trigger_update_install: Option<ReleaseInfo> = None;
+
+        // Card 0 (VERY TOP): Built-In GitHub Releases Updater
+        Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(12))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                ui.set_width((ui.available_width() - 38.0).max(320.0));
+                ui.horizontal(|ui| {
+                    ui.label(
+                        RichText::new("Updates")
+                            .font(font_semibold(15.0))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        Frame::new()
+                            .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 20))
+                            .corner_radius(CornerRadius::same(10))
+                            .stroke(Stroke::new(
+                                0.9,
+                                Color32::from_rgba_unmultiplied(56, 189, 248, 95),
+                            ))
+                            .inner_margin(Margin::symmetric(9, 2))
+                            .show(ui, |ui| {
+                                ui.label(
+                                    RichText::new(format!("v{CURRENT_VERSION}"))
+                                        .font(font_tabular(11.0))
+                                        .color(ACCENT_CYAN),
+                                );
+                            });
+                    });
+                });
+
+                ui.add_space(10.0);
+                if animated_toggle_row(
+                    ui,
+                    "toggle_auto_update",
+                    &mut self.local_config.auto_update,
+                    "Auto-Update",
+                    "Silently check GitHub Releases for newer OurWallpaper versions on startup",
+                ) {
+                    dirty = true;
+                }
+
+                ui.add_space(12.0);
+                // Single Morphing Action Button (`Check for Updates` -> `Checking...` -> `Update to vX.Y.Z`)
+                match &self.updater_state {
+                    UpdaterUiState::Idle { status, is_error } => {
+                        ui.horizontal_wrapped(|ui| {
+                            let btn = egui::Button::new(
+                                RichText::new("Check for Updates")
+                                    .font(font_semibold(12.0))
+                                    .color(TEXT_PRIMARY),
+                            )
+                            .fill(BG_CARD_HOVER)
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(152.0, 32.0));
+                            let resp = ui.add(btn);
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                trigger_update_check = true;
+                            }
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(status)
+                                    .font(font_tabular(11.5))
+                                    .color(if *is_error { ACCENT_ROSE } else { TEXT_MUTED }),
+                            );
+                        });
+                    }
+                    UpdaterUiState::Checking { .. } => {
+                        ui.horizontal_wrapped(|ui| {
+                            let btn = egui::Button::new(
+                                RichText::new("Checking...")
+                                    .font(font_semibold(12.0))
+                                    .color(TEXT_MUTED),
+                            )
+                            .fill(Color32::from_rgb(16, 22, 35))
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(152.0, 32.0));
+                            ui.add_enabled(false, btn);
+                            ui.add_space(6.0);
+                            ui.spinner();
+                            ui.label(
+                                RichText::new("Checking GitHub Releases...")
+                                    .font(FontId::proportional(11.5))
+                                    .color(TEXT_MUTED),
+                            );
+                        });
+                    }
+                    UpdaterUiState::UpdateAvailable { release, error } => {
+                        let size_lbl = release.size_label();
+                        let hover_notes = if size_lbl.is_empty() {
+                            release.release_notes.clone()
+                        } else {
+                            format!(
+                                "Version v{} ({size_lbl})\n\n{}",
+                                release.version, release.release_notes
+                            )
+                        };
+                        ui.horizontal_wrapped(|ui| {
+                            let btn = egui::Button::new(
+                                RichText::new(format!("Update to v{}", release.version))
+                                    .font(font_semibold(12.2))
+                                    .color(Color32::from_rgb(8, 12, 20)),
+                            )
+                            .fill(ACCENT_CYAN)
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(125, 224, 255)))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(152.0, 32.0));
+                            let resp = ui.add(btn).on_hover_text(hover_notes);
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                trigger_update_install = Some(release.clone());
+                            }
+                            ui.add_space(6.0);
+                            if let Some(err) = error {
+                                ui.label(
+                                    RichText::new(err)
+                                        .font(FontId::proportional(11.5))
+                                        .color(ACCENT_ROSE),
+                                );
+                            } else {
+                                let ready_txt = if size_lbl.is_empty() {
+                                    format!("v{} ready to install", release.version)
+                                } else {
+                                    format!("v{} ready · {size_lbl}", release.version)
+                                };
+                                ui.label(
+                                    RichText::new(ready_txt)
+                                        .font(font_tabular(11.5))
+                                        .color(ACCENT_EMERALD),
+                                );
+                            }
+                        });
+                    }
+                    UpdaterUiState::Installing {
+                        fraction, status, ..
+                    } => {
+                        ui.horizontal_wrapped(|ui| {
+                            let btn = egui::Button::new(
+                                RichText::new("Updating...")
+                                    .font(font_semibold(12.0))
+                                    .color(Color32::from_rgb(8, 12, 20)),
+                            )
+                            .fill(ACCENT_CYAN.linear_multiply(0.8))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(152.0, 32.0));
+                            ui.add_enabled(false, btn);
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(status)
+                                    .font(font_tabular(11.5))
+                                    .color(ACCENT_CYAN),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                                .desired_height(6.0)
+                                .fill(ACCENT_CYAN)
+                                .animate(true),
+                        );
+                    }
+                }
+            });
+
+        if trigger_update_check {
+            self.start_update_check(ui.ctx(), false);
+        } else if let Some(rel) = trigger_update_install {
+            self.start_update_install(ui.ctx(), rel);
+        }
+
+        ui.add_space(12.0);
 
         // Card 1: Performance & FPS Cap
         Frame::new()
@@ -6500,16 +6830,16 @@ impl ControlPanelApp {
             exec: PaletteExec::NextWallpaper,
         });
         all_entries.push(PaletteEntry {
-            title: if self.discover_4k_only {
-                "Disable 4K Only Filter in Discover".to_string()
+            title: if self.discover_quality.resolution.is_4k() {
+                "Switch Discover to 1080p Mode".to_string()
             } else {
-                "Enable 4K Only Filter in Discover".to_string()
+                "Switch Discover to 4K Mode".to_string()
             },
-            subtitle: "Toggle strict 4K filtering in Discover catalog".to_string(),
+            subtitle: "Toggle strict 4K vs 1080p mode in Discover catalog".to_string(),
             category: "ACTION",
             icon: StudioIcon::Check,
             accent: ACCENT_INDIGO,
-            keywords: "4k only filter discover resolution".to_string(),
+            keywords: "4k 1080p quality filter discover resolution".to_string(),
             exec: PaletteExec::Toggle4kOnly,
         });
         all_entries.push(PaletteEntry {
@@ -6818,18 +7148,23 @@ impl ControlPanelApp {
                 PaletteExec::TogglePause => self.toggle_pause_async(),
                 PaletteExec::NextWallpaper => self.next_wallpaper_async(),
                 PaletteExec::Toggle4kOnly => {
-                    self.discover_4k_only = !self.discover_4k_only;
+                    let next_res = if self.discover_quality.resolution.is_4k() {
+                        DiscoverResolution::Hd1080p
+                    } else {
+                        DiscoverResolution::Uhd4k
+                    };
+                    self.discover_quality.resolution = next_res;
                     self.view = ActiveView::Discover;
                     let url = self
                         .discover_category
-                        .page_url_with_4k_filter(1, self.discover_4k_only);
+                        .page_url_with_4k_filter(1, next_res.is_4k());
                     self.request_discover_page(ctx, url, false);
                     self.toasts.push(
                         ToastKind::Info,
-                        if self.discover_4k_only {
-                            "Discover filtered to 4K Only"
+                        if next_res.is_4k() {
+                            "Discover set to strict 4K mode"
                         } else {
-                            "Discover 4K Only filter disabled"
+                            "Discover set to 1080p mode"
                         },
                     );
                 }
@@ -7088,6 +7423,13 @@ impl eframe::App for ControlPanelApp {
         self.poll_video_url_flow();
         self.poll_discover_events(ui.ctx());
         self.poll_local_steam_events();
+        self.poll_updater_events(ui.ctx());
+        if !self.updater_startup_checked {
+            self.updater_startup_checked = true;
+            if self.test_mode == UiTestMode::Normal && self.local_config.auto_update {
+                self.start_update_check(ui.ctx(), true);
+            }
+        }
         self.tick_smoke_test(ui.ctx());
 
         let poll_interval = if self.view == ActiveView::Library {
@@ -7118,6 +7460,7 @@ impl eframe::App for ControlPanelApp {
             || !self.toasts.is_empty()
             || self.steam_scan_loading
             || self.steam_importing_id.is_some()
+            || self.updater_state.is_busy()
         {
             60
         } else {
@@ -7714,69 +8057,211 @@ fn inspector_divider(ui: &mut egui::Ui) {
     );
 }
 
-fn animated_check_pill(
-    ui: &mut egui::Ui,
-    id_salt: impl std::hash::Hash + std::fmt::Debug,
-    label: &str,
-    selected: bool,
-    accent: Color32,
-) -> egui::Response {
-    let id = ui.scope_id().with("chk_pill").with(id_salt);
-    let sel_t = ui.ctx().animate_bool_with_time(id, selected, 0.14);
+/// Exact width metrics for the atomic `[ 4K ] [ 1080p ]  |  [ Best Quality ]` Discover quality bar.
+struct DiscoverQualityBarLayout {
+    w_4k: f32,
+    w_1080p: f32,
+    seg_w: f32,
+    div_w: f32,
+    best_w: f32,
+    total_w: f32,
+}
 
-    let text_galley = ui.painter().layout_no_wrap(
-        label.to_string(),
-        FontId::proportional(12.0),
+fn measure_discover_quality_bar(ui: &egui::Ui, best_quality: bool) -> DiscoverQualityBarLayout {
+    let g_4k = ui.painter().layout_no_wrap(
+        DiscoverResolution::Uhd4k.label().to_string(),
+        font_semibold(11.6),
         TEXT_PRIMARY,
     );
-    let icon_pad = if selected { 15.0 } else { 0.0 };
-    let desired = Vec2::new((text_galley.size().x + 22.0 + icon_pad).max(66.0), 28.0);
-    let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
-    let hov_t = ui
-        .ctx()
-        .animate_bool_with_time(id.with("hov"), resp.hovered() && !selected, 0.12);
+    let g_1080 = ui.painter().layout_no_wrap(
+        DiscoverResolution::Hd1080p.label().to_string(),
+        font_semibold(11.6),
+        TEXT_PRIMARY,
+    );
+    let g_best = ui.painter().layout_no_wrap(
+        "Best Quality".to_string(),
+        FontId::proportional(11.8),
+        TEXT_PRIMARY,
+    );
+    let w_4k = (g_4k.size().x + 20.0).max(42.0);
+    let w_1080p = (g_1080.size().x + 20.0).max(56.0);
+    let seg_w = 3.0 + w_4k + 3.0 + w_1080p + 3.0;
+    let div_w = 14.0;
+    let best_icon_pad = if best_quality { 15.0 } else { 0.0 };
+    let best_w = (g_best.size().x + 22.0 + best_icon_pad).max(88.0);
+    let total_w = seg_w + div_w + best_w;
+    DiscoverQualityBarLayout {
+        w_4k,
+        w_1080p,
+        seg_w,
+        div_w,
+        best_w,
+        total_w,
+    }
+}
 
-    if resp.hovered() {
+fn discover_quality_bar_width(ui: &egui::Ui, best_quality: bool) -> f32 {
+    measure_discover_quality_bar(ui, best_quality).total_w
+}
+
+/// Atomic single-allocation Discover quality bar: `[ 4K ] [ 1080p ]  |  [ Best Quality ]`.
+/// Allocates one exact rect so `ui.horizontal_wrapped` wraps the entire bar cleanly with 0.0px overflow.
+fn discover_quality_bar(
+    ui: &mut egui::Ui,
+    quality: DiscoverQuality,
+) -> (Option<DiscoverResolution>, bool) {
+    let m = measure_discover_quality_bar(ui, quality.best_quality);
+    let (bar_rect, _) = ui.allocate_exact_size(Vec2::new(m.total_w, 28.0), Sense::hover());
+
+    let mut new_res: Option<DiscoverResolution> = None;
+    let mut toggled_best = false;
+
+    // 1. Segmented `[ 4K ] [ 1080p ]` capsule
+    let seg_rect = Rect::from_min_size(bar_rect.min, Vec2::new(m.seg_w, 28.0));
+    ui.painter()
+        .rect_filled(seg_rect, CornerRadius::same(14), Color32::from_rgb(13, 18, 29));
+    ui.painter().rect_stroke(
+        seg_rect,
+        CornerRadius::same(14),
+        Stroke::new(1.0, BORDER_SUBTLE),
+        StrokeKind::Inside,
+    );
+
+    let r_4k = Rect::from_min_size(
+        pos2(seg_rect.left() + 3.0, seg_rect.top() + 2.0),
+        Vec2::new(m.w_4k, 24.0),
+    );
+    let r_1080 = Rect::from_min_size(
+        pos2(r_4k.right() + 3.0, seg_rect.top() + 2.0),
+        Vec2::new(m.w_1080p, 24.0),
+    );
+
+    for res in DiscoverResolution::ALL {
+        let (rect, accent) = match res {
+            DiscoverResolution::Uhd4k => (r_4k, ACCENT_CYAN),
+            DiscoverResolution::Hd1080p => (r_1080, ACCENT_EMERALD),
+        };
+        let selected = quality.resolution == res;
+        let id = ui.scope_id().with("disc_seg").with(res);
+        let resp = ui.interact(rect, id, Sense::click());
+        let sel_t = ui.ctx().animate_bool_with_time(id.with("sel"), selected, 0.14);
+        let hov_t = ui.ctx().animate_bool_with_time(
+            id.with("hov"),
+            resp.hovered() && !selected,
+            0.12,
+        );
+        if resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+
+        let fill = lerp_color(
+            lerp_color(Color32::TRANSPARENT, BG_CARD_HOVER, hov_t),
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38),
+            sel_t,
+        );
+        let stroke = lerp_color(Color32::TRANSPARENT, accent, sel_t);
+        let text = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), accent, sel_t);
+
+        ui.painter().rect_filled(rect, CornerRadius::same(11), fill);
+        if stroke.a() > 2 {
+            ui.painter().rect_stroke(
+                rect,
+                CornerRadius::same(11),
+                Stroke::new(1.1, stroke),
+                StrokeKind::Inside,
+            );
+        }
+        ui.painter().text(
+            rect.center(),
+            Align2::CENTER_CENTER,
+            res.label(),
+            font_semibold(11.6),
+            text,
+        );
+        if resp.on_hover_text(res.helper_text()).clicked() && !selected {
+            new_res = Some(res);
+        }
+    }
+
+    // 2. Thin vertical divider `|`
+    let div_x = seg_rect.right() + m.div_w * 0.5;
+    ui.painter().line_segment(
+        [pos2(div_x, bar_rect.top() + 5.0), pos2(div_x, bar_rect.bottom() - 5.0)],
+        Stroke::new(1.0, BORDER_SUBTLE),
+    );
+
+    // 3. Independent `[ Best Quality ]` toggle pill
+    let best_rect = Rect::from_min_size(
+        pos2(seg_rect.right() + m.div_w, bar_rect.top()),
+        Vec2::new(m.best_w, 28.0),
+    );
+    let best_id = ui.scope_id().with("discover_best_quality_toggle");
+    let best_resp = ui.interact(best_rect, best_id, Sense::click());
+    let sel_t = ui
+        .ctx()
+        .animate_bool_with_time(best_id.with("sel"), quality.best_quality, 0.14);
+    let hov_t = ui.ctx().animate_bool_with_time(
+        best_id.with("hov"),
+        best_resp.hovered() && !quality.best_quality,
+        0.12,
+    );
+    if best_resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
     }
 
-    let idle_fill = lerp_color(Color32::from_rgb(21, 27, 42), BG_CARD_HOVER, hov_t);
-    let sel_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34);
-    let fill = lerp_color(idle_fill, sel_fill, sel_t);
-    let idle_stroke = lerp_color(BORDER_SUBTLE, Color32::from_rgb(60, 74, 102), hov_t);
-    let stroke = lerp_color(idle_stroke, accent, sel_t);
+    let accent = ACCENT_INDIGO;
+    let fill = lerp_color(
+        lerp_color(Color32::from_rgb(21, 27, 42), BG_CARD_HOVER, hov_t),
+        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+        sel_t,
+    );
+    let stroke = lerp_color(
+        lerp_color(BORDER_SUBTLE, Color32::from_rgb(60, 74, 102), hov_t),
+        accent,
+        sel_t,
+    );
     let text = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), accent, sel_t);
 
-    ui.painter().rect_filled(rect, CornerRadius::same(14), fill);
+    ui.painter()
+        .rect_filled(best_rect, CornerRadius::same(14), fill);
     ui.painter().rect_stroke(
-        rect,
+        best_rect,
         CornerRadius::same(14),
-        Stroke::new(if selected { 1.3 } else { 1.0 }, stroke),
+        Stroke::new(if quality.best_quality { 1.3 } else { 1.0 }, stroke),
         StrokeKind::Inside,
     );
     if sel_t > 0.1 {
         let ic_rect = Rect::from_center_size(
-            pos2(rect.left() + 14.0, rect.center().y),
+            pos2(best_rect.left() + 14.0, best_rect.center().y),
             Vec2::splat(11.0),
         );
         paint_studio_icon(ui.painter(), ic_rect, StudioIcon::Check, text);
         ui.painter().text(
-            pos2(rect.left() + 24.0, rect.center().y),
+            pos2(best_rect.left() + 24.0, best_rect.center().y),
             Align2::LEFT_CENTER,
-            label,
-            FontId::proportional(12.0),
+            "Best Quality",
+            FontId::proportional(11.8),
             text,
         );
     } else {
         ui.painter().text(
-            rect.center(),
+            best_rect.center(),
             Align2::CENTER_CENTER,
-            label,
-            FontId::proportional(12.0),
+            "Best Quality",
+            FontId::proportional(11.8),
             text,
         );
     }
-    resp
+    if best_resp
+        .on_hover_text(
+            "ON: always downloads the highest-bitrate master stream for your selected resolution · OFF: prefers a lighter, faster stream",
+        )
+        .clicked()
+    {
+        toggled_best = true;
+    }
+
+    (new_res, toggled_best)
 }
 
 fn fixed_width_pill(
@@ -9352,7 +9837,7 @@ fn draw_discover_card(
                         _ => ACCENT_EMERALD,
                     };
                     (lbl, col)
-                } else if selected_quality == DiscoverQuality::Light1080p {
+                } else if !selected_quality.resolution.is_4k() {
                     ("1080p".to_string(), ACCENT_EMERALD)
                 } else if item.has_4k {
                     ("4K".to_string(), ACCENT_CYAN)
@@ -9481,10 +9966,18 @@ fn draw_discover_card(
                 let sub = if let Some(cw) = installed {
                     cw.verified_specs_badge()
                         .unwrap_or_else(|| "Saved in My Wallpapers · Click to apply".to_string())
-                } else if selected_quality == DiscoverQuality::Light1080p {
-                    "1080p (Light) · Click to download & apply".to_string()
+                } else if !selected_quality.resolution.is_4k() {
+                    if selected_quality.best_quality {
+                        "1080p Master (1920×1080) · Best Quality".to_string()
+                    } else {
+                        "1080p Light (1920×1080) · Faster download".to_string()
+                    }
                 } else if item.has_4k {
-                    "True 4K Master (3840×2160) · Click to download".to_string()
+                    if selected_quality.best_quality {
+                        "4K Master (3840×2160) · Best Quality".to_string()
+                    } else {
+                        "4K Light (3840×2160) · Faster download".to_string()
+                    }
                 } else if item.has_2k {
                     "2K QHD Live Wallpaper".to_string()
                 } else {

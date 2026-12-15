@@ -375,6 +375,8 @@ pub struct AppConfig {
     pub playlist_interval_mins: u32,
     /// Pool of wallpapers used by the auto-cycle playlist.
     pub playlist_source: PlaylistSource,
+    /// Opt-in background GitHub Releases update check on startup (default `false`).
+    pub auto_update: bool,
     pub custom_wallpapers: Vec<CustomWallpaper>,
 }
 
@@ -397,6 +399,7 @@ impl Default for AppConfig {
             favorites: Vec::new(),
             playlist_interval_mins: 0,
             playlist_source: PlaylistSource::FavoritesOrMyWallpapers,
+            auto_update: false,
             custom_wallpapers: Vec::new(),
         }
     }
@@ -1829,5 +1832,24 @@ mod tests {
         // Interval clamped cleanly (`0` = Off)
         assert_eq!(sanitize_playlist_interval(0), 0);
         assert_eq!(sanitize_playlist_interval(99999), 1440);
+    }
+
+    #[test]
+    fn auto_update_defaults_false_and_roundtrips_through_toml() {
+        let default_cfg = AppConfig::default();
+        assert!(!default_cfg.auto_update);
+
+        // Legacy config.toml without `auto_update` loads cleanly as `false`.
+        let legacy: AppConfig = toml::from_str("fps_cap = 60\n").unwrap();
+        assert!(!legacy.auto_update);
+
+        // Enabling `auto_update` persists across TOML serialization round-trip.
+        let enabled = AppConfig {
+            auto_update: true,
+            ..Default::default()
+        };
+        let raw = toml::to_string_pretty(&enabled).unwrap();
+        let reloaded: AppConfig = toml::from_str(&raw).unwrap();
+        assert!(reloaded.auto_update);
     }
 }
