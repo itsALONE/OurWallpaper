@@ -17,10 +17,10 @@ pub const REMOTE_CATALOG_URL: &str =
 const EMBEDDED_CATALOG_JSON: &str = include_str!("../../catalog.json");
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
 const CATALOG_FETCH_TIMEOUT_SECS: u64 = 6;
-const USER_AGENT: &str = concat!("OurWallpaper/", env!("CARGO_PKG_VERSION"));
+const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const PARALLEL_WORKERS: usize = 4;
 const MIN_PARALLEL_BYTES: u64 = 4 * 1024 * 1024;
-const THUMB_CACHE_PREFIX: &str = "v3_";
+const THUMB_CACHE_PREFIX: &str = "v4_";
 const MAX_DISCOVER_CACHE_FILES: usize = 250;
 const TARGET_DISCOVER_CACHE_FILES: usize = 180;
 const MAX_DISCOVER_CACHE_BYTES: u64 = 40 * 1024 * 1024;
@@ -447,6 +447,7 @@ pub fn fetch_or_cached_preview_clip(
     let resp = agent
         .get(preview_url)
         .header("User-Agent", USER_AGENT)
+        .header("Referer", "https://motionbgs.com/")
         .call()
         .map_err(|err| anyhow::anyhow!("{}", friendly_network_error(&err)))?;
     if let Some(cl) = resp
@@ -498,18 +499,19 @@ pub fn fetch_or_cached_preview_clip(
     Ok(target)
 }
 
-fn build_http_agent(timeout_secs: u64) -> ureq::Agent {
+fn build_http_agent(read_timeout_secs: u64) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)
-        .timeout_connect(Some(Duration::from_secs(timeout_secs.min(10))))
-        .timeout_recv_response(Some(Duration::from_secs(timeout_secs)))
-        .timeout_recv_body(Some(Duration::from_secs(timeout_secs)))
+        .timeout_connect(Some(Duration::from_secs(12)))
+        .timeout_recv_response(Some(Duration::from_secs(18)))
+        .timeout_per_read(Some(Duration::from_secs(read_timeout_secs.max(1))))
+        .max_redirects(8)
         .build()
-        .into()
+        .new_agent()
 }
 
 /// Convert low-level `ureq::Error` into calm, user-friendly messaging (never exposing raw Rust debug dumps).
@@ -844,6 +846,7 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
         let mut resp = agent
             .get(thumb_url)
             .header("User-Agent", USER_AGENT)
+            .header("Referer", "https://motionbgs.com/")
             .call()
             .map_err(|err| anyhow::anyhow!("{}", friendly_network_error(&err)))?;
         let mut buf = Vec::new();
@@ -939,6 +942,7 @@ fn probe_mp4_endpoint(url: &str) -> Result<(u64, bool)> {
     let resp = agent
         .head(url)
         .header("User-Agent", USER_AGENT)
+        .header("Referer", "https://motionbgs.com/")
         .call()
         .with_context(|| format!("Failed to contact video stream ({url})"))?;
     let content_len = resp
@@ -1044,6 +1048,7 @@ where
     let mut resp = agent
         .get(url)
         .header("User-Agent", USER_AGENT)
+        .header("Referer", "https://motionbgs.com/")
         .call()
         .map_err(|err| {
             log::warn!("Discover stream request failed ({url}): {err}");
@@ -1147,6 +1152,7 @@ where
                 let mut resp = agent
                     .get(&url_s)
                     .header("User-Agent", USER_AGENT)
+                    .header("Referer", "https://motionbgs.com/")
                     .header("Range", &format!("bytes={range_start}-{range_end}"))
                     .call()?;
                 if resp.status().as_u16() != 206 {
@@ -1522,13 +1528,15 @@ mod tests {
             items.len()
         );
 
-        // Strict family-friendly blocklist must never match any title or category
+        // Strict family-friendly / zero-female-character blocklist must never match any title or category
         let blocked = [
             "girl", "woman", "female", "waifu", "anime", "goddess", "lady", "queen", "princess",
-            "bikini", "sexy", "cute", "maid", "witch", "bride", "cosplay",
+            "bikini", "sexy", "cute", "maid", "witch", "bride", "cosplay", "harley", "catwoman",
+            "wonder woman", "black widow", "scarlet", "wednesday", "ellie", "lara", "tifa",
+            "ciri", "yennefer", "jinx", "lucy", "marin", "frieren", "nezuko", "makima", "hinata",
         ];
 
-        // Every category (All + 6 thematic categories) must have 12..=16 vetted entries
+        // Every category (All + 6 thematic categories) must have 15 vetted entries (90 total)
         for cat in DiscoverCategory::ALL {
             let matches: Vec<_> = items
                 .iter()
@@ -1537,17 +1545,20 @@ mod tests {
             if cat == DiscoverCategory::All {
                 assert_eq!(matches.len(), items.len());
             } else {
-                assert!(
-                    (12..=16).contains(&matches.len()),
-                    "Curated category '{}' expected 12-16 items, got {}",
+                assert_eq!(
+                    matches.len(),
+                    15,
+                    "Curated category '{}' expected 15 items, got {}",
                     cat.label(),
                     matches.len()
                 );
             }
         }
 
-        // Every item must have valid HTTPS thumbnail + 1080p URL + 4K URL when is_4k == true
+        // Every item must have valid HTTPS thumbnail + preview + 1080p stream + 4K stream when is_4k == true
         let mut seen_ids = std::collections::HashSet::new();
+        let is_valid_video_endpoint =
+            |u: &str| u.starts_with("https://") && (u.ends_with(".mp4") || u.contains("/dl/"));
         for it in &items {
             assert!(seen_ids.insert(it.id.clone()), "Duplicate ID '{}'", it.id);
             let low = format!("{} {}", it.title.to_lowercase(), it.category.to_lowercase());
@@ -1559,11 +1570,25 @@ mod tests {
                 );
             }
             assert!(it.thumb_url.starts_with("https://"));
-            assert!(it.download_url_hd.starts_with("https://"));
-            assert!(it.download_url_hd.ends_with(".mp4"));
+            let prev = it.preview_url.as_deref().unwrap_or("");
+            assert!(
+                prev.starts_with("https://") && prev.ends_with(".mp4"),
+                "Missing hover preview URL on '{}'",
+                it.title
+            );
+            assert!(
+                is_valid_video_endpoint(&it.download_url_hd),
+                "Invalid HD stream URL '{}' on '{}'",
+                it.download_url_hd,
+                it.title
+            );
             if it.has_4k {
                 let u4k = it.download_url_4k.as_deref().unwrap_or("");
-                assert!(u4k.starts_with("https://") && u4k.ends_with(".mp4"));
+                assert!(
+                    is_valid_video_endpoint(u4k),
+                    "Invalid 4K stream URL '{u4k}' on '{}'",
+                    it.title
+                );
                 assert!(it.size_4k_mb > 0.0);
             }
             assert!(it.size_1080p_mb > 0.0);
@@ -1576,7 +1601,7 @@ mod tests {
         let all_hd = filter_items_for_resolution(&items, DiscoverResolution::Hd1080p);
         assert_eq!(all_hd.len(), items.len());
         assert!(only_4k.iter().all(|it| it.has_4k));
-        assert!(only_4k.len() >= 65);
+        assert!(only_4k.len() >= 80);
         assert!(only_4k.len() < all_hd.len());
 
         // Movies & TV must never contain off-theme nature/travel/architecture filler
@@ -1598,10 +1623,10 @@ mod tests {
             }
         }
 
-        // Stale remote catalog (v3) must never downgrade a newer embedded catalog (v4),
+        // Stale remote catalog (v4) must never downgrade a newer embedded catalog (v5),
         // while remote >= embedded upgrades cleanly.
         let (emb_ver, emb_items) = parse_catalog_document(EMBEDDED_CATALOG_JSON).unwrap();
-        assert!(emb_ver >= 4);
+        assert!(emb_ver >= 5);
         let (used_old, chosen_old) = select_preferred_catalog(
             Some((emb_ver - 1, vec![emb_items[0].clone()])),
             (emb_ver, emb_items.clone()),
