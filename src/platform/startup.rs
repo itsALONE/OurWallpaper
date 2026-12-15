@@ -1,7 +1,9 @@
 use anyhow::{Context, Result};
+use windows::Win32::Foundation::ERROR_FILE_NOT_FOUND;
 use windows::Win32::System::Registry::{
-    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_SZ, REG_VALUE_TYPE, RegCloseKey,
-    RegDeleteValueW, RegOpenKeyExW, RegQueryValueExW, RegSetValueExW,
+    HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_EXPAND_SZ, REG_OPTION_NON_VOLATILE,
+    REG_SZ, REG_VALUE_TYPE, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegOpenKeyExW,
+    RegQueryValueExW, RegSetValueExW,
 };
 use windows::core::w;
 
@@ -26,7 +28,10 @@ pub fn read_start_with_windows_command() -> Option<String> {
             None,
             Some(&mut byte_len),
         );
-        let result = if query_len.is_ok() && byte_len >= 2 {
+        let result = if query_len.is_ok()
+            && byte_len >= 2
+            && (val_type == REG_SZ || val_type == REG_EXPAND_SZ)
+        {
             let mut bytes = vec![0u8; byte_len as usize];
             if RegQueryValueExW(
                 hkey,
@@ -67,7 +72,9 @@ pub fn is_start_with_windows_enabled() -> bool {
 pub fn set_start_with_windows(enable: bool) -> Result<()> {
     if enable {
         let exe = std::env::current_exe().context("Failed to locate ourwallpaper.exe path")?;
-        let command = format!("\"{}\" --daemon", exe.display());
+        let exe_str = exe.display().to_string();
+        let clean_exe = exe_str.strip_prefix(r"\\?\").unwrap_or(&exe_str);
+        let command = format!("\"{clean_exe}\" --daemon");
         write_start_with_windows_command(Some(&command))
     } else {
         write_start_with_windows_command(None)
@@ -79,9 +86,30 @@ pub fn set_start_with_windows(enable: bool) -> Result<()> {
 pub fn write_start_with_windows_command(command: Option<&str>) -> Result<()> {
     unsafe {
         let mut hkey = HKEY::default();
-        RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_SET_VALUE, &mut hkey)
+        if command.is_some() {
+            RegCreateKeyExW(
+                HKEY_CURRENT_USER,
+                RUN_SUBKEY,
+                Some(0),
+                None,
+                REG_OPTION_NON_VOLATILE,
+                KEY_SET_VALUE,
+                None,
+                &mut hkey,
+                None,
+            )
             .ok()
-            .context("Failed to open HKCU Run registry key")?;
+            .context("Failed to create or open HKCU Run registry key")?;
+        } else {
+            let status =
+                RegOpenKeyExW(HKEY_CURRENT_USER, RUN_SUBKEY, Some(0), KEY_SET_VALUE, &mut hkey);
+            if status == ERROR_FILE_NOT_FOUND {
+                return Ok(());
+            }
+            status
+                .ok()
+                .context("Failed to open HKCU Run registry key")?;
+        }
 
         let result = if let Some(cmd) = command {
             let mut wide: Vec<u16> = cmd.encode_utf16().collect();
@@ -91,9 +119,13 @@ pub fn write_start_with_windows_command(command: Option<&str>) -> Result<()> {
                 .ok()
                 .context("Failed to write OurWallpaper startup registry value")
         } else {
-            match RegDeleteValueW(hkey, VALUE_NAME).ok() {
-                Ok(()) => Ok(()),
-                Err(_) => Ok(()), // Already absent.
+            let status = RegDeleteValueW(hkey, VALUE_NAME);
+            if status == ERROR_FILE_NOT_FOUND {
+                Ok(())
+            } else {
+                status
+                    .ok()
+                    .context("Failed to remove OurWallpaper startup registry value")
             }
         };
 

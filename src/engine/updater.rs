@@ -1,4 +1,4 @@
-use crate::ipc::{IpcRequest, IpcResponse, send_request};
+use crate::ipc::{IpcRequest, IpcResponse, read_running_endpoint, send_request};
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -235,6 +235,12 @@ pub fn evaluate_github_release_json(json_str: &str, current_version: &str) -> Re
             message: format!("You're on the latest build (v{current_version})"),
         });
     };
+    if !parsed_latest.is_stable {
+        return Ok(UpdateCheckResult::UpToDate {
+            current_version: current_version.to_string(),
+            message: format!("You're on the latest build (v{current_version})"),
+        });
+    }
 
     if !is_newer_version(current_version, &release.tag_name) {
         return Ok(UpdateCheckResult::UpToDate {
@@ -260,27 +266,32 @@ pub fn evaluate_github_release_json(json_str: &str, current_version: &str) -> Re
         release.body.trim().to_string()
     };
 
-    let is_zip = asset.name.to_ascii_lowercase().ends_with(".zip");
+    let asset_name = asset.name.trim().to_string();
+    let download_url = asset.browser_download_url.trim().to_string();
+    let is_zip = asset_name.to_ascii_lowercase().ends_with(".zip");
     Ok(UpdateCheckResult::UpdateAvailable(ReleaseInfo {
         version: parsed_latest.to_string(),
         tag_name: release.tag_name,
         release_notes: notes,
-        asset_name: asset.name,
-        download_url: asset.browser_download_url,
+        asset_name,
+        download_url,
         asset_size: asset.size,
         is_zip,
         html_url: release.html_url,
     }))
 }
 
-fn build_updater_agent(timeout_secs: u64) -> ureq::Agent {
+fn build_updater_agent(per_read_timeout_secs: u64) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)
-        .timeout_global(Some(Duration::from_secs(timeout_secs)))
+        .timeout_connect(Some(Duration::from_secs(15)))
+        .timeout_recv_response(Some(Duration::from_secs(20)))
+        .timeout_per_read(Some(Duration::from_secs(per_read_timeout_secs.max(5))))
+        .max_redirects(8)
         .build()
         .into()
 }
@@ -330,32 +341,35 @@ pub fn check_for_updates() -> Result<UpdateCheckResult> {
 
 /// Validate that `path` is a non-empty, genuine Windows PE executable (`MZ` DOS header + `PE\0\0` signature).
 pub fn validate_windows_pe_binary(path: &Path, min_bytes: u64) -> Result<()> {
-    let meta = std::fs::metadata(path)
-        .with_context(|| format!("Staged update binary missing: {}", path.display()))?;
+    let meta = std::fs::metadata(path).map_err(|err| {
+        log::warn!("Update verification failed (missing '{}'): {err}", path.display());
+        anyhow::anyhow!("Downloaded update file is missing or incomplete. Please try again.")
+    })?;
     if !meta.is_file() || meta.len() < min_bytes.max(64) {
-        bail!(
-            "Downloaded update binary is incomplete ({} bytes)",
-            meta.len()
-        );
+        log::warn!("Update verification failed: file too small ({} bytes)", meta.len());
+        bail!("Downloaded update package was incomplete. Please try again.");
     }
 
-    let mut f = std::fs::File::open(path)?;
+    let mut f = std::fs::File::open(path).map_err(|err| {
+        log::warn!("Update verification failed opening '{}': {err}", path.display());
+        anyhow::anyhow!("Could not verify downloaded update package. Please try again.")
+    })?;
     let mut dos_hdr = [0u8; 64];
-    f.read_exact(&mut dos_hdr)
-        .context("Failed to read DOS header from downloaded binary")?;
-    if &dos_hdr[0..2] != b"MZ" {
-        bail!("Downloaded file is not a valid Windows executable (missing MZ header)");
+    if f.read_exact(&mut dos_hdr).is_err() || &dos_hdr[0..2] != b"MZ" {
+        log::warn!("Update verification rejected '{}': missing MZ header", path.display());
+        bail!("Downloaded update package could not be verified as a valid Windows app.");
     }
 
     let pe_offset = u32::from_le_bytes([dos_hdr[60], dos_hdr[61], dos_hdr[62], dos_hdr[63]]) as u64;
     if pe_offset < 64 || pe_offset + 4 > meta.len() {
-        bail!("Downloaded executable has an invalid PE header offset");
+        log::warn!("Update verification rejected '{}': invalid PE offset {pe_offset}", path.display());
+        bail!("Downloaded update package could not be verified as a valid Windows app.");
     }
     f.seek(SeekFrom::Start(pe_offset))?;
     let mut pe_sig = [0u8; 4];
-    f.read_exact(&mut pe_sig)?;
-    if &pe_sig != b"PE\0\0" {
-        bail!("Downloaded file is not a valid Windows PE executable (missing PE signature)");
+    if f.read_exact(&mut pe_sig).is_err() || &pe_sig != b"PE\0\0" {
+        log::warn!("Update verification rejected '{}': missing PE signature", path.display());
+        bail!("Downloaded update package could not be verified as a valid Windows app.");
     }
     Ok(())
 }
@@ -402,6 +416,7 @@ pub fn extract_exe_from_zip(zip_path: &Path, out_exe: &Path) -> Result<()> {
     let mut out = std::fs::File::create(out_exe)?;
     let written = std::io::copy(&mut entry.take(MAX_UPDATE_ARCHIVE_BYTES + 1), &mut out)?;
     if written > MAX_UPDATE_ARCHIVE_BYTES {
+        drop(out);
         let _ = std::fs::remove_file(out_exe);
         bail!("Extracted release binary exceeds maximum allowed size");
     }
@@ -435,20 +450,26 @@ pub fn swap_executable_files(current_exe: &Path, staged_new_exe: &Path) -> Resul
     })?;
 
     if let Err(err) = std::fs::rename(staged_new_exe, current_exe) {
-        // Fallback copy+remove in case staged file lives on another volume; roll back on error.
-        let copy_ok = std::fs::copy(staged_new_exe, current_exe)
-            .map(|_| {
-                let _ = std::fs::remove_file(staged_new_exe);
-            })
+        // Cross-volume fallback: copy into a sibling `.new` temp file on the destination volume
+        // first, then atomically rename into `current_exe`, rolling back cleanly on any failure.
+        let mut new_os = current_exe.as_os_str().to_os_string();
+        new_os.push(".new");
+        let sibling_tmp = PathBuf::from(new_os);
+        let _ = std::fs::remove_file(&sibling_tmp);
+
+        let moved_ok = std::fs::copy(staged_new_exe, &sibling_tmp)
+            .and_then(|_| std::fs::rename(&sibling_tmp, current_exe))
             .is_ok();
-        if !copy_ok {
+        if moved_ok {
+            let _ = std::fs::remove_file(staged_new_exe);
+        } else {
+            let _ = std::fs::remove_file(&sibling_tmp);
             let _ = std::fs::rename(&old_exe, current_exe);
-            return Err(err).with_context(|| {
-                format!(
-                    "Failed to install new executable into {}",
-                    current_exe.display()
-                )
-            });
+            log::warn!(
+                "Failed to install new executable into {}: {err}",
+                current_exe.display()
+            );
+            bail!("Could not replace the application binary. Please close other instances and retry.");
         }
     }
 
@@ -510,6 +531,14 @@ pub fn cleanup_staged_temp_artifacts_in(dir: &Path) {
         let is_temp_artifact = name.starts_with("ourwallpaper-staged.")
             && (name.ends_with(".part") || name.ends_with(".tmp.exe"));
         if is_legacy_part || is_temp_artifact {
+            // Do not remove an in-flight download belonging to any currently alive process.
+            if let Some(rest) = name.strip_prefix("ourwallpaper-staged.")
+                && let Some(pid_s) = rest.split('.').next()
+                && let Ok(pid) = pid_s.parse::<u32>()
+                && crate::platform::win32_desktop::is_process_alive(pid)
+            {
+                continue;
+            }
             let _ = std::fs::remove_file(&p);
         }
     }
@@ -645,7 +674,7 @@ where
     let mut buf = [0u8; 32 * 1024];
     let mut done = 0u64;
     let started = Instant::now();
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_emit: Option<Instant> = None;
 
     loop {
         let n = reader.read(&mut buf)?;
@@ -659,7 +688,7 @@ where
             bail!("Update download exceeded safety size limit");
         }
         file.write_all(&buf[..n])?;
-        if last_emit.elapsed() >= Duration::from_millis(80) {
+        if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(80)) {
             let speed_mb =
                 (done as f64 / started.elapsed().as_secs_f64().max(0.05)) / (1024.0 * 1024.0);
             let frac = if total_bytes > 0 {
@@ -681,7 +710,7 @@ where
                 fraction: frac,
                 message: msg,
             });
-            last_emit = Instant::now();
+            last_emit = Some(Instant::now());
         }
     }
     file.flush()?;
@@ -692,23 +721,23 @@ where
         let _ = std::fs::remove_file(&part_path);
     } else {
         std::fs::rename(&part_path, &tmp_exe)
-            .context("Failed to stage downloaded update executable")?;
+            .context("Failed to prepare downloaded update executable")?;
     }
 
     validate_windows_pe_binary(&tmp_exe, MIN_RELEASE_EXE_BYTES)?;
 
     // Atomically promote verified temp binary -> `ourwallpaper-staged.exe` only after full PE check
     // so an interrupted download or concurrent daemon/UI check never corrupts an already-staged update.
-    if staged_exe.exists() {
-        let _ = std::fs::remove_file(&staged_exe);
-    }
     if std::fs::rename(&tmp_exe, &staged_exe).is_err() {
-        std::fs::copy(&tmp_exe, &staged_exe)
-            .context("Failed to finalize staged update executable")?;
-        let _ = std::fs::remove_file(&tmp_exe);
+        let _ = std::fs::remove_file(&staged_exe);
+        if std::fs::rename(&tmp_exe, &staged_exe).is_err() {
+            std::fs::copy(&tmp_exe, &staged_exe)
+                .context("Failed to finalize downloaded update executable")?;
+            let _ = std::fs::remove_file(&tmp_exe);
+        }
     }
 
-    std::fs::write(&ver_path, &release.version)?;
+    crate::config::atomic_write_text(&ver_path, &release.version)?;
     let staged = StagedUpdate {
         version: release.version.clone(),
         staged_exe,
@@ -748,12 +777,16 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
     }
 
     if relaunch {
+        let old_daemon_pid = read_running_endpoint().map(|ep| ep.pid);
         let daemon_was_running = matches!(send_request(IpcRequest::Ping), Ok(IpcResponse::Ok));
         if daemon_was_running {
             let _ = send_request(IpcRequest::Shutdown);
-            let deadline = Instant::now() + Duration::from_millis(1600);
+            let deadline = Instant::now() + Duration::from_secs(4);
             while Instant::now() < deadline {
-                if send_request(IpcRequest::Ping).is_err() {
+                let ipc_gone = send_request(IpcRequest::Ping).is_err();
+                let pid_gone = old_daemon_pid
+                    .is_none_or(|pid| !crate::platform::win32_desktop::is_process_alive(pid));
+                if ipc_gone && pid_gone {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(60));
@@ -833,8 +866,17 @@ where
     let _ = std::fs::remove_file(&part_path);
     let _ = std::fs::remove_file(&staged_exe);
 
+    struct InstallTempCleanup(PathBuf, PathBuf);
+    impl Drop for InstallTempCleanup {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_file(&self.0);
+            let _ = std::fs::remove_file(&self.1);
+        }
+    }
+    let _install_tmp_guard = InstallTempCleanup(part_path.clone(), staged_exe.clone());
+
     let ua = format!("OurWallpaper/{CURRENT_VERSION}");
-    let agent = build_updater_agent(120);
+    let agent = build_updater_agent(30);
     on_event(UpdateInstallEvent::Progress {
         fraction: 0.0,
         message: "Connecting to GitHub...".to_string(),
@@ -867,7 +909,7 @@ where
     let mut buf = [0u8; 32 * 1024];
     let mut done = 0u64;
     let started = Instant::now();
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_emit: Option<Instant> = None;
 
     loop {
         let n = reader.read(&mut buf)?;
@@ -877,11 +919,10 @@ where
         done = done.saturating_add(n as u64);
         if done > MAX_UPDATE_ARCHIVE_BYTES {
             drop(file);
-            let _ = std::fs::remove_file(&part_path);
             bail!("Update download exceeded safety size limit");
         }
         file.write_all(&buf[..n])?;
-        if last_emit.elapsed() >= Duration::from_millis(80) {
+        if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(80)) {
             let speed_mb =
                 (done as f64 / started.elapsed().as_secs_f64().max(0.05)) / (1024.0 * 1024.0);
             let frac = if total_bytes > 0 {
@@ -902,7 +943,7 @@ where
                 fraction: frac,
                 message: msg,
             });
-            last_emit = Instant::now();
+            last_emit = Some(Instant::now());
         }
     }
     file.flush()?;
@@ -911,34 +952,30 @@ where
     on_event(UpdateInstallEvent::Installing);
 
     if release.is_zip {
-        if let Err(err) = extract_exe_from_zip(&part_path, &staged_exe) {
-            let _ = std::fs::remove_file(&part_path);
-            let _ = std::fs::remove_file(&staged_exe);
-            return Err(err);
-        }
+        extract_exe_from_zip(&part_path, &staged_exe)?;
         let _ = std::fs::remove_file(&part_path);
     } else {
-        std::fs::rename(&part_path, &staged_exe).with_context(|| {
-            let _ = std::fs::remove_file(&part_path);
-            "Failed to stage downloaded update executable"
-        })?;
+        std::fs::rename(&part_path, &staged_exe)
+            .context("Failed to prepare downloaded update executable")?;
     }
 
-    if let Err(err) = validate_windows_pe_binary(&staged_exe, MIN_RELEASE_EXE_BYTES) {
-        let _ = std::fs::remove_file(&staged_exe);
-        return Err(err);
-    }
+    validate_windows_pe_binary(&staged_exe, MIN_RELEASE_EXE_BYTES)?;
 
     // Safely replace the running executable (`ourwallpaper.exe` -> `ourwallpaper.exe.old`).
     swap_executable_files(&current_exe, &staged_exe)?;
 
-    // Gracefully shut down any running daemon so the newly launched binary starts cleanly.
+    // Gracefully shut down any running daemon and wait for its PID to exit before relaunching
+    // so the updated daemon never races the old process's single-instance lock.
+    let old_daemon_pid = read_running_endpoint().map(|ep| ep.pid);
     let daemon_was_running = matches!(send_request(IpcRequest::Ping), Ok(IpcResponse::Ok));
     if daemon_was_running {
         let _ = send_request(IpcRequest::Shutdown);
-        let deadline = Instant::now() + Duration::from_millis(1600);
+        let deadline = Instant::now() + Duration::from_secs(4);
         while Instant::now() < deadline {
-            if send_request(IpcRequest::Ping).is_err() {
+            let ipc_gone = send_request(IpcRequest::Ping).is_err();
+            let pid_gone = old_daemon_pid
+                .is_none_or(|pid| !crate::platform::win32_desktop::is_process_alive(pid));
+            if ipc_gone && pid_gone {
                 break;
             }
             std::thread::sleep(Duration::from_millis(60));
@@ -1023,7 +1060,7 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.0.7");
+        assert_eq!(CURRENT_VERSION, "1.0.8");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{
@@ -1160,6 +1197,32 @@ mod tests {
         assert!(cleanup_old_binary_next_to(&uni_exe));
         assert!(!uni_old.exists());
         assert!(!uni_bak.exists());
+
+        // Semver prerelease tags (e.g. `v2.0.0-beta.1`) are skipped even if `prerelease: false`
+        let prerelease_tag_json = r#"{
+            "tag_name": "v2.0.0-beta.1",
+            "name": "Beta",
+            "body": "beta",
+            "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v2.0.0-beta.1",
+            "draft": false,
+            "prerelease": false,
+            "assets": [
+                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v2.0.0-beta.1/ourwallpaper.exe", "size": 15950000}
+            ]
+        }"#;
+        assert!(matches!(
+            evaluate_github_release_json(prerelease_tag_json, "1.0.8").unwrap(),
+            UpdateCheckResult::UpToDate { .. }
+        ));
+
+        // Temp artifact cleanup keeps files owned by a currently-alive PID while removing dead PIDs
+        let live_part = stage_dir.join(format!("ourwallpaper-staged.{}.0.part", std::process::id()));
+        let dead_part = stage_dir.join("ourwallpaper-staged.999999.0.part");
+        std::fs::write(&live_part, b"in_flight").unwrap();
+        std::fs::write(&dead_part, b"orphan").unwrap();
+        cleanup_staged_temp_artifacts_in(&stage_dir);
+        assert!(live_part.is_file(), "Live PID staging file must not be deleted");
+        assert!(!dead_part.exists(), "Dead PID staging file must be cleaned up");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

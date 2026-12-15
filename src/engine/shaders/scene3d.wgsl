@@ -91,8 +91,9 @@ fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
     col += u_frame.rim_color_b.rgb * glow2 * 0.20;
     col += vec3<f32>(0.05, 0.11, 0.18) * core_halo * 0.45;
 
-    // Subtle studio floor horizon grid fade
-    let floor_band = exp(-pow((in.uv.y - 0.78) * 5.2, 2.0)) * exp(-abs(p.x) * 1.4);
+    // Subtle studio floor horizon grid fade (use squared product to avoid negative pow() UB)
+    let floor_d = (in.uv.y - 0.78) * 5.2;
+    let floor_band = exp(-(floor_d * floor_d)) * exp(-abs(p.x) * 1.4);
     col += vec3<f32>(0.08, 0.18, 0.28) * floor_band * 0.22;
 
     // Gentle edge vignette
@@ -135,17 +136,20 @@ fn vs_main(in: VertexIn) -> VertexOut {
 }
 
 @fragment
-fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let n = safe_normalize(in.world_normal);
+fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    let raw_n = safe_normalize(in.world_normal);
+    let n = select(-raw_n, raw_n, is_front);
     let v = safe_normalize(u_frame.camera_pos.xyz - in.world_pos);
     let t = u_frame.camera_pos.w;
 
     var albedo = u_mat.base_color.rgb * in.color.rgb;
+    var alpha = clamp(u_mat.base_color.a * in.color.a, 0.0, 1.0);
     if (u_mat.params.z > 0.5) {
         let tex_sample = textureSample(base_tex, base_sampler, in.uv);
         // Convert sRGB texture color to linear space for physically consistent lighting
         let tex_lin = pow(max(tex_sample.rgb, vec3<f32>(0.0001)), vec3<f32>(2.2));
         albedo *= tex_lin;
+        alpha *= clamp(tex_sample.a, 0.0, 1.0);
     }
 
     let metallic = clamp(u_mat.params.x, 0.0, 1.0);
@@ -206,5 +210,5 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
 
     let mapped = aces_tonemap(lit) * clamp(u_frame.light_dir.w, 0.30, 1.0);
     let srgb = pow(max(mapped, vec3<f32>(0.0001)), vec3<f32>(1.0 / 2.2));
-    return vec4<f32>(srgb, 1.0);
+    return vec4<f32>(srgb, alpha);
 }

@@ -392,8 +392,10 @@ fn format_storage_bytes(bytes: u64) -> String {
         format!("{:.1} MB", b / MB)
     } else if b >= KB {
         format!("{:.0} KB", b / KB)
+    } else if bytes == 0 {
+        "0 MB".to_string()
     } else {
-        "0.0 MB".to_string()
+        "< 1 KB".to_string()
     }
 }
 
@@ -416,6 +418,7 @@ enum VideoUrlFlowState {
         custom_name: String,
         selected_tier: QualityTier,
         selected_fps: u32,
+        target_monitor: Option<String>,
         cancel: Arc<AtomicBool>,
         rx: Receiver<DownloadUpdate>,
         status: String,
@@ -473,6 +476,7 @@ enum UiIpcCmd {
         seq: u64,
     },
     SetStartWithWindows {
+        seq: u64,
         enabled: bool,
     },
 }
@@ -488,7 +492,10 @@ enum UiIpcEvent {
         config: Box<AppConfig>,
         folder_stats: (usize, u64),
     },
-    StartupState(bool),
+    StartupState {
+        seq: u64,
+        enabled: bool,
+    },
     Toast {
         kind: ToastKind,
         message: String,
@@ -972,16 +979,17 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             _ => {}
                         }
                     }
-                    UiIpcCmd::SetStartWithWindows { enabled } => {
+                    UiIpcCmd::SetStartWithWindows { seq, enabled } => {
                         match send_request(IpcRequest::SetStartWithWindows { enabled }) {
                             Ok(IpcResponse::Ok) => {
-                                emit(UiIpcEvent::StartupState(enabled));
+                                emit(UiIpcEvent::StartupState { seq, enabled });
                             }
                             Ok(IpcResponse::Error { message }) => {
                                 emit(UiIpcEvent::Error(message));
-                                emit(UiIpcEvent::StartupState(
-                                    crate::platform::startup::is_start_with_windows_enabled(),
-                                ));
+                                emit(UiIpcEvent::StartupState {
+                                    seq,
+                                    enabled: crate::platform::startup::is_start_with_windows_enabled(),
+                                });
                             }
                             Err(_) => {
                                 if let Err(err) =
@@ -989,9 +997,10 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                                 {
                                     emit(UiIpcEvent::Error(err.to_string()));
                                 }
-                                emit(UiIpcEvent::StartupState(
-                                    crate::platform::startup::is_start_with_windows_enabled(),
-                                ));
+                                emit(UiIpcEvent::StartupState {
+                                    seq,
+                                    enabled: crate::platform::startup::is_start_with_windows_enabled(),
+                                });
                             }
                             _ => {}
                         }
@@ -1070,7 +1079,7 @@ enum UpdaterUiState {
 impl UpdaterUiState {
     fn default_idle() -> Self {
         Self::Idle {
-            status: format!("Up to date · v{CURRENT_VERSION}"),
+            status: format!("Current version · v{CURRENT_VERSION}"),
             is_error: false,
         }
     }
@@ -1589,15 +1598,17 @@ impl ControlPanelApp {
                     telemetry,
                     folder_stats,
                 } => {
-                    self.start_with_windows = telemetry.start_with_windows;
                     self.folder_stats = folder_stats;
                     if !telemetry.monitors.is_empty() {
                         self.known_monitors = telemetry.monitors.clone();
                         prune_stale_selected_monitor(&mut self.selected_monitor, &self.known_monitors);
                     }
-                    if seq >= self.mutation_seq && !self.pending_config_push {
-                        self.local_config = telemetry.config.clone();
-                        config_updated = true;
+                    if seq >= self.mutation_seq {
+                        self.start_with_windows = telemetry.start_with_windows;
+                        if !self.pending_config_push {
+                            self.local_config = telemetry.config.clone();
+                            config_updated = true;
+                        }
                     }
                     self.telemetry = Some(*telemetry);
                 }
@@ -1612,8 +1623,10 @@ impl ControlPanelApp {
                         config_updated = true;
                     }
                 }
-                UiIpcEvent::StartupState(enabled) => {
-                    self.start_with_windows = enabled;
+                UiIpcEvent::StartupState { seq, enabled } => {
+                    if seq >= self.mutation_seq {
+                        self.start_with_windows = enabled;
+                    }
                 }
                 UiIpcEvent::Toast { kind, message } => {
                     self.toasts.push(kind, message);
@@ -1696,6 +1709,7 @@ impl ControlPanelApp {
         let mut next_state: Option<VideoUrlFlowState> = None;
         let mut completed_video = None;
         let mut completed_custom_name: Option<String> = None;
+        let mut completed_target_monitor: Option<String> = None;
 
         match &mut self.url_flow {
             VideoUrlFlowState::Probing {
@@ -1752,6 +1766,7 @@ impl ControlPanelApp {
                 custom_name,
                 selected_tier,
                 selected_fps,
+                target_monitor,
                 rx,
                 status,
                 progress,
@@ -1769,6 +1784,7 @@ impl ControlPanelApp {
                         *progress = 1.0;
                         *status = "Applying wallpaper...".to_string();
                         completed_custom_name = Some(custom_name.clone());
+                        completed_target_monitor = target_monitor.clone();
                         completed_video = Some(video);
                         next_state = Some(VideoUrlFlowState::Idle);
                         break;
@@ -1825,7 +1841,7 @@ impl ControlPanelApp {
             let path_str = video.path.to_string_lossy().to_string();
             let source_label = video.source_label.clone();
             let kind = video.kind.clone();
-            let target_monitor = self.selected_monitor.clone();
+            let target_monitor = completed_target_monitor;
 
             self.insert_local_custom_wallpaper(
                 final_name.clone(),
@@ -1842,9 +1858,13 @@ impl ControlPanelApp {
                 &mut self.url_error,
             );
             self.error_banner = None;
-            self.library_filter = LibraryFilter::All;
-            self.search_query.clear();
-            self.view = ActiveView::Library;
+            self.toasts
+                .push(ToastKind::Success, format!("Saved and applied '{final_name}'"));
+            if self.view == ActiveView::AddWallpaper {
+                self.library_filter = LibraryFilter::All;
+                self.search_query.clear();
+                self.view = ActiveView::Library;
+            }
 
             self.mutation_seq = self.mutation_seq.wrapping_add(1);
             let _ = self.ipc_tx.send(UiIpcCmd::ImportVideo {
@@ -2164,6 +2184,7 @@ impl ControlPanelApp {
             self.discover_downloads.remove(&id);
         }
         if let Some(msg) = failed_msgs.into_iter().last() {
+            self.toasts.push(ToastKind::Error, msg.clone());
             self.error_banner = Some(msg);
         }
 
@@ -2425,6 +2446,7 @@ impl ControlPanelApp {
             custom_name: clean_name,
             selected_tier,
             selected_fps,
+            target_monitor: self.selected_monitor.clone(),
             cancel,
             rx,
             status: initial_status,
@@ -2450,6 +2472,7 @@ impl ControlPanelApp {
                             &ws_details,
                             &out_dir,
                             Some(&name_clone),
+                            max_size_mb,
                             cancel_bg,
                             move |u| {
                                 let _ = tx_u.send(u);
@@ -2549,6 +2572,10 @@ impl ControlPanelApp {
         self.error_banner = None;
 
         if let Some(ref mon) = target_monitor {
+            if self.local_config.monitor_layout == MonitorLayout::SpanAll {
+                self.local_config.monitor_layout = MonitorLayout::PerMonitor;
+                self.push_config_async();
+            }
             self.local_config
                 .per_monitor_wallpapers
                 .insert(mon.clone(), id.to_string());
@@ -2592,12 +2619,12 @@ impl ControlPanelApp {
         self.rename_focus_requested = true;
     }
 
-    fn commit_rename_wallpaper_async(&mut self, id: String, new_name: String) {
+    fn commit_rename_wallpaper_async(&mut self, id: String, new_name: String) -> bool {
         let clean_name = new_name.trim().to_string();
         if clean_name.is_empty() {
             self.toasts
                 .push(ToastKind::Error, "Wallpaper name cannot be empty.");
-            return;
+            return false;
         }
         let _ = self.local_config.rename_custom_wallpaper(&id, &clean_name);
         self.renaming_wallpaper = None;
@@ -2608,6 +2635,7 @@ impl ControlPanelApp {
             id,
             new_name: clean_name,
         });
+        true
     }
 
     fn toggle_favorite_async(&mut self, id: &str) {
@@ -3287,10 +3315,18 @@ impl ControlPanelApp {
                 if st_resp.hovered() {
                     ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                 }
-                let (dot_col, lbl_txt, icon_kind) = if engine_paused {
-                    (STUDIO_AMBER, "Paused", StudioIcon::Play)
+                let (dot_col, lbl_txt, icon_kind, lbl_col) = if self.telemetry.is_none() {
+                    let offline = self.smoke_started.elapsed() >= Duration::from_secs(4);
+                    (
+                        if offline { TEXT_MUTED } else { ACCENT_CYAN },
+                        if offline { "Engine Offline" } else { "Connecting..." },
+                        StudioIcon::Play,
+                        TEXT_SECONDARY,
+                    )
+                } else if engine_paused {
+                    (STUDIO_AMBER, "Paused", StudioIcon::Play, STUDIO_AMBER)
                 } else {
-                    (ACCENT_EMERALD, "Engine Active", StudioIcon::Pause)
+                    (ACCENT_EMERALD, "Engine Active", StudioIcon::Pause, TEXT_PRIMARY)
                 };
                 let st_bg = lerp_color(
                     Color32::from_rgb(13, 19, 31),
@@ -3319,7 +3355,7 @@ impl ControlPanelApp {
                     Align2::LEFT_CENTER,
                     lbl_txt,
                     font_semibold(10.6),
-                    if engine_paused { STUDIO_AMBER } else { TEXT_PRIMARY },
+                    lbl_col,
                 );
                 let ic_r = Rect::from_center_size(
                     pos2(st_rect.right() - 12.0, st_rect.center().y),
@@ -3377,50 +3413,70 @@ impl ControlPanelApp {
             });
 
             // Persistent Active Download Indicator (visible across Library, Discover, Add, Settings)
-            let active_dl_summary: Option<(String, f32, String, usize, Option<String>)> =
-                if !self.discover_downloads.is_empty() {
-                    let count = self.discover_downloads.len();
-                    self.discover_downloads.iter().next().map(|(id, task)| {
-                        (
-                            task.item_title.clone(),
-                            task.progress.clamp(0.0, 1.0),
-                            compact_download_metric(&task.status, task.progress),
-                            count,
-                            Some(id.clone()),
-                        )
+            struct SidebarDlSummary {
+                title: String,
+                frac: f32,
+                metric: String,
+                count: usize,
+                disc_id: Option<String>,
+                cancel_tip: &'static str,
+            }
+            let url_active_count = usize::from(self.is_url_busy());
+            let active_dl_summary: Option<SidebarDlSummary> = if !self.discover_downloads.is_empty()
+            {
+                let count = self.discover_downloads.len() + url_active_count;
+                self.discover_downloads
+                    .iter()
+                    .min_by_key(|(k, _)| *k)
+                    .map(|(id, task)| SidebarDlSummary {
+                        title: task.item_title.clone(),
+                        frac: task.progress.clamp(0.0, 1.0),
+                        metric: compact_download_metric(&task.status, task.progress),
+                        count,
+                        disc_id: Some(id.clone()),
+                        cancel_tip: "Cancel download",
                     })
-                } else {
-                    match &self.url_flow {
-                        VideoUrlFlowState::Downloading {
-                            custom_name,
-                            progress,
-                            status,
-                            ..
-                        } => Some((
-                            if custom_name.trim().is_empty() {
-                                "Video Download".to_string()
-                            } else {
-                                custom_name.clone()
-                            },
-                            progress.clamp(0.0, 1.0),
-                            compact_download_metric(status, *progress),
-                            1,
-                            None,
-                        )),
-                        VideoUrlFlowState::Probing {
-                            status, progress, ..
-                        } => Some((
-                            "Inspecting Link".to_string(),
-                            progress.unwrap_or(0.18).clamp(0.0, 1.0),
-                            status.clone(),
-                            1,
-                            None,
-                        )),
-                        _ => None,
-                    }
-                };
+            } else {
+                match &self.url_flow {
+                    VideoUrlFlowState::Downloading {
+                        custom_name,
+                        progress,
+                        status,
+                        ..
+                    } => Some(SidebarDlSummary {
+                        title: if custom_name.trim().is_empty() {
+                            "Video Download".to_string()
+                        } else {
+                            custom_name.clone()
+                        },
+                        frac: progress.clamp(0.0, 1.0),
+                        metric: compact_download_metric(status, *progress),
+                        count: 1,
+                        disc_id: None,
+                        cancel_tip: "Cancel download",
+                    }),
+                    VideoUrlFlowState::Probing {
+                        status, progress, ..
+                    } => Some(SidebarDlSummary {
+                        title: "Inspecting Link".to_string(),
+                        frac: progress.unwrap_or(0.18).clamp(0.0, 1.0),
+                        metric: status.clone(),
+                        count: 1,
+                        disc_id: None,
+                        cancel_tip: "Cancel inspection",
+                    }),
+                    _ => None,
+                }
+            };
 
-            if let Some((dl_title, dl_frac, dl_metric, dl_count, maybe_disc_id)) = active_dl_summary
+            if let Some(SidebarDlSummary {
+                title: dl_title,
+                frac: dl_frac,
+                metric: dl_metric,
+                count: dl_count,
+                disc_id: maybe_disc_id,
+                cancel_tip,
+            }) = active_dl_summary
             {
                 ui.add_space(10.0);
                 Frame::new()
@@ -3432,7 +3488,7 @@ impl ControlPanelApp {
                     ))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
-                        ui.set_min_width((ui.available_width() - 22.0).max(150.0));
+                        ui.set_min_width(ui.available_width().max(150.0));
                         ui.with_layout(Layout::top_down(Align::Min), |ui| {
                             ui.spacing_mut().item_spacing.y = 5.0;
                                 ui.horizontal(|ui| {
@@ -3475,7 +3531,7 @@ impl ControlPanelApp {
                                             TEXT_MUTED,
                                             ACCENT_ROSE,
                                             Color32::from_rgba_unmultiplied(244, 63, 94, 42),
-                                            "Cancel download",
+                                            cancel_tip,
                                         )
                                         .clicked()
                                         {
@@ -3636,8 +3692,7 @@ impl ControlPanelApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("ACTIVE WALLPAPER")
-                            .font(FontId::proportional(10.0))
-                            .strong()
+                            .font(font_semibold(10.0))
                             .color(TEXT_MUTED),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -3652,15 +3707,14 @@ impl ControlPanelApp {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(target_label)
-                                        .font(FontId::proportional(9.5))
-                                        .strong()
+                                        .font(font_semibold(9.5))
                                         .color(ACCENT_INDIGO),
                                 );
                             });
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
                 // 1. Live Active 16:9 Preview Card with glowing rim
                 let preview_w = ui.available_width().max(220.0);
@@ -3751,7 +3805,7 @@ impl ControlPanelApp {
                 }
 
                 if let Some(ref specs_line) = active_specs_badge {
-                    ui.add_space(5.0);
+                    ui.add_space(4.0);
                     Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(
                             active_tag_col.r(),
@@ -3773,8 +3827,7 @@ impl ControlPanelApp {
                         .show(ui, |ui| {
                             ui.label(
                                 RichText::new(specs_line)
-                                    .font(FontId::proportional(10.8))
-                                    .strong()
+                                    .font(font_semibold(10.8))
                                     .color(active_tag_col),
                             );
                         });
@@ -3793,7 +3846,7 @@ impl ControlPanelApp {
 
                 // Quick Delete Wallpaper control (user/downloaded wallpapers only, with Recycle Bin confirmation)
                 if let Some(ref cw) = active_custom {
-                    ui.add_space(10.0);
+                    ui.add_space(8.0);
                     let is_confirming = self
                         .inspector_confirm_delete_id
                         .as_deref()
@@ -3805,7 +3858,7 @@ impl ControlPanelApp {
                             .stroke(Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.85)))
                             .inner_margin(Margin::symmetric(10, 8))
                             .show(ui, |ui| {
-                                ui.set_min_width((ui.available_width() - 22.0).max(200.0));
+                                ui.set_min_width(ui.available_width().max(200.0));
                                 ui.label(
                                     RichText::new("Move this wallpaper to Recycle Bin?")
                                         .font(font_semibold(11.5))
@@ -3900,9 +3953,9 @@ impl ControlPanelApp {
                     }
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(10.0);
                 inspector_divider(ui);
-                ui.add_space(12.0);
+                ui.add_space(9.0);
 
                 // 2. Proportional Spatial Multi-Monitor Topology Canvas with Live Mini-Previews
                 ui.horizontal(|ui| {
@@ -3931,7 +3984,7 @@ impl ControlPanelApp {
                     });
                 });
 
-                ui.add_space(8.0);
+                ui.add_space(6.0);
 
                 let monitors = self.known_monitors.clone();
                 let is_span = self.local_config.monitor_layout == MonitorLayout::SpanAll;
@@ -3939,7 +3992,7 @@ impl ControlPanelApp {
                 let mut clicked_monitor_dev: Option<(String, bool)> = None;
 
                 let map_w = ui.available_width().max(220.0);
-                let map_h = 106.0;
+                let map_h = 92.0;
                 let (canvas_rect, _) =
                     ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::hover());
 
@@ -4068,8 +4121,9 @@ impl ControlPanelApp {
                         StrokeKind::Inside,
                     );
 
-                    // Top-left display index pill + vector primary star icon
-                    let pill_w = if m.is_primary { 32.0 } else { 19.0 };
+                    // Top-left display index pill + vector primary star icon (compact on narrow portrait bezels)
+                    let show_star = m.is_primary && screen_rect.width() >= 44.0;
+                    let pill_w = if show_star { 32.0 } else { 19.0 };
                     let pill_rect = Rect::from_min_size(
                         pos2(screen_rect.left() + 4.0, screen_rect.top() + 4.0),
                         Vec2::new(pill_w, 16.0),
@@ -4081,7 +4135,7 @@ impl ControlPanelApp {
                     );
                     ui.painter().text(
                         pos2(
-                            pill_rect.left() + if m.is_primary { 8.5 } else { pill_w * 0.5 },
+                            pill_rect.left() + if show_star { 8.5 } else { pill_w * 0.5 },
                             pill_rect.center().y,
                         ),
                         Align2::CENTER_CENTER,
@@ -4089,7 +4143,7 @@ impl ControlPanelApp {
                         font_tabular(9.8),
                         if is_selected { ACCENT_CYAN } else { TEXT_MUTED },
                     );
-                    if m.is_primary {
+                    if show_star {
                         let star_rect = Rect::from_center_size(
                             pos2(pill_rect.right() - 8.0, pill_rect.center().y),
                             Vec2::splat(9.0),
@@ -4139,11 +4193,21 @@ impl ControlPanelApp {
                     self.push_config_async();
                 }
 
-                // Compact tabular summary line under the Spatial Monitor Map
-                ui.add_space(5.0);
+                // Compact summary line under the Spatial Monitor Map
+                ui.add_space(4.0);
                 let map_caption = if is_span {
                     let vd = virtual_desktop_rect();
-                    format!("Spanning {} displays · {}×{}", monitors.len(), vd.width, vd.height)
+                    format!(
+                        "Spanning {} {} · {}×{}",
+                        monitors.len(),
+                        if monitors.len() == 1 {
+                            "display"
+                        } else {
+                            "displays"
+                        },
+                        vd.width,
+                        vd.height
+                    )
                 } else if let Some(ref dev) = self.selected_monitor {
                     monitors
                         .iter()
@@ -4170,13 +4234,13 @@ impl ControlPanelApp {
                 };
                 ui.label(
                     RichText::new(map_caption)
-                        .font(font_tabular(9.8))
+                        .font(FontId::proportional(10.8))
                         .color(TEXT_MUTED),
                 );
 
-                ui.add_space(8.0);
+                ui.add_space(7.0);
                 inspector_divider(ui);
-                ui.add_space(12.0);
+                ui.add_space(9.0);
 
                 // 3. Per-Wallpaper Quick Properties (saved independently per wallpaper ID — ZERO audio controls)
                 let mut tuning: WallpaperTuning =
@@ -4203,7 +4267,7 @@ impl ControlPanelApp {
                         });
                     }
                 });
-                ui.add_space(10.0);
+                ui.add_space(7.0);
 
                 // Brightness (30% - 100%)
                 let bright_pct = (tuning.brightness * 100.0).round() as u32;
@@ -4241,7 +4305,7 @@ impl ControlPanelApp {
                     commit_immediate = true;
                 }
 
-                ui.add_space(12.0);
+                ui.add_space(8.0);
 
                 // Playback Speed (0.25x - 2.00x) with 1.0x center detent tick & quick reset
                 let speed_modified = (tuning.playback_speed - 1.0).abs() > 0.01;
@@ -4290,7 +4354,7 @@ impl ControlPanelApp {
                     commit_immediate = true;
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(9.0);
 
                 // Fit Mode segmented pills (saved per-wallpaper)
                 ui.label(
@@ -4331,14 +4395,15 @@ impl ControlPanelApp {
                     self.local_config.set_tuning_for(&active_id, tuning);
                 }
 
-                ui.add_space(14.0);
+                ui.add_space(10.0);
+                inspector_divider(ui);
+                ui.add_space(9.0);
 
-                // Auto-Pause quick pills
+                // Global Auto-Pause quick pills (clearly separated from per-wallpaper properties)
                 ui.label(
-                    RichText::new("Auto-Pause")
-                        .font(FontId::proportional(12.2))
-                        .strong()
-                        .color(TEXT_SECONDARY),
+                    RichText::new("GLOBAL AUTO-PAUSE")
+                        .font(font_semibold(10.0))
+                        .color(TEXT_MUTED),
                 );
                 ui.add_space(5.0);
                 let pause_w = ((ui.available_width() - 10.0) / 3.0).floor().max(64.0);
@@ -4445,60 +4510,74 @@ impl ControlPanelApp {
         };
         let mut focus_lib_search = self.focus_search_requested;
         self.focus_search_requested = false;
+        let mut lib_search_changed = false;
         let mut render_lib_search = |ui: &mut egui::Ui, search_query: &mut String, desired_w: f32| {
+            let box_inner_w = desired_w + if search_query.is_empty() { 26.0 } else { 52.0 };
             Frame::new()
                 .fill(BG_INPUT)
                 .corner_radius(CornerRadius::same(18))
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
-                    ui.horizontal(|ui| {
-                        let (mag_rect, _) =
-                            ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                        paint_search_icon(ui.painter(), mag_rect, TEXT_MUTED);
-                        ui.add_space(2.0);
-                        let resp = ui.add(
-                            egui::TextEdit::singleline(search_query)
-                                .id_salt("studio_library_search")
-                                .hint_text("Search wallpapers... (Ctrl+F)")
-                                .frame(Frame::NONE)
-                                .desired_width(desired_w),
-                        );
-                        if focus_lib_search {
-                            resp.request_focus();
-                            focus_lib_search = false;
-                        }
-                        if !search_query.is_empty()
-                            && vector_icon_button(
-                                ui,
-                                "lib_search_clear",
-                                StudioIcon::Close,
-                                18.0,
-                                TEXT_MUTED,
-                                TEXT_PRIMARY,
-                                Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                                "Clear search",
-                            )
-                            .clicked()
-                        {
-                            search_query.clear();
-                        }
-                    });
+                    ui.allocate_ui_with_layout(
+                        Vec2::new(box_inner_w, 20.0),
+                        Layout::left_to_right(Align::Center),
+                        |ui| {
+                            let (mag_rect, _) =
+                                ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                            paint_search_icon(ui.painter(), mag_rect, TEXT_MUTED);
+                            ui.add_space(2.0);
+                            let resp = ui.add(
+                                egui::TextEdit::singleline(search_query)
+                                    .id_salt("studio_library_search")
+                                    .hint_text("Search wallpapers... (Ctrl+F)")
+                                    .frame(Frame::NONE)
+                                    .desired_width(desired_w),
+                            );
+                            if resp.changed() {
+                                lib_search_changed = true;
+                            }
+                            if focus_lib_search {
+                                resp.request_focus();
+                                focus_lib_search = false;
+                            }
+                            if !search_query.is_empty()
+                                && vector_icon_button(
+                                    ui,
+                                    "lib_search_clear",
+                                    StudioIcon::Close,
+                                    18.0,
+                                    TEXT_MUTED,
+                                    TEXT_PRIMARY,
+                                    Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                    "Clear search",
+                                )
+                                .clicked()
+                            {
+                                search_query.clear();
+                                lib_search_changed = true;
+                            }
+                        },
+                    );
                 });
         };
         if narrow_lib {
             render_lib_heading(ui);
             ui.add_space(8.0);
-            let sw = (ui.available_width() - 62.0).max(140.0);
+            let extra = if self.search_query.is_empty() { 26.0 } else { 52.0 };
+            let sw = (ui.available_width() - 32.0 - extra).max(140.0);
             render_lib_search(ui, &mut self.search_query, sw);
         } else {
             ui.horizontal(|ui| {
                 render_lib_heading(ui);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let sw = (ui.available_width() * 0.44).clamp(150.0, 210.0);
+                    let sw = (ui.available_width() * 0.46).clamp(185.0, 250.0);
                     render_lib_search(ui, &mut self.search_query, sw);
                 });
             });
+        }
+        if lib_search_changed {
+            self.confirm_delete_id = None;
         }
 
         ui.add_space(14.0);
@@ -4536,10 +4615,20 @@ impl ControlPanelApp {
                         .color(TEXT_MUTED),
                 );
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    if ui
-                        .small_button(RichText::new("Open Folder").size(11.0).color(TEXT_MUTED))
-                        .clicked()
-                    {
+                    let open_btn = egui::Button::new(
+                        RichText::new("Open Folder")
+                            .font(font_semibold(11.0))
+                            .color(TEXT_SECONDARY),
+                    )
+                    .fill(BG_CARD_HOVER)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(88.0, 25.0));
+                    let resp = ui.add(open_btn);
+                    if resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
                         open_folder_in_explorer(&folder_dir);
                     }
                 });
@@ -4620,7 +4709,7 @@ impl ControlPanelApp {
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .inner_margin(Margin::same(28))
                 .show(ui, |ui| {
-                    ui.set_min_width((ui.available_width() - 58.0).max(320.0));
+                    ui.set_min_width((ui.available_width() - 4.0).max(260.0));
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("No favorite wallpapers yet")
@@ -4656,12 +4745,11 @@ impl ControlPanelApp {
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .inner_margin(Margin::same(28))
                 .show(ui, |ui| {
-                    ui.set_min_width((ui.available_width() - 58.0).max(320.0));
+                    ui.set_min_width((ui.available_width() - 4.0).max(260.0));
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("No video wallpapers in your library yet")
-                                .font(FontId::proportional(15.0))
-                                .strong()
+                                .font(font_semibold(15.0))
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(4.0);
@@ -4707,12 +4795,11 @@ impl ControlPanelApp {
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .inner_margin(Margin::same(28))
                 .show(ui, |ui| {
-                    ui.set_min_width((ui.available_width() - 58.0).max(320.0));
+                    ui.set_min_width((ui.available_width() - 4.0).max(260.0));
                     ui.vertical_centered(|ui| {
                         ui.label(
                             RichText::new("No 3D scenes in your library yet")
-                                .font(FontId::proportional(15.0))
-                                .strong()
+                                .font(font_semibold(15.0))
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(4.0);
@@ -4744,13 +4831,12 @@ impl ControlPanelApp {
             ui.horizontal(|ui| {
                 ui.label(
                     RichText::new("Built-In Fallback")
-                        .font(FontId::proportional(14.0))
-                        .strong()
+                        .font(font_semibold(14.0))
                         .color(TEXT_PRIMARY),
                 );
                 ui.label(
                     RichText::new(format!("({})", filtered_shaders.len()))
-                        .font(FontId::proportional(12.0))
+                        .font(font_tabular(11.5))
                         .color(TEXT_MUTED),
                 );
             });
@@ -4867,48 +4953,59 @@ impl ControlPanelApp {
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
-                let sw = (ui.available_width() - 134.0).max(120.0);
+                let extra = if self.discover_search_input.is_empty() {
+                    26.0
+                } else {
+                    52.0
+                };
+                let sw = (ui.available_width() - 102.0 - extra).max(110.0);
                 Frame::new()
                     .fill(BG_INPUT)
                     .corner_radius(CornerRadius::same(18))
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(Margin::symmetric(12, 5))
                     .show(ui, |ui| {
-                        ui.horizontal(|ui| {
-                            let (mag_rect, _) =
-                                ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                            paint_search_icon(ui.painter(), mag_rect, TEXT_MUTED);
-                            ui.add_space(2.0);
-                            let resp = ui.add(
-                                egui::TextEdit::singleline(&mut self.discover_search_input)
-                                    .id_salt("studio_discover_search")
-                                    .hint_text("Search 4K live wallpapers... (Ctrl+F)")
-                                    .frame(Frame::NONE)
-                                    .desired_width(sw),
-                            );
-                            if focus_disc_search {
-                                resp.request_focus();
-                                focus_disc_search = false;
-                            }
-                            if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
-                                trigger_search = true;
-                            }
-                            if !self.discover_search_input.is_empty()
-                                && vector_icon_button(
-                                    ui,
-                                    "disc_search_clear_n",
-                                    StudioIcon::Close,
-                                    18.0,
-                                    TEXT_MUTED,
-                                    TEXT_PRIMARY,
-                                    Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                                    "Clear search",
-                                )
-                                .clicked()
-                            {
-                                clear_search = true;
-                            }
-                        });
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(sw + extra, 20.0),
+                            Layout::left_to_right(Align::Center),
+                            |ui| {
+                                let (mag_rect, _) =
+                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                paint_search_icon(ui.painter(), mag_rect, TEXT_MUTED);
+                                ui.add_space(2.0);
+                                let resp = ui.add(
+                                    egui::TextEdit::singleline(&mut self.discover_search_input)
+                                        .id_salt("studio_discover_search")
+                                        .hint_text("Search live wallpapers...")
+                                        .frame(Frame::NONE)
+                                        .desired_width(sw),
+                                );
+                                if focus_disc_search {
+                                    resp.request_focus();
+                                    focus_disc_search = false;
+                                }
+                                if resp.lost_focus()
+                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                {
+                                    trigger_search = true;
+                                }
+                                if !self.discover_search_input.is_empty()
+                                    && vector_icon_button(
+                                        ui,
+                                        "disc_search_clear_n",
+                                        StudioIcon::Close,
+                                        18.0,
+                                        TEXT_MUTED,
+                                        TEXT_PRIMARY,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                        "Clear search",
+                                    )
+                                    .clicked()
+                                {
+                                    clear_search = true;
+                                }
+                            },
+                        );
                     });
                 let search_btn = egui::Button::new(
                     RichText::new("Search")
@@ -4947,51 +5044,59 @@ impl ControlPanelApp {
                         trigger_search = true;
                     }
 
+                    let extra = if self.discover_search_input.is_empty() {
+                        26.0
+                    } else {
+                        52.0
+                    };
+                    let discover_search_w = (ui.available_width() * 0.48).clamp(160.0, 240.0);
                     Frame::new()
                         .fill(BG_INPUT)
                         .corner_radius(CornerRadius::same(18))
                         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                         .inner_margin(Margin::symmetric(12, 5))
                         .show(ui, |ui| {
-                            ui.horizontal(|ui| {
-                                let (mag_rect, _) =
-                                    ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
-                                paint_search_icon(ui.painter(), mag_rect, TEXT_MUTED);
-                                ui.add_space(2.0);
-                                let discover_search_w =
-                                    (ui.available_width() * 0.42).clamp(140.0, 210.0);
-                                let resp = ui.add(
-                                    egui::TextEdit::singleline(&mut self.discover_search_input)
-                                        .id_salt("studio_discover_search")
-                                        .hint_text("Search 4K live wallpapers... (Ctrl+F)")
-                                        .frame(Frame::NONE)
-                                        .desired_width(discover_search_w),
-                                );
-                                if focus_disc_search {
-                                    resp.request_focus();
-                                    focus_disc_search = false;
-                                }
-                                if resp.lost_focus()
-                                    && ui.input(|i| i.key_pressed(egui::Key::Enter))
-                                {
-                                    trigger_search = true;
-                                }
-                                if !self.discover_search_input.is_empty()
-                                    && vector_icon_button(
-                                        ui,
-                                        "disc_search_clear_w",
-                                        StudioIcon::Close,
-                                        18.0,
-                                        TEXT_MUTED,
-                                        TEXT_PRIMARY,
-                                        Color32::from_rgba_unmultiplied(255, 255, 255, 22),
-                                        "Clear search",
-                                    )
-                                    .clicked()
-                                {
-                                    clear_search = true;
-                                }
-                            });
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(discover_search_w + extra, 20.0),
+                                Layout::left_to_right(Align::Center),
+                                |ui| {
+                                    let (mag_rect, _) =
+                                        ui.allocate_exact_size(Vec2::splat(14.0), Sense::hover());
+                                    paint_search_icon(ui.painter(), mag_rect, TEXT_MUTED);
+                                    ui.add_space(2.0);
+                                    let resp = ui.add(
+                                        egui::TextEdit::singleline(&mut self.discover_search_input)
+                                            .id_salt("studio_discover_search")
+                                            .hint_text("Search live wallpapers...")
+                                            .frame(Frame::NONE)
+                                            .desired_width(discover_search_w),
+                                    );
+                                    if focus_disc_search {
+                                        resp.request_focus();
+                                        focus_disc_search = false;
+                                    }
+                                    if resp.lost_focus()
+                                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                                    {
+                                        trigger_search = true;
+                                    }
+                                    if !self.discover_search_input.is_empty()
+                                        && vector_icon_button(
+                                            ui,
+                                            "disc_search_clear_w",
+                                            StudioIcon::Close,
+                                            18.0,
+                                            TEXT_MUTED,
+                                            TEXT_PRIMARY,
+                                            Color32::from_rgba_unmultiplied(255, 255, 255, 22),
+                                            "Clear search",
+                                        )
+                                        .clicked()
+                                    {
+                                        clear_search = true;
+                                    }
+                                },
+                            );
                         });
                 });
             });
@@ -5020,10 +5125,11 @@ impl ControlPanelApp {
             }
 
             // Atomic `[ 4K ] [ 1080p ]  |  [ Best Quality ]` quality bar:
-            // Drawn via a single `allocate_exact_size` rect so `horizontal_wrapped` wraps the
-            // whole control cleanly to a new line on narrow windows (0.0px overflow, no split `|`).
+            // Only draw the separator if the quality bar fits on the CURRENT row (never leave an orphan `|`).
             let bar_w = discover_quality_bar_width(ui, self.discover_quality.best_quality);
-            if ui.available_width() >= bar_w + 16.0 {
+            let rem_row_w = ui.max_rect().right() - ui.cursor().left();
+            let not_line_start = ui.cursor().left() > ui.min_rect().left() + 4.0;
+            if not_line_start && rem_row_w >= bar_w + 20.0 {
                 let (sep_rect, _) = ui.allocate_exact_size(Vec2::new(8.0, 28.0), Sense::hover());
                 ui.painter().line_segment(
                     [
@@ -5042,9 +5148,11 @@ impl ControlPanelApp {
             }
 
             // Compact File-Size Sorting selector (`Default`, `Size: Largest → Smallest`, `Size: Smallest → Largest`)
+            let prev_sort = self.discover_sort_mode;
             let sort_active = self.discover_sort_mode != DiscoverSortMode::Default;
             egui::ComboBox::from_id_salt("discover_sort_mode")
-                .width(126.0)
+                .width(136.0)
+                .height(28.0)
                 .selected_text(
                     RichText::new(self.discover_sort_mode.pill_label())
                         .font(font_semibold(11.2))
@@ -5059,8 +5167,11 @@ impl ControlPanelApp {
                         ui.selectable_value(&mut self.discover_sort_mode, mode, mode.menu_label());
                     }
                 });
+            if self.discover_sort_mode != prev_sort {
+                self.discover_confirm_delete_id = None;
+            }
 
-            // Custom `Min – Max MB` Size Range Popover (`Size: Any`, `Size: 10–20 MB`, `Size: ≥ 100 MB`, etc.)
+            // Custom `Min – Max MB` Size Range Popover (`Size: Any`, `Size: 10–25 MB`, `Size: ≥ 50 MB`, etc.)
             let range_active = self.discover_size_range.is_active();
             let size_pill_lbl = self.discover_size_range.pill_label();
             let size_btn = ui.add(
@@ -5087,13 +5198,16 @@ impl ControlPanelApp {
                     },
                 ))
                 .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(88.0, 26.0)),
+                .min_size(Vec2::new(88.0, 28.0)),
             );
             egui::Popup::from_toggle_button_response(&size_btn)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
-                .width(252.0)
+                .width(256.0)
                 .show(|ui| {
-                    ui.set_min_width(236.0);
+                    ui.set_min_width(240.0);
+                    let can_clear = range_active
+                        || !self.discover_size_min_input.is_empty()
+                        || !self.discover_size_max_input.is_empty();
                     ui.horizontal(|ui| {
                         ui.label(
                             RichText::new("File Size Range (MB)")
@@ -5104,7 +5218,7 @@ impl ControlPanelApp {
                             let clear_btn = egui::Button::new(
                                 RichText::new("Clear")
                                     .font(font_semibold(10.8))
-                                    .color(if range_active {
+                                    .color(if can_clear {
                                         ACCENT_CYAN
                                     } else {
                                         TEXT_MUTED
@@ -5112,14 +5226,28 @@ impl ControlPanelApp {
                             )
                             .fill(Color32::TRANSPARENT)
                             .stroke(Stroke::NONE);
-                            if ui.add_enabled(range_active, clear_btn).clicked() {
+                            if ui.add_enabled(can_clear, clear_btn).clicked() {
                                 self.discover_size_min_input.clear();
                                 self.discover_size_max_input.clear();
                                 self.discover_size_range = DiscoverSizeRange::default();
+                                self.discover_confirm_delete_id = None;
                             }
                         });
                     });
                     ui.add_space(6.0);
+                    let retain_decimal = |s: &mut String| {
+                        let mut seen_dot = false;
+                        s.retain(|c| {
+                            if c.is_ascii_digit() {
+                                true
+                            } else if c == '.' && !seen_dot {
+                                seen_dot = true;
+                                true
+                            } else {
+                                false
+                            }
+                        });
+                    };
                     ui.horizontal(|ui| {
                         ui.vertical(|ui| {
                             ui.label(
@@ -5134,15 +5262,18 @@ impl ControlPanelApp {
                                     .desired_width(96.0),
                             );
                             if min_resp.changed() {
-                                self.discover_size_min_input
-                                    .retain(|c| c.is_ascii_digit() || c == '.');
+                                retain_decimal(&mut self.discover_size_min_input);
                                 self.discover_size_range = DiscoverSizeRange::from_inputs(
                                     &self.discover_size_min_input,
                                     &self.discover_size_max_input,
                                 );
+                                self.discover_confirm_delete_id = None;
                             }
                         });
-                        ui.label(RichText::new("–").color(TEXT_MUTED).size(14.0));
+                        ui.vertical(|ui| {
+                            ui.add_space(16.0);
+                            ui.label(RichText::new("–").color(TEXT_MUTED).size(14.0));
+                        });
                         ui.vertical(|ui| {
                             ui.label(
                                 RichText::new("Max (MB)")
@@ -5152,19 +5283,31 @@ impl ControlPanelApp {
                             let max_resp = ui.add(
                                 egui::TextEdit::singleline(&mut self.discover_size_max_input)
                                     .id_salt("discover_max_mb_input")
-                                    .hint_text("e.g. 20")
+                                    .hint_text("e.g. 50")
                                     .desired_width(96.0),
                             );
                             if max_resp.changed() {
-                                self.discover_size_max_input
-                                    .retain(|c| c.is_ascii_digit() || c == '.');
+                                retain_decimal(&mut self.discover_size_max_input);
                                 self.discover_size_range = DiscoverSizeRange::from_inputs(
                                     &self.discover_size_min_input,
                                     &self.discover_size_max_input,
                                 );
+                                self.discover_confirm_delete_id = None;
                             }
                         });
                     });
+                    if let (Some(lo), Some(hi)) = (
+                        self.discover_size_range.min_mb,
+                        self.discover_size_range.max_mb,
+                    ) && lo > hi
+                    {
+                        ui.add_space(4.0);
+                        ui.label(
+                            RichText::new(format!("Applied as {hi:.0}–{lo:.0} MB"))
+                                .font(FontId::proportional(10.2))
+                                .color(STUDIO_AMBER),
+                        );
+                    }
                     ui.add_space(8.0);
                     ui.label(
                         RichText::new("Quick Presets")
@@ -5177,10 +5320,10 @@ impl ControlPanelApp {
                         ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
                         for (lbl, p_min, p_max) in [
                             ("Any", None, None),
-                            ("< 25 MB", None, Some(25.0f32)),
-                            ("25–100 MB", Some(25.0), Some(100.0)),
-                            ("100–300 MB", Some(100.0), Some(300.0)),
-                            ("300+ MB", Some(300.0), None),
+                            ("< 10 MB", None, Some(10.0f32)),
+                            ("10–25 MB", Some(10.0), Some(25.0)),
+                            ("25–50 MB", Some(25.0), Some(50.0)),
+                            ("50+ MB", Some(50.0), None),
                         ] {
                             let is_match = norm_cur.min_mb == p_min && norm_cur.max_mb == p_max;
                             if animated_pill(
@@ -5203,6 +5346,7 @@ impl ControlPanelApp {
                                     min_mb: p_min,
                                     max_mb: p_max,
                                 };
+                                self.discover_confirm_delete_id = None;
                             }
                         }
                     });
@@ -5229,16 +5373,28 @@ impl ControlPanelApp {
                 .stroke(Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.8)))
                 .inner_margin(Margin::symmetric(14, 10))
                 .show(ui, |ui| {
-                    ui.set_min_width((ui.available_width() - 30.0).max(280.0));
+                    let bw = (ui.available_width() - 4.0).max(240.0);
+                    ui.set_width(bw);
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(err_msg).color(ACCENT_ROSE).size(12.5));
+                        let msg_w = (bw - 72.0).max(140.0);
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(msg_w, 0.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(err_msg).color(ACCENT_ROSE).size(12.2),
+                                    )
+                                    .wrap(),
+                                );
+                            },
+                        );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             if ui
                                 .add(
                                     egui::Button::new(
                                         RichText::new("Retry")
-                                            .strong()
-                                            .size(11.5)
+                                            .font(font_semibold(11.5))
                                             .color(Color32::from_rgb(8, 12, 20)),
                                     )
                                     .fill(ACCENT_CYAN)
@@ -5310,19 +5466,18 @@ impl ControlPanelApp {
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .inner_margin(Margin::same(28))
                 .show(ui, |ui| {
-                    ui.set_min_width((ui.available_width() - 58.0).max(320.0));
+                    ui.set_min_width((ui.available_width() - 4.0).max(260.0));
                     ui.vertical_centered(|ui| {
                         let empty_title = if !res_filtered.is_empty() && size_range.is_active() {
-                            format!("No wallpapers in {} on this page", size_range.pill_label())
+                            "No wallpapers match your size filter".to_string()
                         } else if !self.discover_items.is_empty() && strict_4k {
-                            "No 4K wallpapers in this page".to_string()
+                            "No 4K wallpapers found here".to_string()
                         } else {
                             "No wallpapers found for this search".to_string()
                         };
                         ui.label(
                             RichText::new(empty_title)
-                                .font(FontId::proportional(15.0))
-                                .strong()
+                                .font(font_semibold(15.0))
                                 .color(TEXT_PRIMARY),
                         );
                         ui.add_space(6.0);
@@ -5342,7 +5497,7 @@ impl ControlPanelApp {
                                 switch_resolution = Some(DiscoverResolution::Hd1080p);
                             }
                             if !self.discover_active_query.is_empty()
-                                && ui.button("Back to All").clicked()
+                                && ui.button("Clear Search").clicked()
                             {
                                 clear_search = true;
                             }
@@ -5612,14 +5767,13 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
-                let inner_w = (ui.available_width() - 42.0).max(320.0);
+                let inner_w = (ui.available_width() - 8.0).max(260.0);
                 ui.set_width(inner_w);
 
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Import from Video URL")
-                            .font(FontId::proportional(16.0))
-                            .strong()
+                            .font(font_semibold(16.0))
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5634,8 +5788,7 @@ impl ControlPanelApp {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new("Up to 4K · 60 FPS")
-                                        .font(FontId::proportional(10.5))
-                                        .strong()
+                                        .font(font_semibold(10.5))
                                         .color(ACCENT_CYAN),
                                 );
                             });
@@ -5651,47 +5804,47 @@ impl ControlPanelApp {
                 );
                 ui.add_space(14.0);
 
-                // Permanently visible URL bar with inline `×` clear button + 1-click `Paste` button (0.0px overflow at 960px+)
-                ui.horizontal(|ui| {
-                    let paste_w = 56.0;
-                    let button_w = 132.0;
-                    let box_w = (inner_w - paste_w - button_w - 22.0).max(120.0);
-                    let show_clear = !self.video_url_input.is_empty() && !is_busy;
-                    let edit_w = (box_w - if show_clear { 42.0 } else { 22.0 }).max(96.0);
+                // Permanently visible URL bar with inline close button + 1-click `Paste` + `Inspect Link`
+                // Stacks cleanly onto 2 rows on narrow viewports so the URL box stays spacious with 0.0px overflow.
+                let paste_w = 62.0;
+                let button_w = 114.0;
+                let stack_url_actions = inner_w < 430.0;
+                let show_clear = !self.video_url_input.is_empty() && !is_busy;
+                let mut enter_pressed = false;
 
-                    let mut enter_pressed = false;
+                let render_url_box = |ui: &mut egui::Ui,
+                                      input: &mut String,
+                                      box_w: f32,
+                                      edited: &mut bool,
+                                      enter: &mut bool,
+                                      clear: &mut bool| {
+                    let edit_w = (box_w - if show_clear { 46.0 } else { 26.0 }).max(96.0);
                     Frame::new()
                         .fill(BG_INPUT)
                         .corner_radius(CornerRadius::same(8))
                         .stroke(Stroke::new(
                             1.0,
-                            if is_busy {
-                                BORDER_PANEL
-                            } else {
-                                BORDER_SUBTLE
-                            },
+                            if is_busy { BORDER_PANEL } else { BORDER_SUBTLE },
                         ))
                         .inner_margin(Margin::symmetric(10, 6))
                         .show(ui, |ui| {
                             ui.horizontal(|ui| {
                                 let resp = ui.add_enabled(
                                     !is_busy,
-                                    egui::TextEdit::singleline(&mut self.video_url_input)
+                                    egui::TextEdit::singleline(input)
                                         .id_salt("studio_url_input")
-                                        .hint_text(
-                                            "Paste link from any wallpaper website, YouTube, X, Instagram, TikTok, or MP4 URL...",
-                                        )
+                                        .hint_text("Paste a video or wallpaper URL...")
                                         .frame(Frame::NONE)
                                         .desired_width(edit_w),
                                 );
                                 if resp.changed() {
-                                    url_was_edited = true;
+                                    *edited = true;
                                 }
                                 if !is_busy
                                     && resp.lost_focus()
                                     && ui.input(|i| i.key_pressed(egui::Key::Enter))
                                 {
-                                    enter_pressed = true;
+                                    *enter = true;
                                 }
                                 if show_clear
                                     && vector_icon_button(
@@ -5706,11 +5859,15 @@ impl ControlPanelApp {
                                     )
                                     .clicked()
                                 {
-                                    trigger_url_clear = true;
+                                    *clear = true;
                                 }
                             });
                         });
+                };
 
+                let render_url_buttons = |ui: &mut egui::Ui,
+                                          paste_out: &mut bool,
+                                          probe_out: &mut bool| {
                     let paste_btn = egui::Button::new(
                         RichText::new("Paste")
                             .font(font_semibold(12.0))
@@ -5732,12 +5889,12 @@ impl ControlPanelApp {
                         .on_hover_text("Paste video link from Windows clipboard")
                         .clicked()
                     {
-                        trigger_url_paste = true;
+                        *paste_out = true;
                     }
 
                     let btn = egui::Button::new(
-                        RichText::new("Inspect / Download")
-                            .strong()
+                        RichText::new("Inspect Link")
+                            .font(font_semibold(12.2))
                             .color(if is_busy {
                                 TEXT_MUTED
                             } else {
@@ -5752,10 +5909,41 @@ impl ControlPanelApp {
                     .corner_radius(CornerRadius::same(8))
                     .min_size(Vec2::new(button_w, 34.0));
 
-                    if ui.add_enabled(!is_busy, btn).clicked() || enter_pressed {
-                        trigger_probe = true;
+                    if ui.add_enabled(!is_busy, btn).clicked() {
+                        *probe_out = true;
                     }
-                });
+                };
+
+                if stack_url_actions {
+                    render_url_box(
+                        ui,
+                        &mut self.video_url_input,
+                        inner_w,
+                        &mut url_was_edited,
+                        &mut enter_pressed,
+                        &mut trigger_url_clear,
+                    );
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        render_url_buttons(ui, &mut trigger_url_paste, &mut trigger_probe);
+                    });
+                } else {
+                    let box_w = (inner_w - paste_w - button_w - 22.0).max(160.0);
+                    ui.horizontal(|ui| {
+                        render_url_box(
+                            ui,
+                            &mut self.video_url_input,
+                            box_w,
+                            &mut url_was_edited,
+                            &mut enter_pressed,
+                            &mut trigger_url_clear,
+                        );
+                        render_url_buttons(ui, &mut trigger_url_paste, &mut trigger_probe);
+                    });
+                }
+                if enter_pressed {
+                    trigger_probe = true;
+                }
 
                 ui.add_space(7.0);
                 ui.label(
@@ -5898,8 +6086,7 @@ impl ControlPanelApp {
                                         *selected_tier = t_info.tier;
                                         *selected_fps = if t_info.has_60fps { 60 } else { 30 };
                                     } else if !t_info.available {
-                                        pill_resp
-                                            .on_disabled_hover_text("Not available for this video");
+                                        pill_resp.on_hover_text("Not available for this video");
                                     }
                                 }
                             });
@@ -5942,7 +6129,7 @@ impl ControlPanelApp {
                                 if cur_tier_info.has_60fps && p60.clicked() {
                                     *selected_fps = 60;
                                 } else if !cur_tier_info.has_60fps {
-                                    p60.on_disabled_hover_text(
+                                    p60.on_hover_text(
                                         "60 FPS is not available at this resolution",
                                     );
                                 }
@@ -6121,7 +6308,7 @@ impl ControlPanelApp {
                 apply_url_input_edit(&mut self.url_flow, &mut self.url_error);
             } else {
                 self.toasts
-                    .push(ToastKind::Info, "Clipboard does not contain a link");
+                    .push(ToastKind::Info, "Clipboard is empty or has no text");
             }
         } else if url_was_edited {
             apply_url_input_edit(&mut self.url_flow, &mut self.url_error);
@@ -6142,19 +6329,18 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
-                let card2_w = (ui.available_width() - 42.0).max(320.0);
+                let card2_w = (ui.available_width() - 8.0).max(260.0);
                 ui.set_width(card2_w);
 
                 ui.label(
                     RichText::new("Import Local Video or 3D Scene")
-                        .font(FontId::proportional(16.0))
-                        .strong()
+                        .font(font_semibold(16.0))
                         .color(TEXT_PRIMARY),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Select any local video (.mp4 / .webm / .mkv / .mov), native 3D model (.glb / .gltf), or interactive 3D WebGL scene (.html).",
+                        "Select any local video (.mp4 / .webm / .mkv / .mov / .avi), native 3D model (.glb / .gltf), or interactive 3D WebGL scene (.html).",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -6163,13 +6349,16 @@ impl ControlPanelApp {
 
                 let pick_btn = egui::Button::new(
                     RichText::new("Browse Video or 3D Scene...")
-                        .strong()
+                        .font(font_semibold(12.2))
                         .color(TEXT_PRIMARY),
                 )
-                .min_size(Vec2::new(card2_w.min(280.0), 36.0))
+                .fill(BG_CARD_HOVER)
+                .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                .min_size(Vec2::new(card2_w.min(250.0), 34.0))
                 .corner_radius(CornerRadius::same(8));
 
-                if ui.add(pick_btn).clicked()
+                let pick_clicked = ui.horizontal(|ui| ui.add(pick_btn).clicked()).inner;
+                if pick_clicked
                     && let Some(path) = rfd::FileDialog::new()
                         .add_filter(
                             "Videos & 3D Scenes",
@@ -6244,14 +6433,13 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(20))
             .show(ui, |ui| {
-                let inner_w = (ui.available_width() - 42.0).max(320.0);
+                let inner_w = (ui.available_width() - 8.0).max(260.0);
                 ui.set_width(inner_w);
 
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
                         RichText::new("Import from Local Steam Workshop")
-                            .font(FontId::proportional(16.0))
-                            .strong()
+                            .font(font_semibold(16.0))
                             .color(TEXT_PRIMARY),
                     );
                     if inner_w >= 410.0 {
@@ -6344,7 +6532,7 @@ impl ControlPanelApp {
                             .stroke(Stroke::new(1.0, BORDER_PANEL))
                             .inner_margin(Margin::symmetric(14, 10))
                             .show(ui, |ui| {
-                                ui.set_min_width((inner_w - 30.0).max(240.0));
+                                ui.set_min_width(ui.available_width().max(220.0));
                                 ui.label(
                                     RichText::new(
                                         "No local Steam Workshop wallpapers found on this PC",
@@ -6372,37 +6560,45 @@ impl ControlPanelApp {
                                 .stroke(Stroke::new(1.0, BORDER_PANEL))
                                 .inner_margin(Margin::symmetric(12, 8))
                                 .show(ui, |ui| {
-                                    ui.set_min_width((inner_w - 26.0).max(240.0));
+                                    let row_w = ui.available_width().max(220.0);
+                                    ui.set_width(row_w);
+                                    let info_w = (row_w - 130.0).max(110.0);
                                     ui.horizontal(|ui| {
-                                        ui.vertical(|ui| {
-                                            ui.spacing_mut().item_spacing.y = 2.0;
-                                            ui.add(
-                                                egui::Label::new(
-                                                    RichText::new(&item.title)
-                                                        .font(FontId::proportional(13.0))
-                                                        .strong()
-                                                        .color(TEXT_PRIMARY),
+                                        ui.allocate_ui_with_layout(
+                                            Vec2::new(info_w, 34.0),
+                                            Layout::top_down(Align::Min),
+                                            |ui| {
+                                                ui.spacing_mut().item_spacing.y = 2.0;
+                                                ui.add(
+                                                    egui::Label::new(
+                                                        RichText::new(&item.title)
+                                                            .font(font_semibold(13.0))
+                                                            .color(TEXT_PRIMARY),
+                                                    )
+                                                    .truncate(),
                                                 )
-                                                .truncate(),
-                                            );
-                                            ui.horizontal(|ui| {
-                                                ui.label(
-                                                    RichText::new(type_label)
-                                                        .font(FontId::proportional(10.0))
-                                                        .strong()
-                                                        .color(type_col),
-                                                );
-                                                ui.label(
-                                                    RichText::new(format!(
-                                                        "· {} · ID {}",
-                                                        item.size_mb_label(),
-                                                        item.item_id
-                                                    ))
-                                                    .font(FontId::proportional(11.0))
-                                                    .color(TEXT_MUTED),
-                                                );
-                                            });
-                                        });
+                                                .on_hover_text(&item.title);
+                                                ui.horizontal(|ui| {
+                                                    ui.label(
+                                                        RichText::new(type_label)
+                                                            .font(font_semibold(10.0))
+                                                            .color(type_col),
+                                                    );
+                                                    ui.add(
+                                                        egui::Label::new(
+                                                            RichText::new(format!(
+                                                                "· {} · ID {}",
+                                                                item.size_mb_label(),
+                                                                item.item_id
+                                                            ))
+                                                            .font(FontId::proportional(11.0))
+                                                            .color(TEXT_MUTED),
+                                                        )
+                                                        .truncate(),
+                                                    );
+                                                });
+                                            },
+                                        );
 
                                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                             if is_importing {
@@ -6503,7 +6699,7 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 38.0).max(320.0));
+                ui.set_width((ui.available_width() - 4.0).max(280.0));
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Updates")
@@ -6564,7 +6760,7 @@ impl ControlPanelApp {
                             ui.add_space(6.0);
                             ui.label(
                                 RichText::new(status)
-                                    .font(font_tabular(11.5))
+                                    .font(FontId::proportional(11.8))
                                     .color(if *is_error { ACCENT_ROSE } else { TEXT_MUTED }),
                             );
                         });
@@ -6646,7 +6842,7 @@ impl ControlPanelApp {
                     } => {
                         ui.horizontal_wrapped(|ui| {
                             let btn = egui::Button::new(
-                                RichText::new(format!("Staging v{}...", release.version))
+                                RichText::new(format!("Downloading v{}...", release.version))
                                     .font(font_semibold(12.0))
                                     .color(TEXT_MUTED),
                             )
@@ -6722,7 +6918,7 @@ impl ControlPanelApp {
                             ui.spinner();
                             ui.label(
                                 RichText::new(format!(
-                                    "Applying staged update v{}...",
+                                    "Applying update v{}...",
                                     staged.version
                                 ))
                                 .font(FontId::proportional(11.5))
@@ -6778,11 +6974,10 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 38.0).max(320.0));
+                ui.set_width((ui.available_width() - 4.0).max(280.0));
                 ui.label(
                     RichText::new("Performance & FPS Cap")
-                        .font(FontId::proportional(15.0))
-                        .strong()
+                        .font(font_semibold(15.0))
                         .color(TEXT_PRIMARY),
                 );
                 ui.add_space(10.0);
@@ -6833,12 +7028,16 @@ impl ControlPanelApp {
                     });
                 });
                 ui.add_space(2.0);
-                let mut fps_val = self.local_config.fps_cap as f32;
+                let mut fps_val = if self.local_config.fps_cap == 0 {
+                    MAX_FPS_CAP as f32
+                } else {
+                    self.local_config.fps_cap as f32
+                };
                 let fps_resp = studio_slider(
                     ui,
                     "settings_fps_cap",
                     &mut fps_val,
-                    0.0,
+                    MIN_FPS_CAP as f32,
                     MAX_FPS_CAP as f32,
                     Some(1.0),
                     Some(60.0),
@@ -6847,12 +7046,7 @@ impl ControlPanelApp {
                 );
                 if fps_resp.changed {
                     let raw = fps_val.round() as u32;
-                    let snapped = if raw > 0 && raw < MIN_FPS_CAP {
-                        MIN_FPS_CAP
-                    } else {
-                        raw
-                    };
-                    self.local_config.fps_cap = sanitize_fps_cap(snapped);
+                    self.local_config.fps_cap = sanitize_fps_cap(raw.max(MIN_FPS_CAP));
                     self.schedule_live_config_push(false);
                 }
                 if fps_resp.drag_stopped {
@@ -6862,7 +7056,7 @@ impl ControlPanelApp {
                 ui.add_space(10.0);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(
-                        RichText::new("Video Fit Mode:")
+                        RichText::new("Default Video Fit:")
                             .color(TEXT_MUTED)
                             .size(12.0),
                     );
@@ -6893,17 +7087,16 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 38.0).max(320.0));
+                ui.set_width((ui.available_width() - 4.0).max(280.0));
                 ui.label(
                     RichText::new("Smart Auto-Pause Rules")
-                        .font(FontId::proportional(15.0))
-                        .strong()
+                        .font(font_semibold(15.0))
                         .color(TEXT_PRIMARY),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Automatically pauses rendering (0% GPU) and releases VRAM when games, fullscreen videos, or power saver are active.",
+                        "Automatically pauses rendering (0% GPU) on covered displays or battery power, releasing VRAM while games or fullscreen apps run.",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -6953,7 +7146,7 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 38.0).max(320.0));
+                ui.set_width((ui.available_width() - 4.0).max(280.0));
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Auto-Cycle Playlist")
@@ -7050,7 +7243,7 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 38.0).max(320.0));
+                ui.set_width((ui.available_width() - 4.0).max(280.0));
                 let (vid_count, vid_bytes) = self.folder_stats;
                 let stats_text = format!(
                     "{vid_count} {} · {} used",
@@ -7065,8 +7258,7 @@ impl ControlPanelApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Wallpaper Storage Folder")
-                            .font(FontId::proportional(15.0))
-                            .strong()
+                            .font(font_semibold(15.0))
                             .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -7081,8 +7273,7 @@ impl ControlPanelApp {
                             .show(ui, |ui| {
                                 ui.label(
                                     RichText::new(stats_text)
-                                        .font(FontId::proportional(11.5))
-                                        .strong()
+                                        .font(font_semibold(11.2))
                                         .color(ACCENT_INDIGO),
                                 );
                             });
@@ -7092,7 +7283,7 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Videos downloaded or dropped into this folder sync automatically into My Wallpapers.",
+                        "Videos and 3D scenes saved or dropped into this folder sync automatically into My Wallpapers.",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -7112,7 +7303,16 @@ impl ControlPanelApp {
                 ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
-                    if ui.button("Change Folder...").clicked()
+                    let change_btn = egui::Button::new(
+                        RichText::new("Change Folder...")
+                            .font(font_semibold(11.8))
+                            .color(TEXT_PRIMARY),
+                    )
+                    .fill(BG_CARD_HOVER)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(124.0, 30.0));
+                    if ui.add(change_btn).clicked()
                         && let Some(folder) = rfd::FileDialog::new()
                             .set_directory(&active_dir)
                             .pick_folder()
@@ -7147,7 +7347,16 @@ impl ControlPanelApp {
                         dirty = true;
                     }
 
-                    if ui.button("Open Folder").clicked() {
+                    let open_btn = egui::Button::new(
+                        RichText::new("Open Folder")
+                            .font(font_semibold(11.8))
+                            .color(TEXT_PRIMARY),
+                    )
+                    .fill(BG_CARD_HOVER)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(104.0, 30.0));
+                    if ui.add(open_btn).clicked() {
                         open_folder_in_explorer(&active_dir);
                     }
                 });
@@ -7185,18 +7394,17 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Card 4: Controls & Startup (zero audio controls)
+        // Card 5: Controls & Startup (zero audio controls)
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 38.0).max(320.0));
+                ui.set_width((ui.available_width() - 4.0).max(280.0));
                 ui.label(
                     RichText::new("Controls & Startup")
-                        .font(FontId::proportional(15.0))
-                        .strong()
+                        .font(font_semibold(15.0))
                         .color(TEXT_PRIMARY),
                 );
                 ui.add_space(10.0);
@@ -7221,7 +7429,9 @@ impl ControlPanelApp {
                     "Launches quietly in the system tray when you sign in",
                 ) {
                     self.start_with_windows = startup_enabled;
+                    self.mutation_seq = self.mutation_seq.wrapping_add(1);
                     let _ = self.ipc_tx.send(UiIpcCmd::SetStartWithWindows {
+                        seq: self.mutation_seq,
                         enabled: startup_enabled,
                     });
                 }
@@ -7592,6 +7802,8 @@ impl ControlPanelApp {
                             });
                             ui.add_space(16.0);
                         } else {
+                            let pointer_moved =
+                                ctx.input(|i| i.pointer.delta().length_sq() > 0.25);
                             egui::ScrollArea::vertical()
                                 .id_salt("cmd_palette_results")
                                 .max_height(336.0)
@@ -7602,9 +7814,14 @@ impl ControlPanelApp {
                                             Vec2::new(inner_w - 4.0, 40.0),
                                             Sense::click(),
                                         );
+                                        if is_sel && (move_down || move_up) {
+                                            row_resp.scroll_to_me(None);
+                                        }
                                         if row_resp.hovered() {
                                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                            self.command_palette_selected = row_idx;
+                                            if pointer_moved && !move_down && !move_up {
+                                                self.command_palette_selected = row_idx;
+                                            }
                                         }
                                         let fill = if is_sel {
                                             Color32::from_rgba_unmultiplied(56, 189, 248, 28)
@@ -7711,7 +7928,7 @@ impl ControlPanelApp {
                         ui.add_space(6.0);
                         ui.horizontal(|ui| {
                             ui.label(
-                                RichText::new("↑↓ Navigate   ↵ Execute   Esc Close")
+                                RichText::new("↑↓ Navigate  ·  ↵ Select  ·  ESC Close")
                                     .font(font_tabular(9.6))
                                     .color(TEXT_MUTED),
                             );
@@ -7737,6 +7954,8 @@ impl ControlPanelApp {
                         DiscoverResolution::Uhd4k
                     };
                     self.discover_quality.resolution = next_res;
+                    self.discover_search_input.clear();
+                    self.discover_active_query.clear();
                     self.view = ActiveView::Discover;
                     let url = self
                         .discover_category
@@ -7940,6 +8159,7 @@ impl eframe::App for ControlPanelApp {
                 )
             });
 
+        let any_popup_open = egui::Popup::is_any_open(ui.ctx());
         if esc {
             self.command_palette_open = false;
             self.confirm_delete_id = None;
@@ -7948,7 +8168,11 @@ impl eframe::App for ControlPanelApp {
             self.renaming_wallpaper = None;
             self.rename_focus_requested = false;
             self.error_banner = None;
+            egui::Popup::close_all(ui.ctx());
         } else if ctrl_k {
+            self.renaming_wallpaper = None;
+            self.rename_focus_requested = false;
+            egui::Popup::close_all(ui.ctx());
             if self.command_palette_open {
                 self.command_palette_open = false;
             } else {
@@ -7956,26 +8180,41 @@ impl eframe::App for ControlPanelApp {
             }
         } else if ctrl_f {
             self.command_palette_open = false;
+            self.renaming_wallpaper = None;
+            self.rename_focus_requested = false;
+            egui::Popup::close_all(ui.ctx());
             if !matches!(self.view, ActiveView::Library | ActiveView::Discover) {
                 self.view = ActiveView::Library;
             }
             self.focus_search_requested = true;
         } else if ctrl_1 {
             self.command_palette_open = false;
+            self.renaming_wallpaper = None;
+            self.rename_focus_requested = false;
+            egui::Popup::close_all(ui.ctx());
             self.view = ActiveView::Library;
         } else if ctrl_2 {
             self.command_palette_open = false;
+            self.renaming_wallpaper = None;
+            self.rename_focus_requested = false;
+            egui::Popup::close_all(ui.ctx());
             self.view = ActiveView::Discover;
         } else if ctrl_3 {
             self.command_palette_open = false;
+            self.renaming_wallpaper = None;
+            self.rename_focus_requested = false;
+            egui::Popup::close_all(ui.ctx());
             self.view = ActiveView::AddWallpaper;
         } else if ctrl_4 {
             self.command_palette_open = false;
+            self.renaming_wallpaper = None;
+            self.rename_focus_requested = false;
+            egui::Popup::close_all(ui.ctx());
             self.view = ActiveView::Settings;
         } else if space_pressed
             && should_trigger_space_pause(
                 ui.ctx().egui_wants_keyboard_input(),
-                self.command_palette_open || self.renaming_wallpaper.is_some(),
+                self.command_palette_open || self.renaming_wallpaper.is_some() || any_popup_open,
                 has_mods,
             )
         {
@@ -7996,14 +8235,17 @@ impl eframe::App for ControlPanelApp {
                     .collect();
                 (hovered, dropped)
             });
-        if !dropped_paths.is_empty() {
+        let had_drop = !dropped_paths.is_empty();
+        if had_drop {
+            egui::Popup::close_all(ui.ctx());
             self.handle_dropped_files(dropped_paths);
         }
 
         // Tab switches (sidebar, empty-state CTAs, post-download jumps) must never leave a stale
-        // inline `Confirm Delete` overlay armed on a card the user can no longer see.
+        // inline `Confirm Delete` overlay or floating popup armed on a view the user left.
         if self.view != self.last_seen_view {
             self.hover_preview.cancel_nonblocking();
+            egui::Popup::close_all(ui.ctx());
             clear_stale_delete_confirmations(
                 &mut self.confirm_delete_id,
                 &mut self.discover_confirm_delete_id,
@@ -8122,7 +8364,7 @@ impl eframe::App for ControlPanelApp {
                         .stroke(Stroke::new(1.0, ACCENT_EMERALD))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.set_min_width((ui.available_width() - 26.0).max(200.0));
+                            ui.set_min_width(ui.available_width().max(200.0));
                             ui.horizontal_wrapped(|ui| {
                                 ui.label(
                                     RichText::new(format!(
@@ -8179,9 +8421,24 @@ impl eframe::App for ControlPanelApp {
                         .stroke(Stroke::new(1.0, ACCENT_ROSE))
                         .inner_margin(Margin::symmetric(12, 8))
                         .show(ui, |ui| {
-                            ui.set_min_width((ui.available_width() - 26.0).max(200.0));
+                            let bw = ui.available_width().max(200.0);
+                            ui.set_width(bw);
                             ui.horizontal(|ui| {
-                                ui.label(RichText::new(err_msg).color(ACCENT_ROSE).size(12.5));
+                                let msg_w = (bw - 28.0).max(140.0);
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(msg_w, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.add(
+                                            egui::Label::new(
+                                                RichText::new(err_msg)
+                                                    .color(ACCENT_ROSE)
+                                                    .size(12.2),
+                                            )
+                                            .wrap(),
+                                        );
+                                    },
+                                );
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if vector_icon_button(
                                         ui,
@@ -8290,7 +8547,9 @@ impl eframe::App for ControlPanelApp {
                                 edit_resp.request_focus();
                                 self.rename_focus_requested = false;
                             }
-                            if ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                            if !self.command_palette_open
+                                && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            {
                                 commit_rename = true;
                             }
                             ui.add_space(12.0);
@@ -8320,17 +8579,20 @@ impl eframe::App for ControlPanelApp {
                 });
 
             if commit_rename {
-                self.commit_rename_wallpaper_async(ren_id, draft_name);
+                if !self.commit_rename_wallpaper_async(ren_id.clone(), draft_name.clone()) {
+                    self.renaming_wallpaper = Some((ren_id, draft_name));
+                }
             } else if keep_open {
                 self.renaming_wallpaper = Some((ren_id, draft_name));
             }
         }
 
-        // Advance live hover motion preview engine (strictly suspended while modals/scrolling/stress run)
+        // Advance live hover motion preview engine (strictly suspended while modals/popups/scrolling/stress run)
         let scroll_active = ui.input(|i| i.smooth_scroll_delta.length_sq() > 0.5);
         let modal_open = self.command_palette_open
             || self.renaming_wallpaper.is_some()
-            || hovered_drop_count > 0;
+            || hovered_drop_count > 0
+            || egui::Popup::is_any_open(ui.ctx());
         let next_hover = if self.test_mode != UiTestMode::Normal || modal_open || scroll_active {
             None
         } else {
@@ -8342,7 +8604,7 @@ impl eframe::App for ControlPanelApp {
         self.render_command_palette(ui.ctx());
 
         // Translucent glowing drag-and-drop overlay whenever files hover over the window
-        if hovered_drop_count > 0 {
+        if hovered_drop_count > 0 && !had_drop {
             paint_dnd_overlay(ui.ctx(), hovered_drop_count);
         }
 
@@ -8421,7 +8683,7 @@ fn context_menu_item(
     label: &str,
     accent: Color32,
 ) -> bool {
-    let desired = Vec2::new(ui.available_width().max(176.0), 28.0);
+    let desired = Vec2::new(ui.available_width().clamp(210.0, 256.0), 28.0);
     let (rect, resp) = ui.allocate_exact_size(desired, Sense::click());
     if resp.hovered() {
         ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
@@ -8438,7 +8700,11 @@ fn context_menu_item(
         icon,
         if resp.hovered() { accent } else { TEXT_SECONDARY },
     );
-    ui.painter().text(
+    let text_clip = Rect::from_min_max(
+        pos2(rect.left() + 28.0, rect.top()),
+        pos2(rect.right() - 8.0, rect.bottom()),
+    );
+    ui.painter().with_clip_rect(text_clip).text(
         pos2(rect.left() + 28.0, rect.center().y),
         Align2::LEFT_CENTER,
         label,
@@ -9250,7 +9516,7 @@ fn paint_kind_pill_bottom_left(
 ) {
     let tag_w = (label.chars().count() as f32 * 6.4 + 12.0).max(44.0);
     let tag_rect = Rect::from_min_size(
-        pos2(rect.left() + 8.0, rect.bottom() - 24.0),
+        pos2(rect.left() + 8.0, rect.bottom() - 25.0),
         Vec2::new(tag_w, 17.0),
     );
     painter.rect_filled(
@@ -9362,7 +9628,7 @@ fn draw_studio_shader_card(
                 action = ShaderCardAction::Apply;
             }
             card_resp.context_menu(|ui| {
-                ui.set_min_width(194.0);
+                ui.set_width(244.0);
                 if context_menu_item(ui, StudioIcon::Play, "Apply to All Displays", ACCENT_CYAN) {
                     action = ShaderCardAction::ApplyToMonitor(None);
                 }
@@ -9627,7 +9893,7 @@ fn draw_studio_video_card(
 
             if !is_confirming_delete {
                 card_resp.context_menu(|ui| {
-                    ui.set_min_width(196.0);
+                    ui.set_width(244.0);
                     if context_menu_item(ui, StudioIcon::Play, "Apply to All Displays", ACCENT_CYAN)
                     {
                         action = VideoCardAction::ApplyToMonitor(None);
@@ -9674,7 +9940,7 @@ fn draw_studio_video_card(
                         "Move to Recycle Bin",
                         ACCENT_ROSE,
                     ) {
-                        action = VideoCardAction::ConfirmDelete;
+                        action = VideoCardAction::RequestDelete;
                     }
                 });
             }
@@ -9741,13 +10007,15 @@ fn draw_studio_video_card(
                     StrokeKind::Inside,
                 );
 
-                let overlay_rect = card_rect.shrink(12.0);
+                let compact_ov = card_rect.height() < 135.0;
+                let overlay_rect = card_rect.shrink(if compact_ov { 8.0 } else { 12.0 });
                 let mut overlay_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(overlay_rect)
                         .layout(Layout::top_down(Align::Center)),
                 );
-                let top_pad = ((overlay_rect.height() - 62.0) * 0.5).max(8.0);
+                let top_pad = ((overlay_rect.height() - if compact_ov { 52.0 } else { 62.0 }) * 0.5)
+                    .max(4.0);
                 overlay_ui.add_space(top_pad);
                 overlay_ui.label(
                     RichText::new(if cw.kind.is_3d() {
@@ -9755,10 +10023,10 @@ fn draw_studio_video_card(
                     } else {
                         "Move video to Recycle Bin?"
                     })
-                    .font(font_semibold(12.5))
+                    .font(font_semibold(if compact_ov { 11.5 } else { 12.5 }))
                     .color(TEXT_PRIMARY),
                 );
-                overlay_ui.add_space(12.0);
+                overlay_ui.add_space(if compact_ov { 8.0 } else { 12.0 });
                 overlay_ui.horizontal(|ui| {
                     let avail = overlay_rect.width();
                     let spacing = 6.0;
@@ -9810,14 +10078,17 @@ fn draw_studio_video_card(
                     StrokeKind::Inside,
                 );
 
-                if is_active {
+                let preview_offset = if is_active {
                     paint_active_badge(ui.painter(), card_rect);
-                }
-                if hover_preview_active {
+                    62.0
+                } else {
+                    0.0
+                };
+                if hover_preview_active && card_rect.width() >= 8.0 + preview_offset + 136.0 {
                     paint_preview_pulse_badge(
                         ui.painter(),
                         card_rect,
-                        if is_active { 62.0 } else { 0.0 },
+                        preview_offset,
                         hover_preview_playing,
                         time_secs,
                     );
@@ -10140,7 +10411,7 @@ fn draw_discover_card(
 
             if is_installed && !is_downloading && !is_confirming_delete {
                 card_resp.context_menu(|ui| {
-                    ui.set_min_width(196.0);
+                    ui.set_width(244.0);
                     if context_menu_item(ui, StudioIcon::Play, "Apply to All Displays", ACCENT_CYAN)
                     {
                         action = DiscoverCardAction::ApplyInstalledToMonitor(None);
@@ -10189,7 +10460,7 @@ fn draw_discover_card(
                         "Move to Recycle Bin",
                         ACCENT_ROSE,
                     ) {
-                        action = DiscoverCardAction::ConfirmDelete;
+                        action = DiscoverCardAction::RequestDelete;
                     }
                 });
             }
@@ -10248,20 +10519,22 @@ fn draw_discover_card(
                     StrokeKind::Inside,
                 );
 
-                let overlay_rect = card_rect.shrink(12.0);
+                let compact_ov = card_rect.height() < 135.0;
+                let overlay_rect = card_rect.shrink(if compact_ov { 8.0 } else { 12.0 });
                 let mut overlay_ui = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(overlay_rect)
                         .layout(Layout::top_down(Align::Center)),
                 );
-                let top_pad = ((overlay_rect.height() - 62.0) * 0.5).max(8.0);
+                let top_pad = ((overlay_rect.height() - if compact_ov { 52.0 } else { 62.0 }) * 0.5)
+                    .max(4.0);
                 overlay_ui.add_space(top_pad);
                 overlay_ui.label(
                     RichText::new("Move wallpaper to Recycle Bin?")
-                        .font(font_semibold(12.5))
+                        .font(font_semibold(if compact_ov { 11.5 } else { 12.5 }))
                         .color(TEXT_PRIMARY),
                 );
-                overlay_ui.add_space(12.0);
+                overlay_ui.add_space(if compact_ov { 8.0 } else { 12.0 });
                 overlay_ui.horizontal(|ui| {
                     let avail = overlay_rect.width();
                     let spacing = 6.0;
@@ -10316,41 +10589,43 @@ fn draw_discover_card(
                     StrokeKind::Inside,
                 );
 
-                let overlay_rect = card_rect.shrink(14.0);
+                let compact_ov = card_rect.height() < 135.0;
+                let overlay_rect = card_rect.shrink(if compact_ov { 8.0 } else { 14.0 });
                 let mut ov = ui.new_child(
                     egui::UiBuilder::new()
                         .max_rect(overlay_rect)
                         .layout(Layout::top_down(Align::Center)),
                 );
-                let top_pad = ((overlay_rect.height() - 88.0) * 0.5).max(4.0);
+                let top_pad = ((overlay_rect.height() - if compact_ov { 74.0 } else { 88.0 }) * 0.5)
+                    .max(2.0);
                 ov.add_space(top_pad);
                 ov.add(
                     egui::Label::new(
                         RichText::new(&item.title)
-                            .font(font_semibold(12.5))
+                            .font(font_semibold(if compact_ov { 11.5 } else { 12.5 }))
                             .color(Color32::WHITE),
                     )
                     .truncate()
                     .selectable(false),
                 );
-                ov.add_space(6.0);
+                ov.add_space(if compact_ov { 4.0 } else { 6.0 });
                 ov.add(
                     egui::ProgressBar::new(progress.clamp(0.0, 1.0))
-                        .desired_height(7.0)
+                        .desired_height(6.0)
                         .fill(ACCENT_CYAN)
                         .animate(true),
                 );
-                ov.add_space(6.0);
+                ov.add_space(if compact_ov { 4.0 } else { 6.0 });
                 ov.add(
                     egui::Label::new(
                         RichText::new(status)
-                            .font(font_tabular(10.2))
+                            .font(font_tabular(10.0))
                             .color(ACCENT_CYAN),
                     )
                     .truncate()
                     .selectable(false),
                 );
-                ov.add_space(8.0);
+                ov.add_space(if compact_ov { 5.0 } else { 8.0 });
                 let cancel_btn = egui::Button::new(
                     RichText::new("Cancel")
                         .font(font_semibold(11.0))
@@ -10388,7 +10663,9 @@ fn draw_discover_card(
                 } else {
                     0.0
                 };
-                if hover_preview_active {
+                if hover_preview_active
+                    && card_rect.width() >= 8.0 + preview_offset + if is_installed { 136.0 } else { 76.0 }
+                {
                     paint_preview_pulse_badge(
                         ui.painter(),
                         card_rect,
@@ -10521,7 +10798,13 @@ fn draw_discover_card(
                     } else {
                         "Download & Apply"
                     };
-                    let pill_w = if is_installed { 116.0 } else { 150.0 };
+                    let pill_w = if is_active {
+                        128.0
+                    } else if is_installed {
+                        112.0
+                    } else {
+                        150.0
+                    };
                     let pill_y = if hover_preview_playing {
                         card_rect.bottom() - 56.0
                     } else {

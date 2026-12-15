@@ -14,6 +14,10 @@ pub const HOVER_PREVIEW_H: u32 = 216;
 pub const HOVER_TRIGGER_DELAY: Duration = Duration::from_millis(350);
 /// Target hover preview frame pacing (~15 FPS — fluid motion at near-zero CPU/GPU cost).
 const HOVER_FRAME_INTERVAL: Duration = Duration::from_millis(66);
+/// Retry cooldown after a hover preview fails (e.g. transient offline error).
+const HOVER_FAIL_RETRY_TTL: Duration = Duration::from_secs(60);
+/// Cap pending background worker handles waiting to exit.
+const MAX_REAPING_WORKERS: usize = 4;
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HoverPreviewTarget {
@@ -103,7 +107,7 @@ pub struct HoverPreviewController {
     reaping: Vec<JoinHandle<()>>,
     active_texture: Option<TextureHandle>,
     active_playing: bool,
-    failed_keys: std::collections::HashSet<String>,
+    failed_keys: std::collections::HashMap<String, Instant>,
 }
 
 impl Default for HoverPreviewController {
@@ -120,7 +124,7 @@ impl HoverPreviewController {
             reaping: Vec::new(),
             active_texture: None,
             active_playing: false,
-            failed_keys: std::collections::HashSet::new(),
+            failed_keys: std::collections::HashMap::new(),
         }
     }
 
@@ -153,6 +157,12 @@ impl HoverPreviewController {
             }
         }
         self.reap_finished_workers();
+        while self.reaping.len() > MAX_REAPING_WORKERS {
+            let oldest = self.reaping.remove(0);
+            if oldest.is_finished() {
+                let _ = oldest.join();
+            }
+        }
     }
 
     /// Cancel AND synchronously join all preview worker threads so every Media Foundation
@@ -181,11 +191,15 @@ impl HoverPreviewController {
                 }
             }
             Some(target) => {
-                if self.failed_keys.contains(target.key()) {
-                    if self.active.is_some() {
-                        self.cancel_nonblocking();
+                if let Some(&failed_at) = self.failed_keys.get(target.key()) {
+                    if now.saturating_duration_since(failed_at) < HOVER_FAIL_RETRY_TTL {
+                        self.candidate = None;
+                        if self.active.is_some() {
+                            self.cancel_nonblocking();
+                        }
+                        return;
                     }
-                    return;
+                    self.failed_keys.remove(target.key());
                 }
 
                 // If another card is currently playing, cancel it immediately
@@ -265,7 +279,7 @@ impl HoverPreviewController {
 
         if failed {
             if let Some(sess) = &self.active {
-                self.failed_keys.insert(sess.key.clone());
+                self.failed_keys.insert(sess.key.clone(), Instant::now());
             }
             self.cancel_nonblocking();
         }
@@ -361,11 +375,11 @@ fn run_hover_preview_worker(
     let decoder = VideoDecoder::start_with_speed(video_path, 1.0);
     let mut frame_buf = VideoFrameBuffer::default();
     let mut last_seq = 0u64;
-    let mut last_emit = Instant::now() - HOVER_FRAME_INTERVAL;
+    let mut last_emit: Option<Instant> = None;
     let start_t = Instant::now();
 
     while !cancel.load(Ordering::Relaxed) {
-        if last_emit.elapsed() >= HOVER_FRAME_INTERVAL
+        if last_emit.is_none_or(|t| t.elapsed() >= HOVER_FRAME_INTERVAL)
             && decoder.take_if_newer(&mut last_seq, &mut frame_buf)
         {
             let mut rgba = vec![0u8; (HOVER_PREVIEW_W * HOVER_PREVIEW_H * 4) as usize];
@@ -375,7 +389,7 @@ fn run_hover_preview_worker(
                 HOVER_PREVIEW_H,
                 &mut rgba,
             ) {
-                last_emit = Instant::now();
+                last_emit = Some(Instant::now());
                 if tx
                     .send(HoverWorkerEvent::Frame {
                         width: HOVER_PREVIEW_W,
@@ -423,6 +437,18 @@ pub fn scale_video_frame_to_preview_rgba(
         return false;
     }
 
+    // Center-crop cover projection so vertical (9:16) and ultrawide (21:9) videos
+    // preserve exact aspect ratio inside 16:9 hover cards without stretching.
+    let src_aspect = sw as f64 / sh as f64;
+    let dst_aspect = dw as f64 / dh as f64;
+    let (crop_x, crop_y, crop_w, crop_h) = if src_aspect > dst_aspect {
+        let cw = ((sh as f64 * dst_aspect).round() as usize).clamp(1, sw);
+        ((sw - cw) / 2, 0usize, cw, sh)
+    } else {
+        let ch = ((sw as f64 / dst_aspect).round() as usize).clamp(1, sh);
+        (0usize, (sh - ch) / 2, sw, ch)
+    };
+
     match src.format {
         VideoPixelFormat::Bgra => {
             let stride = (src.primary_stride as usize).max(sw * 4);
@@ -430,11 +456,11 @@ pub fn scale_video_frame_to_preview_rgba(
                 return false;
             }
             for dy in 0..dh {
-                let sy = (dy * sh) / dh;
+                let sy = (crop_y + (dy * crop_h) / dh).min(sh - 1);
                 let s_row = sy * stride;
                 let d_row = dy * dw * 4;
                 for dx in 0..dw {
-                    let sx = (dx * sw) / dw;
+                    let sx = (crop_x + (dx * crop_w) / dw).min(sw - 1);
                     let si = s_row + sx * 4;
                     let di = d_row + dx * 4;
                     dst_rgba[di] = src.primary[si + 2];
@@ -456,12 +482,12 @@ pub fn scale_video_frame_to_preview_rgba(
                 return false;
             }
             for dy in 0..dh {
-                let sy = (dy * sh) / dh;
+                let sy = (crop_y + (dy * crop_h) / dh).min(sh - 1);
                 let y_row = sy * y_stride;
                 let uv_row = (sy / 2).min(uv_h - 1) * uv_stride;
                 let d_row = dy * dw * 4;
                 for dx in 0..dw {
-                    let sx = (dx * sw) / dw;
+                    let sx = (crop_x + (dx * crop_w) / dw).min(sw - 1);
                     let y_raw = src.primary[y_row + sx] as i32;
                     let uv_idx = uv_row + (sx / 2).min(uv_w - 1) * 2;
                     let u_raw = src.uv[uv_idx] as i32;
@@ -534,5 +560,39 @@ mod tests {
         };
         assert!(scale_video_frame_to_preview_rgba(&bgra, 16, 9, &mut out));
         assert_eq!(&out[0..4], &[56, 189, 248, 255]);
+
+        // Vertical 9:16 portrait BGRA (top/bottom red bands, middle green band) -> center-crop 16:9
+        // must sample ONLY the middle green band (never squashing the top/bottom red bands in!)
+        let sw = 16usize;
+        let sh = 36usize;
+        let mut portrait = vec![0u8; sw * sh * 4];
+        for y in 0..sh {
+            let (b, g, r) = if (12..24).contains(&y) {
+                (0u8, 240u8, 0u8)
+            } else {
+                (0u8, 0u8, 240u8)
+            };
+            for x in 0..sw {
+                let off = (y * sw + x) * 4;
+                portrait[off..off + 4].copy_from_slice(&[b, g, r, 255]);
+            }
+        }
+        let portrait_fb = VideoFrameBuffer {
+            width: sw as u32,
+            height: sh as u32,
+            format: VideoPixelFormat::Bgra,
+            primary: portrait,
+            primary_stride: (sw * 4) as u32,
+            uv: Vec::new(),
+            uv_width: 0,
+            uv_height: 0,
+            uv_stride: 0,
+            pts_100ns: 0,
+            seq: 3,
+        };
+        let mut out_p = vec![0u8; 16 * 9 * 4];
+        assert!(scale_video_frame_to_preview_rgba(&portrait_fb, 16, 9, &mut out_p));
+        // Top-left pixel of 16:9 center-crop sits inside y=13..22 (pure green, R=0, G=240)
+        assert_eq!(&out_p[0..4], &[0, 240, 0, 255]);
     }
 }

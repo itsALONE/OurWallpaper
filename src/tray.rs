@@ -95,6 +95,7 @@ impl SystemTray {
 
         let tray = TrayIconBuilder::new()
             .with_menu(Box::new(menu))
+            .with_menu_on_left_click(false)
             .with_tooltip("OurWallpaper — Live Wallpaper Engine")
             .with_icon(icon)
             .build()
@@ -135,7 +136,7 @@ impl SystemTray {
             // 1. User videos first (matching Library tab order)
             if !custom_wallpapers.is_empty() {
                 for cw in custom_wallpapers.iter().take(20) {
-                    let label = truncate_menu_label(&cw.name, 40);
+                    let label = escape_win32_menu_label(&truncate_menu_label(&cw.name, 40));
                     let item = CheckMenuItem::new(label, true, cw.id == active_id, None);
                     if self.switch_submenu.append(&item).is_ok() {
                         self.wp_menu_to_id.insert(item.id().clone(), cw.id.clone());
@@ -219,7 +220,8 @@ impl SystemTray {
             }
         }
 
-        let mut queued_open = actions.contains(&TrayAction::OpenUi);
+        let mut queued_open =
+            actions.contains(&TrayAction::OpenUi) || actions.contains(&TrayAction::Exit);
         while let Ok(event) = TrayIconEvent::receiver().try_recv() {
             if let TrayIconEvent::Click {
                 button: MouseButton::Left,
@@ -243,6 +245,16 @@ impl SystemTray {
         }
 
         actions
+    }
+}
+
+/// Win32 `MF_STRING` menu items treat a single `&` as a mnemonic underline prefix;
+/// escape `&` as `&&` so titles like `"Lofi & Rain"` render literally.
+fn escape_win32_menu_label(label: &str) -> String {
+    if label.contains('&') {
+        label.replace('&', "&&")
+    } else {
+        label.to_string()
     }
 }
 
@@ -288,5 +300,12 @@ mod tests {
         assert_eq!(u16::from_le_bytes([ico_bytes[2], ico_bytes[3]]), 1); // type = ICO
         let entry_count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]);
         assert_eq!(entry_count, 7, "Expected 7 resolutions (16..256) in assets/icon.ico");
+    }
+
+    #[test]
+    fn win32_tray_menu_labels_escape_ampersands_literally() {
+        assert_eq!(escape_win32_menu_label("Lofi & Rain"), "Lofi && Rain");
+        assert_eq!(escape_win32_menu_label("A & B & C"), "A && B && C");
+        assert_eq!(escape_win32_menu_label("Starfield Nebula"), "Starfield Nebula");
     }
 }

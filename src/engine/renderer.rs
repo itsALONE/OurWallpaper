@@ -320,13 +320,14 @@ impl Renderer {
             vram_released: false,
         };
 
+        let max_tex_dim = renderer.device.limits().max_texture_dimension_2d.max(256);
         for (win, name, surface) in raw_surfaces {
             let surf_config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: surface_format,
                 color_space: wgpu::SurfaceColorSpace::Auto,
-                width: win.width.max(1),
-                height: win.height.max(1),
+                width: win.width.clamp(1, max_tex_dim),
+                height: win.height.clamp(1, max_tex_dim),
                 present_mode,
                 desired_maximum_frame_latency: 1,
                 alpha_mode,
@@ -460,16 +461,28 @@ impl Renderer {
 
             // If replacing an active WebView2 host with another WebView2 host, tear down the old
             // WebView2 controller first and pump COM STA messages so two child WebViews never fight.
+            let mut replaced_web_with_fallback = false;
             if was_web
                 && matches!(resolved.source, WallpaperSource::Web3D { .. })
                 && let Ok(fallback) = resolve_wallpaper(crate::config::DEFAULT_WALLPAPER_ID, config)
                 && let Ok(placeholder) = self.build_surface_content(&fallback, &win, &mon_name)
             {
                 self.surfaces[idx].content = placeholder;
+                self.surfaces[idx].wallpaper_id = fallback.id;
+                replaced_web_with_fallback = true;
                 crate::platform::win32_desktop::pump_win32_messages();
             }
 
-            let content = self.build_surface_content(&resolved, &win, &mon_name)?;
+            let content = match self.build_surface_content(&resolved, &win, &mon_name) {
+                Ok(c) => c,
+                Err(err) => {
+                    if replaced_web_with_fallback {
+                        win.set_visible(true);
+                        let _ = win.ensure_visible_behind_icons(&self.host);
+                    }
+                    return Err(err);
+                }
+            };
             let is_web = matches!(content, SurfaceContent::Web3D(_));
             // Drop any previous WebView2 host BEFORE showing the wgpu window (zero flicker / zombie WebView2).
             self.surfaces[idx].content = content;
@@ -497,7 +510,13 @@ impl Renderer {
         scaling: VideoScaling,
         brightness: f32,
     ) {
-        if self.vram_released || frame.width == 0 || frame.height == 0 {
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(256);
+        if self.vram_released
+            || frame.width == 0
+            || frame.height == 0
+            || frame.width > max_dim
+            || frame.height > max_dim
+        {
             return;
         }
         let Some(surf) = self.surfaces.get_mut(surface_idx) else {
@@ -604,6 +623,7 @@ impl Renderer {
             return Ok(());
         }
         let t0 = Instant::now();
+        let mut first_err: Option<anyhow::Error> = None;
         for idx in 0..self.surfaces.len() {
             let w = self.surfaces[idx].config.width;
             let h = self.surfaces[idx].config.height;
@@ -612,24 +632,45 @@ impl Renderer {
                 _ => None,
             };
             if let Some(compiled) = compiled_clone {
-                let pipe = self.compile_shader_pipeline(&compiled)?;
-                if let SurfaceContent::Shader(ss) = &mut self.surfaces[idx].content {
-                    ss.pipeline = Some(pipe);
+                match self.compile_shader_pipeline(&compiled) {
+                    Ok(pipe) => {
+                        if let SurfaceContent::Shader(ss) = &mut self.surfaces[idx].content {
+                            ss.pipeline = Some(pipe);
+                        }
+                    }
+                    Err(err) => {
+                        log::warn!("Failed to rebuild shader pipeline on resume: {err}");
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
                 continue;
             }
             match &mut self.surfaces[idx].content {
                 SurfaceContent::Scene3D(s3d) => {
-                    s3d.reload_if_released(
+                    if let Err(err) = s3d.reload_if_released(
                         &self.device,
                         &self.queue,
                         &self.scene3d_pipelines,
                         w,
                         h,
-                    )?;
+                    ) {
+                        log::warn!("Failed to reload 3D scene on resume: {err}");
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
                 SurfaceContent::Parallax3D(par) => {
-                    par.reload_if_released(&self.device, &self.queue, &self.parallax_pipelines)?;
+                    if let Err(err) =
+                        par.reload_if_released(&self.device, &self.queue, &self.parallax_pipelines)
+                    {
+                        log::warn!("Failed to reload 2.5D parallax scene on resume: {err}");
+                        if first_err.is_none() {
+                            first_err = Some(err);
+                        }
+                    }
                 }
                 SurfaceContent::Web3D(wv) => {
                     wv.set_paused(false, false);
@@ -643,6 +684,9 @@ impl Renderer {
             "Resumed GPU pipelines from VRAM pause in {:.1} ms",
             t0.elapsed().as_secs_f64() * 1000.0
         );
+        if let Some(err) = first_err {
+            return Err(err);
+        }
         Ok(())
     }
 
@@ -692,20 +736,25 @@ impl Renderer {
             if is_mon_paused {
                 continue;
             }
-            // Never acquire or present an empty clear frame for a Video surface before its first
-            // decoded frame is uploaded — keeps the previous valid swapchain image visible with zero black flash.
-            if let SurfaceContent::Video(vs) = &surf.content
-                && (!vs.has_frame || vs.bind_group.is_none())
-            {
+            // Never acquire or present an uninitialized swapchain frame when content has nothing to draw.
+            let content_ready = match &surf.content {
+                SurfaceContent::Video(vs) => vs.has_frame && vs.bind_group.is_some(),
+                SurfaceContent::Shader(ss) => ss.pipeline.is_some(),
+                SurfaceContent::Scene3D(s3d) => s3d.has_meshes(),
+                SurfaceContent::Parallax3D(par) => par.has_layers(),
+                SurfaceContent::Web3D(_) => false,
+            };
+            if !content_ready {
                 continue;
             }
+            let max_tex_dim = self.device.limits().max_texture_dimension_2d.max(256);
             let frame = match surf.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(tex)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
                 wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                     let (cw, ch) = surf.window.current_client_size();
-                    surf.config.width = cw.max(1);
-                    surf.config.height = ch.max(1);
+                    surf.config.width = cw.clamp(1, max_tex_dim);
+                    surf.config.height = ch.clamp(1, max_tex_dim);
                     surf.surface.configure(&self.device, &surf.config);
                     // Immediately re-acquire and draw on the same frame so DXGI reconfiguration
                     // never drops a visible frame or exposes background pixels.

@@ -6,7 +6,7 @@ use raw_window_handle::{
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, STILL_ACTIVE,
@@ -29,8 +29,8 @@ use windows::Win32::System::ProcessStatus::{
     EmptyWorkingSet, GetProcessMemoryInfo, PROCESS_MEMORY_COUNTERS_EX,
 };
 use windows::Win32::System::Threading::{
-    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetExitCodeProcess, GetGuiResources,
-    GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess,
+    GetGuiResources, GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -54,15 +54,17 @@ use windows::Win32::UI::WindowsAndMessaging::{
 use windows::core::{BOOL, PCWSTR, w};
 
 const WINDOW_CLASS_NAME: PCWSTR = w!("OurWallpaperSurfaceHost");
+const SHELL_LISTENER_CLASS_NAME: PCWSTR = w!("OurWallpaperShellListener");
 const WM_SPAWN_WORKERW: u32 = 0x052C;
 
 static CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
+static SHELL_CLASS_REGISTERED: OnceLock<bool> = OnceLock::new();
 static TASKBAR_CREATED_MSG: OnceLock<u32> = OnceLock::new();
 static DESKTOP_REATTACH_SIGNAL: AtomicBool = AtomicBool::new(false);
-static TRAY_REBUILD_SIGNAL: AtomicBool = AtomicBool::new(false);
 static TRACKED_WINDOWS: Mutex<Vec<isize>> = Mutex::new(Vec::new());
 static SHUTDOWN_REQUESTED: AtomicBool = AtomicBool::new(false);
 static CLEANED_UP: AtomicBool = AtomicBool::new(false);
+static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 /// Set while OurWallpaper itself intentionally calls `ShowWindow`/`SetWindowPos`/`DestroyWindow`
 /// so `WM_WINDOWPOSCHANGING` allows our own visibility transitions while blocking external shell
 /// reshuffles from unexpectedly hiding `OurWallpaperSurfaceHost`.
@@ -163,6 +165,11 @@ pub fn monitor_topology_signature(monitors: &[MonitorDesc]) -> Vec<(String, i32,
 }
 
 impl WallpaperWindow {
+    /// Returns `true` if the underlying Win32 HWND is still valid.
+    pub fn is_alive(&self) -> bool {
+        unsafe { IsWindow(Some(self.hwnd)).as_bool() }
+    }
+
     /// Show or hide this desktop-attached wallpaper surface cleanly without activating it.
     pub fn set_visible(&self, visible: bool) {
         unsafe {
@@ -327,9 +334,11 @@ impl Drop for WallpaperWindow {
     fn drop(&mut self) {
         let raw = self.hwnd.0 as isize;
         if raw != 0 {
-            if let Ok(mut list) = TRACKED_WINDOWS.lock() {
-                list.retain(|&h| h != raw);
-            }
+            let mut list = TRACKED_WINDOWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            list.retain(|&h| h != raw);
+            drop(list);
             unsafe {
                 if IsWindow(Some(self.hwnd)).as_bool() {
                     ALLOW_INTERNAL_HIDE.store(true, Ordering::SeqCst);
@@ -438,20 +447,43 @@ pub fn request_shutdown() {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
 }
 
-unsafe extern "system" fn console_ctrl_handler(_ctrl_type: u32) -> BOOL {
+unsafe extern "system" fn console_ctrl_handler(ctrl_type: u32) -> BOOL {
     SHUTDOWN_REQUESTED.store(true, Ordering::SeqCst);
+    // CTRL_CLOSE_EVENT (2), CTRL_LOGOFF_EVENT (5), CTRL_SHUTDOWN_EVENT (6):
+    // Windows terminates the process as soon as this handler returns, so give the main daemon
+    // loop a short window to finish destroying surfaces and restoring the native wallpaper.
+    if matches!(ctrl_type, 2 | 5 | 6) {
+        for _ in 0..100 {
+            if CLEANED_UP.load(Ordering::SeqCst) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(25));
+        }
+    }
     BOOL(1)
 }
 
 /// Install Ctrl+C / console close handler and panic hook so desktop wallpaper is ALWAYS restored cleanly.
 pub fn install_safety_hooks() {
+    let tid = unsafe { GetCurrentThreadId() };
+    MAIN_THREAD_ID.store(tid, Ordering::SeqCst);
     unsafe {
         let _ = SetConsoleCtrlHandler(Some(console_ctrl_handler), true);
     }
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        log::error!("OurWallpaper panic detected: {info}. Cleaning up desktop windows...");
-        cleanup_desktop_and_restore_wallpaper();
+        let cur_tid = unsafe { GetCurrentThreadId() };
+        let main_tid = MAIN_THREAD_ID.load(Ordering::SeqCst);
+        if main_tid == 0 || cur_tid == main_tid {
+            log::error!(
+                "OurWallpaper main-thread panic detected: {info}. Cleaning up desktop windows..."
+            );
+            cleanup_desktop_and_restore_wallpaper();
+        } else {
+            log::error!(
+                "OurWallpaper worker-thread panic detected (tid={cur_tid}): {info}"
+            );
+        }
         prev(info);
     }));
 }
@@ -462,10 +494,11 @@ pub fn cleanup_desktop_and_restore_wallpaper() {
         return;
     }
 
-    let hwnds: Vec<isize> = if let Ok(mut list) = TRACKED_WINDOWS.lock() {
+    let hwnds: Vec<isize> = {
+        let mut list = TRACKED_WINDOWS
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
         std::mem::take(&mut *list)
-    } else {
-        Vec::new()
     };
 
     unsafe {
@@ -811,13 +844,81 @@ pub fn take_desktop_reattach_signal() -> bool {
     DESKTOP_REATTACH_SIGNAL.swap(false, Ordering::AcqRel)
 }
 
-/// Consume a `TaskbarCreated` (`explorer.exe` restart) signal requesting System Tray reconstruction.
-pub fn take_tray_rebuild_signal() -> bool {
-    TRAY_REBUILD_SIGNAL.swap(false, Ordering::AcqRel)
-}
-
 fn taskbar_created_msg() -> u32 {
     *TASKBAR_CREATED_MSG.get_or_init(|| unsafe { RegisterWindowMessageW(w!("TaskbarCreated")) })
+}
+
+/// Hidden top-level (`WS_POPUP`) listener window so Windows shell broadcasts (`WM_DISPLAYCHANGE`,
+/// `WM_DPICHANGED`, and `TaskbarCreated`) are reliably delivered to the daemon process.
+/// Child windows parented under `WorkerW` do not reliably receive top-level broadcasts.
+pub struct ShellEventListener {
+    hwnd: HWND,
+}
+
+impl ShellEventListener {
+    pub fn new() -> Result<Self> {
+        unsafe {
+            let hmodule = GetModuleHandleW(None).context("GetModuleHandleW failed")?;
+            let hinstance = HINSTANCE(hmodule.0);
+            // Prime registered TaskbarCreated message before window creation.
+            let _ = taskbar_created_msg();
+            SHELL_CLASS_REGISTERED.get_or_init(|| {
+                let wc = WNDCLASSEXW {
+                    cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
+                    lpfnWndProc: Some(shell_listener_wnd_proc),
+                    hInstance: hinstance,
+                    lpszClassName: SHELL_LISTENER_CLASS_NAME,
+                    ..Default::default()
+                };
+                let _ = RegisterClassExW(&wc);
+                true
+            });
+            let hwnd = CreateWindowExW(
+                WS_EX_NOACTIVATE | WS_EX_TOOLWINDOW,
+                SHELL_LISTENER_CLASS_NAME,
+                w!("OurWallpaper Shell Listener"),
+                WS_POPUP,
+                -32000,
+                -32000,
+                0,
+                0,
+                None,
+                None,
+                Some(hinstance),
+                None,
+            )
+            .context("CreateWindowExW failed for shell event listener")?;
+            Ok(Self { hwnd })
+        }
+    }
+}
+
+impl Drop for ShellEventListener {
+    fn drop(&mut self) {
+        if !self.hwnd.is_invalid() {
+            unsafe {
+                if IsWindow(Some(self.hwnd)).as_bool() {
+                    let _ = DestroyWindow(self.hwnd);
+                }
+            }
+        }
+    }
+}
+
+unsafe extern "system" fn shell_listener_wnd_proc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let tb_msg = taskbar_created_msg();
+    if tb_msg != 0 && msg == tb_msg {
+        DESKTOP_REATTACH_SIGNAL.store(true, Ordering::Release);
+    }
+    if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+        DESKTOP_REATTACH_SIGNAL.store(true, Ordering::Release);
+    }
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
 /// Apply native Windows 11 dark immersive titlebar (`DWMWA_USE_IMMERSIVE_DARK_MODE`) and
@@ -875,7 +976,6 @@ unsafe extern "system" fn wallpaper_wnd_proc(
     let tb_msg = taskbar_created_msg();
     if tb_msg != 0 && msg == tb_msg {
         DESKTOP_REATTACH_SIGNAL.store(true, Ordering::Release);
-        TRAY_REBUILD_SIGNAL.store(true, Ordering::Release);
     }
     match msg {
         WM_ERASEBKGND => LRESULT(1), // Prevent GDI background flicker; wgpu owns every pixel.
@@ -973,6 +1073,17 @@ pub fn create_wallpaper_window(
         let child_style = (WS_CHILD | WS_VISIBLE | WS_CLIPSIBLINGS).0 as isize;
         let _ = SetWindowLongPtrW(hwnd, GWL_STYLE, child_style);
 
+        // Verify attachment AFTER setting `WS_CHILD` (`GetParent` returns owner=NULL for `WS_POPUP`).
+        if GetParent(hwnd).ok() != Some(host.parent_hwnd) {
+            ALLOW_INTERNAL_HIDE.store(true, Ordering::SeqCst);
+            let _ = DestroyWindow(hwnd);
+            ALLOW_INTERNAL_HIDE.store(false, Ordering::SeqCst);
+            bail!(
+                "SetParent into desktop host {:?} did not attach (desktop host may have restarted)",
+                host.parent_hwnd.0
+            );
+        }
+
         // Preserve layered check compatibility on Win11 24H2+ raised desktop if parent is layered.
         let mut final_ex = ex_style;
         if host.mode == DesktopAttachMode::Win11RaisedDesktop24H2 && host.parent_is_layered {
@@ -1019,7 +1130,10 @@ pub fn create_wallpaper_window(
 
         let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
-        if let Ok(mut list) = TRACKED_WINDOWS.lock() {
+        {
+            let mut list = TRACKED_WINDOWS
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
             list.push(hwnd.0 as isize);
         }
 

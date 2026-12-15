@@ -534,7 +534,7 @@ impl AppConfig {
         let retired_mons: Vec<String> = self
             .per_monitor_wallpapers
             .iter()
-            .filter(|(_, v)| RETIRED_BUILTIN_IDS.contains(&v.as_str()))
+            .filter(|(_, v)| v.trim().is_empty() || RETIRED_BUILTIN_IDS.contains(&v.as_str()))
             .map(|(k, _)| k.clone())
             .collect();
         for mon in retired_mons {
@@ -619,7 +619,9 @@ impl AppConfig {
                         path.display()
                     );
                     backup_corrupt_config(path);
-                    Self::default()
+                    let cfg = Self::default();
+                    let _ = cfg.save_to_path(path);
+                    cfg
                 }
             },
             Err(err) => {
@@ -628,7 +630,9 @@ impl AppConfig {
                     path.display()
                 );
                 backup_corrupt_config(path);
-                Self::default()
+                let cfg = Self::default();
+                let _ = cfg.save_to_path(path);
+                cfg
             }
         }
     }
@@ -659,7 +663,6 @@ impl AppConfig {
             .map(|mb| mb.saturating_mul(1024 * 1024))
     }
 
-    /// Return `(video_file_count, total_bytes)` for all supported video files in the active wallpapers folder.
     /// Rename a custom wallpaper entry in-place with safe whitespace/control-char sanitization.
     pub fn rename_custom_wallpaper(&mut self, id: &str, new_name: &str) -> Result<String, String> {
         let clean: String = new_name
@@ -830,16 +833,24 @@ impl AppConfig {
     /// files outside `old_dir`), falls back active selections to `starfield_nebula` if pruned,
     /// and registers wallpapers inside `new_dir`.
     pub fn switch_wallpapers_dir(&mut self, old_dir: &Path, new_dir: &Path) -> bool {
-        let old_key = normalize_path_key(&old_dir.to_string_lossy());
-        let new_key = normalize_path_key(&new_dir.to_string_lossy());
+        let old_key = normalize_dir_key(&old_dir.to_string_lossy());
+        let new_key = normalize_dir_key(&new_dir.to_string_lossy());
         let mut changed = false;
 
         if !old_key.is_empty() && old_key != new_key {
-            let old_prefix = format!("{}\\", old_key.trim_end_matches('\\'));
+            let old_prefix = format!("{old_key}\\");
+            let new_prefix = if new_key.is_empty() {
+                None
+            } else {
+                Some(format!("{new_key}\\"))
+            };
             let mut removed_ids = HashSet::new();
             self.custom_wallpapers.retain(|cw| {
-                let p_key = normalize_path_key(&cw.path);
-                let in_old = p_key.starts_with(&old_prefix);
+                let p_key = normalize_dir_key(&cw.path);
+                let in_old = p_key.starts_with(&old_prefix)
+                    && !new_prefix
+                        .as_deref()
+                        .is_some_and(|np| p_key.starts_with(np));
                 if in_old {
                     removed_ids.insert(cw.id.clone());
                     changed = true;
@@ -1123,6 +1134,20 @@ pub fn normalize_path_key(path: &str) -> String {
     path.trim().replace('/', "\\").to_lowercase()
 }
 
+/// Normalize a path key for directory containment comparisons: strips Windows `\\?\` verbatim
+/// prefix, normalizes slashes, lowercases, and strips trailing backslashes.
+pub fn normalize_dir_key(path: &str) -> String {
+    let norm = normalize_path_key(path);
+    let stripped = if let Some(unc) = norm.strip_prefix("\\\\?\\unc\\") {
+        format!("\\\\{unc}")
+    } else if let Some(rest) = norm.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        norm
+    };
+    stripped.trim_end_matches('\\').to_string()
+}
+
 /// Returns `true` if `stem` (case-insensitive, ignoring any `.ext` suffix) matches a reserved
 /// Windows DOS device name (`CON`, `PRN`, `AUX`, `NUL`, `COM1`..`COM9`, `LPT1`..`LPT9`).
 pub fn is_reserved_windows_device_name(stem: &str) -> bool {
@@ -1337,10 +1362,15 @@ pub fn deterministic_file_wallpaper_id(path: &str) -> String {
 }
 
 fn friendly_name_from_path(path: &Path) -> String {
-    let raw = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("Video Wallpaper");
+    let raw = if path.is_dir() {
+        path.file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Wallpaper")
+    } else {
+        path.file_stem()
+            .and_then(|s| s.to_str())
+            .unwrap_or("Wallpaper")
+    };
     // Trim trailing `[video_id]` suffix produced by URL downloads when syncing from disk.
     let without_id = if let Some(idx) = raw.rfind(" [")
         && raw.ends_with(']')
@@ -1356,7 +1386,7 @@ fn friendly_name_from_path(path: &Path) -> String {
         .collect::<Vec<_>>()
         .join(" ");
     if cleaned.is_empty() {
-        "Video Wallpaper".to_string()
+        "Wallpaper".to_string()
     } else {
         cleaned
     }
@@ -1878,5 +1908,43 @@ mod tests {
         assert!(zero_cap.sanitize_and_migrate());
         assert_eq!(zero_cap.max_download_size_mb, None);
         assert_eq!(zero_cap.max_download_size_bytes(), None);
+    }
+
+    #[test]
+    fn dir_switching_and_dot_dir_names_are_handled_safely() {
+        let root = std::env::temp_dir().join(format!(
+            "ourwallpaper_cfg_dir_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        let child = root.join("child_folder");
+        let dot_scene = child.join("Three.js Ocean");
+        std::fs::create_dir_all(&dot_scene).unwrap();
+        std::fs::write(dot_scene.join("index.html"), "<html></html>").unwrap();
+
+        // Directory names containing dots must NOT be truncated at the dot!
+        assert_eq!(friendly_name_from_path(&dot_scene), "Three.js Ocean");
+
+        // Switching from a parent folder to a child folder must preserve wallpapers inside the child
+        let mut cfg = AppConfig::default();
+        cfg.custom_wallpapers.push(CustomWallpaper {
+            id: "wp_child".to_string(),
+            name: "Three.js Ocean".to_string(),
+            kind: CustomWallpaperKind::Web3D,
+            path: dot_scene.join("index.html").to_string_lossy().to_string(),
+            description: "3D WebGL Scene".to_string(),
+            video_width: None,
+            video_height: None,
+            video_fps: None,
+            file_size_bytes: None,
+        });
+        let old_with_slash = PathBuf::from(format!("{}\\", root.display()));
+        cfg.switch_wallpapers_dir(&old_with_slash, &child);
+        assert!(
+            cfg.custom_wallpapers.iter().any(|w| w.id == "wp_child"),
+            "Wallpapers inside new child folder must not be pruned when switching from parent"
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

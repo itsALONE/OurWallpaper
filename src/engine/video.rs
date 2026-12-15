@@ -276,7 +276,7 @@ impl PtsPacer {
         self.last_effective_pts_100ns = effective_pts_100ns;
 
         let base = self.base_pts_100ns.unwrap_or(effective_pts_100ns);
-        let rel_secs = ((effective_pts_100ns - base).max(0) as f64) / 10_000_000.0;
+        let rel_secs = (effective_pts_100ns.saturating_sub(base).max(0) as f64) / 10_000_000.0;
         let wall_offset = Duration::from_secs_f64((rel_secs / self.speed).max(0.0));
         let target_instant = self.playback_start + wall_offset;
 
@@ -338,7 +338,12 @@ impl VideoDecoder {
     }
 
     pub fn start_with_speed(path: String, speed: f32) -> Self {
-        let clamped_x1000 = ((speed.clamp(0.25, 2.0) * 1000.0).round() as u32).clamp(250, 2000);
+        let safe_speed = if speed.is_finite() {
+            speed.clamp(0.25, 2.0)
+        } else {
+            1.0
+        };
+        let clamped_x1000 = ((safe_speed * 1000.0).round() as u32).clamp(250, 2000);
         let shared = Arc::new(SharedVideoState {
             latest_frame: Mutex::new(VideoFrameBuffer::default()),
             last_error: Mutex::new(None),
@@ -370,7 +375,12 @@ impl VideoDecoder {
     }
 
     pub fn set_playback_speed(&self, speed: f32) {
-        let clamped_x1000 = ((speed.clamp(0.25, 2.0) * 1000.0).round() as u32).clamp(250, 2000);
+        let safe_speed = if speed.is_finite() {
+            speed.clamp(0.25, 2.0)
+        } else {
+            1.0
+        };
+        let clamped_x1000 = ((safe_speed * 1000.0).round() as u32).clamp(250, 2000);
         let prev = self.shared.speed_x1000.swap(clamped_x1000, Ordering::SeqCst);
         if prev != clamped_x1000 {
             self.shared.speed_gen.fetch_add(1, Ordering::SeqCst);
@@ -444,8 +454,12 @@ impl ComMfGuard {
         unsafe {
             let com_hr = CoInitializeEx(None, COINIT_MULTITHREADED);
             let com_ok = com_hr.is_ok();
-            MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET)
-                .context("Media Foundation MFStartup failed")?;
+            if let Err(err) = MFStartup(MF_VERSION, MFSTARTUP_NOSOCKET) {
+                if com_ok {
+                    CoUninitialize();
+                }
+                return Err(err).context("Media Foundation MFStartup failed");
+            }
             Ok(Self {
                 com_ok,
                 mf_ok: true,
@@ -631,15 +645,15 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
 
             // Guard against 100% CPU infinite EOS spin on non-seekable or 0-frame corrupt containers.
             if !seek_ok || consecutive_eos >= 3 {
+                if consecutive_eos >= 4 {
+                    set_video_error(
+                        shared,
+                        format!("Video file '{}' produced no playable frames on loop", path),
+                    );
+                    return;
+                }
                 if let Ok(reopened) = open_mf_reader(path) {
                     opened = reopened;
-                    if consecutive_eos >= 4 {
-                        set_video_error(
-                            shared,
-                            format!("Video file '{}' produced no playable frames on loop", path),
-                        );
-                        std::thread::sleep(Duration::from_millis(250));
-                    }
                 } else {
                     set_video_error(
                         shared,
@@ -662,7 +676,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                 PacerAction::Present {
                     target_instant,
                     effective_pts_100ns,
-                    wall_offset,
+                    mut wall_offset,
                 } => {
                     if extract_sample_to_aligned_planes(&sample, &opened, &mut work_buf).is_ok() {
                         sleep_until_or_interrupt(
@@ -675,6 +689,14 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                             || shared.paused.load(Ordering::Relaxed)
                         {
                             continue;
+                        }
+                        // If playback speed changed mid-sleep, re-anchor pacer cleanly instead of burst fast-forwarding.
+                        let cur_gen = shared.speed_gen.load(Ordering::Relaxed);
+                        if cur_gen != gen_before_sleep {
+                            let new_speed =
+                                (shared.speed_x1000.load(Ordering::Relaxed) as f64) / 1000.0;
+                            pacer.set_speed(new_speed, Instant::now());
+                            wall_offset = Duration::ZERO;
                         }
 
                         seq = seq.wrapping_add(1);
@@ -792,7 +814,7 @@ fn try_open_mf_reader(
             .context("Video stream missing MF_MT_FRAME_SIZE")?;
         let surface_w = (frame_size >> 32) as u32;
         let surface_h = (frame_size & 0xFFFF_FFFF) as u32;
-        if surface_w == 0 || surface_h == 0 {
+        if surface_w == 0 || surface_h == 0 || surface_w > 16384 || surface_h > 16384 {
             bail!("Invalid video dimensions {surface_w}x{surface_h}");
         }
         let (width, height) = parse_display_aperture(&current_type)
@@ -966,8 +988,16 @@ fn copy_nv12_to_aligned_planes(
         h
     };
 
-    let uv_base = src_stride * y_plane_rows;
-    if uv_base + src_stride * min_uv_rows > src.len() {
+    let Some(uv_base) = src_stride.checked_mul(y_plane_rows) else {
+        bail!("NV12 Y plane offset overflow");
+    };
+    let Some(uv_min_bytes) = src_stride.checked_mul(min_uv_rows) else {
+        bail!("NV12 UV plane size overflow");
+    };
+    let Some(min_total) = uv_base.checked_add(uv_min_bytes) else {
+        bail!("NV12 total buffer size overflow");
+    };
+    if min_total > src.len() {
         bail!("NV12 UV plane exceeds buffer bounds");
     }
 
@@ -1218,8 +1248,16 @@ pub fn convert_nv12_to_bgra_bt709_with_surface(
         h
     };
 
-    let uv_base = src_stride * y_plane_rows;
-    if uv_base + src_stride * min_uv_rows > src.len() {
+    let Some(uv_base) = src_stride.checked_mul(y_plane_rows) else {
+        bail!("NV12 Y plane offset overflow");
+    };
+    let Some(uv_min_bytes) = src_stride.checked_mul(min_uv_rows) else {
+        bail!("NV12 UV plane size overflow");
+    };
+    let Some(min_total) = uv_base.checked_add(uv_min_bytes) else {
+        bail!("NV12 total buffer size overflow");
+    };
+    if min_total > src.len() {
         bail!("NV12 UV plane exceeds buffer bounds");
     }
 
@@ -1302,7 +1340,7 @@ fn refresh_reader_metrics(opened: &mut OpenedReader, stream_index: u32) {
             if let Ok(frame_size) = current_type.GetUINT64(&MF_MT_FRAME_SIZE) {
                 let sw = (frame_size >> 32) as u32;
                 let sh = (frame_size & 0xFFFF_FFFF) as u32;
-                if sw > 0 && sh > 0 {
+                if sw > 0 && sh > 0 && sw <= 16384 && sh <= 16384 {
                     opened.surface_height = sh;
                     if let Some((aw, ah)) = parse_display_aperture(&current_type) {
                         opened.width = aw.min(sw);

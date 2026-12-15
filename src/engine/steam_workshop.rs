@@ -18,8 +18,10 @@ use std::time::{Duration, Instant};
 static COPY_PART_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_ZIP_ENTRIES: usize = 2_000;
 const MAX_ZIP_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
-const MAX_FS_RECURSION_DEPTH: usize = 12;
+const MAX_PKG_ENTRIES: usize = 10_000;
+const APP_USER_AGENT: &str = concat!("OurWallpaper/", env!("CARGO_PKG_VERSION"), " (Windows)");
 
+const MAX_FS_RECURSION_DEPTH: usize = 12;
 const STEAM_API_FILE_DETAILS_URL: &str =
     "https://api.steampowered.com/ISteamRemoteStorage/GetPublishedFileDetails/v1/";
 const MIN_VIDEO_BYTES: u64 = 4_096;
@@ -151,9 +153,9 @@ fn extract_resolution_from_tags(tags: &[String]) -> Option<String> {
     for tag in tags {
         let t = tag.trim();
         let lower = t.to_ascii_lowercase();
-        // Match patterns like `3840 x 2160`, `1920x1080`, `Dual 3840 x 1080`
-        if let Some(x_idx) = lower.find('x') {
-            let left_digits: String = lower[..x_idx]
+        // Scan all 'x'/'×' delimiters so prefixes like `Xbox 3840x2160` still match cleanly.
+        for (idx, sep) in lower.match_indices(['x', '×']) {
+            let left_digits: String = lower[..idx]
                 .trim_end()
                 .chars()
                 .rev()
@@ -162,7 +164,7 @@ fn extract_resolution_from_tags(tags: &[String]) -> Option<String> {
                 .chars()
                 .rev()
                 .collect();
-            let right_digits: String = lower[x_idx + 1..]
+            let right_digits: String = lower[idx + sep.len()..]
                 .trim_start()
                 .chars()
                 .take_while(|c| c.is_ascii_digit())
@@ -280,10 +282,7 @@ pub fn parse_workshop_details_json(
         .and_then(|v| v.as_str())
         .unwrap_or("");
 
-    let has_video_tag = tags.iter().any(|t| {
-        let lower = t.to_ascii_lowercase();
-        lower == "video" || lower.contains("video")
-    });
+    let has_video_tag = tags.iter().any(|t| t.eq_ignore_ascii_case("video"));
     let has_web_tag = tags
         .iter()
         .any(|t| t.eq_ignore_ascii_case("web"));
@@ -331,7 +330,7 @@ pub fn fetch_workshop_details(
 
     let mut resp = agent
         .post(STEAM_API_FILE_DETAILS_URL)
-        .header("User-Agent", "OurWallpaper/0.1 (Windows)")
+        .header("User-Agent", APP_USER_AGENT)
         .header("Content-Type", "application/x-www-form-urlencoded")
         .send(body)
         .context("Unable to reach Steam Workshop. Please check your internet connection.")?;
@@ -401,16 +400,17 @@ fn stream_download_file<F>(
     url: &str,
     dest: &Path,
     hint_total_bytes: u64,
+    max_bytes: Option<u64>,
     cancel: &AtomicBool,
     mut on_progress: F,
 ) -> Result<bool>
 where
     F: FnMut(u64, u64, f64),
 {
-    let agent = build_http_agent(60);
+    let agent = build_http_agent(1);
     let mut response = agent
         .get(url)
-        .header("User-Agent", "OurWallpaper/0.1 (Windows)")
+        .header("User-Agent", APP_USER_AGENT)
         .call()
         .context("Unable to connect to download server.")?;
 
@@ -422,6 +422,16 @@ where
         .filter(|&n| n > 0)
         .unwrap_or(hint_total_bytes);
 
+    if let Some(limit_bytes) = max_bytes
+        && total_bytes > limit_bytes
+    {
+        let actual_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        let limit_mb = limit_bytes / (1024 * 1024);
+        bail!(
+            "This Steam Workshop item ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
+        );
+    }
+
     let mut reader = response.body_mut().as_reader();
     let mut file = std::fs::File::create(dest)
         .with_context(|| format!("Failed to create {}", dest.display()))?;
@@ -429,7 +439,8 @@ where
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded = 0u64;
     let started = Instant::now();
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_emit: Option<Instant> = None;
+    let mut timeouts = 0u32;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -438,19 +449,59 @@ where
             return Ok(false);
         }
 
-        let n = reader
-            .read(&mut buf)
-            .context("Connection interrupted during download.")?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => {
+                timeouts = 0;
+                n
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if cancel.load(Ordering::Relaxed) {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest);
+                    return Ok(false);
+                }
+                timeouts += 1;
+                if timeouts >= 45 {
+                    drop(file);
+                    let _ = std::fs::remove_file(dest);
+                    bail!("Connection timed out during download.");
+                }
+                continue;
+            }
+            Err(err) => {
+                drop(file);
+                let _ = std::fs::remove_file(dest);
+                log::warn!("Steam Workshop stream read error: {err}");
+                bail!("Connection interrupted during download.");
+            }
+        };
         if n == 0 {
             break;
         }
-        file.write_all(&buf[..n])?;
         downloaded += n as u64;
+        if let Some(limit_bytes) = max_bytes
+            && downloaded > limit_bytes
+        {
+            drop(file);
+            let _ = std::fs::remove_file(dest);
+            let limit_mb = limit_bytes / (1024 * 1024);
+            bail!(
+                "Steam Workshop download exceeded your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
+            );
+        }
+        file.write_all(&buf[..n])?;
 
-        if last_emit.elapsed() >= Duration::from_millis(80) {
+        if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(80)) {
             let elapsed = started.elapsed().as_secs_f64().max(0.05);
             on_progress(downloaded, total_bytes, downloaded as f64 / elapsed);
-            last_emit = Instant::now();
+            last_emit = Some(Instant::now());
         }
     }
 
@@ -1025,7 +1076,7 @@ pub fn extract_assets_from_pkg_reader<R: Read + Seek>(
     }
 
     let entry_count = read_u32_le(reader)? as usize;
-    if entry_count > 100_000 {
+    if entry_count > MAX_PKG_ENTRIES {
         bail!("Package entry count ({entry_count}) exceeds safety limit");
     }
 
@@ -1052,6 +1103,7 @@ pub fn extract_assets_from_pkg_reader<R: Read + Seek>(
     });
 
     let mut assets = ExtractedPkgAssets::default();
+    let mut total_written = 0u64;
 
     for entry in &entries {
         if entry.size == 0 {
@@ -1090,10 +1142,17 @@ pub fn extract_assets_from_pkg_reader<R: Read + Seek>(
         reader.seek(SeekFrom::Start(abs_start))?;
 
         if is_tex {
+            if total_written.saturating_add(entry.size) > MAX_ZIP_EXTRACTED_BYTES {
+                bail!("Package extracted size exceeded 512 MB safety limit");
+            }
             let mut raw = vec![0u8; entry.size as usize];
             if reader.read_exact(&mut raw).is_ok()
                 && let Some((ext, img_bytes)) = extract_embedded_image_from_tex(&raw)
             {
+                total_written = total_written.saturating_add(img_bytes.len() as u64);
+                if total_written > MAX_ZIP_EXTRACTED_BYTES {
+                    bail!("Package extracted size exceeded 512 MB safety limit");
+                }
                 let mut rel = sanitize_pkg_relative_path(&entry.name);
                 rel.set_extension(ext);
                 let dest = out_dir.join(rel);
@@ -1107,6 +1166,10 @@ pub fn extract_assets_from_pkg_reader<R: Read + Seek>(
             continue;
         }
 
+        let remaining = MAX_ZIP_EXTRACTED_BYTES.saturating_sub(total_written);
+        if entry.size > remaining {
+            bail!("Package extracted size exceeded 512 MB safety limit");
+        }
         let rel = sanitize_pkg_relative_path(&entry.name);
         let dest = out_dir.join(rel);
         if let Some(p) = dest.parent() {
@@ -1114,15 +1177,18 @@ pub fn extract_assets_from_pkg_reader<R: Read + Seek>(
         }
         let mut out_file = std::fs::File::create(&dest)?;
         let mut limited = reader.take(entry.size);
-        std::io::copy(&mut limited, &mut out_file)?;
+        let copied = std::io::copy(&mut limited, &mut out_file)?;
         out_file.flush()?;
+        total_written = total_written.saturating_add(copied);
 
         if is_vid {
             assets.videos.push(dest);
         } else if is_mdl {
             assets.models.push(dest);
         } else if is_html {
-            let prefer_index = lower.ends_with("index.html");
+            let prefer_index = lower == "index.html"
+                || lower.ends_with("/index.html")
+                || lower.ends_with("\\index.html");
             if assets.web_entry.is_none() || prefer_index {
                 assets.web_entry = Some(dest);
             }
@@ -1241,6 +1307,7 @@ fn unpack_zip_to_dir(zip_path: &Path, out_dir: &Path) -> Result<bool> {
         out.flush()?;
         total_written = total_written.saturating_add(copied);
         if total_written > MAX_ZIP_EXTRACTED_BYTES {
+            drop(out);
             let _ = std::fs::remove_file(&dest);
             bail!("Archive extracted size exceeded 512 MB safety limit");
         }
@@ -1534,6 +1601,7 @@ pub fn download_steam_workshop_wallpaper<F>(
     details: &SteamWorkshopDetails,
     out_dir: &Path,
     custom_name: Option<&str>,
+    max_download_size_mb: Option<u64>,
     cancel: Arc<AtomicBool>,
     mut on_update: F,
 ) -> Result<()>
@@ -1585,14 +1653,24 @@ where
             message: "Downloading Workshop wallpaper...".to_string(),
         });
 
-        match stream_download_file(cdn_url, &raw_file, details.file_size, &cancel, |done, total, speed| {
-            let (frac, msg) =
-                format_download_progress_msg("Downloading Workshop wallpaper", done, total, speed);
-            on_update(DownloadUpdate::Progress {
-                fraction: frac,
-                message: msg,
-            });
-        }) {
+        let max_bytes = max_download_size_mb
+            .filter(|&m| m > 0)
+            .map(|m| m.saturating_mul(1024 * 1024));
+        match stream_download_file(
+            cdn_url,
+            &raw_file,
+            details.file_size,
+            max_bytes,
+            &cancel,
+            |done, total, speed| {
+                let (frac, msg) =
+                    format_download_progress_msg("Downloading Workshop wallpaper", done, total, speed);
+                on_update(DownloadUpdate::Progress {
+                    fraction: frac,
+                    message: msg,
+                });
+            },
+        ) {
             Ok(false) => {
                 on_update(DownloadUpdate::Cancelled);
                 return Ok(());
@@ -1605,6 +1683,9 @@ where
                 source_dir = Some(direct_dir);
             }
             Err(err) => {
+                if err.to_string().contains("Max Download Size limit") {
+                    return Err(err);
+                }
                 log::warn!(
                     "Direct Steam CDN download failed ({err}); checking local Steam library..."
                 );
@@ -1697,17 +1778,25 @@ where
                         .unwrap_or_else(|| std::ffi::OsStr::new("workshop_video.mp4")),
                 );
                 let ffmpeg_input = if video_path.starts_with(temp_root) {
-                    video_path.clone()
+                    Some(video_path.clone())
                 } else if std::fs::copy(&video_path, &staged_copy).is_ok() {
-                    staged_copy
+                    Some(staged_copy)
                 } else {
-                    video_path.clone()
+                    log::warn!(
+                        "Could not stage Steam Workshop video '{}' into temp dir for transcode",
+                        video_path.display()
+                    );
+                    None
                 };
-                if let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&ffmpeg_input, cancel) {
+                if let Some(input) = ffmpeg_input
+                    && let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&input, cancel)
+                {
                     let check = verify_video_decodes(&fixed.to_string_lossy());
                     if check.is_ok() {
                         video_path = fixed;
                         decoded_dims = check;
+                    } else {
+                        let _ = std::fs::remove_file(&fixed);
                     }
                 }
             }
@@ -1718,8 +1807,12 @@ where
             }
 
             let (w, h, decoder_desc) = decoded_dims.map_err(|err| {
+                log::warn!(
+                    "Steam Workshop video {} failed decode: {err}",
+                    details.published_file_id
+                );
                 anyhow::anyhow!(
-                    "This Steam Workshop video could not be decoded on this PC ({err})."
+                    "This Steam Workshop video uses an unsupported codec and could not be played on this PC."
                 )
             })?;
 
@@ -1930,6 +2023,7 @@ pub fn run_steam_workshop_live_test(url: &str) -> Result<()> {
         &details,
         &temp_out,
         Some(&details.title),
+        None,
         cancel,
         |upd| match upd {
             DownloadUpdate::Status(s) => {
@@ -2292,5 +2386,32 @@ mod tests {
         assert_eq!(found[1].title, "Cyberpunk Rain 3D Web");
         assert_eq!(found[1].app_id, 431_960);
         assert_eq!(found[1].item_type, WorkshopItemType::Web);
+    }
+
+    #[test]
+    fn workshop_tags_distinguish_video_games_from_video_and_parse_xbox_resolution() {
+        let json = r#"{
+            "response": {
+                "publishedfiledetails": [{
+                    "result": 1,
+                    "publishedfileid": "999888777",
+                    "title": "Halo Ring Orbit",
+                    "consumer_app_id": 431960,
+                    "file_size": 12000000,
+                    "tags": [
+                        {"tag": "Video Games"},
+                        {"tag": "Scene"},
+                        {"tag": "Xbox 3840x2160"}
+                    ]
+                }]
+            }
+        }"#;
+        let details = parse_workshop_details_json("999888777", json).unwrap();
+        assert_eq!(
+            details.item_type,
+            WorkshopItemType::Scene,
+            "'Video Games' genre tag must not misclassify a Scene as Video"
+        );
+        assert_eq!(details.resolution_label.as_deref(), Some("3840×2160"));
     }
 }

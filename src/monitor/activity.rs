@@ -1,6 +1,7 @@
 use crate::config::PauseMode;
 use std::collections::HashSet;
 use std::ffi::c_void;
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
 use windows::Win32::Foundation::{COLORREF, CloseHandle, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
@@ -199,7 +200,7 @@ impl PauseStateMachine {
 /// applying a 500ms confirmation debounce so transient overlays/popups never flash the desktop.
 pub struct ActivityMonitor {
     poll_interval: Duration,
-    last_poll: Instant,
+    last_poll: Option<Instant>,
     debouncer: AutoPauseDebouncer,
     last_decision: ActivityDecision,
     self_pid: u32,
@@ -209,7 +210,7 @@ impl ActivityMonitor {
     pub fn new() -> Self {
         Self {
             poll_interval: Duration::from_millis(250),
-            last_poll: Instant::now() - Duration::from_secs(1),
+            last_poll: None,
             debouncer: AutoPauseDebouncer::new(AUTO_PAUSE_DEBOUNCE),
             last_decision: ActivityDecision::active(),
             self_pid: std::process::id(),
@@ -222,11 +223,13 @@ impl ActivityMonitor {
         pause_on_battery: bool,
         total_monitors: usize,
     ) -> &ActivityDecision {
-        if self.last_poll.elapsed() < self.poll_interval {
+        if let Some(prev) = self.last_poll
+            && prev.elapsed() < self.poll_interval
+        {
             return &self.last_decision;
         }
         let now = Instant::now();
-        self.last_poll = now;
+        self.last_poll = Some(now);
         let raw =
             evaluate_desktop_activity(mode, pause_on_battery, total_monitors.max(1), self.self_pid);
         self.last_decision = self.debouncer.filter(raw, now);
@@ -235,7 +238,7 @@ impl ActivityMonitor {
 
     /// Force immediate re-evaluation on next poll (e.g., right after switching wallpapers via IPC).
     pub fn invalidate(&mut self) {
-        self.last_poll = Instant::now() - Duration::from_secs(1);
+        self.last_poll = None;
         self.debouncer.reset();
     }
 }
@@ -364,15 +367,19 @@ fn evaluate_desktop_activity(
     }
 
     // 2. Scan visible non-minimized non-cloaked opaque top-level windows per monitor.
-    let (covered_monitors, first_reason, diagnostics) = scan_covered_monitors(mode, self_pid);
+    let (covered_monitors, fullscreen_monitors, first_reason, diagnostics) =
+        scan_covered_monitors(mode, self_pid);
     if covered_monitors.is_empty() {
         return ActivityDecision::active();
     }
 
     let pause_all = covered_monitors.len() >= total_monitors;
+    // Only release VRAM / hide WebView2 surfaces when EVERY monitor is truly occluded by a
+    // fullscreen window (not merely maximized above a translucent Windows 11 taskbar).
+    let can_release_vram = pause_all && fullscreen_monitors.len() >= total_monitors;
     ActivityDecision {
         pause_all,
-        can_release_vram: pause_all,
+        can_release_vram,
         paused_monitors: covered_monitors,
         reason: first_reason.unwrap_or_else(|| "Fullscreen app active".to_string()),
         diagnostic: diagnostics.join(" | "),
@@ -382,11 +389,12 @@ fn evaluate_desktop_activity(
 fn scan_covered_monitors(
     mode: PauseMode,
     self_pid: u32,
-) -> (HashSet<String>, Option<String>, Vec<String>) {
+) -> (HashSet<String>, HashSet<String>, Option<String>, Vec<String>) {
     struct ScanCtx {
         mode: PauseMode,
         self_pid: u32,
         covered: HashSet<String>,
+        fullscreen: HashSet<String>,
         reason: Option<String>,
         diagnostics: Vec<String>,
     }
@@ -421,8 +429,9 @@ fn scan_covered_monitors(
             let is_fullscreen =
                 is_hwnd_true_fullscreen(hwnd, mi.monitorInfo.rcMonitor, mi.monitorInfo.rcWork);
             let is_maximized = ctx.mode == PauseMode::Maximized
-                && (IsZoomed(hwnd).as_bool()
-                    || is_hwnd_covering_work_area(hwnd, mi.monitorInfo.rcWork));
+                && (is_hwnd_covering_work_area(hwnd, mi.monitorInfo.rcWork)
+                    || (IsZoomed(hwnd).as_bool()
+                        && is_hwnd_mostly_covering_rect(hwnd, mi.monitorInfo.rcWork)));
 
             if !(is_fullscreen || is_maximized) {
                 return BOOL(1);
@@ -449,6 +458,9 @@ fn scan_covered_monitors(
                     format!("Maximized window ({proc_name})")
                 });
             }
+            if is_fullscreen {
+                ctx.fullscreen.insert(mon_name.clone());
+            }
             if ctx.covered.insert(mon_name.clone()) {
                 ctx.diagnostics.push(format!(
                     "monitor='{mon_name}' proc='{proc_name}' class='{cls_name}' kind={}",
@@ -464,13 +476,14 @@ fn scan_covered_monitors(
         mode,
         self_pid,
         covered: HashSet::new(),
+        fullscreen: HashSet::new(),
         reason: None,
         diagnostics: Vec::new(),
     };
     unsafe {
         let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut ScanCtx as isize));
     }
-    (ctx.covered, ctx.reason, ctx.diagnostics)
+    (ctx.covered, ctx.fullscreen, ctx.reason, ctx.diagnostics)
 }
 
 /// Detect true borderless fullscreen games and fullscreen video players (Chrome/Edge/Firefox/VLC)
@@ -524,6 +537,34 @@ unsafe fn is_hwnd_covering_work_area(hwnd: HWND, work: RECT) -> bool {
     }
 }
 
+unsafe fn is_hwnd_mostly_covering_rect(hwnd: HWND, work: RECT) -> bool {
+    unsafe {
+        let Some(rc) = dwm_or_window_rect(hwnd) else {
+            return false;
+        };
+        let work_w = (work.right - work.left).max(0) as i64;
+        let work_h = (work.bottom - work.top).max(0) as i64;
+        let work_area = work_w * work_h;
+        if work_area <= 0 {
+            return false;
+        }
+        let ix = (rc.right.min(work.right) - rc.left.max(work.left)).max(0) as i64;
+        let iy = (rc.bottom.min(work.bottom) - rc.top.max(work.top)).max(0) as i64;
+        (ix * iy) * 100 >= work_area * 85
+    }
+}
+
+fn current_exe_filename() -> Option<&'static str> {
+    static SELF_EXE: OnceLock<Option<String>> = OnceLock::new();
+    SELF_EXE
+        .get_or_init(|| {
+            std::env::current_exe()
+                .ok()
+                .and_then(|p| p.file_name().map(|n| n.to_string_lossy().into_owned()))
+        })
+        .as_deref()
+}
+
 unsafe fn is_ourwallpaper_process(hwnd: HWND, self_pid: u32) -> bool {
     unsafe {
         let mut pid = 0u32;
@@ -531,8 +572,10 @@ unsafe fn is_ourwallpaper_process(hwnd: HWND, self_pid: u32) -> bool {
         if pid == self_pid {
             return true;
         }
-        process_exe_name_for_pid(pid)
-            .is_some_and(|exe| exe.eq_ignore_ascii_case("ourwallpaper.exe"))
+        process_exe_name_for_pid(pid).is_some_and(|exe| {
+            exe.eq_ignore_ascii_case("ourwallpaper.exe")
+                || current_exe_filename().is_some_and(|self_exe| exe.eq_ignore_ascii_case(self_exe))
+        })
     }
 }
 
@@ -603,9 +646,10 @@ unsafe fn is_ignored_window(hwnd: HWND, self_pid: u32) -> bool {
             return true;
         }
 
-        if let Some(class_name) = window_class_name(hwnd)
+        let class_name = window_class_name(hwnd);
+        if let Some(ref cls) = class_name
             && matches!(
-                class_name.as_str(),
+                cls.as_str(),
                 "Progman"
                     | "WorkerW"
                     | "Shell_TrayWnd"
@@ -624,11 +668,17 @@ unsafe fn is_ignored_window(hwnd: HWND, self_pid: u32) -> bool {
             return true;
         }
 
-        // Ignore Windows Shell, screenshot capture, and HUD/GPU overlay processes.
-        if let Some(exe) = process_exe_name_for_hwnd(hwnd)
-            && is_ignored_process_name(&exe)
-        {
-            return true;
+        // Ignore Windows Shell, screenshot capture, and HUD/GPU overlay processes —
+        // but still allow real File Explorer windows (`CabinetWClass`) to trigger pause when maximized/fullscreen.
+        if let Some(exe) = process_exe_name_for_hwnd(hwnd) {
+            if exe.eq_ignore_ascii_case("explorer.exe")
+                && class_name.as_deref() == Some("CabinetWClass")
+            {
+                return false;
+            }
+            if is_ignored_process_name(&exe) {
+                return true;
+            }
         }
 
         false

@@ -69,7 +69,7 @@ fn star_layer(uv: vec2<f32>, scale: f32, t: f32, seed: f32) -> vec3<f32> {
                 let jitter = vec2<f32>(fract(n * 34.12) - 0.5, fract(n * 192.7) - 0.5) * 0.72;
                 let d = length(gv - offs - jitter);
                 let size = mix(0.015, 0.055, fract(n * 88.3));
-                let core = smoothstep(size, 0.0, d);
+                let core = 1.0 - smoothstep(0.0, size, d);
                 let halo = exp(-d * 18.0) * 0.35;
                 let twinkle = 0.72 + 0.28 * sin(t * (1.8 + fract(n * 13.0) * 4.5) + n * 62.8);
                 let temp = fract(n * 51.7);
@@ -114,7 +114,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     let cloud_mask = smoothstep(0.32, 0.82, n1);
     let core_mask = smoothstep(0.48, 0.88, n2) * cloud_mask;
-    let dust_lanes = smoothstep(0.55, 0.30, fbm(neb_p * 2.8 + q * 2.2));
+    let dust_lanes = 1.0 - smoothstep(0.30, 0.55, fbm(neb_p * 2.8 + q * 2.2));
 
     var nebula = mix(violet, teal, smoothstep(0.28, 0.76, n2)) * cloud_mask * 0.68;
     nebula = nebula + mix(rose, gold, smoothstep(0.45, 0.85, n1)) * core_mask * 0.48;
@@ -127,7 +127,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         let fi = f32(i);
         let depth = fract(fi * 0.25 + t * 0.022);
         let scale = mix(18.0, 4.5, depth);
-        let fade = smoothstep(0.0, 0.22, depth) * smoothstep(1.0, 0.78, depth);
+        let fade = smoothstep(0.0, 0.22, depth) * (1.0 - smoothstep(0.78, 1.0, depth));
         let layer_uv = p * (1.2 - depth * 0.35) + parallax * (0.18 + depth * 0.55)
             + vec2<f32>(t * (0.01 + depth * 0.025), fi * 3.7);
         col = col + star_layer(layer_uv, scale, t, fi + 1.0) * fade * 0.65;

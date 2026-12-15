@@ -258,12 +258,15 @@ impl CpuScene3D {
         for prim in &self.primitives {
             for v in &prim.vertices {
                 for i in 0..3 {
-                    min_p[i] = min_p[i].min(v.position[i]);
-                    max_p[i] = max_p[i].max(v.position[i]);
+                    let c = v.position[i];
+                    if c.is_finite() {
+                        min_p[i] = min_p[i].min(c);
+                        max_p[i] = max_p[i].max(c);
+                    }
                 }
             }
         }
-        if !min_p[0].is_finite() {
+        if !(min_p.iter().all(|v| v.is_finite()) && max_p.iter().all(|v| v.is_finite())) {
             return ([-0.5, -0.5, -0.5], [0.5, 0.5, 0.5]);
         }
         (min_p, max_p)
@@ -273,21 +276,29 @@ impl CpuScene3D {
     /// harmoniously in front of the studio camera (`target_diameter = 1.75`).
     pub fn normalize_bounds(&mut self, target_diameter: f32) {
         let (min_p, max_p) = self.bounding_box();
+        // Use f64 intermediates so extreme ±1e38 vertex coords never overflow to Inf/NaN.
         let center = [
-            (min_p[0] + max_p[0]) * 0.5,
-            (min_p[1] + max_p[1]) * 0.5,
-            (min_p[2] + max_p[2]) * 0.5,
+            (min_p[0] as f64 + max_p[0] as f64) * 0.5,
+            (min_p[1] as f64 + max_p[1] as f64) * 0.5,
+            (min_p[2] as f64 + max_p[2] as f64) * 0.5,
         ];
-        let ext = vec3_sub(max_p, min_p);
+        let ext = [
+            (max_p[0] as f64 - min_p[0] as f64).abs(),
+            (max_p[1] as f64 - min_p[1] as f64).abs(),
+            (max_p[2] as f64 - min_p[2] as f64).abs(),
+        ];
         let max_dim = ext[0].max(ext[1]).max(ext[2]).max(1e-5);
-        let scale = target_diameter / max_dim;
+        let scale = (target_diameter as f64) / max_dim;
 
         for prim in &mut self.primitives {
             for v in &mut prim.vertices {
+                let px = if v.position[0].is_finite() { v.position[0] as f64 } else { center[0] };
+                let py = if v.position[1].is_finite() { v.position[1] as f64 } else { center[1] };
+                let pz = if v.position[2].is_finite() { v.position[2] as f64 } else { center[2] };
                 v.position = [
-                    (v.position[0] - center[0]) * scale,
-                    (v.position[1] - center[1]) * scale,
-                    (v.position[2] - center[2]) * scale,
+                    ((px - center[0]) * scale) as f32,
+                    ((py - center[1]) * scale) as f32,
+                    ((pz - center[2]) * scale) as f32,
                 ];
             }
         }
@@ -631,8 +642,24 @@ fn append_torus(
 // =========================================================================
 
 fn convert_gltf_image_to_rgba8(img: &gltf::image::Data) -> CpuTexture {
-    let pixel_count = (img.width as usize) * (img.height as usize);
-    let mut rgba = Vec::with_capacity(pixel_count * 4);
+    if img.width == 0 || img.height == 0 {
+        return CpuTexture {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+        };
+    }
+    let Some(byte_len) = (img.width as usize)
+        .checked_mul(img.height as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return CpuTexture {
+            width: 1,
+            height: 1,
+            rgba: vec![255, 255, 255, 255],
+        };
+    };
+    let mut rgba = Vec::with_capacity(byte_len.min(64 * 1024 * 1024));
 
     match img.format {
         gltf::image::Format::R8G8B8A8 => rgba.extend_from_slice(&img.pixels),
@@ -700,24 +727,38 @@ fn convert_gltf_image_to_rgba8(img: &gltf::image::Data) -> CpuTexture {
         }
     }
 
-    if rgba.len() != pixel_count * 4 {
-        rgba.resize(pixel_count * 4, 255);
+    if rgba.len() != byte_len {
+        rgba.resize(byte_len, 255);
     }
 
     CpuTexture {
-        width: img.width.max(1),
-        height: img.height.max(1),
+        width: img.width,
+        height: img.height,
         rgba,
     }
 }
+
+const MAX_GLTF_NODE_DEPTH: usize = 64;
 
 fn visit_gltf_node(
     node: &gltf::Node<'_>,
     parent_xform: [[f32; 4]; 4],
     buffers: &[gltf::buffer::Data],
     primitives: &mut Vec<CpuPrimitive>,
+    depth: usize,
 ) {
-    let local = node.transform().matrix();
+    if depth >= MAX_GLTF_NODE_DEPTH {
+        return;
+    }
+    let raw_local = node.transform().matrix();
+    let local = if raw_local
+        .iter()
+        .all(|col| col.iter().all(|v| v.is_finite()))
+    {
+        raw_local
+    } else {
+        mat4_identity()
+    };
     let world = mat4_mul(parent_xform, local);
 
     if let Some(mesh) = node.mesh() {
@@ -789,6 +830,12 @@ fn visit_gltf_node(
                     let color = raw_colors
                         .as_ref()
                         .and_then(|cs| cs.get(i).copied())
+                        .map(|c| [
+                            if c[0].is_finite() { c[0].clamp(0.0, 4.0) } else { 1.0 },
+                            if c[1].is_finite() { c[1].clamp(0.0, 4.0) } else { 1.0 },
+                            if c[2].is_finite() { c[2].clamp(0.0, 4.0) } else { 1.0 },
+                            if c[3].is_finite() { c[3].clamp(0.0, 1.0) } else { 1.0 },
+                        ])
                         .unwrap_or([1.0, 1.0, 1.0, 1.0]);
                     Vertex3D {
                         position: wp,
@@ -820,14 +867,29 @@ fn visit_gltf_node(
 
             let mat = prim.material();
             let pbr = mat.pbr_metallic_roughness();
-            let base_color_factor = pbr.base_color_factor();
-            let metallic = pbr.metallic_factor();
-            let roughness = pbr.roughness_factor();
+            let raw_bcf = pbr.base_color_factor();
+            let base_color_factor = [
+                if raw_bcf[0].is_finite() { raw_bcf[0].clamp(0.0, 4.0) } else { 1.0 },
+                if raw_bcf[1].is_finite() { raw_bcf[1].clamp(0.0, 4.0) } else { 1.0 },
+                if raw_bcf[2].is_finite() { raw_bcf[2].clamp(0.0, 4.0) } else { 1.0 },
+                if raw_bcf[3].is_finite() { raw_bcf[3].clamp(0.0, 1.0) } else { 1.0 },
+            ];
+            let metallic = {
+                let m = pbr.metallic_factor();
+                if m.is_finite() { m.clamp(0.0, 1.0) } else { 0.0 }
+            };
+            let roughness = {
+                let r = pbr.roughness_factor();
+                if r.is_finite() { r.clamp(0.06, 1.0) } else { 0.5 }
+            };
             let tex_idx = pbr
                 .base_color_texture()
                 .map(|info| info.texture().source().index());
             let emissive = mat.emissive_factor();
-            let emissive_strength = (emissive[0] + emissive[1] + emissive[2]) / 3.0;
+            let emissive_strength = {
+                let e = (emissive[0] + emissive[1] + emissive[2]) / 3.0;
+                if e.is_finite() { e.clamp(0.0, 8.0) } else { 0.0 }
+            };
 
             primitives.push(CpuPrimitive {
                 vertices,
@@ -842,7 +904,7 @@ fn visit_gltf_node(
     }
 
     for child in node.children() {
-        visit_gltf_node(&child, world, buffers, primitives);
+        visit_gltf_node(&child, world, buffers, primitives, depth + 1);
     }
 }
 
@@ -857,11 +919,11 @@ pub fn load_gltf_scene(path: &Path) -> Result<CpuScene3D> {
 
     if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
         for node in scene.nodes() {
-            visit_gltf_node(&node, mat4_identity(), &buffers, &mut primitives);
+            visit_gltf_node(&node, mat4_identity(), &buffers, &mut primitives, 0);
         }
     } else {
         for node in doc.nodes() {
-            visit_gltf_node(&node, mat4_identity(), &buffers, &mut primitives);
+            visit_gltf_node(&node, mat4_identity(), &buffers, &mut primitives, 0);
         }
     }
 
@@ -1121,6 +1183,10 @@ pub struct GpuScene3DState {
 }
 
 impl GpuScene3DState {
+    pub fn has_meshes(&self) -> bool {
+        !self.meshes.is_empty()
+    }
+
     pub fn from_source(
         device: &wgpu::Device,
         queue: &wgpu::Queue,
@@ -1188,7 +1254,14 @@ impl GpuScene3DState {
                         (1, 1, std::borrow::Cow::Owned(vec![255, 255, 255, 255]))
                     }
                 } else {
-                    (tex.width.max(1), tex.height.max(1), std::borrow::Cow::Borrowed(&tex.rgba))
+                    let expected = (tex.width as usize)
+                        .checked_mul(tex.height as usize)
+                        .and_then(|n| n.checked_mul(4));
+                    if tex.width > 0 && tex.height > 0 && expected == Some(tex.rgba.len()) {
+                        (tex.width, tex.height, std::borrow::Cow::Borrowed(&tex.rgba))
+                    } else {
+                        (1, 1, std::borrow::Cow::Owned(vec![255, 255, 255, 255]))
+                    }
                 };
 
             let t = device.create_texture(&wgpu::TextureDescriptor {
@@ -1640,6 +1713,10 @@ pub struct GpuParallaxSceneState {
 }
 
 impl GpuParallaxSceneState {
+    pub fn has_layers(&self) -> bool {
+        !self.layers.is_empty()
+    }
+
     pub fn load(
         device: &wgpu::Device,
         queue: &wgpu::Queue,

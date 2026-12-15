@@ -163,6 +163,9 @@ fn generate_token() -> String {
 pub struct IpcServer {
     pub rx: Receiver<InboundIpcCommand>,
     endpoint_path: PathBuf,
+    port: u16,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    worker: Option<std::thread::JoinHandle<()>>,
 }
 
 impl IpcServer {
@@ -185,50 +188,68 @@ impl IpcServer {
         let json = serde_json::to_string_pretty(&endpoint)?;
         crate::config::atomic_write_text(&endpoint_path, &json)?;
 
-        let rx = spawn_ipc_listener(listener, token)?;
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (rx, worker) = spawn_ipc_listener(listener, token, Arc::clone(&stop))?;
         log::info!("IPC listener bound on 127.0.0.1:{port}");
-        Ok(Self { rx, endpoint_path })
+        Ok(Self {
+            rx,
+            endpoint_path,
+            port,
+            stop,
+            worker: Some(worker),
+        })
     }
 }
 
-fn spawn_ipc_listener(listener: TcpListener, token: String) -> Result<Receiver<InboundIpcCommand>> {
-    {
-        let (tx, rx) = mpsc::channel::<InboundIpcCommand>();
-        let token = Arc::new(token);
-        let active = Arc::new(AtomicUsize::new(0));
+fn spawn_ipc_listener(
+    listener: TcpListener,
+    token: String,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+) -> Result<(Receiver<InboundIpcCommand>, std::thread::JoinHandle<()>)> {
+    let (tx, rx) = mpsc::channel::<InboundIpcCommand>();
+    let token = Arc::new(token);
+    let active = Arc::new(AtomicUsize::new(0));
 
-        std::thread::Builder::new()
-            .name("ourwallpaper-ipc".to_string())
-            .spawn(move || {
-                // Each connection is served on its own short-lived thread so a stalled, half-open,
-                // or deliberately slow client can never head-of-line block the UI / tray / CLI.
-                for incoming in listener.incoming() {
-                    let Ok(stream) = incoming else {
-                        continue;
-                    };
-                    if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_IPC_CONNECTIONS {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                        reject_busy(stream);
-                        continue;
-                    }
-                    let tx_c = tx.clone();
-                    let token_c = Arc::clone(&token);
-                    let active_c = Arc::clone(&active);
-                    let spawned = std::thread::Builder::new()
-                        .name("ourwallpaper-ipc-conn".to_string())
-                        .spawn(move || {
-                            handle_ipc_connection(stream, &token_c, &tx_c);
-                            active_c.fetch_sub(1, Ordering::AcqRel);
-                        });
-                    if spawned.is_err() {
-                        active.fetch_sub(1, Ordering::AcqRel);
-                    }
+    let handle = std::thread::Builder::new()
+        .name("ourwallpaper-ipc".to_string())
+        .spawn(move || {
+            // Each connection is served on its own short-lived thread so a stalled, half-open,
+            // or deliberately slow client can never head-of-line block the UI / tray / CLI.
+            for incoming in listener.incoming() {
+                if stop.load(Ordering::Acquire) {
+                    break;
                 }
-            })
-            .context("Failed to spawn IPC listener thread")?;
+                let Ok(stream) = incoming else {
+                    if stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    continue;
+                };
+                if stop.load(Ordering::Acquire) {
+                    break;
+                }
+                if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_IPC_CONNECTIONS {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                    reject_busy(stream);
+                    continue;
+                }
+                let tx_c = tx.clone();
+                let token_c = Arc::clone(&token);
+                let active_c = Arc::clone(&active);
+                let spawned = std::thread::Builder::new()
+                    .name("ourwallpaper-ipc-conn".to_string())
+                    .spawn(move || {
+                        handle_ipc_connection(stream, &token_c, &tx_c);
+                        active_c.fetch_sub(1, Ordering::AcqRel);
+                    });
+                if spawned.is_err() {
+                    active.fetch_sub(1, Ordering::AcqRel);
+                }
+            }
+        })
+        .context("Failed to spawn IPC listener thread")?;
 
-        Ok(rx)
-    }
+    Ok((rx, handle))
 }
 
 const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 16;
@@ -257,7 +278,17 @@ fn handle_ipc_connection(
         let mut reader = BufReader::new(limited);
         reader.read_until(b'\n', &mut raw).is_ok()
     };
-    if !read_ok || raw.is_empty() || raw.len() as u64 >= MAX_IPC_LINE_BYTES {
+    if !read_ok || raw.is_empty() {
+        return;
+    }
+    if raw.len() as u64 >= MAX_IPC_LINE_BYTES && !raw.ends_with(b"\n") {
+        if let Ok(encoded) = serde_json::to_string(&IpcResponse::Error {
+            message: "IPC request exceeded safety size limit".to_string(),
+        }) {
+            let _ = stream.write_all(encoded.as_bytes());
+            let _ = stream.write_all(b"\n");
+            let _ = stream.flush();
+        }
         return;
     }
 
@@ -310,6 +341,14 @@ fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
 
 impl Drop for IpcServer {
     fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect_timeout(
+            &SocketAddr::from(([127, 0, 0, 1], self.port)),
+            Duration::from_millis(60),
+        );
+        if let Some(handle) = self.worker.take() {
+            let _ = handle.join();
+        }
         // Only remove ipc.json if it still belongs to THIS daemon PID so a shutting-down
         // daemon never deletes a newly launched successor daemon's discovery file.
         let owned_by_self = read_running_endpoint()
@@ -343,19 +382,21 @@ pub fn send_request(request: IpcRequest) -> Result<IpcResponse> {
     stream.write_all(b"\n")?;
     stream.flush()?;
 
-    let mut reply_line = String::new();
+    let mut raw_reply = Vec::new();
     let limited = (&stream).take(MAX_IPC_LINE_BYTES);
     let mut reader = BufReader::new(limited);
-    let bytes = reader.read_line(&mut reply_line)?;
+    let bytes = reader.read_until(b'\n', &mut raw_reply)?;
     if bytes == 0 {
         bail!("Daemon closed IPC connection without a response");
     }
-    if bytes as u64 >= MAX_IPC_LINE_BYTES && !reply_line.ends_with('\n') {
+    if bytes as u64 >= MAX_IPC_LINE_BYTES && !raw_reply.ends_with(b"\n") {
         bail!("Daemon IPC response exceeded safety size limit");
     }
+    let reply_line =
+        std::str::from_utf8(&raw_reply).context("Daemon IPC response is not valid UTF-8")?;
 
     let response: IpcResponse =
-        serde_json::from_str(&reply_line).context("Failed to decode daemon IPC response")?;
+        serde_json::from_str(reply_line).context("Failed to decode daemon IPC response")?;
     Ok(response)
 }
 
@@ -376,7 +417,8 @@ mod tests {
     fn stalled_half_open_clients_never_block_valid_ipc_requests() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
-        let rx = spawn_ipc_listener(listener, "tok".to_string()).unwrap();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (rx, _worker) = spawn_ipc_listener(listener, "tok".to_string(), Arc::clone(&stop)).unwrap();
 
         // Fake daemon loop answering every request with Ok.
         std::thread::spawn(move || {

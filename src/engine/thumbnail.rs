@@ -106,30 +106,40 @@ where
 }
 
 fn create_headless_thumb_device() -> Result<(wgpu::Device, wgpu::Queue)> {
-    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
-    desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
-    desc.flags = wgpu::InstanceFlags::empty();
-    desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-    let instance = wgpu::Instance::new(desc);
+    // Try DX12 first so we avoid loading the Vulkan ICD (~120 MB extra RAM) when DX12 is available.
+    for backend in [wgpu::Backends::DX12, wgpu::Backends::VULKAN] {
+        let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+        desc.backends = backend;
+        desc.flags = wgpu::InstanceFlags::empty();
+        desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+        let instance = wgpu::Instance::new(desc);
 
-    let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-        power_preference: wgpu::PowerPreference::LowPower,
-        compatible_surface: None,
-        force_fallback_adapter: false,
-        ..Default::default()
-    }))
-    .context("No GPU adapter available for offscreen thumbnails")?;
+        let Ok(adapter) = pollster::block_on(instance.request_adapter(
+            &wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: false,
+                ..Default::default()
+            },
+        )) else {
+            continue;
+        };
 
-    let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-        label: Some("OurWallpaper Thumbnail Device"),
-        required_features: wgpu::Features::empty(),
-        required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-        memory_hints: wgpu::MemoryHints::MemoryUsage,
-        ..Default::default()
-    }))
-    .context("Failed to create headless wgpu device for thumbnails")?;
+        if let Ok((device, queue)) =
+            pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("OurWallpaper Thumbnail Device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults()
+                    .using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            }))
+        {
+            return Ok((device, queue));
+        }
+    }
 
-    Ok((device, queue))
+    anyhow::bail!("No GPU adapter available for offscreen thumbnails")
 }
 
 /// Fallback helper that creates a temporary headless `wgpu` device if no shared device is available.
@@ -587,21 +597,26 @@ pub(crate) fn resize_rgba_cover(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    if src_w == 0
-        || src_h == 0
-        || dst_w == 0
-        || dst_h == 0
-        || src_rgba.len() < (src_w as usize) * (src_h as usize) * 4
-    {
-        return vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let dst_bytes = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
+    let src_bytes = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|n| n.checked_mul(4));
+    let Some(src_bytes) = src_bytes else {
+        return vec![0u8; dst_bytes];
+    };
+    if src_w == 0 || src_h == 0 || dst_w == 0 || dst_h == 0 || src_rgba.len() < src_bytes {
+        return vec![0u8; dst_bytes];
     }
 
     let Some(img) = ImageBuffer::<Rgba<u8>, _>::from_raw(
         src_w,
         src_h,
-        src_rgba[..(src_w as usize) * (src_h as usize) * 4].to_vec(),
+        src_rgba[..src_bytes].to_vec(),
     ) else {
-        return vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+        return vec![0u8; dst_bytes];
     };
 
     let src_aspect = src_w as f64 / src_h as f64;
@@ -631,12 +646,21 @@ fn resize_bgra_cover_to_rgba(
     dst_w: u32,
     dst_h: u32,
 ) -> Vec<u8> {
-    let px_count = (src_w as usize) * (src_h as usize);
-    if px_count == 0 || src_bgra.len() < px_count * 4 {
-        return vec![0u8; (dst_w as usize) * (dst_h as usize) * 4];
+    let dst_bytes = (dst_w as usize)
+        .checked_mul(dst_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .unwrap_or(0);
+    let Some(src_bytes) = (src_w as usize)
+        .checked_mul(src_h as usize)
+        .and_then(|n| n.checked_mul(4))
+    else {
+        return vec![0u8; dst_bytes];
+    };
+    if src_bytes == 0 || src_bgra.len() < src_bytes {
+        return vec![0u8; dst_bytes];
     }
-    let mut rgba = vec![0u8; px_count * 4];
-    for (src_px, dst_px) in src_bgra[..px_count * 4]
+    let mut rgba = vec![0u8; src_bytes];
+    for (src_px, dst_px) in src_bgra[..src_bytes]
         .as_chunks::<4>()
         .0
         .iter()

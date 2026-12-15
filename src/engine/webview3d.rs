@@ -22,15 +22,30 @@ const WEBVIEW_INIT_SCRIPT: &str = r#"
   window.__ourwallpaperHooked = true;
 
   var paused = false;
-  var queuedRafs = [];
+  var queuedRafs = new Map();
+  var fakeRafId = -1;
   var nativeRaf = window.requestAnimationFrame.bind(window);
+  var nativeCancelRaf = window.cancelAnimationFrame.bind(window);
 
   window.requestAnimationFrame = function(cb) {
     if (paused) {
-      queuedRafs.push(cb);
-      return 0;
+      if (queuedRafs.size >= 128) {
+        var firstKey = queuedRafs.keys().next().value;
+        queuedRafs.delete(firstKey);
+      }
+      var id = fakeRafId--;
+      queuedRafs.set(id, cb);
+      return id;
     }
     return nativeRaf(cb);
+  };
+
+  window.cancelAnimationFrame = function(id) {
+    if (queuedRafs.has(id)) {
+      queuedRafs.delete(id);
+      return;
+    }
+    return nativeCancelRaf(id);
   };
 
   window.__ourwallpaperSetPaused = function(p) {
@@ -43,8 +58,9 @@ const WEBVIEW_INIT_SCRIPT: &str = r#"
         if (paused) v.pause(); else v.play().catch(function(){});
       });
     } catch (_) {}
-    if (!paused && queuedRafs.length > 0) {
-      var batch = queuedRafs.splice(0, queuedRafs.length);
+    if (!paused && queuedRafs.size > 0) {
+      var batch = Array.from(queuedRafs.values());
+      queuedRafs.clear();
       for (var i = 0; i < batch.length; i++) {
         nativeRaf(batch[i]);
       }
@@ -79,8 +95,9 @@ const WEBVIEW_INIT_SCRIPT: &str = r#"
           target.dispatchEvent(new PointerEvent('pointermove', init));
         }
         target.dispatchEvent(new MouseEvent('mousemove', init));
+      } else {
+        window.dispatchEvent(new MouseEvent('mousemove', init));
       }
-      window.dispatchEvent(new MouseEvent('mousemove', init));
     } catch (_) {}
   };
 
@@ -113,10 +130,18 @@ const WEBVIEW_INIT_SCRIPT: &str = r#"
 "#;
 
 fn ensure_com_sta_initialized() {
-    unsafe {
-        // S_OK, S_FALSE, or RPC_E_CHANGED_MODE are all acceptable when attaching WebView2 on the UI/daemon thread.
-        let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+    thread_local! {
+        static STA_INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     }
+    STA_INITIALIZED.with(|flag| {
+        if !flag.get() {
+            unsafe {
+                // S_OK, S_FALSE, or RPC_E_CHANGED_MODE are all acceptable when attaching WebView2 on the UI/daemon thread.
+                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
+            }
+            flag.set(true);
+        }
+    });
 }
 
 fn percent_encode_path_segment(input: &str) -> String {
@@ -190,6 +215,7 @@ pub struct LocalWebAssetServer {
     port: u16,
     entry_file: String,
     stop: Arc<AtomicBool>,
+    active_workers: Arc<AtomicUsize>,
     worker: Option<JoinHandle<()>>,
 }
 
@@ -216,17 +242,18 @@ impl LocalWebAssetServer {
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
         let active_workers = Arc::new(AtomicUsize::new(0));
+        let active_workers_bg = Arc::clone(&active_workers);
 
         let worker = std::thread::Builder::new()
             .name("ourwallpaper-web-assets".to_string())
             .spawn(move || {
                 while !stop_bg.load(Ordering::Relaxed) {
                     match listener.accept() {
-                        Ok((stream, _)) => {
+                        Ok((mut stream, _)) => {
                             let root_clone = root_dir.clone();
-                            let prev = active_workers.fetch_add(1, Ordering::AcqRel);
+                            let prev = active_workers_bg.fetch_add(1, Ordering::AcqRel);
                             if prev < MAX_CONCURRENT_HTTP_WORKERS {
-                                let workers_ref = Arc::clone(&active_workers);
+                                let workers_ref = Arc::clone(&active_workers_bg);
                                 let spawned = std::thread::Builder::new()
                                     .name("ourwallpaper-web-req".to_string())
                                     .spawn(move || {
@@ -234,11 +261,15 @@ impl LocalWebAssetServer {
                                         workers_ref.fetch_sub(1, Ordering::AcqRel);
                                     });
                                 if spawned.is_err() {
-                                    active_workers.fetch_sub(1, Ordering::AcqRel);
+                                    active_workers_bg.fetch_sub(1, Ordering::AcqRel);
                                 }
                             } else {
-                                active_workers.fetch_sub(1, Ordering::AcqRel);
-                                serve_http_connection(stream, &root_clone);
+                                active_workers_bg.fetch_sub(1, Ordering::AcqRel);
+                                let _ = stream.set_nonblocking(false);
+                                let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
+                                let _ = stream.write_all(
+                                    b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                                );
                             }
                         }
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
@@ -254,6 +285,7 @@ impl LocalWebAssetServer {
             port,
             entry_file,
             stop,
+            active_workers,
             worker: Some(worker),
         })
     }
@@ -276,6 +308,11 @@ impl Drop for LocalWebAssetServer {
         );
         if let Some(handle) = self.worker.take() {
             let _ = handle.join();
+        }
+        // Wait briefly for any in-flight request workers to release open file handles cleanly.
+        let deadline = Instant::now() + Duration::from_millis(400);
+        while self.active_workers.load(Ordering::Acquire) > 0 && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
         }
     }
 }
@@ -364,14 +401,15 @@ fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
 /// for interactive WebGL / Three.js / Steam Workshop `Type: Web` 3D wallpapers.
 pub struct WebViewWallpaperHost {
     _html_path: String,
-    window: WallpaperWindow,
     // Keep WebView dropped BEFORE `window` and `_web_context` so HWND stays alive during COM teardown.
     webview: Option<WebView>,
+    window: WallpaperWindow,
     _web_context: WebContext,
     _asset_server: LocalWebAssetServer,
     paused: bool,
     surface_hidden: bool,
-    last_mouse_push: Instant,
+    last_bounds: std::cell::Cell<(u32, u32)>,
+    last_mouse_push: Option<Instant>,
     last_cursor: Option<(i32, i32)>,
     last_brightness: f32,
 }
@@ -420,8 +458,9 @@ impl WebViewWallpaperHost {
             )
             .build_as_child(&window)
             .map_err(|err| {
+                log::warn!("WebView2 initialization error: {err}");
                 anyhow::anyhow!(
-                    "Windows WebView2 failed to initialize ({err}). Ensure Microsoft Edge WebView2 Runtime is installed."
+                    "Interactive 3D web engine could not start. Please install Microsoft Edge WebView2 Runtime."
                 )
             })?;
 
@@ -436,13 +475,14 @@ impl WebViewWallpaperHost {
 
         Ok(Self {
             _html_path: html_path.to_string(),
-            window,
             webview: Some(webview),
+            window,
             _web_context: web_context,
             _asset_server: asset_server,
             paused: false,
             surface_hidden: false,
-            last_mouse_push: Instant::now() - Duration::from_secs(1),
+            last_bounds: std::cell::Cell::new((width.max(1), height.max(1))),
+            last_mouse_push: None,
             last_cursor: None,
             last_brightness: 1.0,
         })
@@ -483,19 +523,24 @@ impl WebViewWallpaperHost {
 
     pub fn ensure_visible_behind_icons(&self, host: &DesktopHost) -> bool {
         if self.surface_hidden {
-            // Even while hidden under a fullscreen game, verify Explorer/Progman/parent are still alive.
-            return unsafe {
-                IsWindow(Some(host.parent_hwnd)).as_bool()
-                    && IsWindow(Some(host.progman_hwnd)).as_bool()
-            };
+            // Even while hidden under a fullscreen game, verify window/Explorer/Progman/parent are still alive.
+            return self.window.is_alive()
+                && unsafe {
+                    IsWindow(Some(host.parent_hwnd)).as_bool()
+                        && IsWindow(Some(host.progman_hwnd)).as_bool()
+                };
         }
         let ok = self.window.ensure_visible_behind_icons(host);
         if ok && let Some(ref wv) = self.webview {
             let (cw, ch) = self.window.current_client_size();
-            let _ = wv.set_bounds(Rect {
-                position: PhysicalPosition::new(0i32, 0i32).into(),
-                size: PhysicalSize::new(cw.max(1), ch.max(1)).into(),
-            });
+            let sz = (cw.max(1), ch.max(1));
+            if self.last_bounds.get() != sz {
+                self.last_bounds.set(sz);
+                let _ = wv.set_bounds(Rect {
+                    position: PhysicalPosition::new(0i32, 0i32).into(),
+                    size: PhysicalSize::new(sz.0, sz.1).into(),
+                });
+            }
         }
         ok
     }
@@ -525,7 +570,9 @@ impl WebViewWallpaperHost {
         }
 
         if let Some((cx, cy)) = global_cursor
-            && self.last_mouse_push.elapsed() >= Duration::from_millis(33)
+            && self
+                .last_mouse_push
+                .is_none_or(|t| t.elapsed() >= Duration::from_millis(33))
         {
             let lx = (cx - self.window.screen_x).clamp(0, self.window.width as i32);
             let ly = (cy - self.window.screen_y).clamp(0, self.window.height as i32);
@@ -534,7 +581,7 @@ impl WebViewWallpaperHost {
                 .is_none_or(|(px, py)| (px - lx).abs() >= 2 || (py - ly).abs() >= 2);
             if moved {
                 self.last_cursor = Some((lx, ly));
-                self.last_mouse_push = Instant::now();
+                self.last_mouse_push = Some(Instant::now());
                 let w = self.window.width.max(1) as f32;
                 let h = self.window.height.max(1) as f32;
                 let nx = (lx as f32 / w).clamp(0.0, 1.0);

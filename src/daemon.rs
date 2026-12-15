@@ -1,7 +1,7 @@
 use crate::config::{
     AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, PlaylistCycler,
-    deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path, normalize_path_key,
-    sanitize_fps_cap,
+    deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path, normalize_dir_key,
+    normalize_path_key, sanitize_fps_cap,
 };
 use crate::engine::renderer::Renderer;
 use crate::engine::scene3d::{ParallaxManifest, verify_gltf_loads};
@@ -16,9 +16,10 @@ use crate::ipc::{
 use crate::monitor::activity::{ActivityMonitor, PauseStateMachine};
 use crate::platform::startup::{is_start_with_windows_enabled, set_start_with_windows};
 use crate::platform::win32_desktop::{
-    DesktopHost, bring_window_to_foreground, cleanup_desktop_and_restore_wallpaper,
-    current_process_ram_mb, discover_desktop_host, pump_win32_messages, request_shutdown,
-    shutdown_requested, take_desktop_reattach_signal, take_tray_rebuild_signal, trim_working_set,
+    DesktopHost, ShellEventListener, bring_window_to_foreground,
+    cleanup_desktop_and_restore_wallpaper, current_process_ram_mb, discover_desktop_host,
+    pump_win32_messages, request_shutdown, shutdown_requested, take_desktop_reattach_signal,
+    trim_working_set,
 };
 use crate::tray::{SystemTray, TrayAction};
 use crate::ui::CONTROL_PANEL_TITLE;
@@ -194,17 +195,33 @@ fn ensure_desktop_attached(
     renderer: &mut Renderer,
     config: &AppConfig,
     video_slots: &mut HashMap<String, VideoSlot>,
+    paused: bool,
+    can_release_vram: bool,
 ) {
     if renderer.ensure_surfaces_visible(host) {
         return;
     }
     log::warn!("Desktop wallpaper host changed or lost (Explorer restart / Win+D); re-attaching...");
     if let Ok(new_host) = discover_desktop_host() {
-        *host = new_host;
-        video_slots.clear();
-        if let Ok(new_renderer) = Renderer::new(host, config) {
-            *renderer = new_renderer;
-            sync_video_decoders(renderer, video_slots, config);
+        match Renderer::new(&new_host, config) {
+            Ok(new_renderer) => {
+                *host = new_host;
+                video_slots.clear();
+                *renderer = new_renderer;
+                sync_video_decoders(renderer, video_slots, config, paused);
+                if paused {
+                    if can_release_vram {
+                        renderer.release_vram_for_pause();
+                    } else {
+                        // Draw one visible frame before freezing so displays never sit black after reattach.
+                        let _ = renderer.render_frame(config, &HashSet::new());
+                        renderer.pause_visible_freeze();
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("Desktop re-attach renderer rebuild failed: {err}");
+            }
         }
     }
 }
@@ -252,10 +269,18 @@ pub fn run_daemon() -> Result<()> {
         }
     };
 
+    let _shell_listener = match ShellEventListener::new() {
+        Ok(l) => Some(l),
+        Err(err) => {
+            log::warn!("Shell event listener unavailable ({err}); relying on periodic health checks");
+            None
+        }
+    };
+
     let sleeper = HighResSleeper::new();
     let mut activity = ActivityMonitor::new();
     let mut video_slots: HashMap<String, VideoSlot> = HashMap::new();
-    sync_video_decoders(&renderer, &mut video_slots, &config);
+    sync_video_decoders(&renderer, &mut video_slots, &config, false);
 
     let mut ui_child: Option<Child> = None;
     let mut pause_sm = PauseStateMachine::new();
@@ -273,17 +298,17 @@ pub fn run_daemon() -> Result<()> {
     // Dedicated background metadata probe worker so `GetStatus` NEVER runs Media Foundation
     // synchronously on the render thread (eliminates 100-600ms frame freezes during folder sync).
     let (probe_req_tx, probe_req_rx) = mpsc::channel::<(String, String)>();
-    let (probe_res_tx, probe_res_rx) = mpsc::channel::<(String, VideoSpecs)>();
+    let (probe_res_tx, probe_res_rx) = mpsc::channel::<(String, Option<VideoSpecs>)>();
     let mut probed_ids_inflight: HashSet<String> = HashSet::new();
-    let _probe_worker = std::thread::Builder::new()
+    let probe_worker = std::thread::Builder::new()
         .name("ourwallpaper-meta-probe".to_string())
         .spawn(move || {
             while let Ok((id, path)) = probe_req_rx.recv() {
-                if let Ok(specs) = probe_video_specs(&path) {
-                    let _ = probe_res_tx.send((id, specs));
-                }
+                let specs = probe_video_specs(&path).ok();
+                let _ = probe_res_tx.send((id, specs));
             }
-        });
+        })
+        .ok();
 
     if let Some(ref t) = tray {
         t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
@@ -328,26 +353,17 @@ pub fn run_daemon() -> Result<()> {
         pump_win32_messages();
 
         // 2. Real-time shell event (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`, `TaskbarCreated`)
-        // plus periodic lightweight Explorer-restart, display hot-plug & Z-order check (every 3s).
-        if take_tray_rebuild_signal() {
-            log::info!("Explorer taskbar recreated; rebuilding System Tray icon...");
-            if let Ok(new_tray) = SystemTray::new(
-                is_start_with_windows_enabled(),
-                &config.custom_wallpapers,
-                &config.active_wallpaper,
-            ) {
-                new_tray.set_paused_label(effective_paused);
-                new_tray.set_status_tooltip(
-                    &active_wallpaper_display_name(&config),
-                    effective_paused,
-                    &pause_reason,
-                );
-                tray = Some(new_tray);
-            }
-        }
+        // plus periodic lightweight Explorer-restart, display hot-plug & Z-order check (every 1s).
         if take_desktop_reattach_signal() || last_zorder_check.elapsed() >= Duration::from_secs(1) {
             last_zorder_check = Instant::now();
-            ensure_desktop_attached(&mut host, &mut renderer, &config, &mut video_slots);
+            ensure_desktop_attached(
+                &mut host,
+                &mut renderer,
+                &config,
+                &mut video_slots,
+                effective_paused,
+                effective_can_release_vram,
+            );
             if effective_paused && effective_can_release_vram && !renderer.is_vram_released() {
                 renderer.release_vram_for_pause();
             } else if effective_paused && !effective_can_release_vram {
@@ -357,12 +373,13 @@ pub fn run_daemon() -> Result<()> {
 
         // Drain any completed background video spec probes non-blockingly (zero render-thread I/O stall).
         let mut specs_updated = false;
-        while let Ok((wp_id, specs)) = probe_res_rx.try_recv() {
+        while let Ok((wp_id, maybe_specs)) = probe_res_rx.try_recv() {
             probed_ids_inflight.remove(&wp_id);
-            if let Some(cw) = config
-                .custom_wallpapers
-                .iter_mut()
-                .find(|w| w.id == wp_id)
+            if let Some(specs) = maybe_specs
+                && let Some(cw) = config
+                    .custom_wallpapers
+                    .iter_mut()
+                    .find(|w| w.id == wp_id)
             {
                 cw.video_width = Some(specs.width);
                 cw.video_height = Some(specs.height);
@@ -407,28 +424,39 @@ pub fn run_daemon() -> Result<()> {
                 TrayAction::SelectWallpaper(wp_id) => {
                     let prev_active = config.active_wallpaper.clone();
                     let prev_per_mon = config.per_monitor_wallpapers.clone();
-                    pause_sm.clear_manual_pause();
-                    if let Some(ref t) = tray {
-                        t.set_paused_label(false);
-                    }
+                    ensure_desktop_attached(
+                        &mut host,
+                        &mut renderer,
+                        &config,
+                        &mut video_slots,
+                        false,
+                        false,
+                    );
+                    let _ = renderer.resume_from_pause();
                     config.active_wallpaper = wp_id.clone();
                     config.per_monitor_wallpapers.clear();
-                    ensure_desktop_attached(&mut host, &mut renderer, &config, &mut video_slots);
-                    let _ = renderer.resume_from_pause();
                     if let Err(err) = renderer.apply_wallpaper(None, &wp_id, &config) {
                         config.active_wallpaper = prev_active;
                         config.per_monitor_wallpapers = prev_per_mon;
                         last_error = Some(err.to_string());
+                        if let Some(ref mut t) = tray {
+                            t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
+                            t.set_paused_label(effective_paused);
+                        }
                     } else {
                         last_error = None;
-                        sync_video_decoders(&renderer, &mut video_slots, &config);
+                        pause_sm.clear_manual_pause();
+                        effective_paused = false;
+                        effective_can_release_vram = false;
+                        pause_reason.clear();
+                        sync_video_decoders(&renderer, &mut video_slots, &config, false);
                         playlist_cycler.reset(Instant::now());
                         for slot in video_slots.values() {
                             slot.decoder.set_paused(false);
                         }
-                        effective_paused = false;
                         activity.invalidate();
                         if let Some(ref mut t) = tray {
+                            t.set_paused_label(false);
                             t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
                             t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
                         }
@@ -440,33 +468,42 @@ pub fn run_daemon() -> Result<()> {
                     if let Some(next) = pick_next_cycle_wallpaper(&config, &all_builtins) {
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
-                        pause_sm.clear_manual_pause();
-                        if let Some(ref t) = tray {
-                            t.set_paused_label(false);
-                        }
-                        config.active_wallpaper = next.clone();
-                        config.per_monitor_wallpapers.clear();
                         ensure_desktop_attached(
                             &mut host,
                             &mut renderer,
                             &config,
                             &mut video_slots,
+                            false,
+                            false,
                         );
                         let _ = renderer.resume_from_pause();
+                        config.active_wallpaper = next.clone();
+                        config.per_monitor_wallpapers.clear();
                         if let Err(err) = renderer.apply_wallpaper(None, &next, &config) {
                             config.active_wallpaper = prev_active;
                             config.per_monitor_wallpapers = prev_per_mon;
                             last_error = Some(err.to_string());
+                            if let Some(ref mut t) = tray {
+                                t.sync_wallpapers(
+                                    &config.custom_wallpapers,
+                                    &config.active_wallpaper,
+                                );
+                                t.set_paused_label(effective_paused);
+                            }
                         } else {
                             last_error = None;
-                            sync_video_decoders(&renderer, &mut video_slots, &config);
+                            pause_sm.clear_manual_pause();
+                            effective_paused = false;
+                            effective_can_release_vram = false;
+                            pause_reason.clear();
+                            sync_video_decoders(&renderer, &mut video_slots, &config, false);
                             playlist_cycler.reset(Instant::now());
                             for slot in video_slots.values() {
                                 slot.decoder.set_paused(false);
                             }
-                            effective_paused = false;
                             activity.invalidate();
                             if let Some(ref mut t) = tray {
+                                t.set_paused_label(false);
                                 t.sync_wallpapers(
                                     &config.custom_wallpapers,
                                     &config.active_wallpaper,
@@ -525,14 +562,9 @@ pub fn run_daemon() -> Result<()> {
                         }
                         if synced {
                             let _ = config.save();
-                            if config.active_wallpaper != prev_active {
-                                let _ = renderer.apply_wallpaper(
-                                    None,
-                                    &config.active_wallpaper,
-                                    &config,
-                                );
-                            }
-                            if config.per_monitor_wallpapers != prev_per_mon {
+                            if config.active_wallpaper != prev_active
+                                || config.per_monitor_wallpapers != prev_per_mon
+                            {
                                 let mons: Vec<String> = renderer
                                     .surfaces
                                     .iter()
@@ -554,11 +586,21 @@ pub fn run_daemon() -> Result<()> {
                                     }
                                 }
                             }
-                            sync_video_decoders(&renderer, &mut video_slots, &config);
+                            sync_video_decoders(
+                                &renderer,
+                                &mut video_slots,
+                                &config,
+                                effective_paused,
+                            );
                             if let Some(ref mut t) = tray {
                                 t.sync_wallpapers(
                                     &config.custom_wallpapers,
                                     &config.active_wallpaper,
+                                );
+                                t.set_status_tooltip(
+                                    &active_wallpaper_display_name(&config),
+                                    effective_paused,
+                                    &pause_reason,
                                 );
                             }
                         }
@@ -598,10 +640,15 @@ pub fn run_daemon() -> Result<()> {
                 } => {
                     let prev_active = config.active_wallpaper.clone();
                     let prev_per_mon = config.per_monitor_wallpapers.clone();
-                    pause_sm.clear_manual_pause();
-                    if let Some(ref t) = tray {
-                        t.set_paused_label(false);
-                    }
+                    ensure_desktop_attached(
+                        &mut host,
+                        &mut renderer,
+                        &config,
+                        &mut video_slots,
+                        false,
+                        false,
+                    );
+                    let _ = renderer.resume_from_pause();
                     if let Some(ref mon) = monitor {
                         config
                             .per_monitor_wallpapers
@@ -610,19 +657,21 @@ pub fn run_daemon() -> Result<()> {
                         config.active_wallpaper = wallpaper_id.clone();
                         config.per_monitor_wallpapers.clear();
                     }
-                    ensure_desktop_attached(&mut host, &mut renderer, &config, &mut video_slots);
-                    let _ = renderer.resume_from_pause();
                     match renderer.apply_wallpaper(monitor.as_deref(), &wallpaper_id, &config) {
                         Ok(()) => {
                             last_error = None;
+                            pause_sm.clear_manual_pause();
                             effective_paused = false;
-                            sync_video_decoders(&renderer, &mut video_slots, &config);
+                            effective_can_release_vram = false;
+                            pause_reason.clear();
+                            sync_video_decoders(&renderer, &mut video_slots, &config, false);
                             playlist_cycler.reset(Instant::now());
                             for slot in video_slots.values() {
                                 slot.decoder.set_paused(false);
                             }
                             activity.invalidate();
                             if let Some(ref mut t) = tray {
+                                t.set_paused_label(false);
                                 t.sync_wallpapers(
                                     &config.custom_wallpapers,
                                     &config.active_wallpaper,
@@ -645,6 +694,13 @@ pub fn run_daemon() -> Result<()> {
                             // Roll back config so a failed switch never corrupts saved/active selection.
                             config.active_wallpaper = prev_active;
                             config.per_monitor_wallpapers = prev_per_mon;
+                            if let Some(ref mut t) = tray {
+                                t.sync_wallpapers(
+                                    &config.custom_wallpapers,
+                                    &config.active_wallpaper,
+                                );
+                                t.set_paused_label(effective_paused);
+                            }
                             let msg = err.to_string();
                             last_error = Some(msg.clone());
                             IpcResponse::Error { message: msg }
@@ -656,30 +712,32 @@ pub fn run_daemon() -> Result<()> {
                     if let Some(next) = pick_next_cycle_wallpaper(&config, &all_builtins) {
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
-                        pause_sm.clear_manual_pause();
-                        if let Some(ref t) = tray {
-                            t.set_paused_label(false);
-                        }
-                        config.active_wallpaper = next.clone();
-                        config.per_monitor_wallpapers.clear();
                         ensure_desktop_attached(
                             &mut host,
                             &mut renderer,
                             &config,
                             &mut video_slots,
+                            false,
+                            false,
                         );
                         let _ = renderer.resume_from_pause();
+                        config.active_wallpaper = next.clone();
+                        config.per_monitor_wallpapers.clear();
                         match renderer.apply_wallpaper(None, &next, &config) {
                             Ok(()) => {
                                 last_error = None;
+                                pause_sm.clear_manual_pause();
                                 effective_paused = false;
-                                sync_video_decoders(&renderer, &mut video_slots, &config);
+                                effective_can_release_vram = false;
+                                pause_reason.clear();
+                                sync_video_decoders(&renderer, &mut video_slots, &config, false);
                                 playlist_cycler.reset(Instant::now());
                                 for slot in video_slots.values() {
                                     slot.decoder.set_paused(false);
                                 }
                                 activity.invalidate();
                                 if let Some(ref mut t) = tray {
+                                    t.set_paused_label(false);
                                     t.sync_wallpapers(
                                         &config.custom_wallpapers,
                                         &config.active_wallpaper,
@@ -696,6 +754,13 @@ pub fn run_daemon() -> Result<()> {
                             Err(err) => {
                                 config.active_wallpaper = prev_active;
                                 config.per_monitor_wallpapers = prev_per_mon;
+                                if let Some(ref mut t) = tray {
+                                    t.sync_wallpapers(
+                                        &config.custom_wallpapers,
+                                        &config.active_wallpaper,
+                                    );
+                                    t.set_paused_label(effective_paused);
+                                }
                                 let msg = err.to_string();
                                 last_error = Some(msg.clone());
                                 IpcResponse::Error { message: msg }
@@ -709,29 +774,40 @@ pub fn run_daemon() -> Result<()> {
                     if let Some(next_id) = pick_next_valid_playlist_wallpaper(&config) {
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
-                        config.active_wallpaper = next_id.clone();
-                        config.per_monitor_wallpapers.clear();
                         ensure_desktop_attached(
                             &mut host,
                             &mut renderer,
                             &config,
                             &mut video_slots,
+                            false,
+                            false,
                         );
                         let _ = renderer.resume_from_pause();
+                        config.active_wallpaper = next_id.clone();
+                        config.per_monitor_wallpapers.clear();
                         match renderer.apply_wallpaper(None, &next_id, &config) {
                             Ok(()) => {
                                 last_error = None;
-                                sync_video_decoders(&renderer, &mut video_slots, &config);
+                                pause_sm.clear_manual_pause();
+                                effective_paused = false;
+                                effective_can_release_vram = false;
+                                pause_reason.clear();
+                                sync_video_decoders(&renderer, &mut video_slots, &config, false);
                                 playlist_cycler.reset(Instant::now());
+                                for slot in video_slots.values() {
+                                    slot.decoder.set_paused(false);
+                                }
+                                activity.invalidate();
                                 if let Some(ref mut t) = tray {
+                                    t.set_paused_label(false);
                                     t.sync_wallpapers(
                                         &config.custom_wallpapers,
                                         &config.active_wallpaper,
                                     );
                                     t.set_status_tooltip(
                                         &active_wallpaper_display_name(&config),
-                                        effective_paused,
-                                        &pause_reason,
+                                        false,
+                                        "",
                                     );
                                 }
                                 let _ = config.save();
@@ -740,6 +816,13 @@ pub fn run_daemon() -> Result<()> {
                             Err(err) => {
                                 config.active_wallpaper = prev_active;
                                 config.per_monitor_wallpapers = prev_per_mon;
+                                if let Some(ref mut t) = tray {
+                                    t.sync_wallpapers(
+                                        &config.custom_wallpapers,
+                                        &config.active_wallpaper,
+                                    );
+                                    t.set_paused_label(effective_paused);
+                                }
                                 IpcResponse::Error {
                                     message: err.to_string(),
                                 }
@@ -807,19 +890,38 @@ pub fn run_daemon() -> Result<()> {
                         },
                     }
                 }
-                IpcRequest::UpdateConfig { config: mut new_cfg } => {
+                IpcRequest::UpdateConfig { config: new_cfg } => {
+                    let prev_layout = config.monitor_layout;
                     let layout_changed = new_cfg.monitor_layout != config.monitor_layout;
                     let old_dir = config.resolved_wallpapers_dir();
                     let new_dir = new_cfg.resolved_wallpapers_dir();
                     let folder_changed = new_cfg.wallpapers_dir != config.wallpapers_dir;
                     let prev_active = config.active_wallpaper.clone();
                     let prev_per_mon = config.per_monitor_wallpapers.clone();
-                    new_cfg.sanitize_and_migrate();
+
+                    // Merge UI-controlled settings cleanly without clobbering daemon-authoritative
+                    // active selections or background-probed video specs (`width`/`height`/`fps`).
+                    config.monitor_layout = new_cfg.monitor_layout;
+                    config.fps_cap = new_cfg.fps_cap;
+                    config.pause_mode = new_cfg.pause_mode;
+                    config.pause_on_battery = new_cfg.pause_on_battery;
+                    config.mouse_reactive = new_cfg.mouse_reactive;
+                    config.video_scaling = new_cfg.video_scaling;
+                    config.brightness = new_cfg.brightness;
+                    config.playback_speed = new_cfg.playback_speed;
+                    config.wallpapers_dir = new_cfg.wallpapers_dir;
+                    config.wallpaper_overrides = new_cfg.wallpaper_overrides;
+                    config.favorites = new_cfg.favorites;
+                    config.playlist_interval_mins = new_cfg.playlist_interval_mins;
+                    config.playlist_source = new_cfg.playlist_source;
+                    config.auto_update = new_cfg.auto_update;
+                    config.max_download_size_mb = new_cfg.max_download_size_mb;
+                    config.sanitize_and_migrate();
+
                     if folder_changed {
-                        let _ = new_cfg.switch_wallpapers_dir(&old_dir, &new_dir);
+                        let _ = config.switch_wallpapers_dir(&old_dir, &new_dir);
                     }
-                    config = new_cfg;
-                    sync_video_decoders(&renderer, &mut video_slots, &config);
+                    sync_video_decoders(&renderer, &mut video_slots, &config, effective_paused);
                     if folder_changed
                         && !layout_changed
                         && (config.active_wallpaper != prev_active
@@ -834,7 +936,7 @@ pub fn run_daemon() -> Result<()> {
                             let want = config.wallpaper_for_monitor(&mon).to_string();
                             let _ = renderer.apply_wallpaper(Some(&mon), &want, &config);
                         }
-                        sync_video_decoders(&renderer, &mut video_slots, &config);
+                        sync_video_decoders(&renderer, &mut video_slots, &config, effective_paused);
                     }
                     if let Some(ref mut t) = tray {
                         t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
@@ -849,12 +951,11 @@ pub fn run_daemon() -> Result<()> {
                         log::warn!("Failed to save config.toml: {err}");
                     }
                     if layout_changed {
-                        video_slots.clear();
-                        if let Ok(new_host) = discover_desktop_host() {
-                            host = new_host;
-                        }
-                        match Renderer::new(&host, &config) {
+                        let candidate_host = discover_desktop_host().unwrap_or(host);
+                        match Renderer::new(&candidate_host, &config) {
                             Ok(new_renderer) => {
+                                host = candidate_host;
+                                video_slots.clear();
                                 renderer = new_renderer;
                                 pause_sm.clear_manual_pause();
                                 effective_paused = false;
@@ -868,11 +969,13 @@ pub fn run_daemon() -> Result<()> {
                                         "",
                                     );
                                 }
-                                sync_video_decoders(&renderer, &mut video_slots, &config);
+                                sync_video_decoders(&renderer, &mut video_slots, &config, false);
                                 last_error = None;
                                 IpcResponse::Ok
                             }
                             Err(err) => {
+                                config.monitor_layout = prev_layout;
+                                let _ = config.save();
                                 let msg = format!("Failed to rebuild monitor layout: {err}");
                                 last_error = Some(msg.clone());
                                 IpcResponse::Error { message: msg }
@@ -978,11 +1081,17 @@ pub fn run_daemon() -> Result<()> {
                         };
 
                         if apply {
-                            pause_sm.clear_manual_pause();
-                            if let Some(ref t) = tray {
-                                t.set_paused_label(false);
-                                t.set_status_tooltip(&clean_name, false, "");
-                            }
+                            let prev_active = config.active_wallpaper.clone();
+                            let prev_per_mon = config.per_monitor_wallpapers.clone();
+                            ensure_desktop_attached(
+                                &mut host,
+                                &mut renderer,
+                                &config,
+                                &mut video_slots,
+                                false,
+                                false,
+                            );
+                            let _ = renderer.resume_from_pause();
                             if let Some(ref mon) = monitor {
                                 config
                                     .per_monitor_wallpapers
@@ -991,25 +1100,42 @@ pub fn run_daemon() -> Result<()> {
                                 config.active_wallpaper = id.clone();
                                 config.per_monitor_wallpapers.clear();
                             }
-                            ensure_desktop_attached(
-                                &mut host,
-                                &mut renderer,
-                                &config,
-                                &mut video_slots,
-                            );
-                            let _ = renderer.resume_from_pause();
                             if let Err(err) =
                                 renderer.apply_wallpaper(monitor.as_deref(), &id, &config)
                             {
-                                last_error = Some(err.to_string());
+                                config.active_wallpaper = prev_active;
+                                config.per_monitor_wallpapers = prev_per_mon;
+                                let msg = err.to_string();
+                                last_error = Some(msg.clone());
+                                if let Some(ref mut t) = tray {
+                                    t.sync_wallpapers(
+                                        &config.custom_wallpapers,
+                                        &config.active_wallpaper,
+                                    );
+                                    t.set_paused_label(effective_paused);
+                                }
+                                let _ = config.save();
+                                break 'import IpcResponse::Error { message: msg };
                             } else {
                                 last_error = None;
+                                pause_sm.clear_manual_pause();
                                 effective_paused = false;
-                                sync_video_decoders(&renderer, &mut video_slots, &config);
+                                effective_can_release_vram = false;
+                                pause_reason.clear();
+                                sync_video_decoders(&renderer, &mut video_slots, &config, false);
+                                playlist_cycler.reset(Instant::now());
                                 for slot in video_slots.values() {
                                     slot.decoder.set_paused(false);
                                 }
                                 activity.invalidate();
+                                if let Some(ref t) = tray {
+                                    t.set_paused_label(false);
+                                    t.set_status_tooltip(
+                                        &active_wallpaper_display_name(&config),
+                                        false,
+                                        "",
+                                    );
+                                }
                             }
                         }
                         if let Some(ref mut t) = tray {
@@ -1093,7 +1219,7 @@ pub fn run_daemon() -> Result<()> {
                         let fallback_wp = config.wallpaper_for_monitor(&mon).to_string();
                         let _ = renderer.apply_wallpaper(Some(&mon), &fallback_wp, &config);
                     }
-                    sync_video_decoders(&renderer, &mut video_slots, &config);
+                    sync_video_decoders(&renderer, &mut video_slots, &config, effective_paused);
                     if let Some(ref p) = target_path {
                         let key = normalize_path_key(p);
                         video_slots.retain(|_, slot| normalize_path_key(&slot.decoder.path) != key);
@@ -1110,15 +1236,24 @@ pub fn run_daemon() -> Result<()> {
                     let mut delete_err: Option<String> = None;
                     if delete_file && let Some(ref entry) = target_entry {
                         let p = std::path::Path::new(&entry.path);
-                        let managed_dir = config.resolved_wallpapers_dir();
+                        let managed_key = normalize_dir_key(&config.resolved_wallpapers_dir().to_string_lossy());
+                        let managed_prefix = format!("{managed_key}\\");
                         let is_folder_bundle = matches!(
                             entry.kind,
                             CustomWallpaperKind::Web3D
                                 | CustomWallpaperKind::Parallax3D
                                 | CustomWallpaperKind::Scene3D
-                        ) && p
-                            .parent()
-                            .is_some_and(|par| par != managed_dir && par.starts_with(&managed_dir));
+                        ) && p.parent().is_some_and(|par| {
+                            let par_key = normalize_dir_key(&par.to_string_lossy());
+                            if par_key == managed_key || !par_key.starts_with(&managed_prefix) {
+                                return false;
+                            }
+                            // Only delete the bundle folder when no other registered wallpaper shares it.
+                            let bundle_prefix = format!("{par_key}\\");
+                            !config.custom_wallpapers.iter().any(|other| {
+                                normalize_dir_key(&other.path).starts_with(&bundle_prefix)
+                            })
+                        });
 
                         if is_folder_bundle && let Some(bundle_dir) = p.parent() {
                             match crate::config::delete_path_for_user(
@@ -1255,7 +1390,14 @@ pub fn run_daemon() -> Result<()> {
                 fps_window_start = Instant::now();
             } else if was_paused {
                 log::info!("Resuming OurWallpaper (was: '{prev_reason}')");
-                ensure_desktop_attached(&mut host, &mut renderer, &config, &mut video_slots);
+                ensure_desktop_attached(
+                    &mut host,
+                    &mut renderer,
+                    &config,
+                    &mut video_slots,
+                    false,
+                    false,
+                );
                 if renderer.is_vram_released() {
                     if let Err(err) = renderer.resume_from_pause() {
                         log::error!("Failed to resume renderer: {err}");
@@ -1323,7 +1465,7 @@ pub fn run_daemon() -> Result<()> {
                 .apply_wallpaper(None, &valid_next, &config)
                 .is_ok()
             {
-                sync_video_decoders(&renderer, &mut video_slots, &config);
+                sync_video_decoders(&renderer, &mut video_slots, &config, false);
                 if let Some(ref mut t) = tray {
                     t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
                     t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
@@ -1389,8 +1531,14 @@ pub fn run_daemon() -> Result<()> {
                     let _ = renderer.apply_wallpaper(Some(&mon_name), &fallback_id, &config);
                 }
             }
+            sync_video_decoders(&renderer, &mut video_slots, &config, effective_paused);
             if let Some(ref mut t) = tray {
                 t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
+                t.set_status_tooltip(
+                    &active_wallpaper_display_name(&config),
+                    effective_paused,
+                    &pause_reason,
+                );
             }
             let _ = config.save();
         }
@@ -1418,15 +1566,27 @@ pub fn run_daemon() -> Result<()> {
         let effective_fps_cap = sanitize_fps_cap(config.fps_cap);
         if effective_fps_cap > 0 {
             let target = Duration::from_secs_f64(1.0 / effective_fps_cap as f64);
-            let spent = frame_start.elapsed();
-            if target > spent {
-                // Cap any single wait slice to <= 33ms so Win32 messages, tray, and IPC stay instant.
-                sleeper.sleep((target - spent).min(Duration::from_millis(33)));
+            while !shutdown_requested() {
+                let spent = frame_start.elapsed();
+                if spent >= target {
+                    break;
+                }
+                let rem = target - spent;
+                // Sleep in responsive <= 20ms slices so low FPS caps (15-29 FPS) stay exact
+                // while Win32 window messages, tray clicks, and shutdown remain instant.
+                sleeper.sleep(rem.min(Duration::from_millis(20)));
+                if frame_start.elapsed() < target {
+                    pump_win32_messages();
+                }
             }
         }
     }
 
     log::info!("Shutting down OurWallpaper daemon and restoring native Windows desktop...");
+    drop(probe_req_tx);
+    if let Some(handle) = probe_worker {
+        let _ = handle.join();
+    }
     video_slots.clear();
     drop(renderer);
     if let Some(ref t) = tray {
@@ -1483,11 +1643,14 @@ fn pick_valid_playlist_candidate(config: &AppConfig, start_id: &str) -> Option<S
         .unwrap_or(0);
     for offset in 0..candidates.len() {
         let id = &candidates[(start_idx + offset) % candidates.len()];
+        if candidates.len() > 1 && id == &config.active_wallpaper {
+            continue;
+        }
         if id == DEFAULT_WALLPAPER_ID {
             return Some(id.clone());
         }
         if let Some(cw) = config.custom_wallpapers.iter().find(|w| w.id == *id)
-            && validate_wallpaper_asset(std::path::Path::new(&cw.path), &cw.kind).is_ok()
+            && std::path::Path::new(&cw.path).is_file()
         {
             return Some(id.clone());
         }
@@ -1530,6 +1693,7 @@ fn sync_video_decoders(
     renderer: &Renderer,
     video_slots: &mut HashMap<String, VideoSlot>,
     config: &AppConfig,
+    initially_paused: bool,
 ) {
     let mut desired: HashMap<String, (String, f32, Vec<usize>)> = HashMap::new();
     for idx in 0..renderer.surfaces.len() {
@@ -1554,11 +1718,18 @@ fn sync_video_decoders(
         if let Some(slot) = video_slots.get_mut(&key) {
             slot.surface_indices = indices;
             slot.decoder.set_playback_speed(speed);
+            if initially_paused {
+                slot.decoder.set_paused(true);
+            }
         } else {
+            let decoder = VideoDecoder::start_with_speed(path, speed);
+            if initially_paused {
+                decoder.set_paused(true);
+            }
             video_slots.insert(
                 key,
                 VideoSlot {
-                    decoder: VideoDecoder::start_with_speed(path, speed),
+                    decoder,
                     last_seq: 0,
                     frame_buf: VideoFrameBuffer::default(),
                     surface_indices: indices,

@@ -208,12 +208,7 @@ pub fn paint_studio_icon(painter: &egui::Painter, rect: Rect, icon: StudioIcon, 
                 pts.push(pos2(c.x + angle.cos() * rad, c.y + angle.sin() * rad));
             }
             if icon == StudioIcon::StarFilled {
-                painter.add(Shape::convex_polygon(
-                    vec![pts[0], pts[2], pts[4], pts[6], pts[8]],
-                    color.gamma_multiply(0.35),
-                    Stroke::NONE,
-                ));
-                // Paint filled 5-point star as 5 triangles from center
+                // Paint crisp filled 5-point star as 10 triangles radiating from center
                 let mut mesh = Mesh::default();
                 mesh.vertices.push(Vertex {
                     pos: c,
@@ -956,7 +951,7 @@ impl ToastQueue {
         }
 
         let mut dismiss_id: Option<u64> = None;
-        let toast_w = 310.0f32.min((anchor_rect.width() - 32.0).max(200.0));
+        let toast_w = 340.0f32.min((anchor_rect.width() - 32.0).max(200.0));
         let mut cursor_bottom = anchor_rect.bottom() - 16.0;
 
         for toast in self.items.iter().rev() {
@@ -966,7 +961,7 @@ impl ToastQueue {
             let exit_t = ((total - elapsed) / 0.26).clamp(0.0, 1.0);
             let ease_enter = 1.0 - (1.0 - enter_t).powi(3);
             let alpha = (ease_enter * exit_t).clamp(0.0, 1.0);
-            let slide_x = (1.0 - ease_enter) * 26.0;
+            let slide_x = (1.0 - ease_enter) * 14.0;
 
             let (accent, icon) = match toast.kind {
                 ToastKind::Success => (STUDIO_EMERALD, StudioIcon::Check),
@@ -974,9 +969,12 @@ impl ToastQueue {
                 ToastKind::Error => (STUDIO_ROSE, StudioIcon::Close),
             };
 
-            let toast_h = 44.0;
+            let text_max_w = (toast_w - 72.0).max(120.0);
+            let approx_two_line = toast.message.chars().count() > 42;
+            let toast_h = if approx_two_line { 54.0 } else { 44.0 };
             let pos = pos2(
-                anchor_rect.right() - toast_w - 16.0 + slide_x,
+                (anchor_rect.right() - toast_w - 16.0 + slide_x)
+                    .min(anchor_rect.right() - toast_w - 4.0),
                 cursor_bottom - toast_h,
             );
             cursor_bottom -= toast_h + 8.0;
@@ -1006,7 +1004,7 @@ impl ToastQueue {
                         (alpha * 255.0) as u8,
                     );
 
-                    let (rect, _) =
+                    let (rect, toast_resp) =
                         ui.allocate_exact_size(Vec2::new(toast_w, toast_h), Sense::hover());
                     ui.painter().rect_filled(
                         rect.expand(1.0),
@@ -1045,25 +1043,29 @@ impl ToastQueue {
                     );
                     paint_studio_icon(ui.painter(), icon_box.shrink(3.5), icon, accent_a);
 
-                    // Message text
+                    // Message text (up to 2 crisp wrapped lines with full hover tooltip)
                     let text_rect = Rect::from_min_max(
                         pos2(rect.left() + 40.0, rect.top() + 6.0),
-                        pos2(rect.right() - 32.0, rect.bottom() - 6.0),
+                        pos2(rect.left() + 40.0 + text_max_w, rect.bottom() - 6.0),
                     );
                     let mut text_ui = ui.new_child(
                         egui::UiBuilder::new()
                             .max_rect(text_rect)
                             .layout(egui::Layout::left_to_right(egui::Align::Center)),
                     );
-                    text_ui.add(
+                    let label_resp = text_ui.add(
                         egui::Label::new(
                             egui::RichText::new(&toast.message)
-                                .font(FontId::proportional(12.0))
+                                .font(FontId::proportional(11.8))
                                 .color(fg),
                         )
-                        .truncate()
+                        .wrap()
                         .selectable(false),
                     );
+                    if approx_two_line {
+                        let _ = label_resp.on_hover_text(&toast.message);
+                        let _ = toast_resp.on_hover_text(&toast.message);
+                    }
 
                     // Close vector icon button
                     let close_rect = Rect::from_center_size(
@@ -1207,7 +1209,7 @@ pub fn paint_dnd_overlay(ctx: &egui::Context, hovered_count: usize) {
             paint_studio_icon(painter, badge.shrink(14.0), StudioIcon::Download, STUDIO_CYAN);
 
             let headline = if hovered_count > 1 {
-                format!("Drop {hovered_count} files to import & apply")
+                format!("Drop {hovered_count} items to import & apply")
             } else {
                 "Drop video or 3D scene to import & apply".to_string()
             };
@@ -1221,7 +1223,7 @@ pub fn paint_dnd_overlay(ctx: &egui::Context, hovered_count: usize) {
             painter.text(
                 pos2(c.x, c.y + 44.0),
                 Align2::CENTER_CENTER,
-                "Supports .mp4, .mkv, .webm, .mov, .glb, .gltf, and 3D WebGL .html scenes",
+                "Supports .mp4, .mkv, .webm, .mov, .avi, .glb, .gltf, .html & 3D scene folders",
                 FontId::proportional(12.5),
                 STUDIO_TEXT_MUTED,
             );
@@ -1340,9 +1342,14 @@ pub fn fuzzy_score_command(query: &str, title: &str, subtitle: &str, keywords: &
         None
     };
 
-    score_field(title, 180)
-        .or_else(|| score_field(keywords, 80))
-        .or_else(|| score_field(subtitle, 0))
+    [
+        score_field(title, 180),
+        score_field(keywords, 80),
+        score_field(subtitle, 0),
+    ]
+    .into_iter()
+    .flatten()
+    .max()
 }
 
 /// Guard ensuring `Space` pauses/resumes the wallpaper engine ONLY when the user is NOT
@@ -1491,6 +1498,13 @@ mod tests {
         assert!(fuzzy_score_command("zzzzzz", "Starfield Nebula", "Shader", "").is_none());
         // Multi-byte Unicode query must work cleanly without panicking
         assert!(fuzzy_score_command("خلف", "خلفية نيون 4K", "Video", "").is_some());
+
+        // Exact keyword match must outscore weak title subsequence
+        let kw_strong =
+            fuzzy_score_command("pause", "Performance & Rules", "View", "pause").unwrap();
+        let weak_only =
+            fuzzy_score_command("pause", "Performance & Rules", "View", "settings").unwrap_or(0);
+        assert!(kw_strong > weak_only);
 
         // Space must NEVER trigger pause when typing or when a modal/modifier is active
         assert!(should_trigger_space_pause(false, false, false));

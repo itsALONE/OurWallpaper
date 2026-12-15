@@ -1,5 +1,7 @@
 use anyhow::{Context, Result};
-use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+use windows::Win32::Foundation::{
+    CloseHandle, ERROR_ACCESS_DENIED, ERROR_ALREADY_EXISTS, GetLastError, HANDLE,
+};
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::core::w;
 
@@ -26,7 +28,14 @@ impl SingleInstanceGuard {
 
     fn acquire_named(name: windows::core::PCWSTR) -> Result<InstanceCheck> {
         unsafe {
-            let handle = CreateMutexW(None, false, name).context("CreateMutexW failed")?;
+            let handle = match CreateMutexW(None, false, name) {
+                Ok(h) => h,
+                Err(err) if err.code() == ERROR_ACCESS_DENIED.to_hresult() => {
+                    // An elevated instance already owns this mutex.
+                    return Ok(InstanceCheck::AlreadyRunning);
+                }
+                Err(err) => return Err(err).context("CreateMutexW failed"),
+            };
 
             if GetLastError() == ERROR_ALREADY_EXISTS {
                 let _ = CloseHandle(handle);

@@ -23,17 +23,20 @@ fn print_usage() {
         "OurWallpaper v{} — Ultra-Light GPU Live Wallpaper Engine for Windows\n\
          \n\
          USAGE:\n\
-           ourwallpaper.exe                 Start daemon (or open Control Panel if already running)\n\
-           ourwallpaper.exe --daemon        Run background wallpaper daemon explicitly\n\
-           ourwallpaper.exe --ui            Open on-demand Control Panel UI\n\
-           ourwallpaper.exe --smoke-test                Run automated desktop attachment, GPU render & VRAM check\n\
-           ourwallpaper.exe --ui-smoke-test             Launch Control Panel for 2s & verify Win32 window & layout\n\
-           ourwallpaper.exe --e2e-live-test URL         Full live E2E test: daemon + 2K 60fps video + shader + UI\n\
-           ourwallpaper.exe --test-youtube-qualities U  Test 480p->4K 60fps download & decode with cleanup\n\
-           ourwallpaper.exe --test-steam-workshop URL   Probe & download a Steam Workshop video with cleanup\n\
-           ourwallpaper.exe --test-discover             Verify live Discover 4K catalog, thumbnails & MP4 decode\n\
-           ourwallpaper.exe --version                   Print version information\n\
-           ourwallpaper.exe --help                      Show this help message",
+           ourwallpaper.exe                              Start daemon (or open Control Panel if already running)\n\
+           ourwallpaper.exe --daemon                     Run background wallpaper daemon explicitly\n\
+           ourwallpaper.exe --ui                         Open on-demand Control Panel UI\n\
+           ourwallpaper.exe --debug                      Enable verbose debug logging\n\
+           ourwallpaper.exe --smoke-test                 Run automated desktop attachment, GPU render & VRAM check\n\
+           ourwallpaper.exe --ui-smoke-test              Launch Control Panel for 2s & verify Win32 window & layout\n\
+           ourwallpaper.exe --ui-stress-test             Run multi-viewport (960x640, 1180x740, Maximized) UI stress test\n\
+           ourwallpaper.exe --e2e-live-test [URL]        Full live E2E test: daemon + 2K 60fps video + shader + UI\n\
+           ourwallpaper.exe --probe-url URL              Probe available resolutions & FPS for a video URL\n\
+           ourwallpaper.exe --test-youtube-qualities URL Test 480p->4K 60fps download & decode with cleanup\n\
+           ourwallpaper.exe --test-steam-workshop URL    Probe & download a Steam Workshop video with cleanup\n\
+           ourwallpaper.exe --test-discover              Verify live Discover 4K catalog, thumbnails & MP4 decode\n\
+           ourwallpaper.exe --version                    Print version information\n\
+           ourwallpaper.exe --help                       Show this help message",
         env!("CARGO_PKG_VERSION")
     );
 }
@@ -105,6 +108,7 @@ fn main() -> Result<()> {
         logging::init(true, debug_logs);
         let url = args
             .get(pos + 1)
+            .filter(|s| !s.starts_with('-'))
             .map(String::as_str)
             .unwrap_or("https://www.youtube.com/watch?v=7fmW9faGDDI");
         return smoke_test::run_e2e_live_test(url);
@@ -112,7 +116,7 @@ fn main() -> Result<()> {
 
     // Automated multi-quality YouTube download + Media Foundation decode test (480p -> 4K 60fps) with cleanup.
     if let Some(pos) = args.iter().position(|a| a == "--test-youtube-qualities") {
-        let Some(url) = args.get(pos + 1) else {
+        let Some(url) = args.get(pos + 1).filter(|s| !s.starts_with('-')) else {
             anyhow::bail!("--test-youtube-qualities requires a video URL argument");
         };
         logging::init(true, debug_logs);
@@ -127,7 +131,7 @@ fn main() -> Result<()> {
 
     // Automated Steam Workshop probe, 2-tier download/extraction, and Media Foundation decode test with cleanup.
     if let Some(pos) = args.iter().position(|a| a == "--test-steam-workshop") {
-        let Some(url) = args.get(pos + 1) else {
+        let Some(url) = args.get(pos + 1).filter(|s| !s.starts_with('-')) else {
             anyhow::bail!("--test-steam-workshop requires a Steam Workshop URL argument");
         };
         logging::init(true, debug_logs);
@@ -136,7 +140,7 @@ fn main() -> Result<()> {
 
     // CLI helper to verify video quality/FPS metadata discovery cleanly without hanging.
     if let Some(pos) = args.iter().position(|a| a == "--probe-url") {
-        let Some(url) = args.get(pos + 1) else {
+        let Some(url) = args.get(pos + 1).filter(|s| !s.starts_with('-')) else {
             anyhow::bail!("--probe-url requires a video URL argument");
         };
         logging::init(true, debug_logs);
@@ -199,9 +203,9 @@ fn main() -> Result<()> {
     // Default / `--daemon` mode:
     // Detach auto-created console window when double-clicked from Explorer or launched at Windows login,
     // clearing PEB standard handles so child spawns never hit ERROR_NOT_SUPPORTED (os error 50).
+    let explicit_daemon = args.iter().any(|a| a == "--daemon");
     let detached = detach_console_if_owned();
     logging::init(!detached, debug_logs);
-    install_safety_hooks();
 
     match SingleInstanceGuard::acquire()? {
         InstanceCheck::AlreadyRunning => {
@@ -219,11 +223,21 @@ fn main() -> Result<()> {
                 while std::time::Instant::now() < deadline {
                     std::thread::sleep(std::time::Duration::from_millis(120));
                     if let Ok(InstanceCheck::Primary(_new_guard)) = SingleInstanceGuard::acquire() {
+                        install_safety_hooks();
                         let res = daemon::run_daemon();
                         cleanup_desktop_and_restore_wallpaper();
                         return res;
                     }
                 }
+                log::warn!("Timed out waiting for outdated daemon to exit; aborting duplicate launch");
+                return Ok(());
+            }
+
+            // Explicit `--daemon` launches (Windows startup, auto-updater, UI autostart) must remain
+            // silent and never pop open the Control Panel when the same build is already running.
+            if explicit_daemon {
+                log::debug!("OurWallpaper daemon already running; ignoring duplicate --daemon launch");
+                return Ok(());
             }
 
             // Wait briefly for either an existing Control Panel window OR a freshly launched primary
@@ -257,6 +271,7 @@ fn main() -> Result<()> {
             Ok(())
         }
         InstanceCheck::Primary(_guard) => {
+            install_safety_hooks();
             let res = daemon::run_daemon();
             cleanup_desktop_and_restore_wallpaper();
             res

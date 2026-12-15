@@ -14,8 +14,12 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
+
+static BACKEND_PART_SEQ: AtomicU64 = AtomicU64::new(0);
+const APP_USER_AGENT: &str = concat!("OurWallpaper/", env!("CARGO_PKG_VERSION"), " (Windows)");
+const MAX_ADVERTISED_BYTES: u64 = 100 * 1024 * 1024 * 1024; // 100 GB sanity ceiling
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MIN_LOCAL_BIN_BYTES: u64 = 1_000_000; // > 1 MB sanity check to reject corrupt/0-byte partials
@@ -300,7 +304,6 @@ pub fn build_download_args(
         Some(tag) => format!("%(title).55s [{tag} %(id)s].%(ext)s"),
         None => "%(title).60s [%(id)s].%(ext)s".to_string(),
     };
-    let template = out_dir.join(file_tpl).to_string_lossy().to_string();
 
     vec![
         "-f".to_string(),
@@ -311,6 +314,7 @@ pub fn build_download_args(
         "16K".to_string(),
         "--http-chunk-size".to_string(),
         "10M".to_string(),
+        "--no-mtime".to_string(),
         "--no-playlist".to_string(),
         "--newline".to_string(),
         "--restrict-filenames".to_string(),
@@ -321,8 +325,10 @@ pub fn build_download_args(
         format!("after_move:{FINAL_PATH_PREFIX}%(filepath)s"),
         "--print".to_string(),
         format!("after_move:{FINAL_TITLE_PREFIX}%(title)s"),
+        "-P".to_string(),
+        out_dir.to_string_lossy().to_string(),
         "-o".to_string(),
-        template,
+        file_tpl,
         url.to_string(),
     ]
 }
@@ -772,8 +778,19 @@ where
         .with_context(|| format!("Failed to create {}", dest_dir.display()))?;
 
     let dest = local_yt_dlp_path();
-    let part = dest_dir.join("yt-dlp.exe.part");
+    let seq = BACKEND_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = dest_dir.join(format!("yt-dlp.{}.{seq}.part", std::process::id()));
     let _ = std::fs::remove_file(&part);
+
+    struct BackendPartGuard(PathBuf);
+    impl Drop for BackendPartGuard {
+        fn drop(&mut self) {
+            if self.0.exists() {
+                let _ = std::fs::remove_file(&self.0);
+            }
+        }
+    }
+    let _part_guard = BackendPartGuard(part.clone());
 
     log::info!(
         "No local video engine found; downloading official binary to {}",
@@ -790,16 +807,21 @@ where
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_per_read(Some(Duration::from_secs(60)))
+        .timeout_per_read(Some(Duration::from_secs(1)))
         .max_redirects(10)
         .build()
         .new_agent();
 
     let mut response = agent
         .get(YT_DLP_DOWNLOAD_URL)
-        .header("User-Agent", "OurWallpaper/0.1 (Windows)")
+        .header("User-Agent", APP_USER_AGENT)
         .call()
-        .context("Unable to prepare video engine. Please check your internet connection.")?;
+        .map_err(|err| {
+            log::warn!("Video engine download request failed: {err}");
+            anyhow::anyhow!(
+                "Unable to prepare video engine. Please check your internet connection."
+            )
+        })?;
 
     let total_bytes: Option<u64> = response
         .headers()
@@ -814,17 +836,44 @@ where
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded = 0u64;
     let mut last_pct = 0u32;
+    let mut timeouts = 0u32;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
             drop(file);
-            let _ = std::fs::remove_file(&part);
             return Ok(BackendOutcome::Cancelled);
         }
 
-        let n = reader
-            .read(&mut buf)
-            .context("Connection interrupted while preparing video engine.")?;
+        let n = match reader.read(&mut buf) {
+            Ok(n) => {
+                timeouts = 0;
+                n
+            }
+            Err(err)
+                if matches!(
+                    err.kind(),
+                    std::io::ErrorKind::TimedOut
+                        | std::io::ErrorKind::WouldBlock
+                        | std::io::ErrorKind::Interrupted
+                ) =>
+            {
+                if cancel.load(Ordering::Relaxed) {
+                    drop(file);
+                    return Ok(BackendOutcome::Cancelled);
+                }
+                timeouts += 1;
+                if timeouts >= 45 {
+                    drop(file);
+                    bail!("Timed out while preparing video engine. Please try again.");
+                }
+                continue;
+            }
+            Err(err) => {
+                drop(file);
+                log::warn!("Video engine read failed: {err}");
+                bail!("Connection interrupted while preparing video engine.");
+            }
+        };
         if n == 0 {
             break;
         }
@@ -847,15 +896,19 @@ where
     drop(file);
 
     if downloaded < MIN_LOCAL_BIN_BYTES {
-        let _ = std::fs::remove_file(&part);
-        bail!("Video engine setup was incomplete ({downloaded} bytes). Please try again.");
+        bail!("Video engine setup was incomplete. Please try again.");
     }
+    crate::engine::updater::validate_windows_pe_binary(&part, MIN_LOCAL_BIN_BYTES)
+        .map_err(|_| anyhow::anyhow!("Video engine setup could not be verified. Please try again."))?;
 
-    if dest.exists() {
+    if std::fs::rename(&part, &dest).is_err() {
         let _ = std::fs::remove_file(&dest);
+        std::fs::rename(&part, &dest)
+            .map_err(|err| {
+                log::warn!("Failed to finalize {}: {err}", dest.display());
+                anyhow::anyhow!("Could not finish installing the video engine. Please retry.")
+            })?;
     }
-    std::fs::rename(&part, &dest)
-        .with_context(|| format!("Failed to finalize {}", dest.display()))?;
 
     log::info!(
         "Video engine installed successfully ({:.1} MB)",
@@ -863,6 +916,73 @@ where
     );
 
     Ok(BackendOutcome::Ready(dest))
+}
+
+/// RAII process-tree guard ensuring spawned child trees are always terminated on early return or panic.
+struct ChildKillGuard {
+    child: Option<std::process::Child>,
+}
+
+impl ChildKillGuard {
+    fn new(child: std::process::Child) -> Self {
+        Self { child: Some(child) }
+    }
+
+    fn as_mut(&mut self) -> Option<&mut std::process::Child> {
+        self.child.as_mut()
+    }
+
+    fn disarm(&mut self) {
+        self.child = None;
+    }
+
+    fn kill_now(&mut self) {
+        if let Some(mut c) = self.child.take() {
+            kill_process_tree(&mut c);
+        }
+    }
+}
+
+impl Drop for ChildKillGuard {
+    fn drop(&mut self) {
+        self.kill_now();
+    }
+}
+
+/// Sanitize raw video-engine stderr lines so end users never see `yt-dlp`, CLI flags, paths, or stack dumps.
+fn friendly_video_engine_error(raw: &str, fallback: &str) -> String {
+    let low = raw.to_ascii_lowercase();
+    if low.contains("private video") || low.contains("login required") || low.contains("sign in") {
+        return "This video is private or requires signing in.".to_string();
+    }
+    if low.contains("video unavailable") || low.contains("has been removed") || low.contains("not available") {
+        return "This video is unavailable or has been removed.".to_string();
+    }
+    if low.contains("unsupported url") {
+        return "This link is not a supported video or wallpaper page.".to_string();
+    }
+    if low.contains("http error 403") || low.contains("403 forbidden") {
+        return "This site blocked direct download access (HTTP 403).".to_string();
+    }
+    if low.contains("http error 404") || low.contains("404 not found") {
+        return "The video link could not be found (HTTP 404).".to_string();
+    }
+    if low.contains("http error 429") || low.contains("too many requests") {
+        return "The video host is temporarily rate-limiting requests. Please retry in a moment."
+            .to_string();
+    }
+    if low.contains("timed out") || low.contains("timeout") {
+        return "The video host timed out. Check your connection and try again.".to_string();
+    }
+    if low.contains("getaddrinfo") || low.contains("failed to resolve") || low.contains("connection refused") || low.contains("network") {
+        return "Could not reach the video host. Check your internet connection and try again."
+            .to_string();
+    }
+    if low.contains("requested format is not available") {
+        return "The selected quality is not available for this video. Try another resolution."
+            .to_string();
+    }
+    fallback.to_string()
 }
 
 /// Terminate a spawned Windows child process AND its entire child process tree (`/T /F`).
@@ -994,17 +1114,19 @@ where
         "Checking available qualities...".to_string(),
     ));
 
-    let mut child = Command::new(&engine_path)
-        .args(["-J", "--no-playlist", "--no-warnings", &url])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .context("Failed to start video quality check")?;
+    let mut child_guard = ChildKillGuard::new(
+        Command::new(&engine_path)
+            .args(["-J", "--no-playlist", "--no-warnings", &url])
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("Failed to start video quality check")?,
+    );
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdout = child_guard.as_mut().and_then(|c| c.stdout.take());
+    let stderr = child_guard.as_mut().and_then(|c| c.stderr.take());
 
     let stdout_handle = std::thread::spawn(move || {
         let mut s = String::new();
@@ -1024,20 +1146,26 @@ where
     let start = Instant::now();
     let exit_status = loop {
         if cancel.load(Ordering::Relaxed) {
-            kill_process_tree(&mut child);
+            child_guard.kill_now();
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
             on_update(ProbeUpdate::Cancelled);
             return Ok(());
         }
         if start.elapsed() >= PROBE_TIMEOUT {
-            kill_process_tree(&mut child);
+            child_guard.kill_now();
             let _ = stdout_handle.join();
             let _ = stderr_handle.join();
             bail!("Timed out while checking video qualities (20s). Check the link and try again.");
         }
+        let Some(child) = child_guard.as_mut() else {
+            bail!("Video quality check ended unexpectedly.");
+        };
         match child.try_wait()? {
-            Some(status) => break status,
+            Some(status) => {
+                child_guard.disarm();
+                break status;
+            }
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     };
@@ -1046,12 +1174,14 @@ where
     let err_text = stderr_handle.join().unwrap_or_default();
 
     if !exit_status.success() {
-        let hint = err_text
-            .lines()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .unwrap_or("Please verify the video link is public and valid.");
-        bail!("Could not read video qualities: {hint}");
+        log::warn!("Video quality check stderr for '{url}': {err_text}");
+        bail!(
+            "{}",
+            friendly_video_engine_error(
+                &err_text,
+                "Could not read video qualities. Verify the link is public and valid."
+            )
+        );
     }
 
     let info = parse_video_metadata_json(&url, &json_text)?;
@@ -1085,17 +1215,19 @@ where
         args.insert(insert_pos, "--max-filesize".to_string());
         args.insert(insert_pos + 1, format!("{mb}M"));
     }
-    let mut child = Command::new(engine_path)
-        .args(&args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .creation_flags(CREATE_NO_WINDOW)
-        .spawn()
-        .context("Failed to start video download")?;
+    let mut child_guard = ChildKillGuard::new(
+        Command::new(engine_path)
+            .args(&args)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .context("Failed to start video download")?,
+    );
 
-    let stdout = child.stdout.take();
-    let stderr = child.stderr.take();
+    let stdout = child_guard.as_mut().and_then(|c| c.stdout.take());
+    let stderr = child_guard.as_mut().and_then(|c| c.stderr.take());
 
     let (line_tx, line_rx) = std::sync::mpsc::channel::<(bool, String)>();
 
@@ -1151,18 +1283,24 @@ where
         }
 
         if cancel.load(Ordering::Relaxed) {
-            kill_process_tree(&mut child);
+            child_guard.kill_now();
             let _ = out_handle.join();
             let _ = err_handle.join();
-            // Brief retry allows Windows to release handles from the terminated yt-dlp child tree.
+            // Brief retry allows Windows to release handles from the terminated child tree.
             cleanup_partial_downloads(out_dir, started_at);
             std::thread::sleep(Duration::from_millis(60));
             cleanup_partial_downloads(out_dir, started_at);
             return Ok(SingleDownloadOutcome::Cancelled);
         }
 
+        let Some(child) = child_guard.as_mut() else {
+            bail!("Video quality check ended unexpectedly.");
+        };
         match child.try_wait()? {
-            Some(status) => break status,
+            Some(status) => {
+                child_guard.disarm();
+                break status;
+            }
             None => std::thread::sleep(Duration::from_millis(50)),
         }
     };
@@ -1200,23 +1338,24 @@ where
     }
 
     if !exit_status.success() {
-        let err_tail = stderr_lines
-            .iter()
-            .rev()
-            .find(|l| !l.trim().is_empty())
-            .cloned()
-            .unwrap_or_else(|| {
-                "Unable to download video. Please try another quality or link.".to_string()
-            });
+        cleanup_partial_downloads(out_dir, started_at);
+        let full_err = stderr_lines.join("\n");
+        log::warn!("Video download process exited non-zero: {full_err}");
         if let Some(mb) = max_download_size_mb.filter(|&m| m > 0)
-            && (err_tail.to_ascii_lowercase().contains("max-filesize")
-                || err_tail.to_ascii_lowercase().contains("larger than"))
+            && (full_err.to_ascii_lowercase().contains("max-filesize")
+                || full_err.to_ascii_lowercase().contains("larger than"))
         {
             bail!(
                 "This video exceeds your Max Download Size limit ({mb} MB). Increase or remove the limit in Settings."
             );
         }
-        bail!("Download failed: {err_tail}");
+        bail!(
+            "{}",
+            friendly_video_engine_error(
+                &full_err,
+                "Unable to download video. Please try another quality or link."
+            )
+        );
     }
 
     let resolved_path = final_path
@@ -1333,7 +1472,7 @@ pub(crate) fn try_remux_or_transcode_with_ffmpeg(
 }
 
 fn run_ffmpeg_job(ffmpeg: &Path, args: &[&str], cancel: &AtomicBool) -> bool {
-    let Ok(mut child) = Command::new(ffmpeg)
+    let Ok(child) = Command::new(ffmpeg)
         .args(args)
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -1343,16 +1482,26 @@ fn run_ffmpeg_job(ffmpeg: &Path, args: &[&str], cancel: &AtomicBool) -> bool {
     else {
         return false;
     };
+    let mut guard = ChildKillGuard::new(child);
 
     loop {
         if cancel.load(Ordering::Relaxed) {
-            kill_process_tree(&mut child);
+            guard.kill_now();
             return false;
         }
+        let Some(child) = guard.as_mut() else {
+            return false;
+        };
         match child.try_wait() {
-            Ok(Some(st)) => return st.success(),
+            Ok(Some(st)) => {
+                guard.disarm();
+                return st.success();
+            }
             Ok(None) => std::thread::sleep(Duration::from_millis(50)),
-            Err(_) => return false,
+            Err(_) => {
+                guard.kill_now();
+                return false;
+            }
         }
     }
 }
@@ -1388,7 +1537,14 @@ where
                 "This Steam Workshop item ({actual_mb:.1} MB) exceeds your Max Download Size limit ({mb} MB). Increase or remove the limit in Settings."
             );
         }
-        return download_steam_workshop_wallpaper(&details, out_dir, custom_name, cancel, on_update);
+        return download_steam_workshop_wallpaper(
+            &details,
+            out_dir,
+            custom_name,
+            max_download_size_mb,
+            cancel,
+            on_update,
+        );
     }
 
     let engine_path = match ensure_video_backend(&cancel, &mut |frac, msg| {
@@ -1420,7 +1576,8 @@ where
     }
 
     let source_label = format!("Imported from {}", detect_source_platform(&url));
-    let mut last_decode_err = String::new();
+    let mut last_download_err: Option<String> = None;
+    let mut saw_decode_failure = false;
 
     for (attempt_idx, (format_sel, suffix)) in selectors.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
@@ -1462,7 +1619,7 @@ where
                     return Err(err);
                 }
                 log::warn!("Download attempt {} failed: {err}", attempt_idx + 1);
-                last_decode_err = msg;
+                last_download_err = Some(msg);
                 continue;
             }
         };
@@ -1505,7 +1662,7 @@ where
                     "Downloaded stream '{}' failed Media Foundation verification: {dec_err}",
                     path.display()
                 );
-                last_decode_err = dec_err.to_string();
+                saw_decode_failure = true;
 
                 // If ffmpeg is available on system PATH, try instant lossless remux first (~50ms), then H.264 transcode.
                 if attempt_idx == 0 && !cancel.load(Ordering::Relaxed) && find_ffmpeg_on_path().is_some() {
@@ -1514,6 +1671,11 @@ where
                     ));
                     if let Some(fixed_path) = try_remux_or_transcode_with_ffmpeg(&path, &cancel) {
                         let _ = std::fs::remove_file(&path);
+                        if cancel.load(Ordering::Relaxed) {
+                            let _ = std::fs::remove_file(&fixed_path);
+                            on_update(DownloadUpdate::Cancelled);
+                            return Ok(());
+                        }
                         let t_str = fixed_path.to_string_lossy().to_string();
                         if let Ok(specs) = probe_video_specs(&t_str) {
                             path = fixed_path;
@@ -1547,8 +1709,17 @@ where
         }
     }
 
+    if saw_decode_failure {
+        bail!(
+            "This video stream could not be decoded on this PC. Try 1080p quality or install the VP9/AV1 Video Extensions from Microsoft Store."
+        );
+    }
     bail!(
-        "This video stream could not be decoded on this PC ({last_decode_err}). Try 1080p or install the VP9/AV1 Video Extensions from Microsoft Store."
+        "{}",
+        last_download_err.unwrap_or_else(|| {
+            "Unable to download this video. Check your connection or try another quality."
+                .to_string()
+        })
     )
 }
 
@@ -1928,7 +2099,10 @@ fn parse_advertised_size_bytes(text: &str) -> u64 {
                 && val.is_finite()
                 && val > 0.0
             {
-                best = best.max((val * mult).round() as u64);
+                let bytes_f = val * mult;
+                if bytes_f.is_finite() && bytes_f <= MAX_ADVERTISED_BYTES as f64 {
+                    best = best.max(bytes_f.round() as u64);
+                }
             }
         } else {
             i += 1;
@@ -2151,6 +2325,28 @@ fn decode_basic_html_entities(s: &str) -> String {
         .replace("&mdash;", "-")
 }
 
+/// Find the closing `>` of an HTML tag starting at `start` (`html.as_bytes()[start] == b'<'`),
+/// respecting `"double"` and `'single'` quoted attribute values.
+fn find_html_tag_end(html: &str, start: usize) -> Option<usize> {
+    let bytes = html.as_bytes();
+    let mut i = start.saturating_add(1);
+    let mut quote: u8 = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if quote != 0 {
+            if b == quote {
+                quote = 0;
+            }
+        } else if b == b'"' || b == b'\'' {
+            quote = b;
+        } else if b == b'>' {
+            return Some(i);
+        }
+        i += 1;
+    }
+    None
+}
+
 fn extract_html_page_title(html: &str, page_url: &str) -> String {
     let lower = html.to_ascii_lowercase();
 
@@ -2158,10 +2354,17 @@ fn extract_html_page_title(html: &str, page_url: &str) -> String {
     let mut scan = 0;
     while let Some(rel) = lower[scan..].find("<meta") {
         let start = scan + rel;
-        let Some(end_rel) = lower[start..].find('>') else {
+        let after_name = start + 5;
+        if after_name < lower.len()
+            && !matches!(lower.as_bytes()[after_name], b' ' | b'\t' | b'\r' | b'\n' | b'/' | b'>')
+        {
+            scan = after_name;
+            continue;
+        }
+        let Some(end) = find_html_tag_end(html, start) else {
             break;
         };
-        let tag_inner = &html[start + 1..start + end_rel];
+        let tag_inner = &html[start + 1..end];
         let attrs = parse_html_attributes(tag_inner);
         let is_og_title = attrs
             .iter()
@@ -2174,23 +2377,39 @@ fn extract_html_page_title(html: &str, page_url: &str) -> String {
                 return cleaned;
             }
         }
-        scan = start + end_rel + 1;
+        scan = end + 1;
     }
 
-    // 2. `<title>...</title>` or `<h1>...</h1>`
+    // 2. `<title>...</title>` or `<h1>...</h1>` (requiring tag-name delimiter after tag name)
     for tag in ["title", "h1"] {
         let open = format!("<{tag}");
         let close = format!("</{tag}>");
-        if let Some(s) = lower.find(&open)
-            && let Some(gt) = lower[s..].find('>')
-        {
-            let body_start = s + gt + 1;
+        let mut pos = 0;
+        while let Some(rel) = lower[pos..].find(&open) {
+            let s = pos + rel;
+            let after_name = s + open.len();
+            if after_name < lower.len()
+                && !matches!(
+                    lower.as_bytes()[after_name],
+                    b'>' | b' ' | b'\t' | b'\r' | b'\n' | b'/'
+                )
+            {
+                pos = after_name;
+                continue;
+            }
+            let Some(gt) = find_html_tag_end(html, s) else {
+                break;
+            };
+            let body_start = gt + 1;
             if let Some(e_rel) = lower[body_start..].find(&close) {
                 let raw = strip_html_tags(&html[body_start..body_start + e_rel]);
                 let cleaned = clean_extracted_webpage_title(&raw);
                 if !cleaned.is_empty() {
                     return cleaned;
                 }
+                pos = body_start + e_rel + close.len();
+            } else {
+                break;
             }
         }
     }
@@ -2478,10 +2697,18 @@ pub fn extract_html_video_candidates(
     let mut i = 0usize;
     while let Some(rel) = lower[i..].find('<') {
         let start = i + rel;
-        let Some(end_rel) = lower[start..].find('>') else {
+        // Skip HTML comments (`<!-- ... -->`) so commented-out links or `>` inside comments don't confuse scanning.
+        if lower[start..].starts_with("<!--") {
+            if let Some(c_end) = lower[start + 4..].find("-->") {
+                i = start + 4 + c_end + 3;
+                continue;
+            } else {
+                break;
+            }
+        }
+        let Some(end) = find_html_tag_end(html, start) else {
             break;
         };
-        let end = start + end_rel;
         let tag_inner = &html[start + 1..end];
         let tag_l = tag_inner.trim_start();
         let tag_name: String = tag_l
@@ -2650,7 +2877,11 @@ pub fn rank_html_video_candidates(
         if has_non_preview_hd && cand.is_preview && cand.tier == QualityTier::P480 {
             continue;
         }
-        let cand_size = cand.content_length.max(cand.advertised_bytes);
+        let cand_size = if cand.content_length > 0 {
+            cand.content_length
+        } else {
+            cand.advertised_bytes
+        };
         let replace = match by_tier.get(&cand.tier) {
             None => true,
             Some((cur, cur_over_4k, cur_primary)) => {
@@ -3091,7 +3322,7 @@ pub fn probe_html_webpage_videos(
         let ext = if ct.contains("webm") { "webm" } else { "mp4" };
         let (tier, is_preview, adv, tier_explicit, is_over_4k) =
             classify_video_candidate(page_url, "", false);
-        let cand = HtmlVideoCandidate {
+        let mut cand = HtmlVideoCandidate {
             url: page_url.to_string(),
             tier,
             is_preview,
@@ -3102,6 +3333,17 @@ pub fn probe_html_webpage_videos(
             content_length: cl,
             extension: ext.to_string(),
         };
+        drop(resp);
+        if cand.extension == "mp4"
+            && !cand.tier_explicit
+            && let Some((w, h)) = sniff_remote_mp4_dimensions(&agent, page_url, page_url, cand.content_length)
+        {
+            let (real_tier, real_preview, real_over_4k) = tier_from_pixel_dimensions(w, h);
+            cand.tier = real_tier;
+            cand.is_preview = real_preview;
+            cand.tier_explicit = true;
+            cand.is_over_4k = real_over_4k;
+        }
         let title = extract_html_page_title("", page_url);
         let ranked = rank_html_video_candidates(vec![cand], page_url);
         return Ok(build_probe_info_from_direct_streams(page_url, title, ranked));
@@ -3124,14 +3366,18 @@ pub fn probe_html_webpage_videos(
     }
 
     let head_agent = build_web_probe_agent(8);
+    let probe_deadline = Instant::now() + PROBE_TIMEOUT;
     let mut verified: Vec<HtmlVideoCandidate> = Vec::new();
     for mut cand in candidates.into_iter().take(10) {
-        if cancel.load(Ordering::Relaxed) {
-            return Ok(None);
+        if cancel.load(Ordering::Relaxed) || Instant::now() >= probe_deadline {
+            break;
         }
         if verify_candidate_stream_head(&head_agent, &mut cand, page_url) {
             verified.push(cand);
         }
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return Ok(None);
     }
 
     if verified.is_empty() {
@@ -3242,7 +3488,10 @@ where
         .header("User-Agent", BROWSER_USER_AGENT)
         .header("Referer", &stream.referer)
         .call()
-        .with_context(|| format!("Failed to download video from {}", stream.url))?;
+        .map_err(|err| {
+            log::warn!("Direct webpage stream request failed ({}): {err}", stream.url);
+            anyhow::anyhow!("{}", crate::engine::discover::friendly_network_error(&err))
+        })?;
 
     let total_bytes = resp
         .headers()
@@ -3267,7 +3516,7 @@ where
     let mut buf = vec![0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
     let start = Instant::now();
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_emit: Option<Instant> = None;
     let mut timeouts = 0u32;
 
     loop {
@@ -3291,7 +3540,7 @@ where
                     );
                 }
                 out_file.write_all(&buf[..n])?;
-                if last_emit.elapsed() >= Duration::from_millis(120) {
+                if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(120)) {
                     let elapsed = start.elapsed().as_secs_f64().max(0.05);
                     let mb_s = (downloaded as f64 / elapsed) / (1024.0 * 1024.0);
                     let done_mb = downloaded as f64 / (1024.0 * 1024.0);
@@ -3319,7 +3568,7 @@ where
                         fraction: frac,
                         message: msg,
                     });
-                    last_emit = Instant::now();
+                    last_emit = Some(Instant::now());
                 }
             }
             Err(err)
@@ -3332,17 +3581,22 @@ where
             {
                 timeouts += 1;
                 if timeouts >= 45 {
-                    return Err(err.into());
+                    drop(out_file);
+                    bail!("Connection timed out while downloading video. Please try again.");
                 }
             }
-            Err(err) => return Err(err.into()),
+            Err(err) => {
+                drop(out_file);
+                log::warn!("Direct stream read error: {err}");
+                bail!("Connection interrupted while downloading video. Please try again.");
+            }
         }
     }
     out_file.flush()?;
     drop(out_file);
 
     if downloaded < 16 * 1024 {
-        bail!("Downloaded video stream was unexpectedly empty ({downloaded} bytes)");
+        bail!("Downloaded video stream was unexpectedly empty. Please try another link.");
     }
 
     std::fs::rename(&part_path, &final_path)?;
@@ -3354,19 +3608,46 @@ where
     let specs = match probe_video_specs(&path.to_string_lossy()) {
         Ok(s) => s,
         Err(dec_err) => {
+            log::warn!(
+                "Direct webpage video '{}' failed initial decode: {dec_err}",
+                path.display()
+            );
+            if cancel.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&path);
+                on_update(DownloadUpdate::Cancelled);
+                return Ok(());
+            }
             if find_ffmpeg_on_path().is_some()
                 && let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&path, &cancel)
-                && let Ok(s) = probe_video_specs(&fixed.to_string_lossy())
             {
-                let _ = std::fs::remove_file(&path);
-                path = fixed;
-                s
+                if let Ok(s) = probe_video_specs(&fixed.to_string_lossy()) {
+                    let _ = std::fs::remove_file(&path);
+                    path = fixed;
+                    s
+                } else {
+                    let _ = std::fs::remove_file(&fixed);
+                    let _ = std::fs::remove_file(&path);
+                    bail!(
+                        "This video could not be played on this PC. Try a different quality or video."
+                    );
+                }
             } else {
                 let _ = std::fs::remove_file(&path);
-                bail!("Downloaded video could not be decoded on this PC ({dec_err})");
+                if cancel.load(Ordering::Relaxed) {
+                    on_update(DownloadUpdate::Cancelled);
+                    return Ok(());
+                }
+                bail!(
+                    "This video could not be played on this PC. Try a different quality or video."
+                );
             }
         }
     };
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&path);
+        on_update(DownloadUpdate::Cancelled);
+        return Ok(());
+    }
 
     log::info!(
         "Verified direct webpage video '{}': {} via {}",

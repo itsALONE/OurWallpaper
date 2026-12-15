@@ -196,13 +196,18 @@ pub fn filter_items_for_resolution(
 }
 
 /// Effective file size in MB for `item` under the active `resolution` (`4K` vs `1080p`).
+/// Strictly reports the size for the selected tier (`0.0` if unknown) without cross-tier leakage.
 pub fn item_size_mb_for_resolution(item: &DiscoverItem, resolution: DiscoverResolution) -> f32 {
-    if resolution.is_4k() && item.has_4k && item.size_4k_mb > 0.0 {
-        item.size_4k_mb
+    if resolution.is_4k() {
+        if item.has_4k && item.size_4k_mb > 0.0 {
+            item.size_4k_mb
+        } else {
+            0.0
+        }
     } else if item.size_1080p_mb > 0.0 {
         item.size_1080p_mb
     } else {
-        item.size_4k_mb.max(0.0)
+        0.0
     }
 }
 
@@ -260,7 +265,7 @@ impl DiscoverSizeRange {
         trimmed
             .parse::<f32>()
             .ok()
-            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 100_000.0)
+            .filter(|v| v.is_finite() && *v >= 0.1 && *v <= 100_000.0)
     }
 
     pub fn from_inputs(min_raw: &str, max_raw: &str) -> Self {
@@ -497,7 +502,14 @@ pub struct DiscoverItem {
 impl DiscoverItem {
     /// Filename tag used to match already-installed Discover wallpapers in `My Wallpapers`.
     pub fn file_id_tag(&self) -> String {
-        format!("[discover_{}]", self.id)
+        let safe: String = self
+            .id
+            .chars()
+            .filter(|c| c.is_ascii_alphanumeric() || *c == '_' || *c == '-')
+            .take(48)
+            .collect();
+        let clean = if safe.is_empty() { "item" } else { safe.as_str() };
+        format!("[discover_{clean}]")
     }
 
     fn from_catalog_entry(entry: CatalogEntry) -> Option<Self> {
@@ -626,8 +638,10 @@ pub fn fetch_or_cached_preview_clip(
         return Ok(target);
     }
 
-    let part = cache_dir.join(format!("p_{safe_id}_{}.part", std::process::id()));
-    let agent = build_http_agent(12);
+    let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let part = cache_dir.join(format!("p_{safe_id}_{}_{seq}.part", std::process::id()));
+    let _part_guard = PartFileCleanupGuard(&part);
+    let agent = build_http_agent(1);
 
     let resp = agent
         .get(preview_url)
@@ -635,6 +649,13 @@ pub fn fetch_or_cached_preview_clip(
         .header("Referer", "https://motionbgs.com/")
         .call()
         .map_err(|err| anyhow::anyhow!("{}", friendly_network_error(&err)))?;
+    let ct = resp
+        .headers()
+        .get("content-type")
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or("")
+        .to_ascii_lowercase();
+    let ct_looks_video = ct.is_empty() || ct.starts_with("video/") || ct.contains("octet-stream");
     if let Some(cl) = resp
         .headers()
         .get("content-length")
@@ -647,36 +668,42 @@ pub fn fetch_or_cached_preview_clip(
     let mut reader = resp.into_body().into_reader();
     let mut file = std::fs::File::create(&part)?;
     let mut buf = [0u8; 16384];
+    let mut header_probe = Vec::with_capacity(64);
     let mut written: u64 = 0;
     loop {
         if cancel.load(Ordering::Relaxed) {
             drop(file);
-            let _ = std::fs::remove_file(&part);
             bail!("Preview cancelled");
         }
-        let n = reader.read(&mut buf)?;
+        let n = read_chunk_cancellable(&mut reader, &mut buf, cancel, None, 15)?;
+        if cancel.load(Ordering::Relaxed) {
+            drop(file);
+            bail!("Preview cancelled");
+        }
         if n == 0 {
             break;
+        }
+        if header_probe.len() < 64 {
+            let take = (64 - header_probe.len()).min(n);
+            header_probe.extend_from_slice(&buf[..take]);
         }
         written = written.saturating_add(n as u64);
         if written > MAX_PREVIEW_CLIP_BYTES {
             drop(file);
-            let _ = std::fs::remove_file(&part);
             bail!("Preview clip exceeded 6 MB safety ceiling");
         }
         file.write_all(&buf[..n])?;
     }
     file.flush()?;
     drop(file);
-    if written < 8192 {
-        let _ = std::fs::remove_file(&part);
-        bail!("Preview clip too small");
+    let has_mp4_magic = header_probe.windows(4).any(|w| w == b"ftyp");
+    if written < 8192 || (!ct_looks_video && !has_mp4_magic) {
+        bail!("Preview clip was not a valid video");
     }
 
     if let Err(err) = std::fs::rename(&part, &target) {
         let _ = std::fs::remove_file(&target);
         if std::fs::rename(&part, &target).is_err() {
-            let _ = std::fs::remove_file(&part);
             return Err(err.into());
         }
     }
@@ -684,19 +711,27 @@ pub fn fetch_or_cached_preview_clip(
     Ok(target)
 }
 
-fn build_http_agent(read_timeout_secs: u64) -> ureq::Agent {
+fn build_http_agent_with_timeouts(
+    connect_secs: u64,
+    recv_secs: u64,
+    read_timeout_secs: u64,
+) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
     ureq::Agent::config_builder()
         .tls_config(tls)
-        .timeout_connect(Some(Duration::from_secs(12)))
-        .timeout_recv_response(Some(Duration::from_secs(18)))
+        .timeout_connect(Some(Duration::from_secs(connect_secs.max(1))))
+        .timeout_recv_response(Some(Duration::from_secs(recv_secs.max(1))))
         .timeout_per_read(Some(Duration::from_secs(read_timeout_secs.max(1))))
         .max_redirects(8)
         .build()
         .new_agent()
+}
+
+fn build_http_agent(read_timeout_secs: u64) -> ureq::Agent {
+    build_http_agent_with_timeouts(12, 18, read_timeout_secs)
 }
 
 /// Convert low-level `ureq::Error` into calm, user-friendly messaging (never exposing raw Rust debug dumps).
@@ -785,7 +820,11 @@ pub fn load_curated_catalog() -> Vec<DiscoverItem> {
     }
 
     let embedded = parse_catalog_document(EMBEDDED_CATALOG_JSON).unwrap_or((0, Vec::new()));
-    let agent = build_http_agent(CATALOG_FETCH_TIMEOUT_SECS);
+    let agent = build_http_agent_with_timeouts(
+        CATALOG_FETCH_TIMEOUT_SECS,
+        CATALOG_FETCH_TIMEOUT_SECS,
+        CATALOG_FETCH_TIMEOUT_SECS,
+    );
     let remote = agent
         .get(REMOTE_CATALOG_URL)
         .header("User-Agent", USER_AGENT)
@@ -1022,47 +1061,63 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
         .collect();
     let cache_file = cache_dir.join(format!("{THUMB_CACHE_PREFIX}{safe_id}.jpg"));
 
-    let raw_bytes = if let Ok(bytes) = std::fs::read(&cache_file)
+    if let Ok(bytes) = std::fs::read(&cache_file)
         && bytes.len() > 256
     {
-        bytes
-    } else {
-        let agent = build_http_agent(12);
-        let mut resp = agent
-            .get(thumb_url)
-            .header("User-Agent", USER_AGENT)
-            .header("Referer", "https://motionbgs.com/")
-            .call()
-            .map_err(|err| anyhow::anyhow!("{}", friendly_network_error(&err)))?;
-        let mut buf = Vec::new();
-        resp.body_mut().as_reader().read_to_end(&mut buf)?;
-        if buf.len() <= 256 {
-            bail!("Empty thumbnail response");
+        if let Ok(img) = image::load_from_memory(&bytes) {
+            let decoded = img.to_rgba8();
+            let (w, h) = decoded.dimensions();
+            return Ok(resize_rgba_cover(
+                decoded.as_raw(),
+                w,
+                h,
+                THUMB_WIDTH,
+                THUMB_HEIGHT,
+            ));
         }
-        let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp = cache_dir.join(format!(
-            "{THUMB_CACHE_PREFIX}{safe_id}.{}.{seq}.tmp",
-            std::process::id()
-        ));
-        if std::fs::write(&tmp, &buf).is_ok() {
-            if std::fs::rename(&tmp, &cache_file).is_err() {
-                let _ = std::fs::remove_file(&tmp);
-            } else {
-                evict_discover_cache_if_needed(
-                    &cache_dir,
-                    MAX_DISCOVER_CACHE_FILES,
-                    TARGET_DISCOVER_CACHE_FILES,
-                    MAX_DISCOVER_CACHE_BYTES,
-                    TARGET_DISCOVER_CACHE_BYTES,
-                );
-            }
-        }
-        buf
-    };
+        // Corrupt cached thumbnail on disk -> evict and re-fetch cleanly.
+        let _ = std::fs::remove_file(&cache_file);
+    }
 
-    let decoded = image::load_from_memory(&raw_bytes)
+    let agent = build_http_agent(12);
+    let mut resp = agent
+        .get(thumb_url)
+        .header("User-Agent", USER_AGENT)
+        .header("Referer", "https://motionbgs.com/")
+        .call()
+        .map_err(|err| anyhow::anyhow!("{}", friendly_network_error(&err)))?;
+    let mut buf = Vec::new();
+    resp.body_mut()
+        .as_reader()
+        .take(10 * 1024 * 1024)
+        .read_to_end(&mut buf)?;
+    if buf.len() <= 256 {
+        bail!("Empty thumbnail response");
+    }
+
+    let decoded = image::load_from_memory(&buf)
         .context("Failed to decode Discover thumbnail")?
         .to_rgba8();
+
+    let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
+    let tmp = cache_dir.join(format!(
+        "{THUMB_CACHE_PREFIX}{safe_id}.{}.{seq}.tmp",
+        std::process::id()
+    ));
+    if std::fs::write(&tmp, &buf).is_ok() {
+        if std::fs::rename(&tmp, &cache_file).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+        } else {
+            evict_discover_cache_if_needed(
+                &cache_dir,
+                MAX_DISCOVER_CACHE_FILES,
+                TARGET_DISCOVER_CACHE_FILES,
+                MAX_DISCOVER_CACHE_BYTES,
+                TARGET_DISCOVER_CACHE_BYTES,
+            );
+        }
+    }
+
     let (w, h) = decoded.dimensions();
     Ok(resize_rgba_cover(
         decoded.as_raw(),
@@ -1220,7 +1275,7 @@ where
         let actual_mb = total_bytes as f64 / (1024.0 * 1024.0);
         let limit_mb = limit_bytes / (1024 * 1024);
         bail!(
-            "Wallpaper ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Discover or Settings."
+            "Wallpaper ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
         );
     }
 
@@ -1264,7 +1319,7 @@ where
         let actual_mb = stream_total as f64 / (1024.0 * 1024.0);
         let limit_mb = limit_bytes / (1024 * 1024);
         bail!(
-            "Wallpaper ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Discover or Settings."
+            "Wallpaper ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
         );
     }
 
@@ -1273,7 +1328,7 @@ where
     let mut buf = vec![0u8; 64 * 1024];
     let mut downloaded: u64 = 0;
     let start = Instant::now();
-    let mut last_emit = Instant::now() - Duration::from_secs(1);
+    let mut last_emit: Option<Instant> = None;
 
     loop {
         if cancel.load(Ordering::Relaxed) {
@@ -1298,18 +1353,18 @@ where
             let _ = std::fs::remove_file(dest_part);
             let limit_mb = limit_bytes / (1024 * 1024);
             bail!(
-                "Download exceeded your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Discover or Settings."
+                "Download exceeded your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
             );
         }
         out.write_all(&buf[..n])?;
-        if last_emit.elapsed() >= Duration::from_millis(120) {
+        if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(120)) {
             let elapsed = start.elapsed().as_secs_f64().max(0.05);
             let (frac, label) = format_dl_progress(downloaded, stream_total, downloaded as f64 / elapsed);
             on_update(DownloadUpdate::Progress {
                 fraction: frac,
                 message: label,
             });
-            last_emit = Instant::now();
+            last_emit = Some(Instant::now());
         }
     }
     out.flush()?;
@@ -1362,6 +1417,25 @@ where
         let fin_c = Arc::clone(&finished_workers);
 
         handles.push(std::thread::spawn(move || -> Result<()> {
+            struct WorkerFinishGuard {
+                fin: Arc<AtomicUsize>,
+                failed: Arc<AtomicBool>,
+                completed_ok: bool,
+            }
+            impl Drop for WorkerFinishGuard {
+                fn drop(&mut self) {
+                    if !self.completed_ok {
+                        self.failed.store(true, Ordering::SeqCst);
+                    }
+                    self.fin.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+            let mut finish_guard = WorkerFinishGuard {
+                fin: fin_c,
+                failed: Arc::clone(&failed_c),
+                completed_ok: false,
+            };
+
             let res = (|| -> Result<()> {
                 let agent = build_http_agent(1);
                 let mut resp = agent
@@ -1413,23 +1487,24 @@ where
                 Ok(())
             })();
 
-            if res.is_err() {
-                failed_c.store(true, Ordering::SeqCst);
+            if res.is_ok() {
+                finish_guard.completed_ok = true;
             }
-            fin_c.fetch_add(1, Ordering::SeqCst);
             res
         }));
     }
 
     let start = Instant::now();
     while finished_workers.load(Ordering::SeqCst) < PARALLEL_WORKERS {
-        let done = downloaded.load(Ordering::Relaxed);
-        let elapsed = start.elapsed().as_secs_f64().max(0.05);
-        let (frac, label) = format_dl_progress(done, total_bytes, done as f64 / elapsed);
-        on_update(DownloadUpdate::Progress {
-            fraction: frac,
-            message: label,
-        });
+        if !cancel.load(Ordering::Relaxed) {
+            let done = downloaded.load(Ordering::Relaxed);
+            let elapsed = start.elapsed().as_secs_f64().max(0.05);
+            let (frac, label) = format_dl_progress(done, total_bytes, done as f64 / elapsed);
+            on_update(DownloadUpdate::Progress {
+                fraction: frac,
+                message: label,
+            });
+        }
         std::thread::sleep(Duration::from_millis(120));
     }
 
@@ -1494,14 +1569,13 @@ where
         let est_mb = item_size_mb_for_resolution(item, quality.resolution);
         if est_mb > limit_mb as f32 + 0.05 {
             bail!(
-                "'{}' ({est_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Discover or Settings.",
+                "'{}' ({est_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings.",
                 item.title
             );
         }
     }
 
-    std::fs::create_dir_all(dest_dir)
-        .with_context(|| format!("Failed to create wallpaper directory {}", dest_dir.display()))?;
+    crate::config::check_destination_writable_and_space(dest_dir, 32 * 1024 * 1024)?;
 
     on_update(DownloadUpdate::Status("Preparing download...".to_string()));
     let candidates = order_curated_download_candidates(item, quality);
@@ -1587,28 +1661,56 @@ where
     let specs = match probe_video_specs(&target_path.to_string_lossy()) {
         Ok(s) => s,
         Err(first_err) => {
+            log::warn!(
+                "Discover video '{}' failed initial decode check: {first_err}",
+                target_path.display()
+            );
+            if cancel.load(Ordering::Relaxed) {
+                let _ = std::fs::remove_file(&target_path);
+                on_update(DownloadUpdate::Cancelled);
+                return Ok(());
+            }
             if find_ffmpeg_on_path().is_some() {
                 on_update(DownloadUpdate::Status(
                     "Optimizing video compatibility...".to_string(),
                 ));
-                if let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&target_path, &cancel)
-                    && let Ok(s) = probe_video_specs(&fixed.to_string_lossy())
-                {
-                    let _ = std::fs::remove_file(&target_path);
-                    if std::fs::rename(&fixed, &target_path).is_err() {
-                        target_path = fixed;
+                if let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&target_path, &cancel) {
+                    if let Ok(s) = probe_video_specs(&fixed.to_string_lossy()) {
+                        let _ = std::fs::remove_file(&target_path);
+                        if std::fs::rename(&fixed, &target_path).is_err() {
+                            target_path = fixed;
+                        }
+                        s
+                    } else {
+                        let _ = std::fs::remove_file(&fixed);
+                        let _ = std::fs::remove_file(&target_path);
+                        bail!(
+                            "This video could not be played on this PC. Try 1080p quality or another wallpaper."
+                        );
                     }
-                    s
                 } else {
                     let _ = std::fs::remove_file(&target_path);
-                    bail!("Downloaded video could not be decoded on this PC ({first_err})");
+                    if cancel.load(Ordering::Relaxed) {
+                        on_update(DownloadUpdate::Cancelled);
+                        return Ok(());
+                    }
+                    bail!(
+                        "This video could not be played on this PC. Try 1080p quality or another wallpaper."
+                    );
                 }
             } else {
                 let _ = std::fs::remove_file(&target_path);
-                bail!("Downloaded video could not be decoded on this PC ({first_err})");
+                bail!(
+                    "This video could not be played on this PC. Try 1080p quality or another wallpaper."
+                );
             }
         }
     };
+    if cancel.load(Ordering::Relaxed) {
+        let _ = std::fs::remove_file(&target_path);
+        on_update(DownloadUpdate::Cancelled);
+        return Ok(());
+    }
 
     let badge = specs.formatted_badge_with_size();
     log::info!(
@@ -2165,5 +2267,18 @@ mod tests {
             orig.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
             items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>()
         );
+
+        // 9. Strict per-tier size lookup never leaks 1080p size into 4K tier (or vice versa)
+        let hd_only = mk("hd_only", 0.0, 18.5);
+        assert_eq!(
+            item_size_mb_for_resolution(&hd_only, DiscoverResolution::Uhd4k),
+            0.0
+        );
+        assert_eq!(
+            item_size_mb_for_resolution(&hd_only, DiscoverResolution::Hd1080p),
+            18.5
+        );
+        // Sub-0.1 MB inputs do not activate bogus 0-MB ranges
+        assert_eq!(DiscoverSizeRange::from_inputs("0", "0.01"), DiscoverSizeRange::default());
     }
 }
