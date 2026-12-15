@@ -1064,12 +1064,14 @@ enum SingleDownloadOutcome {
     Cancelled,
 }
 
+#[allow(clippy::too_many_arguments)]
 fn execute_single_download<F>(
     engine_path: &Path,
     url: &str,
     out_dir: &Path,
     format_sel: &str,
     suffix: Option<&str>,
+    max_download_size_mb: Option<u64>,
     cancel: &AtomicBool,
     on_update: &mut F,
 ) -> Result<SingleDownloadOutcome>
@@ -1077,7 +1079,12 @@ where
     F: FnMut(DownloadUpdate),
 {
     let started_at = SystemTime::now();
-    let args = build_download_args(url, out_dir, format_sel, suffix);
+    let mut args = build_download_args(url, out_dir, format_sel, suffix);
+    if let Some(mb) = max_download_size_mb.filter(|&m| m > 0) {
+        let insert_pos = args.len().saturating_sub(1);
+        args.insert(insert_pos, "--max-filesize".to_string());
+        args.insert(insert_pos + 1, format!("{mb}M"));
+    }
     let mut child = Command::new(engine_path)
         .args(&args)
         .stdin(Stdio::null())
@@ -1180,13 +1187,40 @@ where
             .unwrap_or_else(|| {
                 "Unable to download video. Please try another quality or link.".to_string()
             });
+        if let Some(mb) = max_download_size_mb.filter(|&m| m > 0)
+            && (err_tail.to_ascii_lowercase().contains("max-filesize")
+                || err_tail.to_ascii_lowercase().contains("larger than"))
+        {
+            bail!(
+                "This video exceeds your Max Download Size limit ({mb} MB). Increase or remove the limit in Settings."
+            );
+        }
         bail!("Download failed: {err_tail}");
     }
 
     let resolved_path = final_path
         .filter(|p| p.is_file())
         .or_else(|| find_newest_video(out_dir, started_at))
-        .context("Download finished, but the saved video file could not be located.")?;
+        .with_context(|| {
+            if let Some(mb) = max_download_size_mb.filter(|&m| m > 0) {
+                format!(
+                    "This video exceeded your Max Download Size limit ({mb} MB) and was skipped. Increase or remove the limit in Settings."
+                )
+            } else {
+                "Download finished, but the saved video file could not be located.".to_string()
+            }
+        })?;
+
+    if let Some(mb) = max_download_size_mb.filter(|&m| m > 0)
+        && let Ok(meta) = std::fs::metadata(&resolved_path)
+        && meta.len() > mb.saturating_mul(1024 * 1024)
+    {
+        let actual_mb = meta.len() as f64 / (1024.0 * 1024.0);
+        let _ = std::fs::remove_file(&resolved_path);
+        bail!(
+            "Downloaded video ({actual_mb:.1} MB) exceeds your Max Download Size limit ({mb} MB). Increase or remove the limit in Settings."
+        );
+    }
 
     let title = final_title
         .filter(|t| !is_url_or_placeholder_title(t))
@@ -1304,12 +1338,14 @@ fn run_ffmpeg_job(ffmpeg: &Path, args: &[&str], cancel: &AtomicBool) -> bool {
 
 /// Step 2: Download the video in the chosen resolution & FPS into `out_dir`, verify real Windows
 /// Media Foundation decoding immediately, and fall back automatically to a compatible stream if needed.
+#[allow(clippy::too_many_arguments)]
 pub fn download_youtube_wallpaper<F>(
     raw_url: &str,
     out_dir: &Path,
     custom_name: Option<&str>,
     tier: QualityTier,
     max_fps: u32,
+    max_download_size_mb: Option<u64>,
     cancel: Arc<AtomicBool>,
     mut on_update: F,
 ) -> Result<()>
@@ -1380,6 +1416,7 @@ where
             out_dir,
             format_sel,
             suffix.as_deref(),
+            max_download_size_mb,
             &cancel,
             &mut on_update,
         );
@@ -1391,8 +1428,12 @@ where
             }
             Ok(SingleDownloadOutcome::Downloaded { path, title }) => (path, title),
             Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("Max Download Size limit") {
+                    return Err(err);
+                }
                 log::warn!("Download attempt {} failed: {err}", attempt_idx + 1);
-                last_decode_err = err.to_string();
+                last_decode_err = msg;
                 continue;
             }
         };
@@ -1540,6 +1581,7 @@ pub fn run_all_qualities_decode_test(url: &str) -> Result<()> {
             Some(&format!("Test {} {}fps", tier.label(), fps)),
             tier,
             fps,
+            None,
             Arc::clone(&cancel),
             |upd| match upd {
                 DownloadUpdate::Progress { message, .. } => last_status = message,
@@ -3076,12 +3118,26 @@ pub fn download_direct_web_stream<F>(
     out_dir: &Path,
     custom_name: Option<&str>,
     selected_tier: QualityTier,
+    max_download_size_mb: Option<u64>,
     cancel: Arc<AtomicBool>,
     mut on_update: F,
 ) -> Result<()>
 where
     F: FnMut(DownloadUpdate),
 {
+    let max_bytes = max_download_size_mb
+        .filter(|&m| m > 0)
+        .map(|m| m.saturating_mul(1024 * 1024));
+    if let Some(limit_bytes) = max_bytes
+        && stream.content_length > limit_bytes
+    {
+        let actual_mb = stream.content_length as f64 / (1024.0 * 1024.0);
+        let limit_mb = limit_bytes / (1024 * 1024);
+        bail!(
+            "This video ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
+        );
+    }
+
     std::fs::create_dir_all(out_dir)?;
     crate::config::check_destination_writable_and_space(out_dir, 64 * 1024 * 1024)?;
 
@@ -3158,6 +3214,16 @@ where
         .filter(|&n| n > 0)
         .unwrap_or(stream.content_length);
 
+    if let Some(limit_bytes) = max_bytes
+        && total_bytes > limit_bytes
+    {
+        let actual_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        let limit_mb = limit_bytes / (1024 * 1024);
+        bail!(
+            "This video ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
+        );
+    }
+
     let mut reader = resp.body_mut().as_reader();
     let mut out_file = std::fs::File::create(&part_path)?;
     let mut buf = vec![0u8; 64 * 1024];
@@ -3176,8 +3242,17 @@ where
             Ok(0) => break,
             Ok(n) => {
                 timeouts = 0;
-                out_file.write_all(&buf[..n])?;
                 downloaded += n as u64;
+                if let Some(limit_bytes) = max_bytes
+                    && downloaded > limit_bytes
+                {
+                    drop(out_file);
+                    let limit_mb = limit_bytes / (1024 * 1024);
+                    bail!(
+                        "Video download exceeded your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
+                    );
+                }
+                out_file.write_all(&buf[..n])?;
                 if last_emit.elapsed() >= Duration::from_millis(120) {
                     let elapsed = start.elapsed().as_secs_f64().max(0.05);
                     let mb_s = (downloaded as f64 / elapsed) / (1024.0 * 1024.0);
@@ -3778,6 +3853,7 @@ mod tests {
                     &tmp_dir,
                     Some(&probe.title),
                     probe.default_tier,
+                    None,
                     Arc::clone(&cancel),
                     |upd| {
                         if let DownloadUpdate::Completed(dv) = upd {

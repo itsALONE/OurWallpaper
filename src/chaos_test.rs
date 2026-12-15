@@ -255,6 +255,7 @@ fn fetch_one_light_test_video(dir: &Path) -> Result<(DiscoverItem, PathBuf)> {
         &item,
         dir,
         DiscoverQuality::LIGHT_1080P,
+        None,
         cancel,
         |upd| {
             if let DownloadUpdate::Completed(v) = upd {
@@ -1134,6 +1135,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
         &sample_discover_item,
         &cancel_disc_dir,
         DiscoverQuality::BEST_4K,
+        None,
         cancel_flag,
         move |upd| match upd {
             DownloadUpdate::Progress { fraction, .. } => {
@@ -1198,6 +1200,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
         Some("Cancel Test 4K"),
         QualityTier::P2160,
         60,
+        None,
         yt_cancel,
         move |upd| match upd {
             DownloadUpdate::Progress { fraction, .. } => {
@@ -1315,6 +1318,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
         &sample_discover_item,
         &dup_dir,
         DiscoverQuality::LIGHT_1080P,
+        None,
         Arc::new(AtomicBool::new(false)),
         |u| {
             if matches!(u, DownloadUpdate::Completed(_)) {

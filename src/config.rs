@@ -375,8 +375,11 @@ pub struct AppConfig {
     pub playlist_interval_mins: u32,
     /// Pool of wallpapers used by the auto-cycle playlist.
     pub playlist_source: PlaylistSource,
-    /// Opt-in background GitHub Releases update check on startup (default `false`).
+    /// Opt-in hands-free background GitHub Releases auto-update (default `false`).
     pub auto_update: bool,
+    /// Optional download size cap in megabytes (`None` = Unlimited). Synced between Discover & Settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_download_size_mb: Option<u64>,
     pub custom_wallpapers: Vec<CustomWallpaper>,
 }
 
@@ -400,6 +403,7 @@ impl Default for AppConfig {
             playlist_interval_mins: 0,
             playlist_source: PlaylistSource::FavoritesOrMyWallpapers,
             auto_update: false,
+            max_download_size_mb: None,
             custom_wallpapers: Vec::new(),
         }
     }
@@ -641,6 +645,13 @@ impl AppConfig {
             .filter(|s| !s.is_empty())
             .map(PathBuf::from)
             .unwrap_or_else(default_wallpapers_dir)
+    }
+
+    #[allow(dead_code)]
+    pub fn max_download_size_bytes(&self) -> Option<u64> {
+        self.max_download_size_mb
+            .filter(|&mb| mb > 0)
+            .map(|mb| mb.saturating_mul(1024 * 1024))
     }
 
     /// Return `(video_file_count, total_bytes)` for all supported video files in the active wallpapers folder.
@@ -1843,13 +1854,18 @@ mod tests {
         let legacy: AppConfig = toml::from_str("fps_cap = 60\n").unwrap();
         assert!(!legacy.auto_update);
 
-        // Enabling `auto_update` persists across TOML serialization round-trip.
+        // Enabling `auto_update` and `max_download_size_mb` persists across TOML round-trip.
+        assert_eq!(default_cfg.max_download_size_mb, None);
+        assert_eq!(default_cfg.max_download_size_bytes(), None);
         let enabled = AppConfig {
             auto_update: true,
+            max_download_size_mb: Some(100),
             ..Default::default()
         };
+        assert_eq!(enabled.max_download_size_bytes(), Some(100 * 1024 * 1024));
         let raw = toml::to_string_pretty(&enabled).unwrap();
         let reloaded: AppConfig = toml::from_str(&raw).unwrap();
         assert!(reloaded.auto_update);
+        assert_eq!(reloaded.max_download_size_mb, Some(100));
     }
 }

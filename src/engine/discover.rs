@@ -195,6 +195,38 @@ pub fn filter_items_for_resolution(
         .collect()
 }
 
+/// Effective file size in MB for `item` under the active `resolution` (`4K` vs `1080p`).
+pub fn item_size_mb_for_resolution(item: &DiscoverItem, resolution: DiscoverResolution) -> f32 {
+    if resolution.is_4k() && item.has_4k && item.size_4k_mb > 0.0 {
+        item.size_4k_mb
+    } else if item.size_1080p_mb > 0.0 {
+        item.size_1080p_mb
+    } else {
+        item.size_4k_mb.max(0.0)
+    }
+}
+
+/// Filter Discover items by `max_download_size_mb` (`None` = Unlimited).
+/// Items whose size is unknown (`<= 0.0`) remain visible until probed.
+pub fn filter_items_for_max_size(
+    items: &[DiscoverItem],
+    resolution: DiscoverResolution,
+    max_download_size_mb: Option<u64>,
+) -> Vec<DiscoverItem> {
+    let Some(limit_mb) = max_download_size_mb.filter(|&m| m > 0) else {
+        return items.to_vec();
+    };
+    let limit = limit_mb as f32 + 0.05;
+    items
+        .iter()
+        .filter(|it| {
+            let sz = item_size_mb_for_resolution(it, resolution);
+            sz <= 0.0 || sz <= limit
+        })
+        .cloned()
+        .collect()
+}
+
 pub fn search_url(query: &str) -> String {
     let encoded = url_encode_query(query.trim());
     format!("catalog://search?q={encoded}")
@@ -1015,6 +1047,7 @@ impl Drop for PartFileCleanupGuard<'_> {
 fn download_mp4_fast<F>(
     url: &str,
     dest_part: &Path,
+    max_bytes: Option<u64>,
     cancel: &Arc<AtomicBool>,
     on_update: &mut F,
 ) -> Result<bool>
@@ -1027,6 +1060,15 @@ where
     let (total_bytes, supports_ranges) = probe_mp4_endpoint(url).unwrap_or((0, false));
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
+    }
+    if let Some(limit_bytes) = max_bytes
+        && total_bytes > limit_bytes
+    {
+        let actual_mb = total_bytes as f64 / (1024.0 * 1024.0);
+        let limit_mb = limit_bytes / (1024 * 1024);
+        bail!(
+            "Wallpaper ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Discover or Settings."
+        );
     }
 
     if supports_ranges && total_bytes >= MIN_PARALLEL_BYTES {
@@ -1063,6 +1105,16 @@ where
         .filter(|&n| n > 0)
         .unwrap_or(total_bytes);
 
+    if let Some(limit_bytes) = max_bytes
+        && stream_total > limit_bytes
+    {
+        let actual_mb = stream_total as f64 / (1024.0 * 1024.0);
+        let limit_mb = limit_bytes / (1024 * 1024);
+        bail!(
+            "Wallpaper ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Discover or Settings."
+        );
+    }
+
     let mut reader = resp.body_mut().as_reader();
     let mut out = std::fs::File::create(dest_part)?;
     let mut buf = vec![0u8; 64 * 1024];
@@ -1085,8 +1137,18 @@ where
         if n == 0 {
             break;
         }
-        out.write_all(&buf[..n])?;
         downloaded += n as u64;
+        if let Some(limit_bytes) = max_bytes
+            && downloaded > limit_bytes
+        {
+            drop(out);
+            let _ = std::fs::remove_file(dest_part);
+            let limit_mb = limit_bytes / (1024 * 1024);
+            bail!(
+                "Download exceeded your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Discover or Settings."
+            );
+        }
+        out.write_all(&buf[..n])?;
         if last_emit.elapsed() >= Duration::from_millis(120) {
             let elapsed = start.elapsed().as_secs_f64().max(0.05);
             let (frac, label) = format_dl_progress(downloaded, stream_total, downloaded as f64 / elapsed);
@@ -1262,12 +1324,26 @@ pub fn download_discover_wallpaper<F>(
     item: &DiscoverItem,
     dest_dir: &Path,
     quality: DiscoverQuality,
+    max_download_size_mb: Option<u64>,
     cancel: Arc<AtomicBool>,
     mut on_update: F,
 ) -> Result<()>
 where
     F: FnMut(DownloadUpdate),
 {
+    let max_bytes = max_download_size_mb
+        .filter(|&mb| mb > 0)
+        .map(|mb| mb.saturating_mul(1024 * 1024));
+    if let Some(limit_mb) = max_download_size_mb.filter(|&m| m > 0) {
+        let est_mb = item_size_mb_for_resolution(item, quality.resolution);
+        if est_mb > limit_mb as f32 + 0.05 {
+            bail!(
+                "'{}' ({est_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Discover or Settings.",
+                item.title
+            );
+        }
+    }
+
     std::fs::create_dir_all(dest_dir)
         .with_context(|| format!("Failed to create wallpaper directory {}", dest_dir.display()))?;
 
@@ -1298,7 +1374,7 @@ where
         on_update(DownloadUpdate::Status(format!(
             "Downloading {tier_lbl}..."
         )));
-        match download_mp4_fast(dl_url, &part_path, &cancel, &mut on_update) {
+        match download_mp4_fast(dl_url, &part_path, max_bytes, &cancel, &mut on_update) {
             Ok(true) => {
                 chosen_tier = tier_lbl.clone();
                 last_err = None;
@@ -1309,6 +1385,10 @@ where
                 return Ok(());
             }
             Err(err) => {
+                let msg = err.to_string();
+                if msg.contains("Max Download Size limit") {
+                    return Err(err);
+                }
                 log::warn!("Curated Discover {tier_lbl} stream failed ({dl_url}): {err}");
                 last_err = Some(err);
             }
@@ -1471,6 +1551,7 @@ pub fn run_discover_live_test() -> Result<()> {
         &test_item,
         &tmp_dir,
         DiscoverQuality::BEST_4K,
+        None,
         Arc::new(AtomicBool::new(false)),
         |upd| {
             if let DownloadUpdate::Completed(v) = upd {
@@ -1648,6 +1729,18 @@ mod tests {
         assert!(!aurora.is_empty());
         let gibberish = filter_catalog_by_query(&items, "zxqjklmnop9999");
         assert!(gibberish.is_empty());
+
+        // Real-time Max Size filter respects resolution-specific sizes and keeps Unlimited intact
+        let unlimited = filter_items_for_max_size(&items, DiscoverResolution::Uhd4k, None);
+        assert_eq!(unlimited.len(), items.len());
+        let under_50 = filter_items_for_max_size(&items, DiscoverResolution::Uhd4k, Some(50));
+        assert!(!under_50.is_empty());
+        assert!(under_50.iter().all(|it| {
+            let sz = item_size_mb_for_resolution(it, DiscoverResolution::Uhd4k);
+            sz <= 0.0 || sz <= 50.05
+        }));
+        let under_500 = filter_items_for_max_size(&items, DiscoverResolution::Uhd4k, Some(500));
+        assert!(under_500.len() >= under_50.len());
 
         let sample = DiscoverItem {
             id: "test_1".into(),

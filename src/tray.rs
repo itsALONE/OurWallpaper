@@ -76,18 +76,18 @@ impl SystemTray {
         let icon = Icon::from_rgba(icon_rgba, iw, ih).context("Failed to create tray icon")?;
 
         let item_open = MenuItem::new("Open OurWallpaper", true, None);
-        let item_pause = MenuItem::new("Pause Wallpaper", true, None);
         let item_next = MenuItem::new("Next Wallpaper", true, None);
+        let item_pause = MenuItem::new("Pause Engine", true, None);
         let switch_submenu = Submenu::new("Switch Wallpaper", true);
         let item_startup = CheckMenuItem::new("Start with Windows", true, start_with_windows, None);
-        let item_exit = MenuItem::new("Exit", true, None);
+        let item_exit = MenuItem::new("Quit", true, None);
 
         let menu = Menu::new();
         menu.append(&item_open)?;
         menu.append(&PredefinedMenuItem::separator())?;
-        menu.append(&switch_submenu)?;
         menu.append(&item_next)?;
         menu.append(&item_pause)?;
+        menu.append(&switch_submenu)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&item_startup)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -171,7 +171,7 @@ impl SystemTray {
 
     pub fn set_paused_label(&self, paused: bool) {
         self.item_pause
-            .set_text(if paused { "Resume Wallpaper" } else { "Pause Wallpaper" });
+            .set_text(if paused { "Resume Engine" } else { "Pause Engine" });
     }
 
     /// Keep the System Tray hover tooltip synced with active wallpaper name and pause state.

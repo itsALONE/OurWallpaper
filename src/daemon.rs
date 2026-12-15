@@ -289,19 +289,22 @@ pub fn run_daemon() -> Result<()> {
         t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
     }
 
-    // Optional silent background startup update check when the user opted into Auto-Update.
+    // Optional hands-free background startup auto-update check + staging when opted in.
     if config.auto_update {
         let _ = std::thread::Builder::new()
-            .name("ourwallpaper-auto-update-check".to_string())
+            .name("ourwallpaper-auto-update-stage".to_string())
             .spawn(|| {
                 if let Ok(crate::engine::updater::UpdateCheckResult::UpdateAvailable(rel)) =
                     crate::engine::updater::check_for_updates()
                 {
                     log::info!(
-                        "New OurWallpaper release v{} available on GitHub ({})",
+                        "Auto-Update found OurWallpaper v{} ({}); downloading & staging in background...",
                         rel.version,
                         rel.asset_name
                     );
+                    if let Err(err) = crate::engine::updater::download_and_stage_update(&rel, |_| {}) {
+                        log::warn!("Background update staging failed: {err}");
+                    }
                 }
             });
     }
@@ -1386,6 +1389,11 @@ pub fn run_daemon() -> Result<()> {
     drop(renderer);
     drop(tray);
     cleanup_desktop_and_restore_wallpaper();
+    if let Some(staged) = crate::engine::updater::find_pending_staged_update()
+        && let Err(err) = crate::engine::updater::apply_staged_update(&staged, false, false)
+    {
+        log::warn!("Could not apply staged update v{} on daemon exit: {err}", staged.version);
+    }
     Ok(())
 }
 

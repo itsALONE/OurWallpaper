@@ -265,6 +265,7 @@ pub fn run_e2e_live_test(url: &str) -> Result<()> {
         Some("E2E 2K 60fps Live Test"),
         QualityTier::P1440,
         60,
+        None,
         cancel,
         |upd| {
             if let DownloadUpdate::Completed(v) = upd {

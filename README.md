@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.0.4"><img src="https://img.shields.io/badge/release-v1.0.4-2842E2?style=flat-square" alt="Release v1.0.4" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.0.5"><img src="https://img.shields.io/badge/release-v1.0.5-2842E2?style=flat-square" alt="Release v1.0.5" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
   <img src="https://img.shields.io/badge/size-~15%20MB%20Portable-10B981?style=flat-square" alt="~15 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
@@ -18,7 +18,7 @@
 
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.0.4-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.0.5-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ---
@@ -27,21 +27,21 @@
 
 - **4K 60 FPS Hardware Video Engine:** Decodes `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) natively via Windows Media Foundation (`IMFSourceReader`), uploading native `NV12` (`Y` + `UV`) planes directly to the GPU with BT.709 shader conversion and wall-clock PTS pacing locked to `1.00×`.
 - **Native 3D & Interactive WebGL Scenes:** Render `.glb` / `.gltf` 3D models and 2.5D/3D parallax scenes natively in `wgpu` (`Depth32Float`, ACES tone mapping, cursor parallax), or host local interactive Three.js / WebGL `index.html` scenes via on-demand Windows 11 WebView2 (auto-suspended at `0%` GPU on fullscreen apps).
-- **Curated `Discover` Gallery (90 Iconic Live Wallpapers):** Browse 90 visually audited, 100% family-friendly live wallpapers (**88 True 4K** + 2 HD, 15 per category) across **All, Movies & TV, Gaming, Cars, Space & Sci-Fi, Nature, and Abstract** (powered by [`catalog.json`](catalog.json) with instant offline fallback and zero hosted video files), featuring the **`[ 4K ] [ 1080p ] | [ Best Quality ]`** quality bar, live hover motion previews (`> 350 ms`), crisp `640×360` thumbnails, 4-connection parallel downloads, and honest Media Foundation ground-truth badges (`TRUE 4K · 3840×2160`).
+- **Curated `Discover` Gallery (90 Iconic Live Wallpapers):** Browse 90 visually audited, 100% family-friendly live wallpapers (**88 True 4K** + 2 HD, 15 per category) across **All, Movies & TV, Gaming, Cars, Space & Sci-Fi, Nature, and Abstract** (powered by [`catalog.json`](catalog.json) with instant offline fallback and zero hosted video files), featuring the **`[ 4K ] [ 1080p ] | [ Best Quality ]`** quality bar, real-time **`Max Size`** filter (`Any Size` / `≤ 50–500 MB`), live hover motion previews (`> 350 ms`), crisp `640×360` thumbnails, 4-connection parallel downloads, and honest Media Foundation ground-truth badges (`TRUE 4K · 3840×2160`).
 - **Spatial Multi-Monitor Map:** Assign independent wallpapers per display or span a continuous canvas across mixed-DPI, portrait, or negative-offset virtual desktop layouts with live monitor previews.
 - **Per-Wallpaper Tuning, Favorites & Playlists:** Save custom **Brightness**, **Playback Speed**, and **Fit Mode** (`Fill` / `Fit` / `Stretch`) per wallpaper, star favorites, and enable timed **Auto-Cycle Playlists** (automatically paused during fullscreen games or battery pause).
 - **Keyboard-First Studio Workflow:** Instant **`Ctrl+K`** fuzzy Command Palette, **`Space`** pause/resume toggle, **`Ctrl+1..4`** tab navigation, **`Ctrl+F`** search focus, right-click context menus, and global drag-and-drop import.
 - **Smart Per-Monitor Auto-Pause & Zero-Flash Visible Freeze:** Detects fullscreen games and battery/power-saver states per monitor with a `500 ms` debounce (ignoring Snipping Tool and transient overlays). Frees VRAM and drops GPU usage to **`0.0%`** behind occluded monitors, while Manual and Battery pause freeze the current frame visibly so the static Windows wallpaper never flashes through.
 - **Safe Deletion & Live Folder Sync:** Any video or 3D scene placed in your Wallpapers folder appears automatically under **My Wallpapers**. Deleting a wallpaper uses inline confirmation and moves files safely to the Windows Recycle Bin (never bypassing recovery).
 - **Paste Any Link → 4K Live Wallpaper & Local Library Import:** Click **Paste** in **Add Wallpaper** to turn links from **live wallpaper websites** (with smart HTML, JSON-LD, `data-*` & MP4 header 4K/1080p direct-stream extraction), YouTube, X, Instagram, TikTok, or direct MP4 URLs into live 4K 60 FPS wallpapers, drop local `.mp4`/`.glb`/`.html` assets directly onto the window, or use the 1-click **Local Steam Workshop** folder scanner to import wallpapers already stored on your PC.
-- **Built-In GitHub Auto-Updater:** Check for and install new GitHub releases directly from **Settings → Updates**, with optional background auto-check, PE binary verification, and rollback-safe self-replacement.
+- **Hands-Free GitHub Auto-Updater & Quick Tray Controls:** Enable **Auto-Update** in **Settings → Updates** to automatically download and PE-verify new GitHub releases in the background with a one-click **Restart Now** banner (or automatic apply on exit), and control playback anytime from the Windows System Tray (**Next Wallpaper**, **Pause / Resume Engine**, **Switch Wallpaper**, **Open OurWallpaper**, **Quit**).
 - **Single-Binary Dual-Mode Footprint:** Closing the Control Panel exits the UI process completely, leaving only the headless `wgpu` daemon behind your Windows 10 or Windows 11 24H2+ desktop (`Starfield Nebula` included as the sole ultra-light built-in fallback).
 
 ---
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.0.4** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.0.5** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | **~16–33 MB** working set | ~60–180 MB | ~150–400+ MB |

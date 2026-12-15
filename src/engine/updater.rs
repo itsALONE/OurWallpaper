@@ -163,10 +163,17 @@ pub enum UpdateCheckResult {
     UpdateAvailable(ReleaseInfo),
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct StagedUpdate {
+    pub version: String,
+    pub staged_exe: PathBuf,
+}
+
 #[derive(Debug, Clone)]
 pub enum UpdateInstallEvent {
     Progress { fraction: f32, message: String },
     Installing,
+    Staged(StagedUpdate),
     ReadyToRelaunch,
     Failed(String),
 }
@@ -478,6 +485,248 @@ pub fn cleanup_old_binary_next_to(exe_path: &Path) -> bool {
     removed_old
 }
 
+/// Directory where hands-free background updates are staged before applying on restart/exit.
+pub fn staged_updates_dir() -> PathBuf {
+    crate::config::app_data_dir().join("updates")
+}
+
+fn staged_paths_in(dir: &Path) -> (PathBuf, PathBuf, PathBuf) {
+    (
+        dir.join("ourwallpaper-staged.part"),
+        dir.join("ourwallpaper-staged.exe"),
+        dir.join("staged_version.txt"),
+    )
+}
+
+/// Inspect `dir` for a valid, PE-verified staged executable newer than `current_version`.
+/// Cleans up stale or corrupt staged artifacts automatically.
+pub fn find_pending_staged_update_in(
+    dir: &Path,
+    current_version: &str,
+    min_bytes: u64,
+) -> Option<StagedUpdate> {
+    let (_part, exe_path, ver_path) = staged_paths_in(dir);
+    let raw_ver = std::fs::read_to_string(&ver_path).ok()?;
+    let version = raw_ver.trim().to_string();
+    if !is_newer_version(current_version, &version) {
+        let _ = std::fs::remove_file(&exe_path);
+        let _ = std::fs::remove_file(&ver_path);
+        return None;
+    }
+    if validate_windows_pe_binary(&exe_path, min_bytes).is_err() {
+        let _ = std::fs::remove_file(&exe_path);
+        let _ = std::fs::remove_file(&ver_path);
+        return None;
+    }
+    Some(StagedUpdate {
+        version,
+        staged_exe: exe_path,
+    })
+}
+
+/// Check `%APPDATA%\OurWallpaper\updates` for a valid, PE-verified staged update ready to apply.
+pub fn find_pending_staged_update() -> Option<StagedUpdate> {
+    find_pending_staged_update_in(&staged_updates_dir(), CURRENT_VERSION, MIN_RELEASE_EXE_BYTES)
+}
+
+/// Download and PE-verify `release` into `%APPDATA%\OurWallpaper\updates\ourwallpaper-staged.exe`
+/// without disrupting the running app. Returns immediately if the exact version is already staged.
+pub fn download_and_stage_update<F>(release: &ReleaseInfo, mut on_event: F) -> Result<StagedUpdate>
+where
+    F: FnMut(UpdateInstallEvent),
+{
+    if !release.download_url.starts_with("https://") {
+        bail!("Refusing non-HTTPS update URL");
+    }
+
+    let dir = staged_updates_dir();
+    std::fs::create_dir_all(&dir)
+        .with_context(|| format!("Failed to create staging directory {}", dir.display()))?;
+
+    if let Some(existing) = find_pending_staged_update_in(&dir, CURRENT_VERSION, MIN_RELEASE_EXE_BYTES)
+        && existing.version == release.version
+    {
+        on_event(UpdateInstallEvent::Staged(existing.clone()));
+        return Ok(existing);
+    }
+
+    let (part_path, staged_exe, ver_path) = staged_paths_in(&dir);
+    let _ = std::fs::remove_file(&part_path);
+    let _ = std::fs::remove_file(&staged_exe);
+    let _ = std::fs::remove_file(&ver_path);
+
+    let ua = format!("OurWallpaper/{CURRENT_VERSION}");
+    let agent = build_updater_agent(120);
+    on_event(UpdateInstallEvent::Progress {
+        fraction: 0.0,
+        message: "Downloading update in background...".to_string(),
+    });
+
+    let mut resp = agent
+        .get(&release.download_url)
+        .header("User-Agent", &ua)
+        .call()
+        .map_err(|err| {
+            log::warn!("Background update download failed: {err}");
+            anyhow::anyhow!("Failed to download update from GitHub.")
+        })?;
+
+    let total_bytes = resp
+        .headers()
+        .get("content-length")
+        .and_then(|v| v.to_str().ok())
+        .and_then(|s| s.parse::<u64>().ok())
+        .filter(|&n| n > 0)
+        .unwrap_or(release.asset_size);
+
+    if total_bytes > MAX_UPDATE_ARCHIVE_BYTES {
+        bail!("Update package exceeds safety size limit");
+    }
+
+    let mut reader = resp.body_mut().as_reader();
+    let mut file = std::fs::File::create(&part_path)
+        .with_context(|| format!("Failed to create {}", part_path.display()))?;
+    let mut buf = [0u8; 32 * 1024];
+    let mut done = 0u64;
+    let started = Instant::now();
+    let mut last_emit = Instant::now() - Duration::from_secs(1);
+
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        done = done.saturating_add(n as u64);
+        if done > MAX_UPDATE_ARCHIVE_BYTES {
+            drop(file);
+            let _ = std::fs::remove_file(&part_path);
+            bail!("Update download exceeded safety size limit");
+        }
+        file.write_all(&buf[..n])?;
+        if last_emit.elapsed() >= Duration::from_millis(80) {
+            let speed_mb =
+                (done as f64 / started.elapsed().as_secs_f64().max(0.05)) / (1024.0 * 1024.0);
+            let frac = if total_bytes > 0 {
+                (done as f64 / total_bytes as f64).clamp(0.0, 1.0) as f32
+            } else {
+                0.0
+            };
+            let pct = (frac * 100.0).round() as u32;
+            let msg = if total_bytes > 0 {
+                format!("Downloading v{}... {pct}% · {speed_mb:.1} MB/s", release.version)
+            } else {
+                format!(
+                    "Downloading v{}... {:.1} MB · {speed_mb:.1} MB/s",
+                    release.version,
+                    done as f64 / (1024.0 * 1024.0)
+                )
+            };
+            on_event(UpdateInstallEvent::Progress {
+                fraction: frac,
+                message: msg,
+            });
+            last_emit = Instant::now();
+        }
+    }
+    file.flush()?;
+    drop(file);
+
+    if release.is_zip {
+        if let Err(err) = extract_exe_from_zip(&part_path, &staged_exe) {
+            let _ = std::fs::remove_file(&part_path);
+            let _ = std::fs::remove_file(&staged_exe);
+            return Err(err);
+        }
+        let _ = std::fs::remove_file(&part_path);
+    } else {
+        std::fs::rename(&part_path, &staged_exe).with_context(|| {
+            let _ = std::fs::remove_file(&part_path);
+            "Failed to stage downloaded update executable"
+        })?;
+    }
+
+    if let Err(err) = validate_windows_pe_binary(&staged_exe, MIN_RELEASE_EXE_BYTES) {
+        let _ = std::fs::remove_file(&staged_exe);
+        return Err(err);
+    }
+
+    std::fs::write(&ver_path, &release.version)?;
+    let staged = StagedUpdate {
+        version: release.version.clone(),
+        staged_exe,
+    };
+    log::info!(
+        "Staged PE-verified OurWallpaper update v{} at {}",
+        staged.version,
+        staged.staged_exe.display()
+    );
+    on_event(UpdateInstallEvent::Staged(staged.clone()));
+    Ok(staged)
+}
+
+/// Apply an already-staged update binary cleanly (either immediately with relaunch or silently on exit).
+pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: bool) -> Result<()> {
+    let current_exe = std::env::current_exe().context("Could not locate running executable")?;
+    if !staged.staged_exe.is_file() {
+        bail!("Staged update binary is no longer present");
+    }
+    validate_windows_pe_binary(&staged.staged_exe, MIN_RELEASE_EXE_BYTES)?;
+
+    let exe_dir = current_exe
+        .parent()
+        .context("Executable has no parent directory")?;
+    let probe = exe_dir.join(format!(".ourwallpaper_upd_{}.tmp", std::process::id()));
+    if std::fs::write(&probe, b"ok").is_err() {
+        bail!(
+            "Cannot write to {} — move OurWallpaper to a user-writable folder or run as Administrator to apply the update.",
+            exe_dir.display()
+        );
+    }
+    let _ = std::fs::remove_file(&probe);
+
+    swap_executable_files(&current_exe, &staged.staged_exe)?;
+    if let Some(dir) = staged.staged_exe.parent() {
+        let _ = std::fs::remove_file(dir.join("staged_version.txt"));
+    }
+
+    if relaunch {
+        let daemon_was_running = matches!(send_request(IpcRequest::Ping), Ok(IpcResponse::Ok));
+        if daemon_was_running {
+            let _ = send_request(IpcRequest::Shutdown);
+            let deadline = Instant::now() + Duration::from_millis(1600);
+            while Instant::now() < deadline {
+                if send_request(IpcRequest::Ping).is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(60));
+            }
+            let _ = Command::new(&current_exe)
+                .arg("--daemon")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn();
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        if reopen_ui {
+            Command::new(&current_exe)
+                .arg("--ui")
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .context("Updated binary installed, but failed to relaunch Control Panel")?;
+        }
+    }
+    log::info!(
+        "Applied staged OurWallpaper update v{} (relaunch={relaunch})",
+        staged.version
+    );
+    Ok(())
+}
+
 /// Clean up any stale `ourwallpaper.exe.old` left by a prior self-update. Called early in `main()`.
 pub fn cleanup_stale_old_binary() {
     if let Ok(exe) = std::env::current_exe()
@@ -485,6 +734,8 @@ pub fn cleanup_stale_old_binary() {
     {
         log::info!("Cleaned up previous executable backup after self-update");
     }
+    // Also clean up any already-installed staged update files (`staged_version <= CURRENT_VERSION`).
+    let _ = find_pending_staged_update();
 }
 
 /// Download, validate, atomically swap the Windows executable, gracefully stop any running daemon,
@@ -710,7 +961,7 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.0.4");
+        assert_eq!(CURRENT_VERSION, "1.0.5");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{
@@ -796,6 +1047,26 @@ mod tests {
         assert!(!old_backup.exists());
         assert!(!dir.join("ourwallpaper.update.part").exists());
         assert!(cur_exe.is_file());
+
+        // Verify background staging detection, stale-version pruning, and apply-on-exit swap
+        let stage_dir = dir.join("updates");
+        std::fs::create_dir_all(&stage_dir).unwrap();
+        let mut staged_pe = minimal_valid_pe_bytes(256);
+        staged_pe[120] = 3;
+        std::fs::write(stage_dir.join("ourwallpaper-staged.exe"), &staged_pe).unwrap();
+        std::fs::write(stage_dir.join("staged_version.txt"), "9.9.9").unwrap();
+
+        let pending = find_pending_staged_update_in(&stage_dir, "1.0.5", 128)
+            .expect("newer valid PE staged update must be discovered");
+        assert_eq!(pending.version, "9.9.9");
+        let _ = swap_executable_files(&cur_exe, &pending.staged_exe).unwrap();
+        assert_eq!(std::fs::read(&cur_exe).unwrap()[120], 3);
+
+        // Stale staged version (<= current) must be pruned cleanly
+        std::fs::write(stage_dir.join("ourwallpaper-staged.exe"), &staged_pe).unwrap();
+        std::fs::write(stage_dir.join("staged_version.txt"), "1.0.5").unwrap();
+        assert!(find_pending_staged_update_in(&stage_dir, "1.0.5", 128).is_none());
+        assert!(!stage_dir.join("ourwallpaper-staged.exe").exists());
 
         let _ = std::fs::remove_dir_all(&dir);
     }

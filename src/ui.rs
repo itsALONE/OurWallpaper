@@ -7,8 +7,8 @@ use crate::config::{
 };
 use crate::engine::discover::{
     DiscoverCategory, DiscoverItem, DiscoverPage, DiscoverQuality, DiscoverResolution,
-    download_discover_wallpaper, fetch_discover_page, filter_items_for_resolution,
-    load_or_fetch_discover_thumbnail_rgba, search_url,
+    download_discover_wallpaper, fetch_discover_page, filter_items_for_max_size,
+    filter_items_for_resolution, load_or_fetch_discover_thumbnail_rgba, search_url,
 };
 use crate::engine::hover_preview::{HoverPreviewController, HoverPreviewTarget};
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
@@ -24,8 +24,9 @@ use crate::engine::thumbnail::{
     render_parallax_thumbnail_rgba,
 };
 use crate::engine::updater::{
-    CURRENT_VERSION, ReleaseInfo, UpdateCheckResult, UpdateInstallEvent, check_for_updates,
-    download_and_install_update,
+    CURRENT_VERSION, ReleaseInfo, StagedUpdate, UpdateCheckResult, UpdateInstallEvent,
+    apply_staged_update, check_for_updates, download_and_install_update,
+    download_and_stage_update, find_pending_staged_update,
 };
 use crate::engine::youtube::{
     DownloadUpdate, DownloadedVideo, ProbeUpdate, QualityTier, VideoProbeInfo,
@@ -1018,6 +1019,20 @@ enum UpdaterUiState {
         release: ReleaseInfo,
         error: Option<String>,
     },
+    Staging {
+        release: ReleaseInfo,
+        fraction: f32,
+        status: String,
+        rx: Receiver<UpdateInstallEvent>,
+    },
+    Staged {
+        staged: StagedUpdate,
+        error: Option<String>,
+    },
+    ApplyingStaged {
+        staged: StagedUpdate,
+        rx: Receiver<Result<(), String>>,
+    },
     Installing {
         release: ReleaseInfo,
         fraction: f32,
@@ -1035,7 +1050,20 @@ impl UpdaterUiState {
     }
 
     fn is_busy(&self) -> bool {
-        matches!(self, Self::Checking { .. } | Self::Installing { .. })
+        matches!(
+            self,
+            Self::Checking { .. }
+                | Self::Staging { .. }
+                | Self::ApplyingStaged { .. }
+                | Self::Installing { .. }
+        )
+    }
+
+    fn staged_update(&self) -> Option<&StagedUpdate> {
+        match self {
+            Self::Staged { staged, .. } => Some(staged),
+            _ => None,
+        }
     }
 }
 
@@ -1237,9 +1265,11 @@ struct ControlPanelApp {
     steam_import_rx: Option<Receiver<(String, Result<DownloadedVideo, String>)>>,
     steam_notice: Option<String>,
 
-    // Built-In GitHub Releases Auto-Updater (`Settings` top card)
+    // Built-In GitHub Releases Auto-Updater (`Settings` top card + hands-free staging banner)
     updater_state: UpdaterUiState,
     updater_startup_checked: bool,
+    updater_banner_dismissed: bool,
+    updater_relaunching: bool,
 
     // Automated `--ui-smoke-test` & `--ui-stress-test` 3-pane geometry verification state
     test_mode: UiTestMode,
@@ -1388,6 +1418,8 @@ impl ControlPanelApp {
             steam_notice: None,
             updater_state: UpdaterUiState::default_idle(),
             updater_startup_checked: false,
+            updater_banner_dismissed: false,
+            updater_relaunching: false,
             test_mode,
             smoke_started: Instant::now(),
             stress_step: 0,
@@ -1932,6 +1964,7 @@ impl ControlPanelApp {
         let out_dir = self.local_config.resolved_wallpapers_dir();
         let target_monitor = self.selected_monitor.clone();
         let quality = self.discover_quality;
+        let max_size_mb = self.local_config.max_download_size_mb;
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
         let (tx, rx) = mpsc::channel();
@@ -1959,6 +1992,7 @@ impl ControlPanelApp {
                         &item,
                         &out_dir,
                         quality,
+                        max_size_mb,
                         cancel_bg,
                         move |u| {
                             let _ = tx_u.send(u);
@@ -2335,6 +2369,7 @@ impl ControlPanelApp {
         let steam_workshop = info.steam_workshop.clone();
         let direct_stream = info.direct_stream_for(selected_tier).cloned();
         let out_dir = self.local_config.resolved_wallpapers_dir();
+        let max_size_mb = self.local_config.max_download_size_mb;
         let clean_name = sanitize_video_title(&custom_name);
         let name_clone = clean_name.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2385,6 +2420,7 @@ impl ControlPanelApp {
                             &out_dir,
                             Some(&name_clone),
                             selected_tier,
+                            max_size_mb,
                             cancel_bg,
                             move |u| {
                                 let _ = tx_u.send(u);
@@ -2398,6 +2434,7 @@ impl ControlPanelApp {
                             Some(&name_clone),
                             selected_tier,
                             selected_fps,
+                            max_size_mb,
                             cancel_bg,
                             move |u| {
                                 let _ = tx_u.send(u);
@@ -2559,10 +2596,52 @@ impl ControlPanelApp {
         self.updater_state = UpdaterUiState::Checking { rx, silent };
     }
 
+    fn start_background_stage_update(&mut self, ctx: &egui::Context, release: ReleaseInfo) {
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        let rel_bg = release.clone();
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-update-stage".to_string())
+            .spawn(move || {
+                let tx_ev = tx.clone();
+                let ctx_ev = ctx_bg.clone();
+                let res = download_and_stage_update(&rel_bg, move |ev| {
+                    let _ = tx_ev.send(ev);
+                    ctx_ev.request_repaint();
+                });
+                if let Err(err) = res {
+                    let _ = tx.send(UpdateInstallEvent::Failed(err.to_string()));
+                    ctx_bg.request_repaint();
+                }
+            });
+        self.updater_state = UpdaterUiState::Staging {
+            release,
+            fraction: 0.0,
+            status: "Downloading update in background...".to_string(),
+            rx,
+        };
+    }
+
+    fn start_apply_staged_and_relaunch(&mut self, ctx: &egui::Context, staged: StagedUpdate) {
+        let (tx, rx) = mpsc::channel();
+        let ctx_bg = ctx.clone();
+        let staged_bg = staged.clone();
+        self.updater_relaunching = true;
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-update-apply".to_string())
+            .spawn(move || {
+                let res = apply_staged_update(&staged_bg, true, true).map_err(|e| e.to_string());
+                let _ = tx.send(res);
+                ctx_bg.request_repaint();
+            });
+        self.updater_state = UpdaterUiState::ApplyingStaged { staged, rx };
+    }
+
     fn start_update_install(&mut self, ctx: &egui::Context, release: ReleaseInfo) {
         let (tx, rx) = mpsc::channel();
         let ctx_bg = ctx.clone();
         let rel_bg = release.clone();
+        self.updater_relaunching = true;
         let _ = std::thread::Builder::new()
             .name("ourwallpaper-update-install".to_string())
             .spawn(move || {
@@ -2587,6 +2666,7 @@ impl ControlPanelApp {
 
     fn poll_updater_events(&mut self, ctx: &egui::Context) {
         let mut next_state: Option<UpdaterUiState> = None;
+        let mut auto_stage_release: Option<ReleaseInfo> = None;
         let mut close_for_relaunch = false;
         let mut toast_to_push: Option<(ToastKind, String)> = None;
 
@@ -2602,15 +2682,19 @@ impl ControlPanelApp {
                             });
                         }
                         Ok(UpdateCheckResult::UpdateAvailable(rel)) => {
-                            let ver = rel.version.clone();
-                            next_state = Some(UpdaterUiState::UpdateAvailable {
-                                release: rel,
-                                error: None,
-                            });
-                            toast_to_push = Some((
-                                ToastKind::Info,
-                                format!("Update available: v{ver} — open Settings to install"),
-                            ));
+                            if was_silent && self.local_config.auto_update {
+                                auto_stage_release = Some(rel);
+                            } else {
+                                let ver = rel.version.clone();
+                                next_state = Some(UpdaterUiState::UpdateAvailable {
+                                    release: rel,
+                                    error: None,
+                                });
+                                toast_to_push = Some((
+                                    ToastKind::Info,
+                                    format!("Update available: v{ver} — open Settings to install"),
+                                ));
+                            }
                         }
                         Err(err) => {
                             if was_silent {
@@ -2621,6 +2705,63 @@ impl ControlPanelApp {
                                     is_error: true,
                                 });
                             }
+                        }
+                    }
+                }
+            }
+            UpdaterUiState::Staging {
+                release,
+                fraction,
+                status,
+                rx,
+            } => {
+                while let Ok(ev) = rx.try_recv() {
+                    match ev {
+                        UpdateInstallEvent::Progress {
+                            fraction: f,
+                            message,
+                        } => {
+                            *fraction = f;
+                            *status = message;
+                        }
+                        UpdateInstallEvent::Staged(staged) => {
+                            let ver = staged.version.clone();
+                            self.updater_banner_dismissed = false;
+                            toast_to_push = Some((
+                                ToastKind::Success,
+                                format!("Update v{ver} downloaded — Restart Now"),
+                            ));
+                            next_state = Some(UpdaterUiState::Staged {
+                                staged,
+                                error: None,
+                            });
+                            break;
+                        }
+                        UpdateInstallEvent::Failed(err) => {
+                            log::warn!("Background update staging failed: {err}");
+                            next_state = Some(UpdaterUiState::UpdateAvailable {
+                                release: release.clone(),
+                                error: None,
+                            });
+                            break;
+                        }
+                        UpdateInstallEvent::Installing | UpdateInstallEvent::ReadyToRelaunch => {}
+                    }
+                }
+            }
+            UpdaterUiState::ApplyingStaged { staged, rx } => {
+                if let Ok(res) = rx.try_recv() {
+                    match res {
+                        Ok(()) => {
+                            close_for_relaunch = true;
+                        }
+                        Err(err) => {
+                            self.updater_relaunching = false;
+                            toast_to_push = Some((ToastKind::Error, err.clone()));
+                            next_state = Some(UpdaterUiState::Staged {
+                                staged: staged.clone(),
+                                error: Some(err),
+                            });
                         }
                     }
                 }
@@ -2644,12 +2785,21 @@ impl ControlPanelApp {
                             *fraction = 1.0;
                             *status = "Installing & restarting...".to_string();
                         }
+                        UpdateInstallEvent::Staged(staged) => {
+                            self.updater_relaunching = false;
+                            next_state = Some(UpdaterUiState::Staged {
+                                staged,
+                                error: None,
+                            });
+                            break;
+                        }
                         UpdateInstallEvent::ReadyToRelaunch => {
                             *fraction = 1.0;
                             *status = "Restarting OurWallpaper...".to_string();
                             close_for_relaunch = true;
                         }
                         UpdateInstallEvent::Failed(err) => {
+                            self.updater_relaunching = false;
                             toast_to_push = Some((ToastKind::Error, err.clone()));
                             next_state = Some(UpdaterUiState::UpdateAvailable {
                                 release: release.clone(),
@@ -2663,7 +2813,9 @@ impl ControlPanelApp {
             _ => {}
         }
 
-        if let Some(st) = next_state {
+        if let Some(rel) = auto_stage_release {
+            self.start_background_stage_update(ctx, rel);
+        } else if let Some(st) = next_state {
             self.updater_state = st;
         }
         if let Some((kind, msg)) = toast_to_push {
@@ -4643,6 +4795,7 @@ impl ControlPanelApp {
         let mut clear_search = false;
         let mut switch_category: Option<DiscoverCategory> = None;
         let mut switch_resolution: Option<DiscoverResolution> = None;
+        let mut clear_max_size_cap = false;
         let mut trigger_retry = false;
         let mut trigger_load_more: Option<String> = None;
 
@@ -4845,6 +4998,40 @@ impl ControlPanelApp {
             if toggled_best {
                 self.discover_quality.best_quality = !self.discover_quality.best_quality;
             }
+
+            // Real-time `Max Size` filter pill synced with Settings -> `Max Download Size`
+            let cur_cap = self.local_config.max_download_size_mb;
+            let cap_label = match cur_cap {
+                Some(mb) => format!("≤ {mb} MB"),
+                None => "Any Size".to_string(),
+            };
+            let mut next_cap = cur_cap;
+            egui::ComboBox::from_id_salt("discover_max_size_filter")
+                .width(94.0)
+                .selected_text(
+                    RichText::new(cap_label)
+                        .font(font_semibold(11.3))
+                        .color(if cur_cap.is_some() {
+                            ACCENT_CYAN
+                        } else {
+                            TEXT_SECONDARY
+                        }),
+                )
+                .show_ui(ui, |ui| {
+                    for (opt, lbl) in [
+                        (None, "Any Size"),
+                        (Some(50u64), "≤ 50 MB"),
+                        (Some(100), "≤ 100 MB"),
+                        (Some(250), "≤ 250 MB"),
+                        (Some(500), "≤ 500 MB"),
+                    ] {
+                        ui.selectable_value(&mut next_cap, opt, lbl);
+                    }
+                });
+            if next_cap != cur_cap {
+                self.local_config.max_download_size_mb = next_cap;
+                self.schedule_live_config_push(true);
+            }
         });
 
         ui.add_space(12.0);
@@ -4902,8 +5089,11 @@ impl ControlPanelApp {
         let mut toggle_fav_id: Option<String> = None;
 
         let strict_4k = self.discover_quality.resolution.is_4k();
-        let filtered_items =
+        let max_size_cap = self.local_config.max_download_size_mb;
+        let res_filtered =
             filter_items_for_resolution(&self.discover_items, self.discover_quality.resolution);
+        let filtered_items =
+            filter_items_for_max_size(&res_filtered, self.discover_quality.resolution, max_size_cap);
 
         if self.discover_loading && self.discover_items.is_empty() {
             // Smooth animated loading skeletons while fetching catalog page asynchronously
@@ -4929,7 +5119,11 @@ impl ControlPanelApp {
                 .show(ui, |ui| {
                     ui.set_min_width((ui.available_width() - 58.0).max(320.0));
                     ui.vertical_centered(|ui| {
-                        let empty_title = if !self.discover_items.is_empty() && strict_4k {
+                        let empty_title = if !res_filtered.is_empty()
+                            && let Some(mb) = max_size_cap
+                        {
+                            format!("No wallpapers under {mb} MB in this page")
+                        } else if !self.discover_items.is_empty() && strict_4k {
                             "No 4K wallpapers in this page".to_string()
                         } else {
                             "No wallpapers found for this search".to_string()
@@ -4943,13 +5137,16 @@ impl ControlPanelApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Try switching to 1080p, loading another page, or picking another category.",
+                                "Try raising Max Size, switching to 1080p, or picking another category.",
                             )
                             .font(FontId::proportional(12.0))
                             .color(TEXT_MUTED),
                         );
                         ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
+                            if max_size_cap.is_some() && ui.button("Set Any Size").clicked() {
+                                clear_max_size_cap = true;
+                            }
                             if strict_4k && ui.button("Switch to 1080p").clicked() {
                                 switch_resolution = Some(DiscoverResolution::Hd1080p);
                             }
@@ -5112,6 +5309,11 @@ impl ControlPanelApp {
         }
         if let Some(req_id) = request_delete_id {
             self.discover_confirm_delete_id = Some(req_id);
+        }
+
+        if clear_max_size_cap {
+            self.local_config.max_download_size_mb = None;
+            self.schedule_live_config_push(true);
         }
 
         if let Some(fid) = toggle_fav_id {
@@ -6100,6 +6302,7 @@ impl ControlPanelApp {
         let mut dirty = false;
         let mut trigger_update_check = false;
         let mut trigger_update_install: Option<ReleaseInfo> = None;
+        let mut trigger_apply_staged: Option<StagedUpdate> = None;
 
         // Card 0 (VERY TOP): Built-In GitHub Releases Updater
         Frame::new()
@@ -6140,7 +6343,7 @@ impl ControlPanelApp {
                     "toggle_auto_update",
                     &mut self.local_config.auto_update,
                     "Auto-Update",
-                    "Silently check GitHub Releases for newer OurWallpaper versions on startup",
+                    "Automatically download new GitHub releases in the background and apply on restart",
                 ) {
                     dirty = true;
                 }
@@ -6243,6 +6446,98 @@ impl ControlPanelApp {
                             }
                         });
                     }
+                    UpdaterUiState::Staging {
+                        release,
+                        fraction,
+                        status,
+                        ..
+                    } => {
+                        ui.horizontal_wrapped(|ui| {
+                            let btn = egui::Button::new(
+                                RichText::new(format!("Staging v{}...", release.version))
+                                    .font(font_semibold(12.0))
+                                    .color(TEXT_MUTED),
+                            )
+                            .fill(Color32::from_rgb(16, 22, 35))
+                            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(152.0, 32.0));
+                            ui.add_enabled(false, btn);
+                            ui.add_space(6.0);
+                            ui.label(
+                                RichText::new(status)
+                                    .font(font_tabular(11.5))
+                                    .color(ACCENT_CYAN),
+                            );
+                        });
+                        ui.add_space(8.0);
+                        ui.add(
+                            egui::ProgressBar::new(fraction.clamp(0.0, 1.0))
+                                .desired_height(6.0)
+                                .fill(ACCENT_CYAN)
+                                .animate(true),
+                        );
+                    }
+                    UpdaterUiState::Staged { staged, error } => {
+                        ui.horizontal_wrapped(|ui| {
+                            let btn = egui::Button::new(
+                                RichText::new(format!("Restart Now (v{})", staged.version))
+                                    .font(font_semibold(12.2))
+                                    .color(Color32::from_rgb(8, 12, 20)),
+                            )
+                            .fill(ACCENT_EMERALD)
+                            .stroke(Stroke::new(1.0, Color32::from_rgb(110, 231, 183)))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(164.0, 32.0));
+                            let resp = ui.add(btn);
+                            if resp.hovered() {
+                                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                            }
+                            if resp.clicked() {
+                                trigger_apply_staged = Some(staged.clone());
+                            }
+                            ui.add_space(6.0);
+                            if let Some(err) = error {
+                                ui.label(
+                                    RichText::new(err)
+                                        .font(FontId::proportional(11.5))
+                                        .color(ACCENT_ROSE),
+                                );
+                            } else {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Update v{} downloaded — applies automatically on exit",
+                                        staged.version
+                                    ))
+                                    .font(FontId::proportional(11.5))
+                                    .color(ACCENT_EMERALD),
+                                );
+                            }
+                        });
+                    }
+                    UpdaterUiState::ApplyingStaged { staged, .. } => {
+                        ui.horizontal_wrapped(|ui| {
+                            let btn = egui::Button::new(
+                                RichText::new("Restarting...")
+                                    .font(font_semibold(12.0))
+                                    .color(Color32::from_rgb(8, 12, 20)),
+                            )
+                            .fill(ACCENT_EMERALD.linear_multiply(0.8))
+                            .corner_radius(CornerRadius::same(8))
+                            .min_size(Vec2::new(152.0, 32.0));
+                            ui.add_enabled(false, btn);
+                            ui.add_space(6.0);
+                            ui.spinner();
+                            ui.label(
+                                RichText::new(format!(
+                                    "Applying staged update v{}...",
+                                    staged.version
+                                ))
+                                .font(FontId::proportional(11.5))
+                                .color(ACCENT_EMERALD),
+                            );
+                        });
+                    }
                     UpdaterUiState::Installing {
                         fraction, status, ..
                     } => {
@@ -6278,6 +6573,8 @@ impl ControlPanelApp {
             self.start_update_check(ui.ctx(), false);
         } else if let Some(rel) = trigger_update_install {
             self.start_update_install(ui.ctx(), rel);
+        } else if let Some(staged) = trigger_apply_staged {
+            self.start_apply_staged_and_relaunch(ui.ctx(), staged);
         }
 
         ui.add_space(12.0);
@@ -6660,6 +6957,36 @@ impl ControlPanelApp {
 
                     if ui.button("Open Folder").clicked() {
                         open_folder_in_explorer(&active_dir);
+                    }
+                });
+
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.label(
+                        RichText::new("Max Download Size:")
+                            .color(TEXT_MUTED)
+                            .size(12.0),
+                    );
+                    for (opt, lbl) in [
+                        (Some(50u64), "50 MB"),
+                        (Some(100), "100 MB"),
+                        (Some(250), "250 MB"),
+                        (Some(500), "500 MB"),
+                        (None, "Unlimited"),
+                    ] {
+                        if animated_pill(
+                            ui,
+                            ("max_dl_size_pill", opt.unwrap_or(0)),
+                            lbl,
+                            self.local_config.max_download_size_mb == opt,
+                            true,
+                            ACCENT_CYAN,
+                        )
+                        .clicked()
+                        {
+                            self.local_config.max_download_size_mb = opt;
+                            dirty = true;
+                        }
                     }
                 });
             });
@@ -7382,6 +7709,17 @@ impl Drop for ControlPanelApp {
         for task in self.discover_downloads.values() {
             task.cancel.store(true, Ordering::SeqCst);
         }
+        if self.test_mode == UiTestMode::Normal
+            && !self.updater_relaunching
+            && let Some(staged) = self
+                .updater_state
+                .staged_update()
+                .cloned()
+                .or_else(find_pending_staged_update)
+            && let Err(err) = apply_staged_update(&staged, false, false)
+        {
+            log::warn!("Deferred staged update on UI exit failed: {err}");
+        }
     }
 }
 
@@ -7490,8 +7828,16 @@ impl eframe::App for ControlPanelApp {
         self.poll_updater_events(ui.ctx());
         if !self.updater_startup_checked {
             self.updater_startup_checked = true;
-            if self.test_mode == UiTestMode::Normal && self.local_config.auto_update {
-                self.start_update_check(ui.ctx(), true);
+            if self.test_mode == UiTestMode::Normal {
+                if let Some(staged) = find_pending_staged_update() {
+                    self.updater_banner_dismissed = false;
+                    self.updater_state = UpdaterUiState::Staged {
+                        staged,
+                        error: None,
+                    };
+                } else if self.local_config.auto_update {
+                    self.start_update_check(ui.ctx(), true);
+                }
             }
         }
         self.tick_smoke_test(ui.ctx());
@@ -7573,6 +7919,66 @@ impl eframe::App for ControlPanelApp {
                     .inner_margin(Margin::symmetric(20, 16)),
             )
             .show(ui, |ui| {
+                let mut restart_staged_now: Option<StagedUpdate> = None;
+                let mut dismiss_staged_banner = false;
+                if !self.updater_banner_dismissed
+                    && let Some(staged) = self.updater_state.staged_update().cloned()
+                {
+                    Frame::new()
+                        .fill(Color32::from_rgb(10, 28, 30))
+                        .corner_radius(CornerRadius::same(8))
+                        .stroke(Stroke::new(1.0, ACCENT_EMERALD))
+                        .inner_margin(Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.set_min_width((ui.available_width() - 26.0).max(200.0));
+                            ui.horizontal_wrapped(|ui| {
+                                ui.label(
+                                    RichText::new(format!(
+                                        "Update v{} downloaded — Restart Now",
+                                        staged.version
+                                    ))
+                                    .font(font_semibold(12.2))
+                                    .color(ACCENT_EMERALD),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if vector_icon_button(
+                                        ui,
+                                        "staged_banner_close",
+                                        StudioIcon::Close,
+                                        18.0,
+                                        TEXT_MUTED,
+                                        TEXT_PRIMARY,
+                                        Color32::from_rgba_unmultiplied(255, 255, 255, 24),
+                                        "Apply later on exit",
+                                    )
+                                    .clicked()
+                                    {
+                                        dismiss_staged_banner = true;
+                                    }
+                                    ui.add_space(4.0);
+                                    let restart_btn = egui::Button::new(
+                                        RichText::new("Restart Now")
+                                            .font(font_semibold(11.3))
+                                            .color(Color32::from_rgb(8, 12, 20)),
+                                    )
+                                    .fill(ACCENT_EMERALD)
+                                    .corner_radius(CornerRadius::same(6))
+                                    .min_size(Vec2::new(88.0, 24.0));
+                                    if ui.add(restart_btn).clicked() {
+                                        restart_staged_now = Some(staged);
+                                    }
+                                });
+                            });
+                        });
+                    ui.add_space(10.0);
+                }
+                if dismiss_staged_banner {
+                    self.updater_banner_dismissed = true;
+                }
+                if let Some(staged) = restart_staged_now {
+                    self.start_apply_staged_and_relaunch(ui.ctx(), staged);
+                }
+
                 let mut dismiss_error = false;
                 if let Some(ref err_msg) = self.error_banner {
                     Frame::new()
