@@ -5250,7 +5250,7 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Paste any link from YouTube, X, Instagram, TikTok, or direct video URLs — Up to 4K · 60 FPS",
+                        "Paste any link from live wallpaper websites, YouTube, X, Instagram, TikTok, or direct video URLs — Up to 4K · 60 FPS",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -5285,7 +5285,7 @@ impl ControlPanelApp {
                                     egui::TextEdit::singleline(&mut self.video_url_input)
                                         .id_salt("studio_url_input")
                                         .hint_text(
-                                            "Paste video link from YouTube, X, Instagram, TikTok, or direct MP4 URL...",
+                                            "Paste link from any wallpaper website, YouTube, X, Instagram, TikTok, or MP4 URL...",
                                         )
                                         .frame(Frame::NONE)
                                         .desired_width(edit_w),

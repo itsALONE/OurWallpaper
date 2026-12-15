@@ -33,7 +33,7 @@
 - **Keyboard-First Studio Workflow:** Instant **`Ctrl+K`** fuzzy Command Palette, **`Space`** pause/resume toggle, **`Ctrl+1..4`** tab navigation, **`Ctrl+F`** search focus, right-click context menus, and global drag-and-drop import.
 - **Smart Per-Monitor Auto-Pause & Zero-Flash Visible Freeze:** Detects fullscreen games and battery/power-saver states per monitor with a `500 ms` debounce (ignoring Snipping Tool and transient overlays). Frees VRAM and drops GPU usage to **`0.0%`** behind occluded monitors, while Manual and Battery pause freeze the current frame visibly so the static Windows wallpaper never flashes through.
 - **Safe Deletion & Live Folder Sync:** Any video or 3D scene placed in your Wallpapers folder appears automatically under **My Wallpapers**. Deleting a wallpaper uses inline confirmation and moves files safely to the Windows Recycle Bin (never bypassing recovery).
-- **Paste Any Video Link → 4K Live Wallpaper & Local Library Import:** Click **Paste** in **Add Wallpaper** to turn links from YouTube, X, Instagram, TikTok, wallpaper webpages (with smart HTML 4K/1080p direct-link extraction), or direct MP4 URLs into live 4K 60 FPS wallpapers, drop local `.mp4`/`.glb`/`.html` assets directly onto the window, or use the 1-click **Local Steam Workshop** folder scanner to import wallpapers already stored on your PC.
+- **Paste Any Link → 4K Live Wallpaper & Local Library Import:** Click **Paste** in **Add Wallpaper** to turn links from **live wallpaper websites** (with smart HTML, JSON-LD, `data-*` & MP4 header 4K/1080p direct-stream extraction), YouTube, X, Instagram, TikTok, or direct MP4 URLs into live 4K 60 FPS wallpapers, drop local `.mp4`/`.glb`/`.html` assets directly onto the window, or use the 1-click **Local Steam Workshop** folder scanner to import wallpapers already stored on your PC.
 - **Built-In GitHub Auto-Updater:** Check for and install new GitHub releases directly from **Settings → Updates**, with optional background auto-check, PE binary verification, and rollback-safe self-replacement.
 - **Single-Binary Dual-Mode Footprint:** Closing the Control Panel exits the UI process completely, leaving only the headless `wgpu` daemon behind your Windows 10 or Windows 11 24H2+ desktop (`Starfield Nebula` included as the sole ultra-light built-in fallback).
 
@@ -65,7 +65,7 @@
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run unit tests (69 tests across config, NV12, WGSL, Discover, updater & UI)
+# Run unit tests (70 tests across config, NV12, WGSL, Discover, HTML extractor, updater & UI)
 cargo test
 
 # Live desktop attachment, GPU render & VRAM pause/resume verification

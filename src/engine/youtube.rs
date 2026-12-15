@@ -1690,6 +1690,9 @@ pub struct HtmlVideoCandidate {
     pub url: String,
     pub tier: QualityTier,
     pub is_preview: bool,
+    pub is_primary: bool,
+    pub tier_explicit: bool,
+    pub is_over_4k: bool,
     pub advertised_bytes: u64,
     pub content_length: u64,
     pub extension: String,
@@ -1883,66 +1886,92 @@ fn contains_token(hay: &str, needle: &str) -> bool {
     false
 }
 
-/// Classify a candidate video URL + anchor/attribute context into `(QualityTier, is_preview, advertised_bytes)`.
+/// Classify a candidate video URL + anchor/attribute context into
+/// `(QualityTier, is_preview, advertised_bytes, tier_explicit, is_over_4k)`.
 fn classify_video_candidate(
     url: &str,
     context_text: &str,
     from_video_tag: bool,
-) -> (QualityTier, bool, u64) {
-    let combined = format!("{} {}", url.to_ascii_lowercase(), context_text.to_ascii_lowercase());
+) -> (QualityTier, bool, u64, bool, bool) {
+    let url_l = url.to_ascii_lowercase();
+    let combined = format!("{url_l} {}", context_text.to_ascii_lowercase());
     let adv_bytes = parse_advertised_size_bytes(context_text);
 
-    let is_low_preview = combined.contains("960x540")
+    let is_low_preview = url_l.contains("/previews/")
+        || url_l.contains("/preview/")
+        || url_l.contains("-player.")
+        || url_l.contains("_player.")
+        || url_l.contains("-preview.")
+        || url_l.contains("_preview.")
+        || combined.contains("960x540")
+        || combined.contains("720x405")
         || combined.contains("640x360")
         || combined.contains("854x480")
         || combined.contains("540p")
         || combined.contains("360p")
+        || combined.contains("240p")
         || combined.contains("preview")
         || combined.contains("thumb");
 
-    if combined.contains("3840x2160")
-        || combined.contains("3840_2160")
-        || combined.contains("2160p")
-        || contains_token(&combined, "2160")
-        || contains_token(&combined, "4k")
-        || contains_token(&combined, "uhd")
+    if !is_low_preview
+        && (combined.contains("7680x4320")
+            || combined.contains("7680_4320")
+            || combined.contains("4320p")
+            || contains_token(&combined, "8k"))
     {
-        return (QualityTier::P2160, false, adv_bytes);
+        return (QualityTier::P2160, false, adv_bytes, true, true);
     }
-    if combined.contains("2560x1440")
-        || combined.contains("2560_1440")
-        || combined.contains("1440p")
-        || contains_token(&combined, "1440")
-        || contains_token(&combined, "2k")
-        || contains_token(&combined, "qhd")
+    if !is_low_preview
+        && (combined.contains("3840x2160")
+            || combined.contains("3840_2160")
+            || combined.contains("2160p")
+            || contains_token(&combined, "2160")
+            || contains_token(&combined, "4k")
+            || contains_token(&combined, "uhd"))
     {
-        return (QualityTier::P1440, false, adv_bytes);
+        return (QualityTier::P2160, false, adv_bytes, true, false);
     }
-    if combined.contains("1920x1080")
-        || combined.contains("1920_1080")
-        || combined.contains("1080p")
-        || contains_token(&combined, "1080")
-        || contains_token(&combined, "fhd")
-        || combined.contains("/dl/hd/")
-        || combined.contains("hd wallpaper")
-        || combined.contains("full hd")
+    if !is_low_preview
+        && (combined.contains("2560x1440")
+            || combined.contains("2560_1440")
+            || combined.contains("1440p")
+            || contains_token(&combined, "1440")
+            || contains_token(&combined, "2k")
+            || contains_token(&combined, "qhd"))
     {
-        return (QualityTier::P1080, false, adv_bytes);
+        return (QualityTier::P1440, false, adv_bytes, true, false);
+    }
+    if !is_low_preview
+        && (combined.contains("1920x1080")
+            || combined.contains("1920_1080")
+            || combined.contains("1080p")
+            || contains_token(&combined, "1080")
+            || contains_token(&combined, "fhd")
+            || combined.contains("/dl/hd/")
+            || combined.contains("hd wallpaper")
+            || combined.contains("full hd")
+            || contains_token(&combined, "hd"))
+    {
+        return (QualityTier::P1080, false, adv_bytes, true, false);
     }
     if combined.contains("1280x720")
         || combined.contains("1280_720")
         || combined.contains("720p")
         || contains_token(&combined, "720")
     {
-        return (QualityTier::P720, is_low_preview, adv_bytes);
+        return (QualityTier::P720, is_low_preview, adv_bytes, true, false);
     }
-    if is_low_preview || contains_token(&combined, "480p") || contains_token(&combined, "480") {
-        return (QualityTier::P480, true, adv_bytes);
+    if is_low_preview
+        || contains_token(&combined, "480p")
+        || contains_token(&combined, "480")
+        || contains_token(&combined, "sd")
+    {
+        return (QualityTier::P480, true, adv_bytes, is_low_preview, false);
     }
     if from_video_tag {
-        (QualityTier::P480, true, adv_bytes)
+        (QualityTier::P480, true, adv_bytes, false, false)
     } else {
-        (QualityTier::P1080, false, adv_bytes)
+        (QualityTier::P1080, false, adv_bytes, false, false)
     }
 }
 
@@ -2146,8 +2175,20 @@ fn clean_extracted_webpage_title(raw: &str) -> String {
     }
 }
 
+fn is_social_share_url(url: &str) -> bool {
+    let l = url.to_ascii_lowercase();
+    l.contains("facebook.com/sharer")
+        || l.contains("twitter.com/intent")
+        || l.contains("x.com/intent")
+        || l.contains("pinterest.com/pin")
+        || l.contains("reddit.com/submit")
+        || l.contains("linkedin.com/cws")
+        || l.contains("vk.com/share")
+        || l.contains("vkontakte.ru/share")
+}
+
 fn looks_like_video_download_anchor(resolved_url: &str, anchor_text: &str) -> bool {
-    if is_non_video_asset_url(resolved_url) {
+    if is_non_video_asset_url(resolved_url) || is_social_share_url(resolved_url) {
         return false;
     }
     if direct_video_extension(resolved_url).is_some() {
@@ -2157,6 +2198,7 @@ fn looks_like_video_download_anchor(resolved_url: &str, anchor_text: &str) -> bo
     let txt_l = anchor_text.to_ascii_lowercase();
     let url_hint = url_l.contains("/dl/")
         || url_l.contains("/download/")
+        || url_l.contains("download.php")
         || url_l.contains("download=")
         || url_l.contains("file=")
         || url_l.contains("video");
@@ -2166,64 +2208,196 @@ fn looks_like_video_download_anchor(resolved_url: &str, anchor_text: &str) -> bo
         || txt_l.contains("2560x1440")
         || txt_l.contains("1920x1080")
         || (txt_l.contains("download")
-            && (contains_token(&txt_l, "4k")
+            && (contains_token(&txt_l, "8k")
+                || contains_token(&txt_l, "4k")
                 || contains_token(&txt_l, "2k")
                 || contains_token(&txt_l, "1080p")
                 || contains_token(&txt_l, "hd")
-                || txt_l.contains("video")));
-    url_hint && (txt_hint || contains_token(&url_l, "4k") || contains_token(&url_l, "hd") || contains_token(&url_l, "1080") || contains_token(&url_l, "2160"))
+                || txt_l.contains("video")
+                || txt_l.contains("wallpaper")));
+    url_hint
+        && (txt_hint
+            || contains_token(&url_l, "8k")
+            || contains_token(&url_l, "4k")
+            || contains_token(&url_l, "hd")
+            || contains_token(&url_l, "1080")
+            || contains_token(&url_l, "2160"))
+}
+
+fn collect_json_ld_videos(val: &serde_json::Value, out: &mut Vec<(String, String)>) {
+    match val {
+        serde_json::Value::Array(items) => {
+            for item in items {
+                collect_json_ld_videos(item, out);
+            }
+        }
+        serde_json::Value::Object(map) => {
+            let is_video_obj = map.get("@type").is_some_and(|t| match t {
+                serde_json::Value::String(s) => s.eq_ignore_ascii_case("VideoObject"),
+                serde_json::Value::Array(arr) => arr
+                    .iter()
+                    .any(|v| v.as_str().is_some_and(|s| s.eq_ignore_ascii_case("VideoObject"))),
+                _ => false,
+            });
+            if is_video_obj {
+                let mut ctx_parts: Vec<String> = Vec::new();
+                if let Some(name) = map.get("name").and_then(|v| v.as_str()) {
+                    ctx_parts.push(name.to_string());
+                }
+                if let Some(q) = map.get("videoQuality") {
+                    match q {
+                        serde_json::Value::String(s) => ctx_parts.push(s.clone()),
+                        serde_json::Value::Array(arr) => {
+                            for x in arr {
+                                if let Some(s) = x.as_str() {
+                                    ctx_parts.push(s.to_string());
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                let w = map
+                    .get("width")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                let h = map
+                    .get("height")
+                    .and_then(|v| v.as_u64().or_else(|| v.as_str().and_then(|s| s.parse().ok())));
+                if let (Some(w), Some(h)) = (w, h)
+                    && w > 0
+                    && h > 0
+                {
+                    ctx_parts.push(format!("{w}x{h}"));
+                }
+                let ctx = ctx_parts.join(" ");
+                for key in ["contentUrl", "downloadUrl", "encodingUrl"] {
+                    if let Some(u) = map.get(key).and_then(|v| v.as_str()) {
+                        out.push((u.to_string(), ctx.clone()));
+                    }
+                }
+                if let Some(u) = map.get("embedUrl").and_then(|v| v.as_str())
+                    && direct_video_extension(u).is_some()
+                {
+                    out.push((u.to_string(), ctx));
+                }
+            }
+            for child in map.values() {
+                collect_json_ld_videos(child, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+/// Extract quoted direct `.mp4` / `.webm` URLs from inline `<script>` blocks (including JSON-escaped `\/`).
+fn extract_inline_script_video_urls(script_body: &str) -> Vec<String> {
+    let mut urls = Vec::new();
+    let bytes = script_body.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let q = bytes[i];
+        if q == b'"' || q == b'\'' {
+            let start = i + 1;
+            i += 1;
+            while i < bytes.len() {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    i += 2;
+                    continue;
+                }
+                if bytes[i] == q {
+                    break;
+                }
+                i += 1;
+            }
+            if i > start && i - start <= 512 {
+                let raw = &script_body[start..i];
+                let unescaped = raw.replace("\\/", "/");
+                let l = unescaped.to_ascii_lowercase();
+                if (l.contains(".mp4") || l.contains(".webm"))
+                    && (l.starts_with("https://")
+                        || l.starts_with("http://")
+                        || l.starts_with("//")
+                        || l.starts_with('/'))
+                    && !l.contains("paywall")
+                    && !l.contains("subscription-modal")
+                    && !l.contains("studio-banner")
+                    && !unescaped.contains([' ', '\n', '\r', '\t', '<', '>', '{', '}'])
+                {
+                    urls.push(unescaped);
+                }
+            }
+        }
+        i += 1;
+    }
+    urls
 }
 
 /// Pure HTML scanner extracting direct `.mp4`/`.webm` links and download links from `<a href>`,
-/// `<source src>`, `<video src>`, and `data-*` attributes, resolving relative URLs cleanly.
+/// `<source src>`, `<video src>`, `<form action>`, all `data-*` attributes, JSON-LD `VideoObject`,
+/// and inline `<script>` configs, resolving relative URLs cleanly.
 pub fn extract_html_video_candidates(
     html: &str,
     page_url: &str,
 ) -> (String, Vec<HtmlVideoCandidate>) {
     let title = extract_html_page_title(html, page_url);
     let lower = html.to_ascii_lowercase();
+    let page_host = extract_url_host(page_url)
+        .unwrap_or("")
+        .to_ascii_lowercase();
     let mut out: Vec<HtmlVideoCandidate> = Vec::new();
     let mut seen: HashMap<String, usize> = HashMap::new();
 
-    let mut push_cand = |raw_href: &str, context: &str, from_video_tag: bool, allow_indirect: bool| {
-        let Some(resolved) = resolve_relative_url(page_url, raw_href) else {
-            return;
-        };
-        if is_non_video_asset_url(&resolved) {
-            return;
-        }
-        let ext_opt = direct_video_extension(&resolved);
-        if ext_opt.is_none() && (!allow_indirect || !looks_like_video_download_anchor(&resolved, context))
-        {
-            return;
-        }
-        let (tier, is_preview, adv_bytes) =
-            classify_video_candidate(&resolved, context, from_video_tag);
-        let ext = ext_opt.unwrap_or("mp4").to_string();
+    let mut push_cand =
+        |raw_href: &str, context: &str, from_video_tag: bool, allow_indirect: bool, is_primary: bool| {
+            let Some(resolved) = resolve_relative_url(page_url, raw_href) else {
+                return;
+            };
+            if is_non_video_asset_url(&resolved) || is_social_share_url(&resolved) {
+                return;
+            }
+            let ext_opt = direct_video_extension(&resolved);
+            if ext_opt.is_none()
+                && (!allow_indirect || !looks_like_video_download_anchor(&resolved, context))
+            {
+                return;
+            }
+            let (tier, is_preview, adv_bytes, tier_explicit, is_over_4k) =
+                classify_video_candidate(&resolved, context, from_video_tag);
+            let ext = ext_opt.unwrap_or("mp4").to_string();
 
-        if let Some(&idx) = seen.get(&resolved) {
-            let existing = &mut out[idx];
-            if existing.is_preview && !is_preview {
-                existing.is_preview = false;
+            if let Some(&idx) = seen.get(&resolved) {
+                let existing = &mut out[idx];
+                if existing.is_preview && !is_preview {
+                    existing.is_preview = false;
+                }
+                if is_primary {
+                    existing.is_primary = true;
+                }
+                if (tier_explicit && !existing.tier_explicit)
+                    || (tier.height() > existing.tier.height() && (tier_explicit || !existing.tier_explicit))
+                {
+                    existing.tier = tier;
+                    existing.tier_explicit = existing.tier_explicit || tier_explicit;
+                    existing.is_over_4k = is_over_4k;
+                }
+                if adv_bytes > existing.advertised_bytes {
+                    existing.advertised_bytes = adv_bytes;
+                }
+                return;
             }
-            if tier.height() > existing.tier.height() {
-                existing.tier = tier;
-            }
-            if adv_bytes > existing.advertised_bytes {
-                existing.advertised_bytes = adv_bytes;
-            }
-            return;
-        }
-        seen.insert(resolved.clone(), out.len());
-        out.push(HtmlVideoCandidate {
-            url: resolved,
-            tier,
-            is_preview,
-            advertised_bytes: adv_bytes,
-            content_length: 0,
-            extension: ext,
-        });
-    };
+            seen.insert(resolved.clone(), out.len());
+            out.push(HtmlVideoCandidate {
+                url: resolved,
+                tier,
+                is_preview,
+                is_primary,
+                tier_explicit,
+                is_over_4k,
+                advertised_bytes: adv_bytes,
+                content_length: 0,
+                extension: ext,
+            });
+        };
 
     let bytes = lower.as_bytes();
     let mut i = 0usize;
@@ -2241,7 +2415,33 @@ pub fn extract_html_video_candidates(
             .collect::<String>()
             .to_ascii_lowercase();
 
-        if tag_name == "a" {
+        if tag_name == "script" {
+            let attrs = parse_html_attributes(tag_l);
+            let is_ld_json = attrs
+                .iter()
+                .any(|(k, v)| k == "type" && v.to_ascii_lowercase().contains("ld+json"));
+            let body_start = end + 1;
+            let body_end = lower[body_start..]
+                .find("</script")
+                .map(|r| body_start + r)
+                .unwrap_or(bytes.len());
+            let script_body = &html[body_start..body_end];
+            if is_ld_json {
+                if let Ok(parsed) = serde_json::from_str::<serde_json::Value>(script_body.trim()) {
+                    let mut ld_urls = Vec::new();
+                    collect_json_ld_videos(&parsed, &mut ld_urls);
+                    for (u, ctx) in ld_urls {
+                        push_cand(&u, &ctx, false, false, true);
+                    }
+                }
+            } else if !attrs.iter().any(|(k, _)| k == "src") {
+                for u in extract_inline_script_video_urls(script_body) {
+                    push_cand(&u, "", false, false, false);
+                }
+            }
+            i = body_end;
+            continue;
+        } else if tag_name == "a" {
             let attrs = parse_html_attributes(tag_l);
             // Capture anchor inner text up to `</a>` (bounded to 1500 bytes for safety)
             let search_end = (end + 1 + 1500).min(bytes.len());
@@ -2249,18 +2449,35 @@ pub fn extract_html_video_candidates(
                 .find("</a>")
                 .map(|close_rel| strip_html_tags(&html[end + 1..end + 1 + close_rel]))
                 .unwrap_or_default();
-            let title_attr = attrs
+            let attr_ctx = attrs
                 .iter()
-                .find(|(k, _)| k == "title" || k == "aria-label" || k == "download")
+                .filter(|(k, v)| {
+                    !v.is_empty()
+                        && matches!(
+                            k.as_str(),
+                            "title" | "aria-label" | "download" | "id" | "data-quality" | "data-res"
+                        )
+                })
                 .map(|(_, v)| v.as_str())
-                .unwrap_or("");
-            let ctx = format!("{inner_text} {title_attr}");
+                .collect::<Vec<_>>()
+                .join(" ");
+            let ctx = format!("{inner_text} {attr_ctx}");
+
+            // Handle moewalls `#moe-download` token attribute cleanly
+            let is_moe_dl = (page_host == "moewalls.com" || page_host.ends_with(".moewalls.com"))
+                && attrs.iter().any(|(k, v)| k == "id" && v == "moe-download");
+            if is_moe_dl
+                && let Some((_, token)) = attrs
+                    .iter()
+                    .find(|(k, v)| k == "data-url" && !v.trim().is_empty())
+            {
+                let dl_url = format!("https://go.moewalls.com/download.php?video={}", token.trim());
+                push_cand(&dl_url, &format!("download wallpaper {ctx}"), false, true, true);
+            }
+
             for (k, v) in &attrs {
-                if matches!(
-                    k.as_str(),
-                    "href" | "data-src" | "data-url" | "data-video" | "data-download" | "data-mp4" | "data-file"
-                ) {
-                    push_cand(v, &ctx, false, true);
+                if k == "href" || k.starts_with("data-") {
+                    push_cand(v, &ctx, false, true, true);
                 }
             }
         } else if tag_name == "source" || tag_name == "video" {
@@ -2276,22 +2493,44 @@ pub fn extract_html_video_candidates(
                     .collect::<Vec<_>>()
                     .join(" ");
                 for (k, v) in &attrs {
-                    if matches!(
-                        k.as_str(),
-                        "src" | "data-src" | "data-url" | "data-video" | "data-mp4" | "data-file"
-                    ) {
-                        push_cand(v, &ctx, true, false);
+                    if k == "src" || k.starts_with("data-") {
+                        push_cand(v, &ctx, true, false, false);
                     }
                 }
             }
+        } else if tag_name == "form" {
+            let attrs = parse_html_attributes(tag_l);
+            let is_post = attrs
+                .iter()
+                .any(|(k, v)| k == "method" && v.eq_ignore_ascii_case("post"));
+            if !is_post
+                && let Some((_, action)) = attrs.iter().find(|(k, _)| k == "action")
+            {
+                let ctx = attrs
+                    .iter()
+                    .filter(|(k, _)| matches!(k.as_str(), "title" | "aria-label" | "id" | "class"))
+                    .map(|(_, v)| v.as_str())
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                push_cand(action, &ctx, false, true, true);
+            }
         } else if !tag_name.is_empty() && !tag_name.starts_with('/') {
             let attrs = parse_html_attributes(tag_l);
+            let ctx = attrs
+                .iter()
+                .filter(|(k, v)| {
+                    !v.is_empty()
+                        && matches!(
+                            k.as_str(),
+                            "title" | "aria-label" | "data-quality" | "data-res" | "data-wallpaper-title"
+                        )
+                })
+                .map(|(_, v)| v.as_str())
+                .collect::<Vec<_>>()
+                .join(" ");
             for (k, v) in &attrs {
-                if matches!(
-                    k.as_str(),
-                    "data-src" | "data-url" | "data-video" | "data-download" | "data-mp4" | "data-file"
-                ) {
-                    push_cand(v, "", false, false);
+                if k.starts_with("data-") {
+                    push_cand(v, &ctx, false, false, true);
                 }
             }
         }
@@ -2299,12 +2538,13 @@ pub fn extract_html_video_candidates(
         i = end + 1;
     }
 
-    // Sort highest resolution first, non-previews before previews, largest size first
+    // Sort non-previews first, primary anchors/JSON-LD before inline scripts, highest res first
     out.sort_by(|a, b| {
-        b.tier
-            .height()
-            .cmp(&a.tier.height())
-            .then_with(|| a.is_preview.cmp(&b.is_preview))
+        a.is_preview
+            .cmp(&b.is_preview)
+            .then_with(|| b.is_primary.cmp(&a.is_primary))
+            .then_with(|| b.tier.height().cmp(&a.tier.height()))
+            .then_with(|| a.is_over_4k.cmp(&b.is_over_4k))
             .then_with(|| {
                 b.content_length
                     .max(b.advertised_bytes)
@@ -2316,7 +2556,8 @@ pub fn extract_html_video_candidates(
 }
 
 /// Collapse verified candidates into one best `DirectWebStream` per `QualityTier`, preferring
-/// full HD/2K/4K downloads over low-res `<video>` previews and picking the highest-bitrate master per tier.
+/// full HD/2K/4K downloads over low-res `<video>` previews, preferring true 4K over 8K for
+/// reliable hardware decoding, and picking the highest-bitrate master per tier.
 pub fn rank_html_video_candidates(
     candidates: Vec<HtmlVideoCandidate>,
     page_url: &str,
@@ -2325,7 +2566,7 @@ pub fn rank_html_video_candidates(
         .iter()
         .any(|c| !c.is_preview && c.tier.height() >= 720);
 
-    let mut by_tier: HashMap<QualityTier, DirectWebStream> = HashMap::new();
+    let mut by_tier: HashMap<QualityTier, (DirectWebStream, bool, bool)> = HashMap::new();
     for cand in candidates {
         if has_non_preview_hd && cand.is_preview && cand.tier == QualityTier::P480 {
             continue;
@@ -2333,26 +2574,204 @@ pub fn rank_html_video_candidates(
         let cand_size = cand.content_length.max(cand.advertised_bytes);
         let replace = match by_tier.get(&cand.tier) {
             None => true,
-            Some(cur) => {
-                (cur.is_preview && !cand.is_preview)
-                    || (cur.is_preview == cand.is_preview && cand_size > cur.content_length)
+            Some((cur, cur_over_4k, cur_primary)) => {
+                if cur.is_preview != cand.is_preview {
+                    cur.is_preview && !cand.is_preview
+                } else if *cur_primary != cand.is_primary {
+                    // Explicit download anchors & JSON-LD VideoObject always beat incidental inline-script URLs
+                    cand.is_primary && !*cur_primary
+                } else if *cur_over_4k != cand.is_over_4k {
+                    // Prefer genuine 4K (3840x2160) over 8K inside the 4K tier for 100% HW decode compatibility
+                    *cur_over_4k && !cand.is_over_4k
+                } else {
+                    cand_size > cur.content_length
+                }
             }
         };
         if replace {
             by_tier.insert(
                 cand.tier,
-                DirectWebStream {
-                    url: cand.url,
-                    referer: page_url.to_string(),
-                    tier: cand.tier,
-                    content_length: cand_size,
-                    is_preview: cand.is_preview,
-                    extension: cand.extension,
-                },
+                (
+                    DirectWebStream {
+                        url: cand.url,
+                        referer: page_url.to_string(),
+                        tier: cand.tier,
+                        content_length: cand_size,
+                        is_preview: cand.is_preview,
+                        extension: cand.extension,
+                    },
+                    cand.is_over_4k,
+                    cand.is_primary,
+                ),
             );
         }
     }
-    by_tier
+    by_tier.into_iter().map(|(k, (v, _, _))| (k, v)).collect()
+}
+
+/// Parse exact video track pixel dimensions `(width, height)` from an MP4 ISO BMFF byte slice
+/// by walking `moov -> trak -> tkhd` boxes safely (supporting both v0 and v1 `tkhd` headers and
+/// truncated Range chunks).
+pub fn parse_mp4_dimensions_from_bytes(data: &[u8]) -> Option<(u32, u32)> {
+    fn walk_boxes(slice: &[u8], depth: u8, best: &mut Option<(u32, u32)>) {
+        if depth > 6 {
+            return;
+        }
+        let mut pos = 0usize;
+        while pos + 8 <= slice.len() {
+            let size32 = u32::from_be_bytes([
+                slice[pos],
+                slice[pos + 1],
+                slice[pos + 2],
+                slice[pos + 3],
+            ]);
+            let fourcc = &slice[pos + 4..pos + 8];
+            let (header_len, box_len) = if size32 == 1 {
+                if pos + 16 > slice.len() {
+                    break;
+                }
+                let size64 = u64::from_be_bytes([
+                    slice[pos + 8],
+                    slice[pos + 9],
+                    slice[pos + 10],
+                    slice[pos + 11],
+                    slice[pos + 12],
+                    slice[pos + 13],
+                    slice[pos + 14],
+                    slice[pos + 15],
+                ]);
+                let bl = usize::try_from(size64).unwrap_or(slice.len().saturating_sub(pos));
+                (16usize, bl)
+            } else if size32 == 0 {
+                (8usize, slice.len() - pos)
+            } else {
+                (8usize, size32 as usize)
+            };
+            if box_len < header_len {
+                break;
+            }
+            let end = pos.saturating_add(box_len).min(slice.len());
+            let payload = &slice[pos + header_len..end];
+
+            if fourcc == b"moov" || fourcc == b"trak" {
+                walk_boxes(payload, depth + 1, best);
+            } else if fourcc == b"tkhd" && !payload.is_empty() {
+                let version = payload[0];
+                let w_off = if version == 1 { 88 } else { 76 };
+                if payload.len() >= w_off + 8 {
+                    let w_fp = u32::from_be_bytes([
+                        payload[w_off],
+                        payload[w_off + 1],
+                        payload[w_off + 2],
+                        payload[w_off + 3],
+                    ]);
+                    let h_fp = u32::from_be_bytes([
+                        payload[w_off + 4],
+                        payload[w_off + 5],
+                        payload[w_off + 6],
+                        payload[w_off + 7],
+                    ]);
+                    let w = w_fp >> 16;
+                    let h = h_fp >> 16;
+                    if (160..=16384).contains(&w) && (120..=16384).contains(&h) {
+                        let area = u64::from(w) * u64::from(h);
+                        let cur_area = best.map_or(0, |(bw, bh)| u64::from(bw) * u64::from(bh));
+                        if area > cur_area {
+                            *best = Some((w, h));
+                        }
+                    }
+                }
+            }
+
+            if pos.saturating_add(box_len) <= pos || pos.saturating_add(box_len) > slice.len() {
+                break;
+            }
+            pos += box_len;
+        }
+    }
+
+    let mut best = None;
+    walk_boxes(data, 0, &mut best);
+    if best.is_some() {
+        return best;
+    }
+
+    // Fallback for tail Range slices starting mid-`mdat`: scan for a `moov` box header directly.
+    for idx in 4..data.len().saturating_sub(4) {
+        if &data[idx..idx + 4] == b"moov" {
+            let declared = u32::from_be_bytes([
+                data[idx - 4],
+                data[idx - 3],
+                data[idx - 2],
+                data[idx - 1],
+            ]);
+            if (32..=64 * 1024 * 1024).contains(&declared) {
+                walk_boxes(&data[idx - 4..], 0, &mut best);
+                if best.is_some() {
+                    return best;
+                }
+            }
+        }
+    }
+    None
+}
+
+fn sniff_remote_mp4_dimensions(
+    agent: &ureq::Agent,
+    url: &str,
+    referer: &str,
+    content_length: u64,
+) -> Option<(u32, u32)> {
+    let fetch_range = |range_header: &str| -> Option<Vec<u8>> {
+        let mut resp = agent
+            .get(url)
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .header("Referer", referer)
+            .header("Range", range_header)
+            .call()
+            .ok()?;
+        let mut buf = Vec::with_capacity(65_536);
+        let _ = resp
+            .body_mut()
+            .as_reader()
+            .take(131_072)
+            .read_to_end(&mut buf);
+        if buf.len() >= 32 { Some(buf) } else { None }
+    };
+
+    if let Some(head_bytes) = fetch_range("bytes=0-65535")
+        && let Some(dims) = parse_mp4_dimensions_from_bytes(&head_bytes)
+    {
+        return Some(dims);
+    }
+
+    if content_length > 65_536 {
+        let tail_start = content_length.saturating_sub(131_072);
+        let tail_end = content_length - 1;
+        if let Some(tail_bytes) = fetch_range(&format!("bytes={tail_start}-{tail_end}"))
+            && let Some(dims) = parse_mp4_dimensions_from_bytes(&tail_bytes)
+        {
+            return Some(dims);
+        }
+    }
+    None
+}
+
+fn tier_from_pixel_dimensions(w: u32, h: u32) -> (QualityTier, bool, bool) {
+    let short_side = w.min(h);
+    if short_side >= 4000 {
+        (QualityTier::P2160, false, true)
+    } else if short_side >= 2000 {
+        (QualityTier::P2160, false, false)
+    } else if short_side >= 1350 {
+        (QualityTier::P1440, false, false)
+    } else if short_side >= 1000 {
+        (QualityTier::P1080, false, false)
+    } else if short_side >= 700 {
+        (QualityTier::P720, false, false)
+    } else {
+        (QualityTier::P480, true, false)
+    }
 }
 
 fn build_web_probe_agent(timeout_secs: u64) -> ureq::Agent {
@@ -2369,33 +2788,7 @@ fn build_web_probe_agent(timeout_secs: u64) -> ureq::Agent {
         .into()
 }
 
-fn verify_candidate_stream_head(
-    agent: &ureq::Agent,
-    cand: &mut HtmlVideoCandidate,
-    referer: &str,
-) -> bool {
-    let resp = match agent
-        .head(&cand.url)
-        .header("User-Agent", BROWSER_USER_AGENT)
-        .header("Referer", referer)
-        .call()
-    {
-        Ok(r) => r,
-        Err(ureq::Error::StatusCode(405 | 403 | 501)) => {
-            // Some video CDNs reject HEAD; fall back cleanly to a 1-byte Range GET.
-            match agent
-                .get(&cand.url)
-                .header("User-Agent", BROWSER_USER_AGENT)
-                .header("Referer", referer)
-                .header("Range", "bytes=0-0")
-                .call()
-            {
-                Ok(r) => r,
-                Err(_) => return false,
-            }
-        }
-        Err(_) => return false,
-    };
+fn extract_stream_response_headers(resp: &ureq::http::Response<ureq::Body>) -> (String, String, u64, bool) {
     let ct = resp
         .headers()
         .get("content-type")
@@ -2424,13 +2817,56 @@ fn verify_candidate_stream_head(
     {
         cl = total_n;
     }
-
     let is_video = ct.starts_with("video/")
         || ct.contains("octet-stream")
         || cd.contains(".mp4")
         || cd.contains(".webm")
         || cd.contains(".mov")
         || cd.contains(".mkv");
+    (ct, cd, cl, is_video)
+}
+
+fn verify_candidate_stream_head(
+    agent: &ureq::Agent,
+    cand: &mut HtmlVideoCandidate,
+    referer: &str,
+) -> bool {
+    let range_fallback = || {
+        agent
+            .get(&cand.url)
+            .header("User-Agent", BROWSER_USER_AGENT)
+            .header("Referer", referer)
+            .header("Range", "bytes=0-0")
+            .call()
+            .ok()
+    };
+
+    let (ct, cd, cl, is_video) = match agent
+        .head(&cand.url)
+        .header("User-Agent", BROWSER_USER_AGENT)
+        .header("Referer", referer)
+        .call()
+    {
+        Ok(r) => {
+            let parsed = extract_stream_response_headers(&r);
+            if parsed.3 {
+                parsed
+            } else {
+                // Download handlers (e.g. WordPress Download Monitor `/download/<id>/`) often
+                // reply `200 OK text/html` to HEAD while serving `206 video/mp4` to Range GET!
+                match range_fallback() {
+                    Some(r2) => extract_stream_response_headers(&r2),
+                    None => return false,
+                }
+            }
+        }
+        Err(ureq::Error::StatusCode(400 | 403 | 405 | 501)) => match range_fallback() {
+            Some(r2) => extract_stream_response_headers(&r2),
+            None => return false,
+        },
+        Err(_) => return false,
+    };
+
     if !is_video {
         return false;
     }
@@ -2440,11 +2876,14 @@ fn verify_candidate_stream_head(
     if cl > 0 {
         cand.content_length = cl;
     }
-    // Upgrade tier classification if Content-Disposition reveals explicit dimensions (e.g. `3840x2160.mp4`).
+    // Upgrade tier classification if Content-Disposition reveals explicit dimensions/tags.
     if !cd.is_empty() {
-        let (cd_tier, cd_preview, _) = classify_video_candidate(&cand.url, &cd, false);
-        if cd_tier.height() > cand.tier.height() {
+        let (cd_tier, cd_preview, _, cd_explicit, cd_over_4k) =
+            classify_video_candidate(&cand.url, &cd, false);
+        if cd_explicit && (!cand.tier_explicit || cd_tier.height() > cand.tier.height()) {
             cand.tier = cd_tier;
+            cand.tier_explicit = true;
+            cand.is_over_4k = cd_over_4k;
         }
         if !cd_preview && cd_tier.height() >= 720 {
             cand.is_preview = false;
@@ -2457,6 +2896,22 @@ fn verify_candidate_stream_head(
     } else if ct.contains("matroska") || cd.contains(".mkv") {
         cand.extension = "mkv".to_string();
     }
+
+    // For verified MP4 files whose tier was not explicitly stated in URL/HTML/Content-Disposition
+    // (e.g. numeric IDs like `/files/1769503652.mp4` or download.php masters), sniff exact pixel
+    // dimensions from the MP4 `moov -> tkhd` box via a tiny 64 KB Range request.
+    if cand.extension == "mp4"
+        && !cand.tier_explicit
+        && !cand.is_preview
+        && let Some((w, h)) = sniff_remote_mp4_dimensions(agent, &cand.url, referer, cand.content_length)
+    {
+        let (real_tier, real_preview, real_over_4k) = tier_from_pixel_dimensions(w, h);
+        cand.tier = real_tier;
+        cand.is_preview = real_preview;
+        cand.tier_explicit = true;
+        cand.is_over_4k = real_over_4k;
+    }
+
     true
 }
 
@@ -2511,11 +2966,15 @@ pub fn probe_html_webpage_videos(
     // Case A: URL directly ends with `.mp4`/`.webm`/`.mov`/`.mkv` — verify via fast HEAD
     if let Some(ext) = direct_video_extension(page_url) {
         let agent = build_web_probe_agent(8);
-        let (tier, is_preview, adv) = classify_video_candidate(page_url, "", false);
+        let (tier, is_preview, adv, tier_explicit, is_over_4k) =
+            classify_video_candidate(page_url, "", false);
         let mut cand = HtmlVideoCandidate {
             url: page_url.to_string(),
             tier,
             is_preview,
+            is_primary: true,
+            tier_explicit,
+            is_over_4k,
             advertised_bytes: adv,
             content_length: 0,
             extension: ext.to_string(),
@@ -2551,11 +3010,15 @@ pub fn probe_html_webpage_videos(
             .and_then(|s| s.parse::<u64>().ok())
             .unwrap_or(0);
         let ext = if ct.contains("webm") { "webm" } else { "mp4" };
-        let (tier, is_preview, adv) = classify_video_candidate(page_url, "", false);
+        let (tier, is_preview, adv, tier_explicit, is_over_4k) =
+            classify_video_candidate(page_url, "", false);
         let cand = HtmlVideoCandidate {
             url: page_url.to_string(),
             tier,
             is_preview,
+            is_primary: true,
+            tier_explicit,
+            is_over_4k,
             advertised_bytes: adv,
             content_length: cl,
             extension: ext.to_string(),
@@ -2581,9 +3044,9 @@ pub fn probe_html_webpage_videos(
         return Ok(None);
     }
 
-    let head_agent = build_web_probe_agent(6);
+    let head_agent = build_web_probe_agent(8);
     let mut verified: Vec<HtmlVideoCandidate> = Vec::new();
-    for mut cand in candidates.into_iter().take(8) {
+    for mut cand in candidates.into_iter().take(10) {
         if cancel.load(Ordering::Relaxed) {
             return Ok(None);
         }
@@ -2676,7 +3139,7 @@ where
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(12)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(1)))
+        .timeout_recv_body(Some(Duration::from_secs(300)))
         .build()
         .into();
 
@@ -3103,5 +3566,256 @@ mod tests {
         );
         assert!(resolve_relative_url(base, "javascript:void(0)").is_none());
         assert!(resolve_relative_url(base, "#top").is_none());
+    }
+
+    #[test]
+    fn extracts_json_ld_custom_data_attrs_inline_scripts_and_prefers_4k_over_8k() {
+        let html = r#"
+        <html>
+          <head>
+            <title>Cosmic Space Horizon Live Wallpaper</title>
+            <script type="application/ld+json">
+              {
+                "@context": "https://schema.org",
+                "@graph": [
+                  {
+                    "@type": "VideoObject",
+                    "name": "Cosmic Space Horizon 4K",
+                    "width": 3840,
+                    "height": 2160,
+                    "contentUrl": "https://media.site-a.test/files/998877.mp4"
+                  }
+                ]
+              }
+            </script>
+          </head>
+          <body>
+            <video><source src="https://media.site-a.test/previews/cosmic-player.mp4" type="video/mp4"></video>
+            <a title="" download="cosmic-space-4k-live.mp4" href="https://site-b.test/download/45303/">cosmic-4k-live.mp4</a>
+            <a title="" href="https://site-b.test/download/45300/">cosmic-8k-live.mp4 (66.0 MB)</a>
+            <a title="" href="https://site-b.test/download/45306/">cosmic-HD-live.mp4</a>
+            <button data-wallpaper-url="https://cdn.site-a.test/files/2k_master_2560x1440.mp4">Ext</button>
+            <script>
+              const fullSrc = "https:\/\/cdn.site-a.test\/files\/backup_1080p.mp4";
+            </script>
+          </body>
+        </html>
+        "#;
+
+        let page_url = "https://site-b.test/cosmic-space-horizon/";
+        let (title, cands) = extract_html_video_candidates(html, page_url);
+        assert_eq!(title, "Cosmic Space Horizon");
+
+        // Preview `-player.mp4` must be classified as preview
+        assert!(
+            cands
+                .iter()
+                .any(|c| c.url.contains("-player.mp4") && c.is_preview)
+        );
+        // JSON-LD VideoObject `contentUrl` must be extracted as 4K non-preview
+        assert!(cands.iter().any(|c| {
+            c.url == "https://media.site-a.test/files/998877.mp4"
+                && c.tier == QualityTier::P2160
+                && !c.is_preview
+        }));
+        // Custom `data-wallpaper-url` must be extracted as 2K
+        assert!(cands.iter().any(|c| {
+            c.url == "https://cdn.site-a.test/files/2k_master_2560x1440.mp4"
+                && c.tier == QualityTier::P1440
+        }));
+        // Inline escaped JS URL must be extracted cleanly
+        assert!(
+            cands
+                .iter()
+                .any(|c| c.url == "https://cdn.site-a.test/files/backup_1080p.mp4")
+        );
+
+        let ranked = rank_html_video_candidates(cands, page_url);
+        // Genuine 4K must beat 8K (even when 8K advertises larger size) for HW decode reliability!
+        assert_ne!(
+            ranked.get(&QualityTier::P2160).map(|s| s.url.as_str()),
+            Some("https://site-b.test/download/45300/"),
+            "Must prefer true 4K over 8K inside 4K tier when both exist"
+        );
+        assert!(ranked.contains_key(&QualityTier::P1440));
+        assert!(ranked.contains_key(&QualityTier::P1080));
+        assert!(!ranked.contains_key(&QualityTier::P480));
+    }
+
+    #[test]
+    fn parses_exact_pixel_dimensions_from_mp4_moov_tkhd_box() {
+        // Synthesize minimal valid ISO BMFF `ftyp` + `moov` -> `trak` -> `tkhd` (v0) with 3840x2160
+        let mut tkhd = Vec::new();
+        tkhd.extend_from_slice(&92u32.to_be_bytes());
+        tkhd.extend_from_slice(b"tkhd");
+        tkhd.extend_from_slice(&[0u8; 76]); // v0 header + matrix
+        tkhd.extend_from_slice(&(3840u32 << 16).to_be_bytes());
+        tkhd.extend_from_slice(&(2160u32 << 16).to_be_bytes());
+        assert_eq!(tkhd.len(), 92);
+
+        let mut trak = Vec::new();
+        trak.extend_from_slice(&((8 + tkhd.len()) as u32).to_be_bytes());
+        trak.extend_from_slice(b"trak");
+        trak.extend_from_slice(&tkhd);
+
+        let mut moov = Vec::new();
+        moov.extend_from_slice(&((8 + trak.len()) as u32).to_be_bytes());
+        moov.extend_from_slice(b"moov");
+        moov.extend_from_slice(&trak);
+
+        let mut mp4 = Vec::new();
+        mp4.extend_from_slice(&16u32.to_be_bytes());
+        mp4.extend_from_slice(b"ftypisom\0\0\0\0");
+        mp4.extend_from_slice(&moov);
+
+        assert_eq!(parse_mp4_dimensions_from_bytes(&mp4), Some((3840, 2160)));
+        assert_eq!(
+            tier_from_pixel_dimensions(3840, 2160),
+            (QualityTier::P2160, false, false)
+        );
+        assert_eq!(
+            tier_from_pixel_dimensions(1920, 1080),
+            (QualityTier::P1080, false, false)
+        );
+        // Must also work if sliced mid-`mdat` before trailing `moov`
+        let mut tail = vec![0xAA; 40];
+        tail.extend_from_slice(&moov);
+        assert_eq!(parse_mp4_dimensions_from_bytes(&tail), Some((3840, 2160)));
+    }
+
+    /// Live multi-site end-to-end verification (run explicitly via
+    /// `cargo test live_multi_site_webpage_url_4k_probe_and_download -- --ignored --nocapture`).
+    #[test]
+    #[ignore]
+    fn live_multi_site_webpage_url_4k_probe_and_download() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let sites: &[(&str, &str, u32, bool)] = &[
+            (
+                "motionbgs.com",
+                "https://motionbgs.com/snowfall-in-forest",
+                2160,
+                true,
+            ),
+            (
+                "livewallpapers4free.com",
+                "https://livewallpapers4free.com/space-mountains-of-the-silent-universe/",
+                2160,
+                true,
+            ),
+            (
+                "desktophut.com",
+                "https://www.desktophut.com/silver-surfer-black-hole-space",
+                1080,
+                true,
+            ),
+            (
+                "moewalls.com",
+                "https://moewalls.com/abstract/the-great-ocean-waves-live-wallpaper/",
+                1080,
+                false,
+            ),
+            (
+                "coverr.co",
+                "https://coverr.co/videos/walking-through-a-cave-spe5orwzbf",
+                1080,
+                false,
+            ),
+        ];
+
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ourwallpaper_multisite_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp test dir");
+
+        let mut downloads_verified = 0usize;
+        for &(site, page_url, min_expected_h, do_download) in sites {
+            let probe = probe_html_webpage_videos(page_url, &cancel)
+                .unwrap_or_else(|e| panic!("[{site}] probe error for {page_url}: {e}"))
+                .unwrap_or_else(|| panic!("[{site}] returned None for {page_url}"));
+
+            let top_stream = probe
+                .direct_streams
+                .get(&probe.default_tier)
+                .unwrap_or_else(|| panic!("[{site}] missing default tier stream"));
+            let avail_tiers: Vec<&str> = QualityTier::ALL
+                .iter()
+                .filter(|t| probe.direct_streams.contains_key(t))
+                .map(|t| t.label())
+                .collect();
+
+            println!(
+                "[PROBE PASS] {site:24} | title='{}' | default={} | tiers={:?} | size={:.2} MB | url={}",
+                probe.title,
+                probe.default_tier.label(),
+                avail_tiers,
+                top_stream.content_length as f64 / (1024.0 * 1024.0),
+                top_stream.url
+            );
+
+            assert!(
+                probe.default_tier.height() >= min_expected_h,
+                "[{site}] expected >= {min_expected_h}p, got {}",
+                probe.default_tier.label()
+            );
+            assert!(
+                !top_stream.is_preview,
+                "[{site}] selected stream was unexpectedly marked preview!"
+            );
+            if site == "coverr.co" {
+                assert!(
+                    top_stream.url.contains("walking-through-a-cave"),
+                    "[coverr.co] must select the page's JSON-LD hero video, got {}",
+                    top_stream.url
+                );
+            }
+
+            if do_download {
+                let mut completed: Option<DownloadedVideo> = None;
+                download_direct_web_stream(
+                    top_stream,
+                    &tmp_dir,
+                    Some(&probe.title),
+                    probe.default_tier,
+                    Arc::clone(&cancel),
+                    |upd| {
+                        if let DownloadUpdate::Completed(dv) = upd {
+                            completed = Some(dv);
+                        }
+                    },
+                )
+                .unwrap_or_else(|e| panic!("[{site}] download failed: {e}"));
+
+                let dv = completed.unwrap_or_else(|| panic!("[{site}] no Completed event"));
+                let specs = probe_video_specs(&dv.path.to_string_lossy())
+                    .unwrap_or_else(|e| panic!("[{site}] Media Foundation probe failed: {e}"));
+                let short_side = specs.width.min(specs.height);
+                println!(
+                    "[E2E DOWNLOAD PASS] {site:20} | {}x{} @ {:.1} FPS | {:.2} MB | decoder={} | file={}",
+                    specs.width,
+                    specs.height,
+                    specs.fps,
+                    specs.file_size_bytes as f64 / (1024.0 * 1024.0),
+                    specs.decoder_desc,
+                    dv.path.display()
+                );
+                assert!(
+                    short_side >= min_expected_h,
+                    "[{site}] downloaded file was only {}x{}, expected >= {min_expected_h}p!",
+                    specs.width,
+                    specs.height
+                );
+                downloads_verified += 1;
+            }
+        }
+
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        assert!(downloads_verified >= 3);
+        println!(
+            "=== ALL {} LIVE WALLPAPER WEBSITES PROBED & {} HIGH-RES E2E DOWNLOADS VERIFIED ===",
+            sites.len(),
+            downloads_verified
+        );
     }
 }
