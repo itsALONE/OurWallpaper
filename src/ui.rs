@@ -7,8 +7,9 @@ use crate::config::{
 };
 use crate::engine::discover::{
     DiscoverCategory, DiscoverItem, DiscoverPage, DiscoverQuality, DiscoverResolution,
-    download_discover_wallpaper, fetch_discover_page, filter_items_for_max_size,
-    filter_items_for_resolution, load_or_fetch_discover_thumbnail_rgba, search_url,
+    DiscoverSizeRange, DiscoverSortMode, download_discover_wallpaper, fetch_discover_page,
+    filter_items_for_resolution, filter_items_for_size_range,
+    load_or_fetch_discover_thumbnail_rgba, search_url, sort_discover_items,
 };
 use crate::engine::hover_preview::{HoverPreviewController, HoverPreviewTarget};
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
@@ -1257,6 +1258,10 @@ struct ControlPanelApp {
     // Built-In Online 4K Wallpaper Browser (`Discover` tab)
     discover_category: DiscoverCategory,
     discover_quality: DiscoverQuality,
+    discover_sort_mode: DiscoverSortMode,
+    discover_size_min_input: String,
+    discover_size_max_input: String,
+    discover_size_range: DiscoverSizeRange,
     discover_search_input: String,
     discover_active_query: String,
     discover_items: Vec<DiscoverItem>,
@@ -1413,6 +1418,10 @@ impl ControlPanelApp {
             custom_thumb_job_tx,
             discover_category: DiscoverCategory::All,
             discover_quality: DiscoverQuality::default(),
+            discover_sort_mode: DiscoverSortMode::Default,
+            discover_size_min_input: String::new(),
+            discover_size_max_input: String::new(),
+            discover_size_range: DiscoverSizeRange::default(),
             discover_search_input: String::new(),
             discover_active_query: String::new(),
             discover_items: Vec::new(),
@@ -4828,7 +4837,7 @@ impl ControlPanelApp {
         let mut clear_search = false;
         let mut switch_category: Option<DiscoverCategory> = None;
         let mut switch_resolution: Option<DiscoverResolution> = None;
-        let mut clear_max_size_cap = false;
+        let mut clear_size_filter = false;
         let mut trigger_retry = false;
         let mut trigger_load_more: Option<String> = None;
 
@@ -5032,39 +5041,182 @@ impl ControlPanelApp {
                 self.discover_quality.best_quality = !self.discover_quality.best_quality;
             }
 
-            // Real-time `Max Size` filter pill synced with Settings -> `Max Download Size`
-            let cur_cap = self.local_config.max_download_size_mb;
-            let cap_label = match cur_cap {
-                Some(mb) => format!("≤ {mb} MB"),
-                None => "Any Size".to_string(),
-            };
-            let mut next_cap = cur_cap;
-            egui::ComboBox::from_id_salt("discover_max_size_filter")
-                .width(94.0)
+            // Compact File-Size Sorting selector (`Default`, `Size: Largest → Smallest`, `Size: Smallest → Largest`)
+            let sort_active = self.discover_sort_mode != DiscoverSortMode::Default;
+            egui::ComboBox::from_id_salt("discover_sort_mode")
+                .width(126.0)
                 .selected_text(
-                    RichText::new(cap_label)
-                        .font(font_semibold(11.3))
-                        .color(if cur_cap.is_some() {
+                    RichText::new(self.discover_sort_mode.pill_label())
+                        .font(font_semibold(11.2))
+                        .color(if sort_active {
                             ACCENT_CYAN
                         } else {
                             TEXT_SECONDARY
                         }),
                 )
                 .show_ui(ui, |ui| {
-                    for (opt, lbl) in [
-                        (None, "Any Size"),
-                        (Some(50u64), "≤ 50 MB"),
-                        (Some(100), "≤ 100 MB"),
-                        (Some(250), "≤ 250 MB"),
-                        (Some(500), "≤ 500 MB"),
-                    ] {
-                        ui.selectable_value(&mut next_cap, opt, lbl);
+                    for mode in DiscoverSortMode::ALL {
+                        ui.selectable_value(&mut self.discover_sort_mode, mode, mode.menu_label());
                     }
                 });
-            if next_cap != cur_cap {
-                self.local_config.max_download_size_mb = next_cap;
-                self.schedule_live_config_push(true);
-            }
+
+            // Custom `Min – Max MB` Size Range Popover (`Size: Any`, `Size: 10–20 MB`, `Size: ≥ 100 MB`, etc.)
+            let range_active = self.discover_size_range.is_active();
+            let size_pill_lbl = self.discover_size_range.pill_label();
+            let size_btn = ui.add(
+                egui::Button::new(
+                    RichText::new(format!("{size_pill_lbl} ▾"))
+                        .font(font_semibold(11.2))
+                        .color(if range_active {
+                            ACCENT_CYAN
+                        } else {
+                            TEXT_SECONDARY
+                        }),
+                )
+                .fill(if range_active {
+                    Color32::from_rgba_unmultiplied(56, 189, 248, 22)
+                } else {
+                    BG_INPUT
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if range_active {
+                        ACCENT_CYAN.linear_multiply(0.85)
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(88.0, 26.0)),
+            );
+            egui::Popup::from_toggle_button_response(&size_btn)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .width(252.0)
+                .show(|ui| {
+                    ui.set_min_width(236.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("File Size Range (MB)")
+                                .font(font_semibold(12.0))
+                                .color(TEXT_PRIMARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let clear_btn = egui::Button::new(
+                                RichText::new("Clear")
+                                    .font(font_semibold(10.8))
+                                    .color(if range_active {
+                                        ACCENT_CYAN
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .fill(Color32::TRANSPARENT)
+                            .stroke(Stroke::NONE);
+                            if ui.add_enabled(range_active, clear_btn).clicked() {
+                                self.discover_size_min_input.clear();
+                                self.discover_size_max_input.clear();
+                                self.discover_size_range = DiscoverSizeRange::default();
+                            }
+                        });
+                    });
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Min (MB)")
+                                    .font(FontId::proportional(10.5))
+                                    .color(TEXT_MUTED),
+                            );
+                            let min_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.discover_size_min_input)
+                                    .id_salt("discover_min_mb_input")
+                                    .hint_text("e.g. 10")
+                                    .desired_width(96.0),
+                            );
+                            if min_resp.changed() {
+                                self.discover_size_min_input
+                                    .retain(|c| c.is_ascii_digit() || c == '.');
+                                self.discover_size_range = DiscoverSizeRange::from_inputs(
+                                    &self.discover_size_min_input,
+                                    &self.discover_size_max_input,
+                                );
+                            }
+                        });
+                        ui.label(RichText::new("–").color(TEXT_MUTED).size(14.0));
+                        ui.vertical(|ui| {
+                            ui.label(
+                                RichText::new("Max (MB)")
+                                    .font(FontId::proportional(10.5))
+                                    .color(TEXT_MUTED),
+                            );
+                            let max_resp = ui.add(
+                                egui::TextEdit::singleline(&mut self.discover_size_max_input)
+                                    .id_salt("discover_max_mb_input")
+                                    .hint_text("e.g. 20")
+                                    .desired_width(96.0),
+                            );
+                            if max_resp.changed() {
+                                self.discover_size_max_input
+                                    .retain(|c| c.is_ascii_digit() || c == '.');
+                                self.discover_size_range = DiscoverSizeRange::from_inputs(
+                                    &self.discover_size_min_input,
+                                    &self.discover_size_max_input,
+                                );
+                            }
+                        });
+                    });
+                    ui.add_space(8.0);
+                    ui.label(
+                        RichText::new("Quick Presets")
+                            .font(FontId::proportional(10.5))
+                            .color(TEXT_MUTED),
+                    );
+                    ui.add_space(4.0);
+                    let norm_cur = self.discover_size_range.normalized();
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                        for (lbl, p_min, p_max) in [
+                            ("Any", None, None),
+                            ("< 25 MB", None, Some(25.0f32)),
+                            ("25–100 MB", Some(25.0), Some(100.0)),
+                            ("100–300 MB", Some(100.0), Some(300.0)),
+                            ("300+ MB", Some(300.0), None),
+                        ] {
+                            let is_match = norm_cur.min_mb == p_min && norm_cur.max_mb == p_max;
+                            if animated_pill(
+                                ui,
+                                ("size_preset", lbl),
+                                lbl,
+                                is_match,
+                                true,
+                                ACCENT_CYAN,
+                            )
+                            .clicked()
+                            {
+                                self.discover_size_min_input = p_min
+                                    .map(|v| format!("{}", v as u64))
+                                    .unwrap_or_default();
+                                self.discover_size_max_input = p_max
+                                    .map(|v| format!("{}", v as u64))
+                                    .unwrap_or_default();
+                                self.discover_size_range = DiscoverSizeRange {
+                                    min_mb: p_min,
+                                    max_mb: p_max,
+                                };
+                            }
+                        }
+                    });
+                    if let Some(cap_mb) = self.local_config.max_download_size_mb {
+                        ui.add_space(6.0);
+                        ui.label(
+                            RichText::new(format!(
+                                "Global download cap: ≤ {cap_mb} MB (Settings)"
+                            ))
+                            .font(FontId::proportional(10.2))
+                            .color(TEXT_MUTED),
+                        );
+                    }
+                });
         });
 
         ui.add_space(12.0);
@@ -5122,11 +5274,19 @@ impl ControlPanelApp {
         let mut toggle_fav_id: Option<String> = None;
 
         let strict_4k = self.discover_quality.resolution.is_4k();
-        let max_size_cap = self.local_config.max_download_size_mb;
+        let size_range = self.discover_size_range;
         let res_filtered =
             filter_items_for_resolution(&self.discover_items, self.discover_quality.resolution);
-        let filtered_items =
-            filter_items_for_max_size(&res_filtered, self.discover_quality.resolution, max_size_cap);
+        let mut filtered_items = filter_items_for_size_range(
+            &res_filtered,
+            self.discover_quality.resolution,
+            size_range,
+        );
+        sort_discover_items(
+            &mut filtered_items,
+            self.discover_quality.resolution,
+            self.discover_sort_mode,
+        );
 
         if self.discover_loading && self.discover_items.is_empty() {
             // Smooth animated loading skeletons while fetching catalog page asynchronously
@@ -5152,10 +5312,8 @@ impl ControlPanelApp {
                 .show(ui, |ui| {
                     ui.set_min_width((ui.available_width() - 58.0).max(320.0));
                     ui.vertical_centered(|ui| {
-                        let empty_title = if !res_filtered.is_empty()
-                            && let Some(mb) = max_size_cap
-                        {
-                            format!("No wallpapers under {mb} MB in this page")
+                        let empty_title = if !res_filtered.is_empty() && size_range.is_active() {
+                            format!("No wallpapers in {} on this page", size_range.pill_label())
                         } else if !self.discover_items.is_empty() && strict_4k {
                             "No 4K wallpapers in this page".to_string()
                         } else {
@@ -5170,15 +5328,15 @@ impl ControlPanelApp {
                         ui.add_space(6.0);
                         ui.label(
                             RichText::new(
-                                "Try raising Max Size, switching to 1080p, or picking another category.",
+                                "Try widening your Size range, switching to 1080p, or picking another category.",
                             )
                             .font(FontId::proportional(12.0))
                             .color(TEXT_MUTED),
                         );
                         ui.add_space(12.0);
                         ui.horizontal_wrapped(|ui| {
-                            if max_size_cap.is_some() && ui.button("Set Any Size").clicked() {
-                                clear_max_size_cap = true;
+                            if size_range.is_active() && ui.button("Clear Size Filter").clicked() {
+                                clear_size_filter = true;
                             }
                             if strict_4k && ui.button("Switch to 1080p").clicked() {
                                 switch_resolution = Some(DiscoverResolution::Hd1080p);
@@ -5344,9 +5502,10 @@ impl ControlPanelApp {
             self.discover_confirm_delete_id = Some(req_id);
         }
 
-        if clear_max_size_cap {
-            self.local_config.max_download_size_mb = None;
-            self.schedule_live_config_push(true);
+        if clear_size_filter {
+            self.discover_size_min_input.clear();
+            self.discover_size_max_input.clear();
+            self.discover_size_range = DiscoverSizeRange::default();
         }
 
         if let Some(fid) = toggle_fav_id {

@@ -206,25 +206,178 @@ pub fn item_size_mb_for_resolution(item: &DiscoverItem, resolution: DiscoverReso
     }
 }
 
+/// Sort order for the `Discover` gallery (`Sort` pill).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum DiscoverSortMode {
+    #[default]
+    Default,
+    SizeDesc,
+    SizeAsc,
+}
+
+impl DiscoverSortMode {
+    pub const ALL: [DiscoverSortMode; 3] = [Self::Default, Self::SizeDesc, Self::SizeAsc];
+
+    pub fn menu_label(self) -> &'static str {
+        match self {
+            Self::Default => "Default",
+            Self::SizeDesc => "Size: Largest → Smallest",
+            Self::SizeAsc => "Size: Smallest → Largest",
+        }
+    }
+
+    pub fn pill_label(self) -> &'static str {
+        match self {
+            Self::Default => "Sort: Default",
+            Self::SizeDesc => "Sort: Largest ↓",
+            Self::SizeAsc => "Sort: Smallest ↑",
+        }
+    }
+}
+
+/// Optional custom `Min – Max MB` file-size range filter for `Discover`.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct DiscoverSizeRange {
+    pub min_mb: Option<f32>,
+    pub max_mb: Option<f32>,
+}
+
+fn fmt_mb_compact(v: f32) -> String {
+    let rounded = (v * 10.0).round() / 10.0;
+    if (rounded - rounded.round()).abs() < 0.05 {
+        format!("{}", rounded.round() as u64)
+    } else {
+        format!("{rounded:.1}")
+    }
+}
+
+impl DiscoverSizeRange {
+    pub fn parse_mb_input(raw: &str) -> Option<f32> {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return None;
+        }
+        trimmed
+            .parse::<f32>()
+            .ok()
+            .filter(|v| v.is_finite() && *v > 0.0 && *v <= 100_000.0)
+    }
+
+    pub fn from_inputs(min_raw: &str, max_raw: &str) -> Self {
+        Self {
+            min_mb: Self::parse_mb_input(min_raw),
+            max_mb: Self::parse_mb_input(max_raw),
+        }
+    }
+
+    pub fn normalized(self) -> Self {
+        let lo = self.min_mb.filter(|v| v.is_finite() && *v > 0.0);
+        let hi = self.max_mb.filter(|v| v.is_finite() && *v > 0.0);
+        match (lo, hi) {
+            (Some(a), Some(b)) if a > b => Self {
+                min_mb: Some(b),
+                max_mb: Some(a),
+            },
+            _ => Self {
+                min_mb: lo,
+                max_mb: hi,
+            },
+        }
+    }
+
+    pub fn is_active(self) -> bool {
+        let n = self.normalized();
+        n.min_mb.is_some() || n.max_mb.is_some()
+    }
+
+    pub fn matches(self, size_mb: f32) -> bool {
+        let n = self.normalized();
+        if n.min_mb.is_none() && n.max_mb.is_none() {
+            return true;
+        }
+        if !size_mb.is_finite() || size_mb <= 0.0 {
+            // Unknown (0 MB) never falsely blocks a max-only cap, while explicit min bounds require known size.
+            return n.min_mb.is_none();
+        }
+        n.min_mb.is_none_or(|lo| size_mb >= lo - 0.05)
+            && n.max_mb.is_none_or(|hi| size_mb <= hi + 0.05)
+    }
+
+    pub fn pill_label(self) -> String {
+        let n = self.normalized();
+        match (n.min_mb, n.max_mb) {
+            (None, None) => "Size: Any".to_string(),
+            (Some(lo), Some(hi)) => {
+                format!("Size: {}–{} MB", fmt_mb_compact(lo), fmt_mb_compact(hi))
+            }
+            (Some(lo), None) => format!("Size: ≥ {} MB", fmt_mb_compact(lo)),
+            (None, Some(hi)) => format!("Size: ≤ {} MB", fmt_mb_compact(hi)),
+        }
+    }
+}
+
+/// Filter Discover items by a custom `Min – Max MB` range under the active `resolution`.
+pub fn filter_items_for_size_range(
+    items: &[DiscoverItem],
+    resolution: DiscoverResolution,
+    range: DiscoverSizeRange,
+) -> Vec<DiscoverItem> {
+    if !range.is_active() {
+        return items.to_vec();
+    }
+    items
+        .iter()
+        .filter(|it| range.matches(item_size_mb_for_resolution(it, resolution)))
+        .cloned()
+        .collect()
+}
+
+/// Sort Discover items stably by effective file size (`Largest → Smallest` or `Smallest → Largest`),
+/// keeping any unknown (`0 MB`) entries cleanly at the end.
+pub fn sort_discover_items(
+    items: &mut [DiscoverItem],
+    resolution: DiscoverResolution,
+    sort_mode: DiscoverSortMode,
+) {
+    match sort_mode {
+        DiscoverSortMode::Default => {}
+        DiscoverSortMode::SizeDesc => {
+            items.sort_by(|a, b| {
+                let sa = item_size_mb_for_resolution(a, resolution);
+                let sb = item_size_mb_for_resolution(b, resolution);
+                let ka = sa > 0.0;
+                let kb = sb > 0.0;
+                kb.cmp(&ka).then_with(|| sb.total_cmp(&sa))
+            });
+        }
+        DiscoverSortMode::SizeAsc => {
+            items.sort_by(|a, b| {
+                let sa = item_size_mb_for_resolution(a, resolution);
+                let sb = item_size_mb_for_resolution(b, resolution);
+                let ka = sa > 0.0;
+                let kb = sb > 0.0;
+                kb.cmp(&ka).then_with(|| sa.total_cmp(&sb))
+            });
+        }
+    }
+}
+
 /// Filter Discover items by `max_download_size_mb` (`None` = Unlimited).
 /// Items whose size is unknown (`<= 0.0`) remain visible until probed.
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn filter_items_for_max_size(
     items: &[DiscoverItem],
     resolution: DiscoverResolution,
     max_download_size_mb: Option<u64>,
 ) -> Vec<DiscoverItem> {
-    let Some(limit_mb) = max_download_size_mb.filter(|&m| m > 0) else {
-        return items.to_vec();
-    };
-    let limit = limit_mb as f32 + 0.05;
-    items
-        .iter()
-        .filter(|it| {
-            let sz = item_size_mb_for_resolution(it, resolution);
-            sz <= 0.0 || sz <= limit
-        })
-        .cloned()
-        .collect()
+    filter_items_for_size_range(
+        items,
+        resolution,
+        DiscoverSizeRange {
+            min_mb: None,
+            max_mb: max_download_size_mb.filter(|&m| m > 0).map(|m| m as f32),
+        },
+    )
 }
 
 pub fn search_url(query: &str) -> String {
@@ -1921,6 +2074,96 @@ mod tests {
         assert_eq!(
             filter_items_for_max_size(&items, DiscoverResolution::Uhd4k, None).len(),
             4
+        );
+    }
+
+    #[test]
+    fn custom_min_max_mb_range_and_size_sorting_work_accurately() {
+        let mk = |id: &str, s4k: f32, shd: f32| DiscoverItem {
+            id: id.to_string(),
+            title: id.to_string(),
+            category: "Space & Sci-Fi".to_string(),
+            quality_badge: "4K".to_string(),
+            has_4k: true,
+            has_2k: false,
+            has_1080p: true,
+            fps: 60,
+            duration_sec: 10,
+            size_4k_mb: s4k,
+            size_1080p_mb: shd,
+            page_url: "https://example.com".to_string(),
+            thumb_url: "https://example.com/t.jpg".to_string(),
+            preview_url: None,
+            download_url_4k: Some("https://example.com/4k.mp4".to_string()),
+            download_url_4k_light: None,
+            download_url_hd: "https://example.com/hd.mp4".to_string(),
+            download_url_hd_light: None,
+        };
+        let items = vec![
+            mk("tiny_8", 8.0, 4.0),
+            mk("mid_15", 15.0, 7.0),
+            mk("edge_20", 20.0, 9.0),
+            mk("big_140", 140.0, 45.0),
+            mk("huge_420", 420.0, 120.0),
+            mk("giant_750", 750.0, 220.0),
+            mk("unknown_0", 0.0, 0.0),
+        ];
+
+        // 1. Custom 10..=20 MB range
+        let r_10_20 = DiscoverSizeRange::from_inputs("10", "20");
+        assert_eq!(r_10_20.pill_label(), "Size: 10–20 MB");
+        let f_10_20 = filter_items_for_size_range(&items, DiscoverResolution::Uhd4k, r_10_20);
+        let ids_10_20: Vec<&str> = f_10_20.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids_10_20, vec!["mid_15", "edge_20"]);
+
+        // 2. Custom 300..=600 MB range (even if typed reversed as 600..300)
+        let r_300_600 = DiscoverSizeRange::from_inputs("600", "300");
+        assert_eq!(r_300_600.pill_label(), "Size: 300–600 MB");
+        let f_300_600 = filter_items_for_size_range(&items, DiscoverResolution::Uhd4k, r_300_600);
+        let ids_300_600: Vec<&str> = f_300_600.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids_300_600, vec!["huge_420"]);
+
+        // 3. Single-sided open-ended min bound (Min: 100, Max: empty)
+        let r_min100 = DiscoverSizeRange::from_inputs("100", "");
+        assert_eq!(r_min100.pill_label(), "Size: ≥ 100 MB");
+        let f_min100 = filter_items_for_size_range(&items, DiscoverResolution::Uhd4k, r_min100);
+        let ids_min100: Vec<&str> = f_min100.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids_min100, vec!["big_140", "huge_420", "giant_750"]);
+
+        // 4. Single-sided open-ended max bound (Min: empty, Max: 25) keeps unknown_0 safely
+        let r_max25 = DiscoverSizeRange::from_inputs("", "25");
+        assert_eq!(r_max25.pill_label(), "Size: ≤ 25 MB");
+        let f_max25 = filter_items_for_size_range(&items, DiscoverResolution::Uhd4k, r_max25);
+        let ids_max25: Vec<&str> = f_max25.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids_max25, vec!["tiny_8", "mid_15", "edge_20", "unknown_0"]);
+
+        // 5. Empty range label
+        assert_eq!(DiscoverSizeRange::default().pill_label(), "Size: Any");
+
+        // 6. Descending sort (Largest -> Smallest, unknown_0 last)
+        let mut desc = items.clone();
+        sort_discover_items(&mut desc, DiscoverResolution::Uhd4k, DiscoverSortMode::SizeDesc);
+        let desc_ids: Vec<&str> = desc.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            desc_ids,
+            vec!["giant_750", "huge_420", "big_140", "edge_20", "mid_15", "tiny_8", "unknown_0"]
+        );
+
+        // 7. Ascending sort (Smallest -> Largest, unknown_0 last)
+        let mut asc = items.clone();
+        sort_discover_items(&mut asc, DiscoverResolution::Uhd4k, DiscoverSortMode::SizeAsc);
+        let asc_ids: Vec<&str> = asc.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(
+            asc_ids,
+            vec!["tiny_8", "mid_15", "edge_20", "big_140", "huge_420", "giant_750", "unknown_0"]
+        );
+
+        // 8. Default preserves original order verbatim
+        let mut orig = items.clone();
+        sort_discover_items(&mut orig, DiscoverResolution::Uhd4k, DiscoverSortMode::Default);
+        assert_eq!(
+            orig.iter().map(|i| i.id.as_str()).collect::<Vec<_>>(),
+            items.iter().map(|i| i.id.as_str()).collect::<Vec<_>>()
         );
     }
 }
