@@ -8,7 +8,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
-pub const DEFAULT_GITHUB_REPO: &str = "itsALONE/ourwallpaper";
+pub const DEFAULT_GITHUB_REPO: &str = "itsALONE/OurWallpaper";
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MIN_RELEASE_EXE_BYTES: u64 = 64 * 1024;
 const MAX_UPDATE_ARCHIVE_BYTES: u64 = 250 * 1024 * 1024;
@@ -81,7 +81,7 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
     }
 }
 
-/// Resolve the GitHub `owner/repo` slug used for release checks (`itsALONE/ourwallpaper` by default).
+/// Resolve the GitHub `owner/repo` slug used for release checks (`itsALONE/OurWallpaper` by default).
 pub fn github_repo_slug() -> String {
     if let Ok(custom) = std::env::var("OURWALLPAPER_UPDATE_REPO") {
         let trimmed = custom.trim();
@@ -710,22 +710,25 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
+        assert_eq!(CURRENT_VERSION, "1.0.0");
+        assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
+
         let json_exe = r#"{
-            "tag_name": "v0.2.0",
-            "name": "OurWallpaper v0.2.0",
+            "tag_name": "v1.1.0",
+            "name": "OurWallpaper v1.1.0",
             "body": "- Added Discover quality bar\n- Added built-in updater",
-            "html_url": "https://github.com/itsALONE/ourwallpaper/releases/tag/v0.2.0",
+            "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v1.1.0",
             "draft": false,
             "prerelease": false,
             "assets": [
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/itsALONE/ourwallpaper/releases/download/v0.2.0/SHA256SUMS.txt", "size": 512},
-                {"name": "OurWallpaper-v0.2.0-win64.zip", "browser_download_url": "https://github.com/itsALONE/ourwallpaper/releases/download/v0.2.0/OurWallpaper-v0.2.0-win64.zip", "size": 14000000},
-                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/ourwallpaper/releases/download/v0.2.0/ourwallpaper.exe", "size": 15950000}
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.0/SHA256SUMS.txt", "size": 512},
+                {"name": "OurWallpaper-v1.1.0-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.0/OurWallpaper-v1.1.0-win-x64.zip", "size": 14000000},
+                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.0/ourwallpaper.exe", "size": 15950000}
             ]
         }"#;
-        match evaluate_github_release_json(json_exe, "0.1.0").unwrap() {
+        match evaluate_github_release_json(json_exe, "1.0.0").unwrap() {
             UpdateCheckResult::UpdateAvailable(info) => {
-                assert_eq!(info.version, "0.2.0");
+                assert_eq!(info.version, "1.1.0");
                 assert_eq!(info.asset_name, "ourwallpaper.exe");
                 assert!(!info.is_zip);
                 assert_eq!(info.asset_size, 15_950_000);
@@ -735,22 +738,22 @@ mod tests {
 
         // Same version -> UpToDate
         assert!(matches!(
-            evaluate_github_release_json(json_exe, "0.2.0").unwrap(),
+            evaluate_github_release_json(json_exe, "1.1.0").unwrap(),
             UpdateCheckResult::UpToDate { .. }
         ));
 
         // ZIP-only Windows release -> picks .zip cleanly
         let json_zip = r#"{
-            "tag_name": "v1.0.0",
+            "tag_name": "v1.2.0",
             "draft": false,
             "prerelease": false,
             "assets": [
-                {"name": "OurWallpaper-v1.0.0-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/ourwallpaper/releases/download/v1.0.0/OurWallpaper-v1.0.0-win-x64.zip", "size": 12000000}
+                {"name": "OurWallpaper-v1.2.0-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.0/OurWallpaper-v1.2.0-win-x64.zip", "size": 12000000}
             ]
         }"#;
-        match evaluate_github_release_json(json_zip, "0.1.0").unwrap() {
+        match evaluate_github_release_json(json_zip, "1.0.0").unwrap() {
             UpdateCheckResult::UpdateAvailable(info) => {
-                assert_eq!(info.version, "1.0.0");
+                assert_eq!(info.version, "1.2.0");
                 assert!(info.is_zip);
             }
             other => panic!("Expected ZIP UpdateAvailable, got {other:?}"),

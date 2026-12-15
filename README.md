@@ -2,101 +2,92 @@
   <img src="assets/banner.png" alt="OurWallpaper Studio — Ultra-Light Open-Source 4K & 3D Live Wallpaper Engine" width="100%" />
 </p>
 
-# OurWallpaper
+<p align="center">
+  <strong>Ultra-lightweight open-source 4K &amp; 3D live wallpaper engine for Windows 10 &amp; Windows 11 (24H2+), built in pure Rust &amp; <code>wgpu</code>.</strong>
+</p>
 
-**Ultra-lightweight, open-source live wallpaper engine for Windows 10 & Windows 11 (including 24H2+) written in pure Rust and `wgpu`.**
-
-> **Zero Electron. Zero Chromium bundle. Zero external DLLs.**  
-> Pure native GPU rendering (`DX12` / `Vulkan`), **native `wgpu` 3D `.glb`/`.gltf` & 2.5D/3D Parallax engine**, on-demand Windows 11 **WebView2 3D WebGL / Three.js** support (auto-suspended at 0% GPU on fullscreen games), native Windows Media Foundation hardware video decoding with **zero-overhead GPU NV12 BT.709 conversion & wall-clock PTS sync** (locked `1.00x` up to **4K 60 FPS**), multi-platform Video URL & Steam Workshop 3D/Web/Video importing, live folder sync, and an instant non-blocking 3-Pane Studio Control Panel that exits completely when closed.
+<p align="center">
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.0.0"><img src="https://img.shields.io/badge/release-v1.0.0-2842E2?style=flat-square" alt="Release v1.0.0" /></a>
+  <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
+  <img src="https://img.shields.io/badge/size-~15%20MB%20Portable-10B981?style=flat-square" alt="~15 MB Portable" />
+  <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
+  <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
+</p>
 
 ---
 
-## Highlights
+## Quick Start
 
-- **Bulletproof Windows 10 & Windows 11 24H2+ Desktop Attachment:** Automatically detects whether Explorer uses the **Windows 11 24H2+ Raised Desktop** (`SHELLDLL_DefView` inside `Progman` with child `WorkerW`) or the **Classic Win10/Win11 `WorkerW`** hierarchy, keeping wallpapers strictly behind desktop icons, invisible to Alt+Tab/Taskbar, immune to `Win + D`, and cleanly restored on exit or panic.
-- **Single-Binary Dual-Mode Architecture (`ourwallpaper.exe`):**
-  - **Daemon Mode (`--daemon` / default):** Runs headlessly behind your desktop with a lightweight Win32 message loop, system tray icon, local TCP IPC, and single-instance Windows Named Mutex.
-  - **Control Panel Mode (`--ui`):** Spawned on demand from the tray icon (or by re-launching `ourwallpaper.exe`). Closing the window terminates the UI process completely so background RAM returns to bare daemon levels.
-- **Built-In Online 4K Wallpaper Browser (`Discover` Tab):** Browse curated **4K & 1080p live wallpapers** directly inside OurWallpaper across **Trending, Anime, Gaming, Movies & TV, Sci-Fi & Cyberpunk, Cars, Nature, and Abstract**, with crystal-clear **`Download Quality`** controls (**`Best Quality (True 4K)`** vs **`1080p (Light)`**) plus a **`4K Only`** catalog filter toggle, live online search, `Load More` pagination, crisp **`640×360` Lanczos3** cached async thumbnails (`%APPDATA%\OurWallpaper\cache\discover`), 1-click **`Download & Apply`** (4-connection parallel HTTP Range download with live `MB` + `MB/s` progress), and inline `×` delete with confirmation on installed cards.
-- **Native `wgpu` 3D Model & Parallax Engine (`.glb` / `.gltf`):** Load any `.glb` or `.gltf` 3D model (auto-centered & normalized with directional + dual cyan/indigo rim lighting, `Depth32Float`, ACES tone mapping, live Brightness & Playback Speed, interactive desktop cursor 3D parallax, and crisp `640×360` offscreen GPU previews).
-- **Interactive 3D WebGL / Three.js Wallpapers (Windows 11 WebView2):** Host local `index.html` or Steam Workshop `Type: Web` Three.js / WebGL 3D scenes inside a borderless child surface strictly behind `SHELLDLL_DefView`, with live desktop mouse forwarding, live Brightness control, clean zero-flicker switching back to `wgpu`, and instant suspension (`0% GPU`) on fullscreen games or battery.
-- **Minimal Single Built-In Fallback (`Starfield Nebula`):** Keeps the Library ultra-clean and focused on your own videos & 3D scenes, backed by **Starfield Nebula** as the sole lightweight 60+ FPS GPU fallback shader.
-- **Honest Ground-Truth Video Specs:** Reads real decoded pixel dimensions (`width × height`), FPS, and file size directly from Windows Media Foundation and displays verified badges (e.g., `TRUE 4K · 3840×2160 · 30 FPS · 54.0 MB`) in the Right Inspector and on installed cards.
-- **Multi-Platform Video URL Importer & 1-Click Local Steam Workshop Scanner:** Paste links from **YouTube, X (Twitter), Instagram, TikTok, Reddit, Vimeo** & more into the always-visible auto-resetting URL bar (with 8× parallel fragment downloads, live `MB/s` + ETA, and 480p–4K 60 FPS quality picker), or click **Scan Local Steam Folders** to discover and import locally subscribed Steam Workshop (`431960` / `4056970`) Video, 3D Web, `.glb`/`.gltf`, and `.pkg` parallax wallpapers in 1 click.
-- **Zero-Overhead GPU `NV12` Pipeline & Real-Time Wall-Clock PTS Sync (`1.00x` at 4K 60 FPS):** Plays `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) via **Windows Media Foundation** (`IMFSourceReader`), uploading native `Y` (`R8Unorm`) + `UV` (`Rg8Unorm`) planes directly to the GPU (62.5% less PCIe bandwidth than BGRA) with GPU BT.709 color conversion, pre-allocated reusable buffers, high-resolution waitable timer pacing, and stale-frame catch-up so 2K/4K 60fps always plays at true `1.00x` speed.
-- **Live Wallpaper Folder Sync & Safe Delete Confirmation:** Videos downloaded or dropped into your Wallpapers folder automatically appear at the top of **Library** under **My Wallpapers** (newest first) with auto-generated thumbnails, and removed files are pruned automatically. Clicking `×` on any user video card opens an inline **Confirm Delete / Cancel** prompt before removing it from disk.
-- **Wallpaper Engine-Style 3-Pane Studio Interface (`1180×740`, up to 4 columns maximized):** Native Windows 11 typography, unified flagship icon across executable/taskbar/tray/sidebar, live animated motion previews on hover (`> 350 ms` in `Discover` & `Library`), `Ctrl+K` fuzzy Command Palette, `Space` pause toggle & `Ctrl+1..4`/`Ctrl+F` shortcuts, Favorites & Auto-Cycle Playlists, per-wallpaper saved tuning (`Brightness`, `Playback Speed`, `Fit Mode`), interactive proportional Spatial Monitor Map, global drag-and-drop import, right-click context menus, and Recycle Bin safe deletion.
-- **Smart Per-Monitor Fullscreen / Game Pause, 500 ms Debounce & Zero-Flash Visible Freeze:** Polls `SHQueryUserNotificationState`, `GetSystemPowerStatus`, and per-monitor window geometry with a 500 ms confirmation debounce (ignoring transient Shell/Snipping Tool/overlay windows). Pauses only occluded monitors on multi-monitor setups, keeps the last rendered frame visibly frozen (`0% GPU`) during Manual or Battery pause so the static native Windows wallpaper never flashes through, and frees heavy VRAM automatically when 100% occluded by fullscreen games.
-- **System Tray Quick-Switch Submenu & Explorer Restart Resilience:** Switch directly between user videos and built-in shaders from the system tray's **Switch Wallpaper** submenu, with automatic desktop re-attachment if Windows Explorer restarts or monitors hot-plug.
-- **Configurable Wallpaper Storage Folder & Per-Monitor Multi-Display Support:** Choose any folder for saved wallpapers and run independent wallpapers per monitor or span a single continuous canvas across negative/mixed-DPI virtual desktop layouts.
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.0.0-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
+
+---
+
+## Key Features
+
+- **4K 60 FPS Hardware Video Engine:** Decodes `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) natively via Windows Media Foundation (`IMFSourceReader`), uploading native `NV12` (`Y` + `UV`) planes directly to the GPU with BT.709 shader conversion and wall-clock PTS pacing locked to `1.00×`.
+- **Native 3D & Interactive WebGL Scenes:** Render `.glb` / `.gltf` 3D models and 2.5D/3D parallax scenes natively in `wgpu` (`Depth32Float`, ACES tone mapping, cursor parallax), or host local interactive Three.js / WebGL `index.html` scenes via on-demand Windows 11 WebView2 (auto-suspended at `0%` GPU on fullscreen apps).
+- **Built-In `Discover` Browser:** Browse curated 4K & 1080p live wallpapers across Trending, Anime, Gaming, Movies & TV, Sci-Fi & Cyberpunk, Cars, Nature, and Abstract with the **`[ 4K ] [ 1080p ] | [ Best Quality ]`** quality bar, live hover motion previews (`> 350 ms`), crisp `640×360` thumbnails, 4-connection parallel downloads, and honest Media Foundation ground-truth badges (`TRUE 4K · 3840×2160`).
+- **Spatial Multi-Monitor Map:** Assign independent wallpapers per display or span a continuous canvas across mixed-DPI, portrait, or negative-offset virtual desktop layouts with live monitor previews.
+- **Per-Wallpaper Tuning, Favorites & Playlists:** Save custom **Brightness**, **Playback Speed**, and **Fit Mode** (`Fill` / `Fit` / `Stretch`) per wallpaper, star favorites, and enable timed **Auto-Cycle Playlists** (automatically paused during fullscreen games or battery pause).
+- **Keyboard-First Studio Workflow:** Instant **`Ctrl+K`** fuzzy Command Palette, **`Space`** pause/resume toggle, **`Ctrl+1..4`** tab navigation, **`Ctrl+F`** search focus, right-click context menus, and global drag-and-drop import.
+- **Smart Per-Monitor Auto-Pause & Zero-Flash Visible Freeze:** Detects fullscreen games and battery/power-saver states per monitor with a `500 ms` debounce (ignoring Snipping Tool and transient overlays). Frees VRAM and drops GPU usage to **`0.0%`** behind occluded monitors, while Manual and Battery pause freeze the current frame visibly so the static Windows wallpaper never flashes through.
+- **Safe Deletion & Live Folder Sync:** Any video or 3D scene placed in your Wallpapers folder appears automatically under **My Wallpapers**. Deleting a wallpaper uses inline confirmation and moves files safely to the Windows Recycle Bin (never bypassing recovery).
+- **Video URL & Local Library Import:** Import videos from YouTube, X, Instagram, TikTok, and direct video URLs (up to 4K 60 FPS with 8× parallel fragment downloads), drop local `.mp4`/`.glb`/`.html` assets directly onto the window, or use the 1-click **Local Steam Workshop** folder scanner to import wallpapers already stored on your PC.
+- **Built-In GitHub Auto-Updater:** Check for and install new GitHub releases directly from **Settings → Updates**, with optional background auto-check, PE binary verification, and rollback-safe self-replacement.
+- **Single-Binary Dual-Mode Footprint:** Closing the Control Panel exits the UI process completely, leaving only the headless `wgpu` daemon behind your Windows 10 or Windows 11 24H2+ desktop (`Starfield Nebula` included as the sole ultra-light built-in fallback).
 
 ---
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper (Rust / wgpu)** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.0.0** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
-| **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF (for web) | .NET / WinUI + WebView2 / mpv |
-| **Daemon RAM (Active)** | **~16–33 MB** working set *(dual-monitor verified)* | ~60–180 MB | ~150–400+ MB |
+| **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
+| **Daemon RAM (Active)** | **~16–33 MB** working set | ~60–180 MB | ~150–400+ MB |
 | **Daemon RAM (Paused)** | **< 1 MB** working set *(VRAM freed)* | ~40–90 MB | ~120–250 MB |
-| **GPU Usage When Gaming** | **0.0%** (render loop halted + VRAM freed) | ~0% (paused) | ~0–2% (paused) |
+| **GPU Usage When Gaming** | **0.0%** *(per-monitor auto-pause)* | ~0% | ~0–2% |
 | **Resume Latency** | **~3–4 ms** | ~50–200 ms | ~100–500 ms |
-| **Binary Footprint** | **Single portable ~15 MB `.exe`** (no installer/DLLs) | ~400 MB+ installed | ~300 MB+ installed |
+| **Package Size** | **Single portable ~15 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
 | **Win11 24H2+ Raised Desktop** | Native auto-detection | Supported | Supported |
-| **License** | **MIT (Open Source)** | Proprietary (Paid) | GPL-3.0 |
+| **License** | **MIT (Open Source)** | Proprietary | GPL-3.0 |
 
 ---
 
-## Built-In Fallback Wallpaper
-
-| ID | Name | Description |
-| :--- | :--- | :--- |
-| `starfield_nebula` | **Starfield Nebula** | 4-layer parallax cosmic starfield drifting through volumetric nebula dust |
-
----
-
-## Building & Verifying from Source
+## Build from Source
 
 ### Prerequisites
-- Windows 10 or Windows 11 (x64)
-- [Rust toolchain](https://rustup.rs/) (MSVC target, Rust 1.85+ / Edition 2024)
+- Windows 10 or Windows 11 (`x64`)
+- [Rust toolchain](https://rustup.rs/) (MSVC target, Edition 2024)
 
-### Commands
+### Build & Verify
 ```powershell
-# Run unit tests (NV12 BT.709 conversion, WGSL shaders, GPU thumbnails, YouTube parser, config)
-cargo test
-
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Automated desktop attachment, rendering & VRAM pause/resume verification
+# Run unit tests (69 tests across config, NV12, WGSL, Discover, updater & UI)
+cargo test
+
+# Live desktop attachment, GPU render & VRAM pause/resume verification
 .\target\release\ourwallpaper.exe --smoke-test
 
-# Automated Control Panel window visibility & async thumbnail verification
+# Live 3-Pane Studio UI visibility & multi-size geometry verification
 .\target\release\ourwallpaper.exe --ui-smoke-test
-
-# Automated Built-In Discover 4K catalog fetch, thumbnail decode & live MP4 download + decode check
-.\target\release\ourwallpaper.exe --test-discover
-
-# Automated 9-tier (480p30 -> 4K60) download + GPU NV12 upload & 1.00x speed check (cleans up temp files)
-.\target\release\ourwallpaper.exe --test-youtube-qualities "https://www.youtube.com/watch?v=7fmW9faGDDI"
-
-# Automated Steam Workshop metadata probe & local/direct import check (cleans up temp files)
-.\target\release\ourwallpaper.exe --test-steam-workshop "https://steamcommunity.com/sharedfiles/filedetails/?id=3737783343"
+.\target\release\ourwallpaper.exe --ui-stress-test
 ```
 
----
-
-## Usage & Data Paths
-- **Double-click `ourwallpaper.exe`** to launch the background daemon with `Starfield Nebula` (or your active saved wallpaper).
-- **Click the System Tray icon** (or re-launch `ourwallpaper.exe`) to open the 3-Pane Studio Control Panel (`1180×740`). Click any wallpaper card to apply it immediately.
+### Data Paths
 - **Configuration:** `%APPDATA%\OurWallpaper\config.toml`
 - **Default Wallpaper Folder:** `%APPDATA%\OurWallpaper\wallpapers\` *(customizable in **Settings**)*
-- **Discover Thumbnail Cache:** `%APPDATA%\OurWallpaper\cache\discover\`
+- **Thumbnail & Preview Cache:** `%APPDATA%\OurWallpaper\cache\`
 - **Diagnostic Log:** `%APPDATA%\OurWallpaper\ourwallpaper.log`
 
 ---
 
+## Disclaimer
+
+OurWallpaper is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by Valve Corporation or Steam**. The local library scanner only reads wallpaper files already present on the user's own computer.
+
 ## License
 
-Released under the [MIT License](LICENSE).
+Copyright (c) 2026 itsALONE. Released under the [MIT License](LICENSE).

@@ -1,10 +1,11 @@
 [package]
 name = "ourwallpaper"
-version = "0.1.0"
+version = "1.0.0"
 edition = "2024"
 description = "Ultra-lightweight open-source Windows live wallpaper engine written in pure Rust & wgpu"
 license = "MIT"
 readme = "README.md"
+repository = "https://github.com/itsALONE/OurWallpaper"
 keywords = ["wallpaper", "wgpu", "shader", "windows", "rust"]
 categories = ["graphics", "multimedia", "os::windows-apis"]
 

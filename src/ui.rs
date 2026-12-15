@@ -4450,7 +4450,7 @@ impl ControlPanelApp {
                         ui.add_space(4.0);
                         ui.label(
                             RichText::new(
-                                "Browse 4K live wallpapers in Discover, paste a link from YouTube / Steam Workshop / X / TikTok, or drop .mp4/.webm files into your Wallpapers folder.",
+                                "Browse 4K live wallpapers in Discover, paste a link from YouTube / X / TikTok, or drop .mp4/.webm files into your Wallpapers folder.",
                             )
                             .font(FontId::proportional(12.0))
                             .color(TEXT_MUTED),
@@ -5228,7 +5228,7 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Supports YouTube, Steam Workshop, X, Instagram, TikTok & more — Up to 4K · 60 FPS",
+                        "Supports YouTube, X, Instagram, TikTok & direct video URLs — Up to 4K · 60 FPS",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -5262,7 +5262,7 @@ impl ControlPanelApp {
                                     egui::TextEdit::singleline(&mut self.video_url_input)
                                         .id_salt("studio_url_input")
                                         .hint_text(
-                                            "Paste link from YouTube, Steam Workshop, X, Instagram, TikTok...",
+                                            "Paste link from YouTube, X, Instagram, TikTok...",
                                         )
                                         .frame(Frame::NONE)
                                         .desired_width(edit_w),

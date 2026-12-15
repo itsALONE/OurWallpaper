@@ -1,7 +1,11 @@
 /target
+/dist
 **/*.rs.bk
 *.pdb
 *.log
+*.tmp
+*.part
+*.old
 .DS_Store
 Thumbs.db
 .vscode/
