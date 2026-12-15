@@ -4,8 +4,7 @@ use crate::config::{
     MAX_TRIM_START, MIN_BLUR, MIN_BRIGHTNESS, MIN_CONTRAST, MIN_FPS_CAP, MIN_PLAYBACK_SPEED,
     MIN_SATURATION, MIN_TRIM_END, MIN_TRIM_START, MonitorLayout, PauseMode, PlaylistSource,
     VideoScaling, WallpaperTuning, deterministic_file_wallpaper_id,
-    infer_wallpaper_kind_from_path, normalize_app_rule_name, normalize_path_key,
-    sanitize_fps_cap, sanitize_trim_bounds,
+    infer_wallpaper_kind_from_path, normalize_path_key, sanitize_fps_cap, sanitize_trim_bounds,
 };
 use crate::engine::discover::{
     DiscoverCategory, DiscoverItem, DiscoverPage, DiscoverQuality, DiscoverResolution,
@@ -14,6 +13,9 @@ use crate::engine::discover::{
     load_or_fetch_discover_thumbnail_rgba, search_url, sort_discover_items,
 };
 use crate::engine::hover_preview::{HoverPreviewController, HoverPreviewTarget};
+use crate::engine::net_accel::{
+    BandwidthProbeResult, format_bytes_compact, format_speed_limit_kbps, probe_auto_bandwidth_cap,
+};
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
 use crate::engine::steam_workshop::{
     LocalSteamWorkshopItem, WorkshopItemType, download_steam_workshop_wallpaper,
@@ -32,9 +34,9 @@ use crate::engine::updater::{
     download_and_stage_update, find_pending_staged_update,
 };
 use crate::engine::youtube::{
-    DownloadUpdate, DownloadedVideo, ProbeUpdate, QualityTier, VideoProbeInfo,
-    download_direct_web_stream, download_youtube_wallpaper, probe_video_qualities,
-    sanitize_video_title,
+    ClipRange, DownloadUpdate, DownloadedVideo, ProbeUpdate, QualityTier, VideoProbeInfo,
+    download_direct_web_stream, download_youtube_wallpaper_with_options, format_duration_hms,
+    format_timestamp_input, probe_video_qualities, sanitize_video_title, validate_clip_range,
 };
 use crate::ipc::{DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, send_request};
 use crate::platform::win32_desktop::{
@@ -414,12 +416,18 @@ enum VideoUrlFlowState {
         custom_name: String,
         selected_tier: QualityTier,
         selected_fps: u32,
+        use_clip: bool,
+        clip_start_input: String,
+        clip_end_input: String,
     },
     Downloading {
         info: VideoProbeInfo,
         custom_name: String,
         selected_tier: QualityTier,
         selected_fps: u32,
+        use_clip: bool,
+        clip_start_input: String,
+        clip_end_input: String,
         target_monitor: Option<String>,
         cancel: Arc<AtomicBool>,
         rx: Receiver<DownloadUpdate>,
@@ -442,7 +450,7 @@ enum UiIpcCmd {
     },
     UpdateConfig {
         seq: u64,
-        config: AppConfig,
+        config: Box<AppConfig>,
     },
     ImportVideo {
         seq: u64,
@@ -616,7 +624,7 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             Err(_) => {
                                 emit(UiIpcEvent::OfflineConfig {
                                     seq,
-                                    config: Box::new(config),
+                                    config,
                                     folder_stats: fallback_stats,
                                 });
                             }
@@ -1359,9 +1367,10 @@ struct ControlPanelApp {
     updater_banner_dismissed: bool,
     updater_relaunching: bool,
 
-    // v1.0.9 Per-App Auto-Pause rule inputs & Static Boot Frame sync state
-    pause_app_input: String,
-    never_pause_app_input: String,
+    // v1.0.10 Auto 80% bandwidth probe & Static Boot Frame sync state
+    bandwidth_probe_rx: Option<Receiver<Result<BandwidthProbeResult, String>>>,
+    bandwidth_probe_cancel: Option<Arc<AtomicBool>>,
+    bandwidth_probe_error: Option<String>,
     static_sync_in_flight: bool,
 
     // Automated `--ui-smoke-test` & `--ui-stress-test` 3-pane geometry verification state
@@ -1517,8 +1526,9 @@ impl ControlPanelApp {
             updater_startup_checked: false,
             updater_banner_dismissed: false,
             updater_relaunching: false,
-            pause_app_input: String::new(),
-            never_pause_app_input: String::new(),
+            bandwidth_probe_rx: None,
+            bandwidth_probe_cancel: None,
+            bandwidth_probe_error: None,
             static_sync_in_flight: false,
             test_mode,
             smoke_started: Instant::now(),
@@ -1587,36 +1597,61 @@ impl ControlPanelApp {
                             tier: QualityTier::P480,
                             available: true,
                             has_60fps: false,
+                            size_30fps_bytes: 42 * 1024 * 1024,
+                            size_30fps_estimated: false,
+                            size_60fps_bytes: 0,
+                            size_60fps_estimated: false,
                         },
                         crate::engine::youtube::TierAvailability {
                             tier: QualityTier::P720,
                             available: true,
                             has_60fps: true,
+                            size_30fps_bytes: 85 * 1024 * 1024,
+                            size_30fps_estimated: false,
+                            size_60fps_bytes: 120 * 1024 * 1024,
+                            size_60fps_estimated: false,
                         },
                         crate::engine::youtube::TierAvailability {
                             tier: QualityTier::P1080,
                             available: true,
                             has_60fps: true,
+                            size_30fps_bytes: 180 * 1024 * 1024,
+                            size_30fps_estimated: false,
+                            size_60fps_bytes: 260 * 1024 * 1024,
+                            size_60fps_estimated: false,
                         },
                         crate::engine::youtube::TierAvailability {
                             tier: QualityTier::P1440,
                             available: true,
                             has_60fps: true,
+                            size_30fps_bytes: 340 * 1024 * 1024,
+                            size_30fps_estimated: true,
+                            size_60fps_bytes: 480 * 1024 * 1024,
+                            size_60fps_estimated: true,
                         },
                         crate::engine::youtube::TierAvailability {
                             tier: QualityTier::P2160,
                             available: true,
                             has_60fps: true,
+                            size_30fps_bytes: 680 * 1024 * 1024,
+                            size_30fps_estimated: true,
+                            size_60fps_bytes: 1_240 * 1024 * 1024,
+                            size_60fps_estimated: true,
                         },
                     ],
                     default_tier: QualityTier::P2160,
                     default_fps: 60,
+                    duration_secs: Some(3600.0),
                     steam_workshop: None,
                     direct_streams: HashMap::new(),
+                    yt_streams: HashMap::new(),
                 },
                 custom_name: "Stress Test 4K Video".to_string(),
                 selected_tier: QualityTier::P2160,
                 selected_fps: 60,
+                use_clip: true,
+                clip_start_input: "00:00".to_string(),
+                clip_end_input: "00:30".to_string(),
             };
         } else {
             app.request_async_poll(true);
@@ -1802,12 +1837,16 @@ impl ControlPanelApp {
                         let tier = info.default_tier;
                         let fps = info.default_fps;
                         let custom_name = sanitize_video_title(&info.title);
+                        let use_clip = info.supports_clip_range();
                         self.url_error = None;
                         next_state = Some(VideoUrlFlowState::Selecting {
                             info,
                             custom_name,
                             selected_tier: tier,
                             selected_fps: fps,
+                            use_clip,
+                            clip_start_input: "00:00".to_string(),
+                            clip_end_input: "00:30".to_string(),
                         });
                         break;
                     }
@@ -1836,6 +1875,9 @@ impl ControlPanelApp {
                 custom_name,
                 selected_tier,
                 selected_fps,
+                use_clip,
+                clip_start_input,
+                clip_end_input,
                 target_monitor,
                 rx,
                 status,
@@ -1866,6 +1908,9 @@ impl ControlPanelApp {
                             custom_name: custom_name.clone(),
                             selected_tier: *selected_tier,
                             selected_fps: *selected_fps,
+                            use_clip: *use_clip,
+                            clip_start_input: clip_start_input.clone(),
+                            clip_end_input: clip_end_input.clone(),
                         });
                         break;
                     }
@@ -1876,6 +1921,9 @@ impl ControlPanelApp {
                             custom_name: custom_name.clone(),
                             selected_tier: *selected_tier,
                             selected_fps: *selected_fps,
+                            use_clip: *use_clip,
+                            clip_start_input: clip_start_input.clone(),
+                            clip_end_input: clip_end_input.clone(),
                         });
                         break;
                     }
@@ -1888,6 +1936,9 @@ impl ControlPanelApp {
                             custom_name: custom_name.clone(),
                             selected_tier: *selected_tier,
                             selected_fps: *selected_fps,
+                            use_clip: *use_clip,
+                            clip_start_input: clip_start_input.clone(),
+                            clip_end_input: clip_end_input.clone(),
                         });
                         break;
                     }
@@ -2106,6 +2157,7 @@ impl ControlPanelApp {
             },
         );
 
+        let speed_limit_kbps = self.local_config.download_speed_limit_kbps;
         let _ = std::thread::Builder::new()
             .name("ourwallpaper-discover-dl".to_string())
             .spawn(move || {
@@ -2117,6 +2169,7 @@ impl ControlPanelApp {
                         &out_dir,
                         quality,
                         max_size_mb,
+                        speed_limit_kbps,
                         cancel_bg,
                         move |u| {
                             let _ = tx_u.send(u);
@@ -2478,6 +2531,7 @@ impl ControlPanelApp {
             });
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn start_video_url_download(
         &mut self,
         ctx: &egui::Context,
@@ -2485,6 +2539,10 @@ impl ControlPanelApp {
         custom_name: String,
         selected_tier: QualityTier,
         selected_fps: u32,
+        use_clip: bool,
+        clip_start_input: String,
+        clip_end_input: String,
+        clip_range: Option<ClipRange>,
     ) {
         if self.is_url_busy() {
             return;
@@ -2493,8 +2551,12 @@ impl ControlPanelApp {
         let url = info.url.clone();
         let steam_workshop = info.steam_workshop.clone();
         let direct_stream = info.direct_stream_for(selected_tier).cloned();
+        let resolved_yt_stream = info
+            .resolved_yt_stream_for(selected_tier, selected_fps)
+            .cloned();
         let out_dir = self.local_config.resolved_wallpapers_dir();
         let max_size_mb = self.local_config.max_download_size_mb;
+        let speed_limit_kbps = self.local_config.download_speed_limit_kbps;
         let clean_name = sanitize_video_title(&custom_name);
         let name_clone = clean_name.clone();
         let cancel = Arc::new(AtomicBool::new(false));
@@ -2506,6 +2568,14 @@ impl ControlPanelApp {
             "Downloading Workshop wallpaper...".to_string()
         } else if direct_stream.is_some() {
             format!("Downloading {} video stream...", selected_tier.label())
+        } else if let Some(clip) = clip_range {
+            format!(
+                "Downloading clip {}–{} ({} · {} FPS)...",
+                format_timestamp_input(clip.start_secs),
+                format_timestamp_input(clip.end_secs),
+                selected_tier.label(),
+                selected_fps
+            )
         } else {
             "Connecting across 8 parallel streams...".to_string()
         };
@@ -2516,6 +2586,9 @@ impl ControlPanelApp {
             custom_name: clean_name,
             selected_tier,
             selected_fps,
+            use_clip,
+            clip_start_input,
+            clip_end_input,
             target_monitor: self.selected_monitor.clone(),
             cancel,
             rx,
@@ -2556,6 +2629,7 @@ impl ControlPanelApp {
                             Some(&name_clone),
                             selected_tier,
                             max_size_mb,
+                            speed_limit_kbps,
                             cancel_bg,
                             move |u| {
                                 let _ = tx_u.send(u);
@@ -2563,13 +2637,16 @@ impl ControlPanelApp {
                             },
                         )
                     } else {
-                        download_youtube_wallpaper(
+                        download_youtube_wallpaper_with_options(
                             &url,
                             &out_dir,
                             Some(&name_clone),
                             selected_tier,
                             selected_fps,
                             max_size_mb,
+                            speed_limit_kbps,
+                            clip_range,
+                            resolved_yt_stream.as_ref(),
                             cancel_bg,
                             move |u| {
                                 let _ = tx_u.send(u);
@@ -2601,7 +2678,7 @@ impl ControlPanelApp {
         self.error_banner = None;
         let _ = self.ipc_tx.send(UiIpcCmd::UpdateConfig {
             seq: self.mutation_seq,
-            config: self.local_config.clone(),
+            config: Box::new(self.local_config.clone()),
         });
     }
 
@@ -2802,6 +2879,70 @@ impl ControlPanelApp {
             status: "Connecting to GitHub...".to_string(),
             rx,
         };
+    }
+
+    fn start_bandwidth_probe(&mut self, ctx: &egui::Context) {
+        if let Some(prev) = self.bandwidth_probe_cancel.take() {
+            prev.store(true, Ordering::SeqCst);
+        }
+        let cancel = Arc::new(AtomicBool::new(false));
+        let cancel_bg = Arc::clone(&cancel);
+        let (tx, rx) = mpsc::channel();
+        let bg_ctx = ctx.clone();
+        self.bandwidth_probe_cancel = Some(cancel);
+        self.bandwidth_probe_rx = Some(rx);
+        self.bandwidth_probe_error = None;
+
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-bw-probe".to_string())
+            .spawn(move || {
+                let res = probe_auto_bandwidth_cap(&cancel_bg).map_err(|e| e.to_string());
+                let _ = tx.send(res);
+                bg_ctx.request_repaint();
+            });
+    }
+
+    fn poll_bandwidth_probe(&mut self) {
+        let Some(ref rx) = self.bandwidth_probe_rx else {
+            return;
+        };
+        match rx.try_recv() {
+            Ok(Ok(res)) => {
+                self.bandwidth_probe_rx = None;
+                self.bandwidth_probe_cancel = None;
+                self.bandwidth_probe_error = None;
+                self.local_config.download_speed_limit_kbps = res.cap_kbps;
+                self.local_config.download_speed_auto_80 = true;
+                self.local_config.download_speed_measured_mbps =
+                    Some(res.measured_mbps.round().max(1.0) as u32);
+                log::info!(
+                    "Auto 80% calibrated: measured {:.1} MB/s ({:.0} Mbps) -> cap {} KB/s",
+                    res.measured_mb_s,
+                    res.measured_mbps,
+                    res.cap_kbps
+                );
+                self.push_config_async();
+                self.toasts.push(
+                    ToastKind::Success,
+                    format!(
+                        "Auto 80% set to {} (measured {:.0} Mbps)",
+                        format_speed_limit_kbps(res.cap_kbps),
+                        res.measured_mbps
+                    ),
+                );
+            }
+            Ok(Err(err)) => {
+                self.bandwidth_probe_rx = None;
+                self.bandwidth_probe_cancel = None;
+                self.bandwidth_probe_error = Some(err.clone());
+                self.toasts.push(ToastKind::Error, err);
+            }
+            Err(mpsc::TryRecvError::Empty) => {}
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.bandwidth_probe_rx = None;
+                self.bandwidth_probe_cancel = None;
+            }
+        }
     }
 
     fn poll_updater_events(&mut self, ctx: &egui::Context) {
@@ -3784,11 +3925,14 @@ impl ControlPanelApp {
                     });
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(5.0);
 
-                // 1. Live Active 16:9 Preview Card with glowing rim
+                // 1. Live Active Preview Card (compact widescreen so Visual Adjustments & Playback & Loop
+                // both sit 100% unclipped above the fold at 1180x740)
                 let preview_w = ui.available_width().max(220.0);
-                let preview_h = (preview_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+                let preview_h = ((preview_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)) - 26.0)
+                    .clamp(108.0, 126.0)
+                    .round();
                 let (preview_rect, _) =
                     ui.allocate_exact_size(Vec2::new(preview_w, preview_h), Sense::hover());
 
@@ -3820,7 +3964,7 @@ impl ControlPanelApp {
                 paint_active_badge(ui.painter(), preview_rect);
                 paint_kind_pill_bottom_left(ui.painter(), preview_rect, &active_tag, active_tag_col);
 
-                ui.add_space(9.0);
+                ui.add_space(6.0);
                 let active_is_fav = self.local_config.is_favorite(&active_id);
                 let mut toggle_active_fav = false;
                 ui.horizontal(|ui| {
@@ -3965,7 +4109,7 @@ impl ControlPanelApp {
                     } else {
                         let del_w = ui.available_width().max(180.0);
                         let (btn_rect, btn_resp) =
-                            ui.allocate_exact_size(Vec2::new(del_w, 30.0), Sense::click());
+                            ui.allocate_exact_size(Vec2::new(del_w, 26.0), Sense::click());
                         let hov_t = ui.ctx().animate_bool_with_time(
                             ui.scope_id().with("insp_del_btn"),
                             btn_resp.hovered(),
@@ -4023,9 +4167,9 @@ impl ControlPanelApp {
                     }
                 }
 
-                ui.add_space(10.0);
+                ui.add_space(6.0);
                 inspector_divider(ui);
-                ui.add_space(9.0);
+                ui.add_space(6.0);
 
                 // 2. Proportional Spatial Multi-Monitor Topology Canvas with Live Mini-Previews
                 ui.horizontal(|ui| {
@@ -4054,7 +4198,7 @@ impl ControlPanelApp {
                     });
                 });
 
-                ui.add_space(6.0);
+                ui.add_space(4.0);
 
                 let monitors = self.known_monitors.clone();
                 let is_span = self.local_config.monitor_layout == MonitorLayout::SpanAll;
@@ -4062,7 +4206,7 @@ impl ControlPanelApp {
                 let mut clicked_monitor_dev: Option<(String, bool)> = None;
 
                 let map_w = ui.available_width().max(220.0);
-                let map_h = 92.0;
+                let map_h = 62.0;
                 let (canvas_rect, _) =
                     ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::hover());
 
@@ -4308,9 +4452,9 @@ impl ControlPanelApp {
                         .color(TEXT_MUTED),
                 );
 
-                ui.add_space(7.0);
+                ui.add_space(5.0);
                 inspector_divider(ui);
-                ui.add_space(9.0);
+                ui.add_space(6.0);
 
                 // 3. Per-Wallpaper Quick Properties (saved independently per wallpaper ID — ZERO audio controls)
                 let mut tuning: WallpaperTuning =
@@ -4337,7 +4481,7 @@ impl ControlPanelApp {
                         });
                     }
                 });
-                ui.add_space(7.0);
+                ui.add_space(5.0);
 
                 // Brightness (30% - 100%)
                 let bright_pct = (tuning.brightness * 100.0).round() as u32;
@@ -4355,7 +4499,7 @@ impl ControlPanelApp {
                         );
                     });
                 });
-                ui.add_space(2.0);
+                ui.add_space(1.0);
                 let br_resp = studio_slider(
                     ui,
                     ("insp_brightness", &active_id),
@@ -4375,7 +4519,7 @@ impl ControlPanelApp {
                     commit_immediate = true;
                 }
 
-                ui.add_space(8.0);
+                ui.add_space(5.0);
 
                 // Playback Speed (0.25x - 2.00x) with 1.0x center detent tick & quick reset
                 let speed_modified = (tuning.playback_speed - 1.0).abs() > 0.01;
@@ -4402,7 +4546,7 @@ impl ControlPanelApp {
                         );
                     });
                 });
-                ui.add_space(2.0);
+                ui.add_space(1.0);
                 let sp_resp = studio_slider(
                     ui,
                     ("insp_speed", &active_id),
@@ -4424,7 +4568,7 @@ impl ControlPanelApp {
                     commit_immediate = true;
                 }
 
-                ui.add_space(9.0);
+                ui.add_space(6.0);
 
                 // Fit Mode segmented pills (saved per-wallpaper)
                 ui.label(
@@ -4432,7 +4576,7 @@ impl ControlPanelApp {
                         .font(font_semibold(12.2))
                         .color(TEXT_SECONDARY),
                 );
-                ui.add_space(5.0);
+                ui.add_space(4.0);
                 let fit_w = ((ui.available_width() - 10.0) / 3.0).floor().max(64.0);
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = 5.0;
@@ -4462,146 +4606,142 @@ impl ControlPanelApp {
                     );
                     commit_immediate = true;
                 } else {
-                    // Collapsible GPU Visual Adjustments (`Contrast`, `Saturation`, `Blur`)
-                    ui.add_space(9.0);
+                    // Subtle bordered collapsible card: Visual Adjustments (`Contrast`, `Saturation`, `Blur`)
+                    ui.add_space(8.0);
                     let has_vis = tuning.has_visual_adjustments();
-                    let vis_title = if has_vis {
-                        "Visual Adjustments · Active"
-                    } else {
-                        "Visual Adjustments"
-                    };
-                    egui::CollapsingHeader::new(
-                        RichText::new(vis_title)
-                            .font(font_semibold(11.6))
-                            .color(if has_vis { ACCENT_CYAN } else { TEXT_SECONDARY }),
-                    )
-                    .id_salt(("insp_visual_adj", &active_id))
-                    .default_open(false)
-                    .show(ui, |ui| {
-                        ui.add_space(4.0);
-                        // Contrast (50% - 150%)
-                        let con_pct = (tuning.contrast * 100.0).round() as u32;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Contrast")
-                                    .font(font_semibold(11.6))
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                    inspector_collapsible_card(
+                        ui,
+                        ("insp_visual_adj", &active_id),
+                        "Visual Adjustments",
+                        "Contrast · Saturation · Blur",
+                        has_vis,
+                        |ui| {
+                            // Contrast (50% - 150%)
+                            let con_pct = (tuning.contrast * 100.0).round() as u32;
+                            ui.horizontal(|ui| {
                                 ui.label(
-                                    RichText::new(format!("{con_pct:>3}%"))
-                                        .font(font_tabular(11.2))
-                                        .color(ACCENT_CYAN),
+                                    RichText::new("Contrast")
+                                        .font(font_semibold(11.6))
+                                        .color(TEXT_SECONDARY),
                                 );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{con_pct:>3}%"))
+                                            .font(font_tabular(11.2))
+                                            .color(ACCENT_CYAN),
+                                    );
+                                });
                             });
-                        });
-                        let con_resp = studio_slider(
-                            ui,
-                            ("insp_contrast", &active_id),
-                            &mut tuning.contrast,
-                            MIN_CONTRAST,
-                            MAX_CONTRAST,
-                            Some(0.05),
-                            Some(1.0),
-                            ACCENT_INDIGO,
-                            ACCENT_CYAN,
-                        );
-                        if con_resp.changed {
-                            tuning.contrast = tuning.contrast.clamp(MIN_CONTRAST, MAX_CONTRAST);
-                            live_changed = true;
-                        }
-                        if con_resp.drag_stopped {
-                            commit_immediate = true;
-                        }
-
-                        ui.add_space(6.0);
-                        // Saturation (0% - 200%)
-                        let sat_pct = (tuning.saturation * 100.0).round() as u32;
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Saturation")
-                                    .font(font_semibold(11.6))
-                                    .color(TEXT_SECONDARY),
+                            let con_resp = studio_slider(
+                                ui,
+                                ("insp_contrast", &active_id),
+                                &mut tuning.contrast,
+                                MIN_CONTRAST,
+                                MAX_CONTRAST,
+                                Some(0.05),
+                                Some(1.0),
+                                ACCENT_INDIGO,
+                                ACCENT_CYAN,
                             );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("{sat_pct:>3}%"))
-                                        .font(font_tabular(11.2))
-                                        .color(ACCENT_CYAN),
-                                );
-                            });
-                        });
-                        let sat_resp = studio_slider(
-                            ui,
-                            ("insp_saturation", &active_id),
-                            &mut tuning.saturation,
-                            MIN_SATURATION,
-                            MAX_SATURATION,
-                            Some(0.05),
-                            Some(1.0),
-                            ACCENT_INDIGO,
-                            ACCENT_CYAN,
-                        );
-                        if sat_resp.changed {
-                            tuning.saturation =
-                                tuning.saturation.clamp(MIN_SATURATION, MAX_SATURATION);
-                            live_changed = true;
-                        }
-                        if sat_resp.drag_stopped {
-                            commit_immediate = true;
-                        }
+                            if con_resp.changed {
+                                tuning.contrast = tuning.contrast.clamp(MIN_CONTRAST, MAX_CONTRAST);
+                                live_changed = true;
+                            }
+                            if con_resp.drag_stopped {
+                                commit_immediate = true;
+                            }
 
-                        ui.add_space(6.0);
-                        // Blur (0.0 - 10.0 px)
-                        ui.horizontal(|ui| {
-                            ui.label(
-                                RichText::new("Blur")
-                                    .font(font_semibold(11.6))
-                                    .color(TEXT_SECONDARY),
-                            );
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                ui.label(
-                                    RichText::new(format!("{:.1} px", tuning.blur))
-                                        .font(font_tabular(11.2))
-                                        .color(ACCENT_CYAN),
-                                );
-                            });
-                        });
-                        let blur_resp = studio_slider(
-                            ui,
-                            ("insp_blur", &active_id),
-                            &mut tuning.blur,
-                            MIN_BLUR,
-                            MAX_BLUR,
-                            Some(0.2),
-                            None,
-                            ACCENT_INDIGO,
-                            ACCENT_CYAN,
-                        );
-                        if blur_resp.changed {
-                            tuning.blur = tuning.blur.clamp(MIN_BLUR, MAX_BLUR);
-                            live_changed = true;
-                        }
-                        if blur_resp.drag_stopped {
-                            commit_immediate = true;
-                        }
-
-                        if tuning.has_visual_adjustments() {
                             ui.add_space(6.0);
-                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                if compact_segment_pill(ui, "insp_reset_visuals", "Reset", true)
-                                    .on_hover_text("Reset contrast, saturation & blur to defaults")
-                                    .clicked()
-                                {
-                                    tuning.reset_visual_adjustments();
-                                    live_changed = true;
-                                    commit_immediate = true;
-                                }
+                            // Saturation (0% - 200%)
+                            let sat_pct = (tuning.saturation * 100.0).round() as u32;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Saturation")
+                                        .font(font_semibold(11.6))
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{sat_pct:>3}%"))
+                                            .font(font_tabular(11.2))
+                                            .color(ACCENT_CYAN),
+                                    );
+                                });
                             });
-                        }
-                    });
+                            let sat_resp = studio_slider(
+                                ui,
+                                ("insp_saturation", &active_id),
+                                &mut tuning.saturation,
+                                MIN_SATURATION,
+                                MAX_SATURATION,
+                                Some(0.05),
+                                Some(1.0),
+                                ACCENT_INDIGO,
+                                ACCENT_CYAN,
+                            );
+                            if sat_resp.changed {
+                                tuning.saturation =
+                                    tuning.saturation.clamp(MIN_SATURATION, MAX_SATURATION);
+                                live_changed = true;
+                            }
+                            if sat_resp.drag_stopped {
+                                commit_immediate = true;
+                            }
 
-                    // Collapsible Video Trim & Smooth Loop (visible ONLY for video wallpapers)
+                            ui.add_space(6.0);
+                            // Blur (0.0 - 10.0 px)
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Blur")
+                                        .font(font_semibold(11.6))
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{:.1} px", tuning.blur))
+                                            .font(font_tabular(11.2))
+                                            .color(ACCENT_CYAN),
+                                    );
+                                });
+                            });
+                            let blur_resp = studio_slider(
+                                ui,
+                                ("insp_blur", &active_id),
+                                &mut tuning.blur,
+                                MIN_BLUR,
+                                MAX_BLUR,
+                                Some(0.2),
+                                None,
+                                ACCENT_INDIGO,
+                                ACCENT_CYAN,
+                            );
+                            if blur_resp.changed {
+                                tuning.blur = tuning.blur.clamp(MIN_BLUR, MAX_BLUR);
+                                live_changed = true;
+                            }
+                            if blur_resp.drag_stopped {
+                                commit_immediate = true;
+                            }
+
+                            if tuning.has_visual_adjustments() {
+                                ui.add_space(6.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if compact_segment_pill(ui, "insp_reset_visuals", "Reset", true)
+                                        .on_hover_text(
+                                            "Reset contrast, saturation & blur to defaults",
+                                        )
+                                        .clicked()
+                                    {
+                                        tuning.reset_visual_adjustments();
+                                        live_changed = true;
+                                        commit_immediate = true;
+                                    }
+                                });
+                            }
+                        },
+                    );
+
+                    // Subtle bordered collapsible card: Video Trim & Smooth Loop (video wallpapers only)
                     let active_is_video = self
                         .local_config
                         .custom_wallpapers
@@ -4609,141 +4749,140 @@ impl ControlPanelApp {
                         .find(|w| w.id == active_id)
                         .is_some_and(|w| w.kind.is_video());
                     if active_is_video {
-                        ui.add_space(5.0);
+                        ui.add_space(6.0);
                         let has_loop = tuning.has_trim_or_smooth_loop();
-                        let loop_title = if has_loop {
-                            "Playback & Loop · Active"
-                        } else {
-                            "Playback & Loop"
-                        };
-                        egui::CollapsingHeader::new(
-                            RichText::new(loop_title)
-                                .font(font_semibold(11.6))
-                                .color(if has_loop { ACCENT_CYAN } else { TEXT_SECONDARY }),
-                        )
-                        .id_salt(("insp_playback_loop", &active_id))
-                        .default_open(false)
-                        .show(ui, |ui| {
-                            ui.add_space(4.0);
-                            // Trim Start (0% - 90%)
-                            let ts_pct = (tuning.trim_start_pct * 100.0).round() as u32;
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Trim Start")
-                                        .font(font_semibold(11.6))
-                                        .color(TEXT_SECONDARY),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        inspector_collapsible_card(
+                            ui,
+                            ("insp_playback_loop", &active_id),
+                            "Playback & Loop",
+                            "Trim · Smooth Loop",
+                            has_loop,
+                            |ui| {
+                                // Trim Start (0% - 90%)
+                                let ts_pct = (tuning.trim_start_pct * 100.0).round() as u32;
+                                ui.horizontal(|ui| {
                                     ui.label(
-                                        RichText::new(format!("{ts_pct:>3}%"))
-                                            .font(font_tabular(11.2))
-                                            .color(ACCENT_CYAN),
+                                        RichText::new("Trim Start")
+                                            .font(font_semibold(11.6))
+                                            .color(TEXT_SECONDARY),
                                     );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{ts_pct:>3}%"))
+                                                .font(font_tabular(11.2))
+                                                .color(ACCENT_CYAN),
+                                        );
+                                    });
                                 });
-                            });
-                            let ts_resp = studio_slider(
-                                ui,
-                                ("insp_trim_start", &active_id),
-                                &mut tuning.trim_start_pct,
-                                MIN_TRIM_START,
-                                MAX_TRIM_START,
-                                Some(0.01),
-                                None,
-                                ACCENT_INDIGO,
-                                ACCENT_CYAN,
-                            );
-                            if ts_resp.changed {
-                                let (s, e) = sanitize_trim_bounds(
-                                    tuning.trim_start_pct,
-                                    tuning.trim_end_pct,
+                                let ts_resp = studio_slider(
+                                    ui,
+                                    ("insp_trim_start", &active_id),
+                                    &mut tuning.trim_start_pct,
+                                    MIN_TRIM_START,
+                                    MAX_TRIM_START,
+                                    Some(0.01),
+                                    None,
+                                    ACCENT_INDIGO,
+                                    ACCENT_CYAN,
                                 );
-                                tuning.trim_start_pct = s;
-                                tuning.trim_end_pct = e;
-                                live_changed = true;
-                            }
-                            if ts_resp.drag_stopped {
-                                commit_immediate = true;
-                            }
-
-                            ui.add_space(6.0);
-                            // Trim End (10% - 100%)
-                            let te_pct = (tuning.trim_end_pct * 100.0).round() as u32;
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Trim End")
-                                        .font(font_semibold(11.6))
-                                        .color(TEXT_SECONDARY),
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    ui.label(
-                                        RichText::new(format!("{te_pct:>3}%"))
-                                            .font(font_tabular(11.2))
-                                            .color(ACCENT_CYAN),
+                                if ts_resp.changed {
+                                    let (s, e) = sanitize_trim_bounds(
+                                        tuning.trim_start_pct,
+                                        tuning.trim_end_pct,
                                     );
-                                });
-                            });
-                            let te_resp = studio_slider(
-                                ui,
-                                ("insp_trim_end", &active_id),
-                                &mut tuning.trim_end_pct,
-                                MIN_TRIM_END,
-                                MAX_TRIM_END,
-                                Some(0.01),
-                                None,
-                                ACCENT_INDIGO,
-                                ACCENT_CYAN,
-                            );
-                            if te_resp.changed {
-                                let (s, e) = sanitize_trim_bounds(
-                                    tuning.trim_start_pct,
-                                    tuning.trim_end_pct,
-                                );
-                                tuning.trim_start_pct = s;
-                                tuning.trim_end_pct = e;
-                                live_changed = true;
-                            }
-                            if te_resp.drag_stopped {
-                                commit_immediate = true;
-                            }
+                                    tuning.trim_start_pct = s;
+                                    tuning.trim_end_pct = e;
+                                    live_changed = true;
+                                }
+                                if ts_resp.drag_stopped {
+                                    commit_immediate = true;
+                                }
 
-                            ui.add_space(8.0);
-                            ui.horizontal(|ui| {
-                                ui.label(
-                                    RichText::new("Smooth Loop")
-                                        .font(font_semibold(11.6))
-                                        .color(TEXT_SECONDARY),
-                                )
-                                .on_hover_text(
-                                    "Subtle 0.35s crossfade across the loop seam so non-looping clips wrap smoothly",
-                                );
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if animated_switch(
-                                        ui,
-                                        ("insp_smooth_loop", &active_id),
-                                        &mut tuning.smooth_loop,
-                                    )
-                                    .changed()
-                                    {
-                                        live_changed = true;
-                                        commit_immediate = true;
-                                    }
-                                });
-                            });
-
-                            if tuning.has_trim_or_smooth_loop() {
                                 ui.add_space(6.0);
-                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                    if compact_segment_pill(ui, "insp_reset_loop", "Reset", true)
+                                // Trim End (10% - 100%)
+                                let te_pct = (tuning.trim_end_pct * 100.0).round() as u32;
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Trim End")
+                                            .font(font_semibold(11.6))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{te_pct:>3}%"))
+                                                .font(font_tabular(11.2))
+                                                .color(ACCENT_CYAN),
+                                        );
+                                    });
+                                });
+                                let te_resp = studio_slider(
+                                    ui,
+                                    ("insp_trim_end", &active_id),
+                                    &mut tuning.trim_end_pct,
+                                    MIN_TRIM_END,
+                                    MAX_TRIM_END,
+                                    Some(0.01),
+                                    None,
+                                    ACCENT_INDIGO,
+                                    ACCENT_CYAN,
+                                );
+                                if te_resp.changed {
+                                    let (s, e) = sanitize_trim_bounds(
+                                        tuning.trim_start_pct,
+                                        tuning.trim_end_pct,
+                                    );
+                                    tuning.trim_start_pct = s;
+                                    tuning.trim_end_pct = e;
+                                    live_changed = true;
+                                }
+                                if te_resp.drag_stopped {
+                                    commit_immediate = true;
+                                }
+
+                                ui.add_space(8.0);
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Smooth Loop")
+                                            .font(font_semibold(11.6))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .on_hover_text(
+                                        "Subtle 0.35s crossfade across the loop seam so non-looping clips wrap smoothly",
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if animated_switch(
+                                            ui,
+                                            ("insp_smooth_loop", &active_id),
+                                            &mut tuning.smooth_loop,
+                                        )
+                                        .changed()
+                                        {
+                                            live_changed = true;
+                                            commit_immediate = true;
+                                        }
+                                    });
+                                });
+
+                                if tuning.has_trim_or_smooth_loop() {
+                                    ui.add_space(6.0);
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if compact_segment_pill(
+                                            ui,
+                                            "insp_reset_loop",
+                                            "Reset",
+                                            true,
+                                        )
                                         .on_hover_text("Reset trim range and smooth loop")
                                         .clicked()
-                                    {
-                                        tuning.reset_trim_and_loop();
-                                        live_changed = true;
-                                        commit_immediate = true;
-                                    }
-                                });
-                            }
-                        });
+                                        {
+                                            tuning.reset_trim_and_loop();
+                                            live_changed = true;
+                                            commit_immediate = true;
+                                        }
+                                    });
+                                }
+                            },
+                        );
                     }
 
                     if live_changed || commit_immediate {
@@ -5513,14 +5652,11 @@ impl ControlPanelApp {
                 self.discover_quality.best_quality = !self.discover_quality.best_quality;
             }
 
-            // Compact File-Size Sorting selector (`Default`, `Size: Largest → Smallest`, `Size: Smallest → Largest`)
-            let prev_sort = self.discover_sort_mode;
+            // Sleek custom Sort pill + unclipped popover matching `Size: Any ▾`
             let sort_active = self.discover_sort_mode != DiscoverSortMode::Default;
-            egui::ComboBox::from_id_salt("discover_sort_mode")
-                .width(136.0)
-                .height(28.0)
-                .selected_text(
-                    RichText::new(self.discover_sort_mode.pill_label())
+            let sort_btn = ui.add(
+                egui::Button::new(
+                    RichText::new(format!("{} ▾", self.discover_sort_mode.pill_label()))
                         .font(font_semibold(11.2))
                         .color(if sort_active {
                             ACCENT_CYAN
@@ -5528,14 +5664,92 @@ impl ControlPanelApp {
                             TEXT_SECONDARY
                         }),
                 )
-                .show_ui(ui, |ui| {
+                .fill(if sort_active {
+                    Color32::from_rgba_unmultiplied(56, 189, 248, 22)
+                } else {
+                    BG_INPUT
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if sort_active {
+                        ACCENT_CYAN.linear_multiply(0.85)
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(112.0, 28.0)),
+            );
+            if sort_btn.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            egui::Popup::from_toggle_button_response(&sort_btn)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .width(232.0)
+                .show(|ui| {
+                    ui.set_min_width(216.0);
+                    ui.label(
+                        RichText::new("Sort Wallpapers")
+                            .font(font_semibold(11.8))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.add_space(6.0);
                     for mode in DiscoverSortMode::ALL {
-                        ui.selectable_value(&mut self.discover_sort_mode, mode, mode.menu_label());
+                        let is_sel = self.discover_sort_mode == mode;
+                        let row_w = ui.available_width().max(206.0);
+                        let (row_rect, row_resp) =
+                            ui.allocate_exact_size(Vec2::new(row_w, 32.0), Sense::click());
+                        if row_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        let row_fill = if is_sel {
+                            Color32::from_rgba_unmultiplied(56, 189, 248, 26)
+                        } else if row_resp.hovered() {
+                            BG_CARD_HOVER
+                        } else {
+                            Color32::TRANSPARENT
+                        };
+                        if row_fill != Color32::TRANSPARENT {
+                            ui.painter()
+                                .rect_filled(row_rect, CornerRadius::same(7), row_fill);
+                        }
+                        if is_sel {
+                            ui.painter().rect_stroke(
+                                row_rect,
+                                CornerRadius::same(7),
+                                Stroke::new(1.0, ACCENT_CYAN.linear_multiply(0.75)),
+                                StrokeKind::Inside,
+                            );
+                        }
+                        let txt_col = if is_sel { ACCENT_CYAN } else { TEXT_PRIMARY };
+                        let galley = ui.painter().layout_no_wrap(
+                            mode.menu_label().to_string(),
+                            font_semibold(11.8),
+                            txt_col,
+                        );
+                        ui.painter().galley(
+                            pos2(
+                                row_rect.left() + 10.0,
+                                row_rect.center().y - galley.size().y * 0.5,
+                            ),
+                            galley,
+                            txt_col,
+                        );
+                        if is_sel {
+                            let chk_rect = Rect::from_center_size(
+                                pos2(row_rect.right() - 14.0, row_rect.center().y),
+                                Vec2::splat(13.0),
+                            );
+                            paint_studio_icon(ui.painter(), chk_rect, StudioIcon::Check, ACCENT_CYAN);
+                        }
+                        if row_resp.clicked() {
+                            self.discover_sort_mode = mode;
+                            self.discover_confirm_delete_id = None;
+                            ui.close();
+                        }
+                        ui.add_space(2.0);
                     }
                 });
-            if self.discover_sort_mode != prev_sort {
-                self.discover_confirm_delete_id = None;
-            }
 
             // Custom `Min – Max MB` Size Range Popover (`Size: Any`, `Size: 10–25 MB`, `Size: ≥ 50 MB`, etc.)
             let range_active = self.discover_size_range.is_active();
@@ -5566,6 +5780,9 @@ impl ControlPanelApp {
                 .corner_radius(CornerRadius::same(8))
                 .min_size(Vec2::new(88.0, 28.0)),
             );
+            if size_btn.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
             egui::Popup::from_toggle_button_response(&size_btn)
                 .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
                 .width(256.0)
@@ -5581,22 +5798,34 @@ impl ControlPanelApp {
                                 .color(TEXT_PRIMARY),
                         );
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                            let clear_btn = egui::Button::new(
-                                RichText::new("Clear")
-                                    .font(font_semibold(10.8))
-                                    .color(if can_clear {
-                                        ACCENT_CYAN
-                                    } else {
-                                        TEXT_MUTED
-                                    }),
-                            )
-                            .fill(Color32::TRANSPARENT)
-                            .stroke(Stroke::NONE);
-                            if ui.add_enabled(can_clear, clear_btn).clicked() {
-                                self.discover_size_min_input.clear();
-                                self.discover_size_max_input.clear();
-                                self.discover_size_range = DiscoverSizeRange::default();
-                                self.discover_confirm_delete_id = None;
+                            if can_clear {
+                                let clear_btn = egui::Button::new(
+                                    RichText::new("Clear")
+                                        .font(font_semibold(11.2))
+                                        .color(ACCENT_CYAN),
+                                )
+                                .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 22))
+                                .stroke(Stroke::new(
+                                    0.9,
+                                    Color32::from_rgba_unmultiplied(56, 189, 248, 120),
+                                ))
+                                .corner_radius(CornerRadius::same(6));
+                                let resp = ui.add(clear_btn);
+                                if resp.hovered() {
+                                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                                }
+                                if resp.clicked() {
+                                    self.discover_size_min_input.clear();
+                                    self.discover_size_max_input.clear();
+                                    self.discover_size_range = DiscoverSizeRange::default();
+                                    self.discover_confirm_delete_id = None;
+                                }
+                            } else {
+                                ui.label(
+                                    RichText::new("Clear")
+                                        .font(font_semibold(11.2))
+                                        .color(Color32::from_rgb(160, 175, 200)),
+                                );
                             }
                         });
                     });
@@ -6126,8 +6355,18 @@ impl ControlPanelApp {
         );
         ui.add_space(14.0);
 
+        struct PendingUrlDownload {
+            info: VideoProbeInfo,
+            custom_name: String,
+            tier: QualityTier,
+            fps: u32,
+            use_clip: bool,
+            clip_start: String,
+            clip_end: String,
+            clip_range: Option<ClipRange>,
+        }
         let mut trigger_probe = false;
-        let mut trigger_download: Option<(VideoProbeInfo, String, QualityTier, u32)> = None;
+        let mut trigger_download: Option<PendingUrlDownload> = None;
         let mut trigger_url_clear = false;
         let mut trigger_url_paste = false;
         let mut url_was_edited = false;
@@ -6373,6 +6612,9 @@ impl ControlPanelApp {
                         custom_name,
                         selected_tier,
                         selected_fps,
+                        use_clip,
+                        clip_start_input,
+                        clip_end_input,
                     } => {
                         let mut name_submit = false;
                         ui.horizontal(|ui| {
@@ -6399,6 +6641,22 @@ impl ControlPanelApp {
                         });
 
                         ui.add_space(12.0);
+
+                        let can_clip = info.supports_clip_range();
+                        let clip_validation: Option<Result<ClipRange, String>> =
+                            if can_clip && *use_clip {
+                                Some(validate_clip_range(
+                                    clip_start_input,
+                                    clip_end_input,
+                                    info.duration_secs.unwrap_or(0.0),
+                                ))
+                            } else {
+                                None
+                            };
+                        let active_clip: Option<ClipRange> =
+                            clip_validation.as_ref().and_then(|r| r.as_ref().ok().copied());
+                        let clip_err: Option<&str> =
+                            clip_validation.as_ref().and_then(|r| r.as_ref().err().map(String::as_str));
 
                         if let Some(ref ws) = info.steam_workshop {
                             ui.horizontal(|ui| {
@@ -6437,21 +6695,39 @@ impl ControlPanelApp {
                                 );
                             });
                         } else {
-                            // Row 1 — Quality pills (480p | 720p | 1080p | 2K | 4K)
+                            // Row 1 — Quality pills with live per-tier sizes (480p · 42 MB | 1080p · 180 MB | 4K · ~45 MB)
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                 ui.label(
                                     RichText::new("Quality:")
                                         .strong()
                                         .color(TEXT_MUTED)
                                         .size(12.5),
                                 );
-                                ui.add_space(6.0);
                                 for t_info in info.tiers {
                                     let is_sel = *selected_tier == t_info.tier;
+                                    let tier_fps = if *selected_fps > 30 && t_info.has_60fps {
+                                        60
+                                    } else {
+                                        30
+                                    };
+                                    let pill_text = if t_info.available
+                                        && let Some((bytes, is_est)) =
+                                            info.size_for_selection(t_info.tier, tier_fps, active_clip)
+                                    {
+                                        let sz = format_bytes_compact(bytes, is_est);
+                                        if sz.is_empty() {
+                                            t_info.tier.label().to_string()
+                                        } else {
+                                            format!("{} · {sz}", t_info.tier.label())
+                                        }
+                                    } else {
+                                        t_info.tier.label().to_string()
+                                    };
                                     let pill_resp = animated_pill(
                                         ui,
                                         ("tier_pill", t_info.tier.height()),
-                                        t_info.tier.label(),
+                                        &pill_text,
                                         is_sel,
                                         t_info.available,
                                         ACCENT_CYAN,
@@ -6473,13 +6749,13 @@ impl ControlPanelApp {
                                 *selected_fps = 30;
                             }
                             ui.horizontal_wrapped(|ui| {
+                                ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                 ui.label(
                                     RichText::new("Frame Rate:")
                                         .strong()
                                         .color(TEXT_MUTED)
                                         .size(12.5),
                                 );
-                                ui.add_space(6.0);
                                 if animated_pill(
                                     ui,
                                     "fps_pill_30",
@@ -6508,25 +6784,232 @@ impl ControlPanelApp {
                                     );
                                 }
                             });
+
+                            // Row 3 — Smart Pre-Download Clip Range for long videos (> 120s)
+                            if can_clip {
+                                let dur_u64 = info.duration_secs.unwrap_or(0.0).ceil() as u64;
+                                ui.add_space(8.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                    ui.label(
+                                        RichText::new("Download Range:")
+                                            .strong()
+                                            .color(TEXT_MUTED)
+                                            .size(12.5),
+                                    );
+                                    if animated_pill(
+                                        ui,
+                                        "clip_mode_seg",
+                                        "Clip Segment",
+                                        *use_clip,
+                                        true,
+                                        ACCENT_CYAN,
+                                    )
+                                    .clicked()
+                                    {
+                                        *use_clip = true;
+                                    }
+                                    if animated_pill(
+                                        ui,
+                                        "clip_mode_full",
+                                        "Full Video",
+                                        !*use_clip,
+                                        true,
+                                        ACCENT_CYAN,
+                                    )
+                                    .clicked()
+                                    {
+                                        *use_clip = false;
+                                    }
+                                    if *use_clip {
+                                        for (secs, lbl) in [(15u64, "15s"), (30, "30s"), (60, "60s")]
+                                        {
+                                            let end_s = secs.min(dur_u64);
+                                            let is_preset = active_clip.is_some_and(|c| {
+                                                c.start_secs == 0 && c.end_secs == end_s
+                                            });
+                                            if compact_segment_pill(
+                                                ui,
+                                                ("clip_preset", secs),
+                                                lbl,
+                                                is_preset,
+                                            )
+                                            .clicked()
+                                            {
+                                                *clip_start_input = "00:00".to_string();
+                                                *clip_end_input = format_timestamp_input(end_s);
+                                            }
+                                        }
+                                    }
+                                });
+                                if *use_clip {
+                                    ui.add_space(6.0);
+                                    ui.horizontal_wrapped(|ui| {
+                                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                                        ui.label(
+                                            RichText::new("Start:")
+                                                .font(font_semibold(11.5))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(clip_start_input)
+                                                .id_salt("clip_start_input")
+                                                .hint_text("00:00")
+                                                .desired_width(66.0)
+                                                .margin(Margin::symmetric(8, 4)),
+                                        );
+                                        ui.label(
+                                            RichText::new("End:")
+                                                .font(font_semibold(11.5))
+                                                .color(TEXT_MUTED),
+                                        );
+                                        ui.add(
+                                            egui::TextEdit::singleline(clip_end_input)
+                                                .id_salt("clip_end_input")
+                                                .hint_text("00:30")
+                                                .desired_width(66.0)
+                                                .margin(Margin::symmetric(8, 4)),
+                                        );
+                                        if let Some(err) = clip_err {
+                                            ui.label(
+                                                RichText::new(err)
+                                                    .font(FontId::proportional(11.2))
+                                                    .color(ACCENT_ROSE),
+                                            );
+                                        } else if let Some(c) = active_clip {
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "{}s loop cut directly on download",
+                                                    c.duration_secs()
+                                                ))
+                                                .font(FontId::proportional(11.2))
+                                                .color(TEXT_MUTED),
+                                            );
+                                        }
+                                    });
+                                }
+                            }
+
+                            // Compact Duration + Estimated Size + Large-File Warning strip
+                            let sel_size =
+                                info.size_for_selection(*selected_tier, *selected_fps, active_clip);
+                            if info.duration_secs.is_some() || sel_size.is_some() {
+                                ui.add_space(8.0);
+                                let max_bytes = self.local_config.max_download_size_bytes();
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(10.0, 4.0);
+                                    if let Some(dur) = info.duration_secs {
+                                        ui.label(
+                                            RichText::new(format!(
+                                                "Duration: {}",
+                                                format_duration_hms(dur.round().max(1.0) as u64)
+                                            ))
+                                            .font(font_tabular(11.4))
+                                            .color(TEXT_SECONDARY),
+                                        );
+                                    }
+                                    if let Some((bytes, is_est)) = sel_size {
+                                        let sz_txt = format_bytes_compact(bytes, is_est);
+                                        ui.label(
+                                            RichText::new(format!("Estimated Size: {sz_txt}"))
+                                                .font(font_tabular(11.4))
+                                                .color(ACCENT_CYAN),
+                                        );
+                                        let over_limit = max_bytes.is_some_and(|lim| bytes > lim);
+                                        let very_large = bytes > 500 * 1024 * 1024;
+                                        if over_limit {
+                                            let lim_mb =
+                                                self.local_config.max_download_size_mb.unwrap_or(0);
+                                            Frame::new()
+                                                .fill(Color32::from_rgba_unmultiplied(
+                                                    251, 191, 36, 22,
+                                                ))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .stroke(Stroke::new(
+                                                    0.9,
+                                                    STUDIO_AMBER.linear_multiply(0.75),
+                                                ))
+                                                .inner_margin(Margin::symmetric(7, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(format!(
+                                                            "Exceeds {lim_mb} MB limit in Settings"
+                                                        ))
+                                                        .font(font_semibold(10.5))
+                                                        .color(STUDIO_AMBER),
+                                                    );
+                                                });
+                                        } else if very_large {
+                                            Frame::new()
+                                                .fill(Color32::from_rgba_unmultiplied(
+                                                    251, 191, 36, 22,
+                                                ))
+                                                .corner_radius(CornerRadius::same(6))
+                                                .stroke(Stroke::new(
+                                                    0.9,
+                                                    STUDIO_AMBER.linear_multiply(0.75),
+                                                ))
+                                                .inner_margin(Margin::symmetric(7, 2))
+                                                .show(ui, |ui| {
+                                                    ui.label(
+                                                        RichText::new(
+                                                            "Large download (> 500 MB)",
+                                                        )
+                                                        .font(font_semibold(10.5))
+                                                        .color(STUDIO_AMBER),
+                                                    );
+                                                });
+                                        }
+                                    }
+                                });
+                            }
                         }
 
-                        ui.add_space(14.0);
+                        ui.add_space(12.0);
 
+                        let sel_btn_size = if let Some(ref ws) = info.steam_workshop {
+                            if ws.file_size > 0 {
+                                Some((ws.file_size, false))
+                            } else {
+                                None
+                            }
+                        } else {
+                            info.size_for_selection(*selected_tier, *selected_fps, active_clip)
+                        };
+                        let dl_btn_label = if let Some((bytes, is_est)) = sel_btn_size {
+                            let sz = format_bytes_compact(bytes, is_est);
+                            if sz.is_empty() {
+                                "Download & Apply".to_string()
+                            } else {
+                                format!("Download & Apply ({sz})")
+                            }
+                        } else {
+                            "Download & Apply".to_string()
+                        };
+                        let can_start_dl = clip_err.is_none();
                         let dl_btn = egui::Button::new(
-                            RichText::new("Download & Apply")
+                            RichText::new(dl_btn_label)
                                 .strong()
                                 .color(Color32::from_rgb(8, 12, 20)),
                         )
                         .fill(ACCENT_CYAN)
                         .corner_radius(CornerRadius::same(8))
-                        .min_size(Vec2::new(164.0, 36.0));
-                        if ui.add(dl_btn).clicked() || name_submit {
-                            trigger_download = Some((
-                                info.clone(),
-                                custom_name.clone(),
-                                *selected_tier,
-                                *selected_fps,
-                            ));
+                        .min_size(Vec2::new(186.0, 36.0));
+                        let dl_resp = ui.add_enabled(can_start_dl, dl_btn);
+                        if can_start_dl && dl_resp.hovered() {
+                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                        }
+                        if can_start_dl && (dl_resp.clicked() || name_submit) {
+                            trigger_download = Some(PendingUrlDownload {
+                                info: info.clone(),
+                                custom_name: custom_name.clone(),
+                                tier: *selected_tier,
+                                fps: *selected_fps,
+                                use_clip: *use_clip,
+                                clip_start: clip_start_input.clone(),
+                                clip_end: clip_end_input.clone(),
+                                clip_range: active_clip,
+                            });
                         }
                     }
                     VideoUrlFlowState::Downloading {
@@ -6690,8 +7173,18 @@ impl ControlPanelApp {
 
         if trigger_probe {
             self.start_video_url_probe(ui.ctx());
-        } else if let Some((info, custom_name, tier, fps)) = trigger_download {
-            self.start_video_url_download(ui.ctx(), info, custom_name, tier, fps);
+        } else if let Some(dl) = trigger_download {
+            self.start_video_url_download(
+                ui.ctx(),
+                dl.info,
+                dl.custom_name,
+                dl.tier,
+                dl.fps,
+                dl.use_clip,
+                dl.clip_start,
+                dl.clip_end,
+                dl.clip_range,
+            );
         }
 
         ui.add_space(14.0);
@@ -7513,205 +8006,6 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
-        // Card 2B: Per-App Auto-Pause Rules (Windowed Pause List + Never-Pause Exclusions)
-        Frame::new()
-            .fill(BG_CARD)
-            .corner_radius(CornerRadius::same(12))
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                let inner_w = (ui.available_width() - 4.0).max(280.0);
-                ui.set_width(inner_w);
-                ui.label(
-                    RichText::new("Per-App Auto-Pause Rules")
-                        .font(font_semibold(15.0))
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(4.0);
-                ui.label(
-                    RichText::new(
-                        "Pause automatically when heavy creative apps run (even in windowed mode), or whitelist apps to never pause your wallpaper.",
-                    )
-                    .font(FontId::proportional(12.0))
-                    .color(TEXT_MUTED),
-                );
-                ui.add_space(12.0);
-
-                // Subsection A: Pause When Running (Even Windowed)
-                ui.label(
-                    RichText::new("Pause when running (even windowed)")
-                        .font(font_semibold(12.4))
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(6.0);
-                let mut add_pause_app: Option<String> = None;
-                let mut remove_pause_idx: Option<usize> = None;
-                ui.horizontal_wrapped(|ui| {
-                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                    for (chip_lbl, exe) in [
-                        ("+ blender.exe", "blender.exe"),
-                        ("+ obs64.exe", "obs64.exe"),
-                        ("+ Premiere", "Adobe Premiere Pro.exe"),
-                        ("+ Resolve", "Resolve.exe"),
-                    ] {
-                        let already = self
-                            .local_config
-                            .pause_apps
-                            .iter()
-                            .any(|e| e.eq_ignore_ascii_case(exe));
-                        let chip = egui::Button::new(
-                            RichText::new(chip_lbl)
-                                .font(font_semibold(11.0))
-                                .color(if already { TEXT_MUTED } else { ACCENT_CYAN }),
-                        )
-                        .fill(if already { BG_INPUT } else { BG_CARD_HOVER })
-                        .stroke(Stroke::new(
-                            1.0,
-                            if already {
-                                BORDER_PANEL
-                            } else {
-                                ACCENT_CYAN.linear_multiply(0.55)
-                            },
-                        ))
-                        .corner_radius(CornerRadius::same(14))
-                        .min_size(Vec2::new(0.0, 26.0));
-                        if ui.add_enabled(!already, chip).clicked() {
-                            add_pause_app = Some(exe.to_string());
-                        }
-                    }
-                });
-                ui.add_space(7.0);
-                let input_w = (inner_w - 76.0).max(140.0);
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.pause_app_input)
-                            .id_salt("settings_pause_app_input")
-                            .hint_text("Add app .exe (e.g. photoshop.exe)")
-                            .desired_width(input_w),
-                    );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let add_btn = egui::Button::new(
-                        RichText::new("Add")
-                            .font(font_semibold(11.6))
-                            .color(Color32::from_rgb(8, 12, 20)),
-                    )
-                    .fill(ACCENT_CYAN)
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(58.0, 28.0));
-                    if (ui.add(add_btn).clicked() || enter)
-                        && !self.pause_app_input.trim().is_empty()
-                    {
-                        add_pause_app = Some(self.pause_app_input.clone());
-                        self.pause_app_input.clear();
-                    }
-                });
-                if !self.local_config.pause_apps.is_empty() {
-                    ui.add_space(7.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for (idx, exe) in self.local_config.pause_apps.iter().enumerate() {
-                            if removable_app_tag_pill(ui, ("pause_tag", idx), exe, ACCENT_CYAN) {
-                                remove_pause_idx = Some(idx);
-                            }
-                        }
-                    });
-                }
-
-                ui.add_space(14.0);
-
-                // Subsection B: Never Pause For (Exclude from Fullscreen / Maximized)
-                ui.label(
-                    RichText::new("Never pause for (exclude from fullscreen/maximized)")
-                        .font(font_semibold(12.4))
-                        .color(TEXT_SECONDARY),
-                );
-                ui.add_space(7.0);
-                let mut add_never_app: Option<String> = None;
-                let mut remove_never_idx: Option<usize> = None;
-                ui.horizontal(|ui| {
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.never_pause_app_input)
-                            .id_salt("settings_never_pause_app_input")
-                            .hint_text("Whitelist .exe (e.g. discord.exe, spotify.exe)")
-                            .desired_width(input_w),
-                    );
-                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-                    let add_btn = egui::Button::new(
-                        RichText::new("Add")
-                            .font(font_semibold(11.6))
-                            .color(TEXT_PRIMARY),
-                    )
-                    .fill(BG_CARD_HOVER)
-                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-                    .corner_radius(CornerRadius::same(7))
-                    .min_size(Vec2::new(58.0, 28.0));
-                    if (ui.add(add_btn).clicked() || enter)
-                        && !self.never_pause_app_input.trim().is_empty()
-                    {
-                        add_never_app = Some(self.never_pause_app_input.clone());
-                        self.never_pause_app_input.clear();
-                    }
-                });
-                if !self.local_config.never_pause_apps.is_empty() {
-                    ui.add_space(7.0);
-                    ui.horizontal_wrapped(|ui| {
-                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
-                        for (idx, exe) in self.local_config.never_pause_apps.iter().enumerate() {
-                            if removable_app_tag_pill(ui, ("never_tag", idx), exe, ACCENT_INDIGO) {
-                                remove_never_idx = Some(idx);
-                            }
-                        }
-                    });
-                }
-
-                if let Some(raw) = add_pause_app
-                    && let Some(norm) = normalize_app_rule_name(&raw)
-                {
-                    self.local_config
-                        .never_pause_apps
-                        .retain(|e| !e.eq_ignore_ascii_case(&norm));
-                    if !self
-                        .local_config
-                        .pause_apps
-                        .iter()
-                        .any(|e| e.eq_ignore_ascii_case(&norm))
-                    {
-                        self.local_config.pause_apps.push(norm);
-                        dirty = true;
-                    }
-                }
-                if let Some(idx) = remove_pause_idx
-                    && idx < self.local_config.pause_apps.len()
-                {
-                    self.local_config.pause_apps.remove(idx);
-                    dirty = true;
-                }
-                if let Some(raw) = add_never_app
-                    && let Some(norm) = normalize_app_rule_name(&raw)
-                {
-                    self.local_config
-                        .pause_apps
-                        .retain(|e| !e.eq_ignore_ascii_case(&norm));
-                    if !self
-                        .local_config
-                        .never_pause_apps
-                        .iter()
-                        .any(|e| e.eq_ignore_ascii_case(&norm))
-                    {
-                        self.local_config.never_pause_apps.push(norm);
-                        dirty = true;
-                    }
-                }
-                if let Some(idx) = remove_never_idx
-                    && idx < self.local_config.never_pause_apps.len()
-                {
-                    self.local_config.never_pause_apps.remove(idx);
-                    dirty = true;
-                }
-            });
-
-        ui.add_space(12.0);
-
         // Card 3: Auto-Cycle Playlist (rotates Favorites or My Wallpapers while respecting Auto-Pause)
         Frame::new()
             .fill(BG_CARD)
@@ -7963,6 +8257,114 @@ impl ControlPanelApp {
                         }
                     }
                 });
+
+                // Download Speed Limit (`Unlimited` | `Auto 80%` | `5`..`50 MB/s`)
+                ui.add_space(10.0);
+                let mut trigger_auto_probe = false;
+                let probe_busy = self.bandwidth_probe_rx.is_some();
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.label(
+                        RichText::new("Download Speed Limit:")
+                            .color(TEXT_MUTED)
+                            .size(12.0),
+                    );
+                    let cur_kbps = self.local_config.download_speed_limit_kbps;
+                    let is_auto = self.local_config.download_speed_auto_80 && cur_kbps > 0;
+
+                    if animated_pill(
+                        ui,
+                        "settings_speed_unlimited",
+                        "Unlimited",
+                        cur_kbps == 0 && !probe_busy,
+                        true,
+                        ACCENT_CYAN,
+                    )
+                    .clicked()
+                    {
+                        self.local_config.download_speed_limit_kbps = 0;
+                        self.local_config.download_speed_auto_80 = false;
+                        self.bandwidth_probe_error = None;
+                        dirty = true;
+                    }
+
+                    let auto_lbl = if probe_busy { "Measuring..." } else { "Auto 80%" };
+                    let auto_resp = animated_pill(
+                        ui,
+                        "settings_speed_auto80",
+                        auto_lbl,
+                        is_auto || probe_busy,
+                        !probe_busy,
+                        ACCENT_CYAN,
+                    )
+                    .on_hover_text(
+                        "Measures your line speed across 4 parallel streams (~2.5s) and caps downloads to 80% so browsing & gaming stay lag-free",
+                    );
+                    if !probe_busy && auto_resp.clicked() {
+                        trigger_auto_probe = true;
+                    }
+
+                    for (kbps, lbl) in [
+                        (5 * 1024u64, "5 MB/s"),
+                        (15 * 1024, "15 MB/s"),
+                        (25 * 1024, "25 MB/s"),
+                        (50 * 1024, "50 MB/s"),
+                    ] {
+                        if animated_pill(
+                            ui,
+                            ("settings_speed_cap", kbps),
+                            lbl,
+                            !is_auto && !probe_busy && cur_kbps == kbps,
+                            true,
+                            ACCENT_CYAN,
+                        )
+                        .clicked()
+                        {
+                            self.local_config.download_speed_limit_kbps = kbps;
+                            self.local_config.download_speed_auto_80 = false;
+                            self.bandwidth_probe_error = None;
+                            dirty = true;
+                        }
+                    }
+                });
+                if probe_busy {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(
+                            RichText::new("Measuring multi-connection line speed (~2.5s)...")
+                                .font(FontId::proportional(11.4))
+                                .color(ACCENT_CYAN),
+                        );
+                    });
+                } else if self.local_config.download_speed_auto_80
+                    && self.local_config.download_speed_limit_kbps > 0
+                {
+                    ui.add_space(5.0);
+                    let cap_txt =
+                        format_speed_limit_kbps(self.local_config.download_speed_limit_kbps);
+                    let summary = if let Some(mbps) = self.local_config.download_speed_measured_mbps
+                    {
+                        format!("Auto 80% · {cap_txt} (from {mbps} Mbps)")
+                    } else {
+                        format!("Auto 80% · {cap_txt}")
+                    };
+                    ui.label(
+                        RichText::new(summary)
+                            .font(font_tabular(11.4))
+                            .color(ACCENT_EMERALD),
+                    );
+                } else if let Some(ref err) = self.bandwidth_probe_error {
+                    ui.add_space(5.0);
+                    ui.label(
+                        RichText::new(err)
+                            .font(FontId::proportional(11.4))
+                            .color(ACCENT_ROSE),
+                    );
+                }
+                if trigger_auto_probe {
+                    self.start_bandwidth_probe(ui.ctx());
+                }
             });
 
         ui.add_space(12.0);
@@ -8009,31 +8411,35 @@ impl ControlPanelApp {
                 } else {
                     "Sync Static Frame Now"
                 };
-                let sync_btn = egui::Button::new(
-                    RichText::new(sync_lbl)
-                        .font(font_semibold(11.8))
-                        .color(if sync_busy { TEXT_MUTED } else { ACCENT_CYAN }),
-                )
-                .fill(BG_CARD_HOVER)
-                .stroke(Stroke::new(
-                    1.0,
-                    if sync_busy {
-                        BORDER_PANEL
-                    } else {
-                        ACCENT_CYAN.linear_multiply(0.65)
-                    },
-                ))
-                .corner_radius(CornerRadius::same(8))
-                .min_size(Vec2::new(178.0, 30.0));
-                if ui
-                    .add_enabled(!sync_busy, sync_btn)
-                    .on_hover_text("Render current active wallpaper frame to static_sync.png and apply via Windows wallpaper API")
-                    .clicked()
-                {
-                    let active_id = self.current_active_wallpaper_id();
-                    let active_name = self.wallpaper_display_name(&active_id);
-                    self.trigger_static_sync_ipc(Some(active_id), active_name);
-                }
+                ui.horizontal(|ui| {
+                    let sync_btn = egui::Button::new(
+                        RichText::new(sync_lbl)
+                            .font(font_semibold(12.0))
+                            .color(if sync_busy { TEXT_MUTED } else { TEXT_PRIMARY }),
+                    )
+                    .fill(BG_CARD_HOVER)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if sync_busy {
+                            BORDER_PANEL
+                        } else {
+                            BORDER_SUBTLE
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(172.0, 32.0));
+                    let resp = ui
+                        .add_enabled(!sync_busy, sync_btn)
+                        .on_hover_text("Render current active wallpaper frame to static_sync.png and apply via Windows wallpaper API");
+                    if !sync_busy && resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        let active_id = self.current_active_wallpaper_id();
+                        let active_name = self.wallpaper_display_name(&active_id);
+                        self.trigger_static_sync_ipc(Some(active_id), active_name);
+                    }
+                });
 
                 ui.add_space(12.0);
                 let mut startup_enabled = self.start_with_windows;
@@ -8876,6 +9282,7 @@ impl eframe::App for ControlPanelApp {
         self.poll_discover_events(ui.ctx());
         self.poll_local_steam_events();
         self.poll_updater_events(ui.ctx());
+        self.poll_bandwidth_probe();
         if !self.updater_startup_checked {
             self.updater_startup_checked = true;
             if self.test_mode == UiTestMode::Normal {
@@ -10015,51 +10422,127 @@ fn animated_switch(
     resp
 }
 
-fn removable_app_tag_pill(
+fn inspector_collapsible_card(
     ui: &mut egui::Ui,
     id_salt: impl std::hash::Hash + std::fmt::Debug,
-    label: &str,
-    accent: Color32,
-) -> bool {
-    let mut removed = false;
+    title: &str,
+    collapsed_hint: &str,
+    active: bool,
+    add_body: impl FnOnce(&mut egui::Ui),
+) {
+    let mem_id = ui.scope_id().with(&id_salt).with("card_open");
+    let mut is_open = ui
+        .ctx()
+        .data_mut(|d| d.get_temp::<bool>(mem_id).unwrap_or(false));
+
+    let border_col = if active {
+        ACCENT_CYAN.linear_multiply(0.60)
+    } else if is_open {
+        Color32::from_rgb(56, 72, 102)
+    } else {
+        BORDER_SUBTLE
+    };
+
     Frame::new()
-        .fill(Color32::from_rgba_unmultiplied(
-            accent.r(),
-            accent.g(),
-            accent.b(),
-            20,
-        ))
-        .corner_radius(CornerRadius::same(13))
-        .stroke(Stroke::new(
-            0.9,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 105),
-        ))
-        .inner_margin(Margin::symmetric(9, 3))
+        .fill(Color32::from_rgb(14, 19, 31))
+        .corner_radius(CornerRadius::same(9))
+        .stroke(Stroke::new(1.0, border_col))
+        .inner_margin(Margin::symmetric(10, 5))
         .show(ui, |ui| {
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 5.0;
-                ui.label(
-                    RichText::new(label)
-                        .font(font_semibold(11.0))
-                        .color(TEXT_PRIMARY),
+            let hdr_w = ui.available_width().max(180.0);
+            let hdr_h = if is_open { 20.0 } else { 29.0 };
+            let (hdr_rect, hdr_resp) =
+                ui.allocate_exact_size(Vec2::new(hdr_w, hdr_h), Sense::click());
+            if hdr_resp.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            if hdr_resp.clicked() {
+                is_open = !is_open;
+                ui.ctx().data_mut(|d| d.insert_temp(mem_id, is_open));
+            }
+
+            let chevron = if is_open { "▾" } else { "▸" };
+            let title_col = if active {
+                ACCENT_CYAN
+            } else if hdr_resp.hovered() || is_open {
+                TEXT_PRIMARY
+            } else {
+                TEXT_SECONDARY
+            };
+            let title_y = if is_open {
+                hdr_rect.center().y
+            } else {
+                hdr_rect.top() + 8.0
+            };
+            let chev_galley = ui.painter().layout_no_wrap(
+                chevron.to_string(),
+                font_semibold(11.0),
+                if active { ACCENT_CYAN } else { TEXT_MUTED },
+            );
+            ui.painter().galley(
+                pos2(hdr_rect.left(), title_y - chev_galley.size().y * 0.5),
+                chev_galley,
+                if active { ACCENT_CYAN } else { TEXT_MUTED },
+            );
+
+            let title_galley = ui.painter().layout_no_wrap(
+                title.to_string(),
+                font_semibold(11.8),
+                title_col,
+            );
+            ui.painter().galley(
+                pos2(hdr_rect.left() + 14.0, title_y - title_galley.size().y * 0.5),
+                title_galley,
+                title_col,
+            );
+
+            if active {
+                let act_galley = ui.painter().layout_no_wrap(
+                    "Active".to_string(),
+                    font_semibold(9.8),
+                    ACCENT_CYAN,
                 );
-                if vector_icon_button(
-                    ui,
-                    id_salt,
-                    StudioIcon::Close,
-                    15.0,
+                let pill_w = act_galley.size().x + 12.0;
+                let pill_rect = Rect::from_min_size(
+                    pos2(hdr_rect.right() - pill_w, title_y - 8.5),
+                    Vec2::new(pill_w, 17.0),
+                );
+                ui.painter().rect_filled(
+                    pill_rect,
+                    CornerRadius::same(8),
+                    Color32::from_rgba_unmultiplied(56, 189, 248, 24),
+                );
+                ui.painter().galley(
+                    pos2(
+                        pill_rect.center().x - act_galley.size().x * 0.5,
+                        pill_rect.center().y - act_galley.size().y * 0.5,
+                    ),
+                    act_galley,
+                    ACCENT_CYAN,
+                );
+            }
+
+            if !is_open {
+                let hint_galley = ui.painter().layout_no_wrap(
+                    collapsed_hint.to_string(),
+                    FontId::proportional(10.4),
                     TEXT_MUTED,
-                    ACCENT_ROSE,
-                    Color32::from_rgba_unmultiplied(244, 63, 94, 28),
-                    "Remove rule",
-                )
-                .clicked()
-                {
-                    removed = true;
-                }
-            });
+                );
+                ui.painter().galley(
+                    pos2(
+                        hdr_rect.left() + 14.0,
+                        hdr_rect.bottom() - hint_galley.size().y - 1.0,
+                    ),
+                    hint_galley,
+                    TEXT_MUTED,
+                );
+            }
+
+            if is_open {
+                ui.add_space(6.0);
+                add_body(ui);
+            }
         });
-    removed
 }
 
 fn animated_toggle_row(
@@ -11783,32 +12266,38 @@ mod tests {
                     tier: QualityTier::P480,
                     available: true,
                     has_60fps: false,
+                    size_30fps_bytes: 20 * 1024 * 1024,
+                    size_30fps_estimated: false,
+                    size_60fps_bytes: 0,
+                    size_60fps_estimated: false,
                 },
                 TierAvailability {
                     tier: QualityTier::P720,
                     available: true,
                     has_60fps: true,
+                    size_30fps_bytes: 40 * 1024 * 1024,
+                    size_30fps_estimated: false,
+                    size_60fps_bytes: 60 * 1024 * 1024,
+                    size_60fps_estimated: false,
                 },
                 TierAvailability {
                     tier: QualityTier::P1080,
                     available: true,
                     has_60fps: true,
+                    size_30fps_bytes: 90 * 1024 * 1024,
+                    size_30fps_estimated: false,
+                    size_60fps_bytes: 140 * 1024 * 1024,
+                    size_60fps_estimated: false,
                 },
-                TierAvailability {
-                    tier: QualityTier::P1440,
-                    available: false,
-                    has_60fps: false,
-                },
-                TierAvailability {
-                    tier: QualityTier::P2160,
-                    available: false,
-                    has_60fps: false,
-                },
+                TierAvailability::unavailable(QualityTier::P1440),
+                TierAvailability::unavailable(QualityTier::P2160),
             ],
             default_tier: QualityTier::P1080,
             default_fps: 60,
+            duration_secs: Some(30.0),
             steam_workshop: None,
             direct_streams: HashMap::new(),
+            yt_streams: HashMap::new(),
         }
     }
 
@@ -11819,6 +12308,9 @@ mod tests {
             custom_name: "Demo Wallpaper".to_string(),
             selected_tier: QualityTier::P1080,
             selected_fps: 60,
+            use_clip: false,
+            clip_start_input: "00:00".to_string(),
+            clip_end_input: "00:30".to_string(),
         };
         let mut err = Some("Previous network error".to_string());
 
@@ -11836,6 +12328,9 @@ mod tests {
             custom_name: "Custom Name".to_string(),
             selected_tier: QualityTier::P1080,
             selected_fps: 60,
+            use_clip: false,
+            clip_start_input: "00:00".to_string(),
+            clip_end_input: "00:30".to_string(),
         };
         let mut err = Some("Stale error".to_string());
 

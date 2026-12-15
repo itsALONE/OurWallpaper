@@ -70,7 +70,7 @@ pub enum IpcRequest {
         paused: bool,
     },
     UpdateConfig {
-        config: AppConfig,
+        config: Box<AppConfig>,
     },
     SetStartWithWindows {
         enabled: bool,

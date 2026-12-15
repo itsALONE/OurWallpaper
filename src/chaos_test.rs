@@ -256,6 +256,7 @@ fn fetch_one_light_test_video(dir: &Path) -> Result<(DiscoverItem, PathBuf)> {
         dir,
         DiscoverQuality::LIGHT_1080P,
         None,
+        0,
         cancel,
         |upd| {
             if let DownloadUpdate::Completed(v) = upd {
@@ -441,7 +442,9 @@ pub fn run_chaos_torture_suite() -> Result<()> {
                 cfg.video_scaling = scaling;
                 cfg.pause_mode = pause_mode;
                 cfg.fps_cap = fps;
-                match send_request(IpcRequest::UpdateConfig { config: cfg.clone() }) {
+                match send_request(IpcRequest::UpdateConfig {
+                    config: Box::new(cfg.clone()),
+                }) {
                     Ok(IpcResponse::Ok) => {}
                     other => failures.push(format!(
                         "Pillar 1 soak {soak_round} UpdateConfig tweak failed: {other:?}"
@@ -865,7 +868,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
             let mut switched_cfg = telemetry.config.clone();
             switched_cfg.wallpapers_dir = Some(folder_b.to_string_lossy().to_string());
             let _ = send_request(IpcRequest::UpdateConfig {
-                config: switched_cfg.clone(),
+                config: Box::new(switched_cfg.clone()),
             });
             if let Ok(IpcResponse::Status { telemetry: after_sw }) =
                 send_request(IpcRequest::GetStatus)
@@ -886,7 +889,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
             let mut restore_cfg = switched_cfg;
             restore_cfg.wallpapers_dir = orig_dir;
             let _ = send_request(IpcRequest::UpdateConfig {
-                config: restore_cfg,
+                config: Box::new(restore_cfg),
             });
         }
 
@@ -934,7 +937,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
                 cfg.video_scaling = fit;
                 cfg.brightness = br;
                 let _ = send_request(IpcRequest::UpdateConfig {
-                    config: cfg.clone(),
+                    config: Box::new(cfg.clone()),
                 });
                 std::thread::sleep(Duration::from_millis(160));
             }
@@ -1017,7 +1020,9 @@ pub fn run_chaos_torture_suite() -> Result<()> {
         if let Ok(IpcResponse::Status { telemetry }) = send_request(IpcRequest::GetStatus) {
             let mut cfg = telemetry.config;
             cfg.set_tuning_for(&id_video, custom_tuning);
-            let _ = send_request(IpcRequest::UpdateConfig { config: cfg });
+            let _ = send_request(IpcRequest::UpdateConfig {
+                config: Box::new(cfg),
+            });
         }
         let _ = send_request(IpcRequest::ToggleFavorite {
             wallpaper_id: id_video.clone(),
@@ -1137,6 +1142,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
         &cancel_disc_dir,
         DiscoverQuality::BEST_4K,
         None,
+        0,
         cancel_flag,
         move |upd| match upd {
             DownloadUpdate::Progress { fraction, .. } => {
@@ -1320,6 +1326,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
         &dup_dir,
         DiscoverQuality::LIGHT_1080P,
         None,
+        0,
         Arc::new(AtomicBool::new(false)),
         |u| {
             if matches!(u, DownloadUpdate::Completed(_)) {

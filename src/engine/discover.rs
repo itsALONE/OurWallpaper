@@ -1,4 +1,5 @@
 use crate::config::{CustomWallpaperKind, app_data_dir};
+use crate::engine::net_accel::{AccelDownloadOptions, download_url_accelerated};
 use crate::engine::thumbnail::{THUMB_HEIGHT, THUMB_WIDTH, resize_rgba_cover};
 use crate::engine::video::probe_video_specs;
 use crate::engine::youtube::{
@@ -6,9 +7,9 @@ use crate::engine::youtube::{
 };
 use anyhow::{Context, Result, bail};
 use serde::Deserialize;
-use std::io::{Read, Seek, SeekFrom, Write};
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
@@ -18,8 +19,6 @@ const EMBEDDED_CATALOG_JSON: &str = include_str!("../../catalog.json");
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
 const CATALOG_FETCH_TIMEOUT_SECS: u64 = 6;
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
-const PARALLEL_WORKERS: usize = 4;
-const MIN_PARALLEL_BYTES: u64 = 4 * 1024 * 1024;
 const THUMB_CACHE_PREFIX: &str = "v4_";
 const MAX_DISCOVER_CACHE_FILES: usize = 250;
 const TARGET_DISCOVER_CACHE_FILES: usize = 180;
@@ -234,8 +233,8 @@ impl DiscoverSortMode {
     pub fn pill_label(self) -> &'static str {
         match self {
             Self::Default => "Sort: Default",
-            Self::SizeDesc => "Sort: Largest ↓",
-            Self::SizeAsc => "Sort: Smallest ↑",
+            Self::SizeDesc => "Sort: Largest",
+            Self::SizeAsc => "Sort: Smallest",
         }
     }
 }
@@ -1153,52 +1152,6 @@ fn unique_sibling_path(path: &Path) -> PathBuf {
     parent.join(format!("{stem} ({nanos:x}).{ext}"))
 }
 
-fn format_dl_progress(done: u64, total: u64, bytes_per_sec: f64) -> (f32, String) {
-    let done_mb = done as f64 / (1024.0 * 1024.0);
-    let mb_s = bytes_per_sec / (1024.0 * 1024.0);
-    let speed_str = if mb_s >= 0.1 {
-        format!(" · {mb_s:.1} MB/s")
-    } else if bytes_per_sec > 0.0 {
-        format!(" · {:.0} KB/s", bytes_per_sec / 1024.0)
-    } else {
-        String::new()
-    };
-    if total > 0 {
-        let total_mb = total as f64 / (1024.0 * 1024.0);
-        let frac = (done as f64 / total as f64).clamp(0.0, 1.0) as f32;
-        let pct = (frac * 100.0).round().clamp(0.0, 100.0) as u32;
-        (
-            frac,
-            format!("{done_mb:.1} / {total_mb:.1} MB ({pct}%){speed_str}"),
-        )
-    } else {
-        (0.0, format!("{done_mb:.1} MB{speed_str}"))
-    }
-}
-
-/// Probe `Content-Length` and `Accept-Ranges: bytes` via HTTP `HEAD`.
-fn probe_mp4_endpoint(url: &str) -> Result<(u64, bool)> {
-    let agent = build_http_agent(15);
-    let resp = agent
-        .head(url)
-        .header("User-Agent", USER_AGENT)
-        .header("Referer", "https://motionbgs.com/")
-        .call()
-        .with_context(|| format!("Failed to contact video stream ({url})"))?;
-    let content_len = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .unwrap_or(0);
-    let supports_ranges = resp
-        .headers()
-        .get("accept-ranges")
-        .and_then(|v| v.to_str().ok())
-        .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
-    Ok((content_len, supports_ranges))
-}
-
 /// Cancel-responsive read helper using short 1s per-read socket timeouts so mid-stream
 /// cancellation exits promptly (< 1s) even on stalled TCP servers.
 fn read_chunk_cancellable<R: Read>(
@@ -1249,313 +1202,15 @@ impl Drop for PartFileCleanupGuard<'_> {
     }
 }
 
-/// Download a direct `.mp4` using 4 parallel HTTP Range connections when supported,
-/// falling back cleanly to single-stream `ureq` download. Returns `Ok(true)` if complete,
-/// `Ok(false)` if cancelled.
-fn download_mp4_fast<F>(
-    url: &str,
-    dest_part: &Path,
-    max_bytes: Option<u64>,
-    cancel: &Arc<AtomicBool>,
-    on_update: &mut F,
-) -> Result<bool>
-where
-    F: FnMut(DownloadUpdate),
-{
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(false);
-    }
-    let (total_bytes, supports_ranges) = probe_mp4_endpoint(url).unwrap_or((0, false));
-    if cancel.load(Ordering::Relaxed) {
-        return Ok(false);
-    }
-    if let Some(limit_bytes) = max_bytes
-        && total_bytes > limit_bytes
-    {
-        let actual_mb = total_bytes as f64 / (1024.0 * 1024.0);
-        let limit_mb = limit_bytes / (1024 * 1024);
-        bail!(
-            "Wallpaper ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
-        );
-    }
-
-    if supports_ranges && total_bytes >= MIN_PARALLEL_BYTES {
-        match download_mp4_parallel(url, dest_part, total_bytes, cancel, on_update) {
-            Ok(done) => return Ok(done),
-            Err(err) => {
-                if cancel.load(Ordering::Relaxed) {
-                    let _ = std::fs::remove_file(dest_part);
-                    return Ok(false);
-                }
-                log::warn!("Parallel Range download fallback to single-stream ({err})");
-                let _ = std::fs::remove_file(dest_part);
-            }
-        }
-    }
-
-    // Single-stream fallback (1s per-read timeout with retry keeps cancel latency <= 1s)
-    let agent = build_http_agent(1);
-    let mut resp = agent
-        .get(url)
-        .header("User-Agent", USER_AGENT)
-        .header("Referer", "https://motionbgs.com/")
-        .call()
-        .map_err(|err| {
-            log::warn!("Discover stream request failed ({url}): {err}");
-            anyhow::anyhow!("{}", friendly_network_error(&err))
-        })?;
-
-    let stream_total = resp
-        .headers()
-        .get("content-length")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(total_bytes);
-
-    if let Some(limit_bytes) = max_bytes
-        && stream_total > limit_bytes
-    {
-        let actual_mb = stream_total as f64 / (1024.0 * 1024.0);
-        let limit_mb = limit_bytes / (1024 * 1024);
-        bail!(
-            "Wallpaper ({actual_mb:.1} MB) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
-        );
-    }
-
-    let mut reader = resp.body_mut().as_reader();
-    let mut out = std::fs::File::create(dest_part)?;
-    let mut buf = vec![0u8; 64 * 1024];
-    let mut downloaded: u64 = 0;
-    let start = Instant::now();
-    let mut last_emit: Option<Instant> = None;
-
-    loop {
-        if cancel.load(Ordering::Relaxed) {
-            drop(out);
-            let _ = std::fs::remove_file(dest_part);
-            return Ok(false);
-        }
-        let n = read_chunk_cancellable(&mut reader, &mut buf, cancel, None, 45)?;
-        if cancel.load(Ordering::Relaxed) {
-            drop(out);
-            let _ = std::fs::remove_file(dest_part);
-            return Ok(false);
-        }
-        if n == 0 {
-            break;
-        }
-        downloaded += n as u64;
-        if let Some(limit_bytes) = max_bytes
-            && downloaded > limit_bytes
-        {
-            drop(out);
-            let _ = std::fs::remove_file(dest_part);
-            let limit_mb = limit_bytes / (1024 * 1024);
-            bail!(
-                "Download exceeded your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
-            );
-        }
-        out.write_all(&buf[..n])?;
-        if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(120)) {
-            let elapsed = start.elapsed().as_secs_f64().max(0.05);
-            let (frac, label) = format_dl_progress(downloaded, stream_total, downloaded as f64 / elapsed);
-            on_update(DownloadUpdate::Progress {
-                fraction: frac,
-                message: label,
-            });
-            last_emit = Some(Instant::now());
-        }
-    }
-    out.flush()?;
-    drop(out);
-
-    if downloaded < 16 * 1024 {
-        let _ = std::fs::remove_file(dest_part);
-        bail!("Downloaded file was too small ({downloaded} bytes)");
-    }
-    Ok(true)
-}
-
-/// 4-worker parallel HTTP Range downloader writing directly to pre-allocated offsets.
-fn download_mp4_parallel<F>(
-    url: &str,
-    dest_part: &Path,
-    total_bytes: u64,
-    cancel: &Arc<AtomicBool>,
-    on_update: &mut F,
-) -> Result<bool>
-where
-    F: FnMut(DownloadUpdate),
-{
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .write(true)
-        .truncate(true)
-        .open(dest_part)?;
-    file.set_len(total_bytes)?;
-    drop(file);
-
-    let downloaded = Arc::new(AtomicU64::new(0));
-    let failed = Arc::new(AtomicBool::new(false));
-    let finished_workers = Arc::new(AtomicUsize::new(0));
-    let chunk_size = total_bytes.div_ceil(PARALLEL_WORKERS as u64);
-
-    let mut handles = Vec::with_capacity(PARALLEL_WORKERS);
-    for worker_idx in 0..PARALLEL_WORKERS {
-        let range_start = worker_idx as u64 * chunk_size;
-        if range_start >= total_bytes {
-            finished_workers.fetch_add(1, Ordering::SeqCst);
-            continue;
-        }
-        let range_end = ((range_start + chunk_size) - 1).min(total_bytes - 1);
-        let url_s = url.to_string();
-        let path_s = dest_part.to_path_buf();
-        let cancel_c = Arc::clone(cancel);
-        let dl_c = Arc::clone(&downloaded);
-        let failed_c = Arc::clone(&failed);
-        let fin_c = Arc::clone(&finished_workers);
-
-        handles.push(std::thread::spawn(move || -> Result<()> {
-            struct WorkerFinishGuard {
-                fin: Arc<AtomicUsize>,
-                failed: Arc<AtomicBool>,
-                completed_ok: bool,
-            }
-            impl Drop for WorkerFinishGuard {
-                fn drop(&mut self) {
-                    if !self.completed_ok {
-                        self.failed.store(true, Ordering::SeqCst);
-                    }
-                    self.fin.fetch_add(1, Ordering::SeqCst);
-                }
-            }
-            let mut finish_guard = WorkerFinishGuard {
-                fin: fin_c,
-                failed: Arc::clone(&failed_c),
-                completed_ok: false,
-            };
-
-            let res = (|| -> Result<()> {
-                let agent = build_http_agent(1);
-                let mut resp = agent
-                    .get(&url_s)
-                    .header("User-Agent", USER_AGENT)
-                    .header("Referer", "https://motionbgs.com/")
-                    .header("Range", &format!("bytes={range_start}-{range_end}"))
-                    .call()?;
-                if cancel_c.load(Ordering::Relaxed) || failed_c.load(Ordering::Relaxed) {
-                    return Ok(());
-                }
-                if resp.status().as_u16() != 206 {
-                    bail!("Server ignored Range header (HTTP {})", resp.status().as_u16());
-                }
-
-                let mut f = std::fs::OpenOptions::new().write(true).open(&path_s)?;
-                f.seek(SeekFrom::Start(range_start))?;
-                let mut reader = resp.body_mut().as_reader();
-                let mut buf = vec![0u8; 64 * 1024];
-                let expected = range_end - range_start + 1;
-                let mut written = 0u64;
-
-                while written < expected {
-                    if cancel_c.load(Ordering::Relaxed) || failed_c.load(Ordering::Relaxed) {
-                        return Ok(());
-                    }
-                    let want = ((expected - written) as usize).min(buf.len());
-                    let n = read_chunk_cancellable(
-                        &mut reader,
-                        &mut buf[..want],
-                        &cancel_c,
-                        Some(&failed_c),
-                        45,
-                    )?;
-                    if cancel_c.load(Ordering::Relaxed) || failed_c.load(Ordering::Relaxed) {
-                        return Ok(());
-                    }
-                    if n == 0 {
-                        break;
-                    }
-                    f.write_all(&buf[..n])?;
-                    written += n as u64;
-                    dl_c.fetch_add(n as u64, Ordering::Relaxed);
-                }
-                if written < expected && !cancel_c.load(Ordering::Relaxed) {
-                    bail!("Truncated Range chunk ({written}/{expected} bytes)");
-                }
-                f.flush()?;
-                Ok(())
-            })();
-
-            if res.is_ok() {
-                finish_guard.completed_ok = true;
-            }
-            res
-        }));
-    }
-
-    let start = Instant::now();
-    while finished_workers.load(Ordering::SeqCst) < PARALLEL_WORKERS {
-        if !cancel.load(Ordering::Relaxed) {
-            let done = downloaded.load(Ordering::Relaxed);
-            let elapsed = start.elapsed().as_secs_f64().max(0.05);
-            let (frac, label) = format_dl_progress(done, total_bytes, done as f64 / elapsed);
-            on_update(DownloadUpdate::Progress {
-                fraction: frac,
-                message: label,
-            });
-        }
-        std::thread::sleep(Duration::from_millis(120));
-    }
-
-    let mut first_err: Option<anyhow::Error> = None;
-    for h in handles {
-        match h.join() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                if first_err.is_none() {
-                    first_err = Some(e);
-                }
-            }
-            Err(_) => {
-                if first_err.is_none() {
-                    first_err = Some(anyhow::anyhow!("Download worker panicked"));
-                }
-            }
-        }
-    }
-
-    if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(dest_part);
-        return Ok(false);
-    }
-    if let Some(err) = first_err {
-        let _ = std::fs::remove_file(dest_part);
-        return Err(err);
-    }
-
-    let final_done = downloaded.load(Ordering::Relaxed);
-    if final_done < total_bytes {
-        let _ = std::fs::remove_file(dest_part);
-        bail!("Incomplete parallel download ({final_done}/{total_bytes} bytes)");
-    }
-
-    let elapsed = start.elapsed().as_secs_f64().max(0.05);
-    let (_, label) = format_dl_progress(total_bytes, total_bytes, total_bytes as f64 / elapsed);
-    on_update(DownloadUpdate::Progress {
-        fraction: 1.0,
-        message: label,
-    });
-    Ok(true)
-}
-
 /// Download a curated `DiscoverItem` directly into `dest_dir` honoring the `[ 4K ] [ 1080p ] | [ Best Quality ]`
-/// controls, verify native Media Foundation decoding, and report live `MB` + `MB/s` progress.
+/// controls, 8-connection Range acceleration, optional `speed_limit_kbps` cap, and Media Foundation decode verification.
+#[allow(clippy::too_many_arguments)]
 pub fn download_discover_wallpaper<F>(
     item: &DiscoverItem,
     dest_dir: &Path,
     quality: DiscoverQuality,
     max_download_size_mb: Option<u64>,
+    speed_limit_kbps: u64,
     cancel: Arc<AtomicBool>,
     mut on_update: F,
 ) -> Result<()>
@@ -1595,6 +1250,10 @@ where
 
     let mut chosen_tier = String::new();
     let mut last_err: Option<anyhow::Error> = None;
+    let headers = vec![
+        ("User-Agent".to_string(), USER_AGENT.to_string()),
+        ("Referer".to_string(), "https://motionbgs.com/".to_string()),
+    ];
 
     for (tier_lbl, dl_url) in &candidates {
         if cancel.load(Ordering::Relaxed) {
@@ -1604,7 +1263,16 @@ where
         on_update(DownloadUpdate::Status(format!(
             "Downloading {tier_lbl}..."
         )));
-        match download_mp4_fast(dl_url, &part_path, max_bytes, &cancel, &mut on_update) {
+        let opts = AccelDownloadOptions {
+            url: dl_url,
+            dest_part: &part_path,
+            headers: &headers,
+            known_total_bytes: 0,
+            max_bytes,
+            speed_limit_kbps,
+            progress_prefix: Some(tier_lbl.as_str()),
+        };
+        match download_url_accelerated(&opts, &cancel, &mut on_update) {
             Ok(true) => {
                 chosen_tier = tier_lbl.clone();
                 last_err = None;
@@ -1813,6 +1481,7 @@ pub fn run_discover_live_test() -> Result<()> {
         &tmp_dir,
         DiscoverQuality::BEST_4K,
         None,
+        0,
         Arc::new(AtomicBool::new(false)),
         |upd| {
             if let DownloadUpdate::Completed(v) = upd {

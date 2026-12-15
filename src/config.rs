@@ -567,6 +567,15 @@ pub struct AppConfig {
     /// Optional download size cap in megabytes (`None` = Unlimited). Synced between Discover & Settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_download_size_mb: Option<u64>,
+    /// Optional download speed limit in KB/s (`0` = Unlimited).
+    #[serde(default)]
+    pub download_speed_limit_kbps: u64,
+    /// True when `download_speed_limit_kbps` was calibrated by the `Auto 80%` throughput probe.
+    #[serde(default)]
+    pub download_speed_auto_80: bool,
+    /// Last measured steady-state line speed (in Mbps) reported by `Auto 80%`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub download_speed_measured_mbps: Option<u32>,
     pub custom_wallpapers: Vec<CustomWallpaper>,
 }
 
@@ -594,6 +603,9 @@ impl Default for AppConfig {
             pause_apps: Vec::new(),
             never_pause_apps: Vec::new(),
             max_download_size_mb: None,
+            download_speed_limit_kbps: 0,
+            download_speed_auto_80: false,
+            download_speed_measured_mbps: None,
             custom_wallpapers: Vec::new(),
         }
     }
@@ -793,6 +805,10 @@ impl AppConfig {
 
         if self.max_download_size_mb == Some(0) {
             self.max_download_size_mb = None;
+            migrated = true;
+        }
+        if self.download_speed_limit_kbps == 0 && self.download_speed_auto_80 {
+            self.download_speed_auto_80 = false;
             migrated = true;
         }
 

@@ -1,5 +1,6 @@
 pub mod discover;
 pub mod hover_preview;
+pub mod net_accel;
 pub mod renderer;
 pub mod scene3d;
 pub mod shaders;

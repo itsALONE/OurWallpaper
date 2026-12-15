@@ -951,6 +951,7 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 IpcRequest::UpdateConfig { config: new_cfg } => {
+                    let new_cfg = *new_cfg;
                     let prev_layout = config.monitor_layout;
                     let layout_changed = new_cfg.monitor_layout != config.monitor_layout;
                     let old_dir = config.resolved_wallpapers_dir();
@@ -980,6 +981,9 @@ pub fn run_daemon() -> Result<()> {
                     config.pause_apps = new_cfg.pause_apps;
                     config.never_pause_apps = new_cfg.never_pause_apps;
                     config.max_download_size_mb = new_cfg.max_download_size_mb;
+                    config.download_speed_limit_kbps = new_cfg.download_speed_limit_kbps;
+                    config.download_speed_auto_80 = new_cfg.download_speed_auto_80;
+                    config.download_speed_measured_mbps = new_cfg.download_speed_measured_mbps;
                     config.sanitize_and_migrate();
                     if !prev_sync_static && config.sync_static_wallpaper {
                         trigger_static_sync_async(config.clone(), config.active_wallpaper.clone());
