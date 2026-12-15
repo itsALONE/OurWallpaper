@@ -242,12 +242,12 @@ requestAnimationFrame(draw);
 }
 
 fn fetch_one_light_test_video(dir: &Path) -> Result<(DiscoverItem, PathBuf)> {
-    let page = fetch_discover_page(&DiscoverCategory::Trending.page_url(1))
+    let page = fetch_discover_page(&DiscoverCategory::All.page_url(1))
         .context("Fetching Discover page for test video")?;
     let item = page
         .items
         .into_iter()
-        .next()
+        .min_by(|a, b| a.size_1080p_mb.total_cmp(&b.size_1080p_mb))
         .context("Discover page returned no items")?;
     let cancel = Arc::new(AtomicBool::new(false));
     let mut downloaded_path: Option<PathBuf> = None;
@@ -1341,10 +1341,10 @@ pub fn run_chaos_torture_suite() -> Result<()> {
     let latest_seq = Arc::new(AtomicUsize::new(0));
     let (tx_race, rx_race) = std::sync::mpsc::channel::<(usize, String, Result<usize, String>)>();
     let race_urls = [
-        ("Trending", DiscoverCategory::Trending.page_url_with_4k_filter(1, false)),
-        ("Anime", DiscoverCategory::Anime.page_url_with_4k_filter(1, false)),
-        ("Movies&TV", DiscoverCategory::MoviesTv.page_url_with_4k_filter(1, false)),
-        ("4KOnly", DiscoverCategory::Trending.page_url_with_4k_filter(1, true)),
+        ("All", DiscoverCategory::All.page_url_with_4k_filter(1, false)),
+        ("Nature", DiscoverCategory::Nature.page_url_with_4k_filter(1, false)),
+        ("Space", DiscoverCategory::Space.page_url_with_4k_filter(1, false)),
+        ("4KOnly", DiscoverCategory::All.page_url_with_4k_filter(1, true)),
         ("Cars", DiscoverCategory::Cars.page_url_with_4k_filter(1, false)),
     ];
     let mut race_threads = Vec::new();

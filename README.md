@@ -27,7 +27,7 @@
 
 - **4K 60 FPS Hardware Video Engine:** Decodes `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) natively via Windows Media Foundation (`IMFSourceReader`), uploading native `NV12` (`Y` + `UV`) planes directly to the GPU with BT.709 shader conversion and wall-clock PTS pacing locked to `1.00×`.
 - **Native 3D & Interactive WebGL Scenes:** Render `.glb` / `.gltf` 3D models and 2.5D/3D parallax scenes natively in `wgpu` (`Depth32Float`, ACES tone mapping, cursor parallax), or host local interactive Three.js / WebGL `index.html` scenes via on-demand Windows 11 WebView2 (auto-suspended at `0%` GPU on fullscreen apps).
-- **Built-In `Discover` Browser:** Browse curated 4K & 1080p live wallpapers across Trending, Anime, Gaming, Movies & TV, Sci-Fi & Cyberpunk, Cars, Nature, and Abstract with the **`[ 4K ] [ 1080p ] | [ Best Quality ]`** quality bar, live hover motion previews (`> 350 ms`), crisp `640×360` thumbnails, 4-connection parallel downloads, and honest Media Foundation ground-truth badges (`TRUE 4K · 3840×2160`).
+- **Curated Royalty-Free `Discover` Catalog:** Browse 24 hand-curated, 100% family-friendly royalty-free 4K & 1080p live wallpapers across **All, Nature, Space, Cityscapes, Cars, Rain & Cozy, and Abstract** (powered by [`catalog.json`](catalog.json) with instant offline fallback), featuring the **`[ 4K ] [ 1080p ] | [ Best Quality ]`** quality bar, live hover motion previews (`> 350 ms`), crisp `640×360` thumbnails, 4-connection parallel downloads, and honest Media Foundation ground-truth badges (`TRUE 4K · 3840×2160`).
 - **Spatial Multi-Monitor Map:** Assign independent wallpapers per display or span a continuous canvas across mixed-DPI, portrait, or negative-offset virtual desktop layouts with live monitor previews.
 - **Per-Wallpaper Tuning, Favorites & Playlists:** Save custom **Brightness**, **Playback Speed**, and **Fit Mode** (`Fill` / `Fit` / `Stretch`) per wallpaper, star favorites, and enable timed **Auto-Cycle Playlists** (automatically paused during fullscreen games or battery pause).
 - **Keyboard-First Studio Workflow:** Instant **`Ctrl+K`** fuzzy Command Palette, **`Space`** pause/resume toggle, **`Ctrl+1..4`** tab navigation, **`Ctrl+F`** search focus, right-click context menus, and global drag-and-drop import.
@@ -86,7 +86,7 @@ cargo test
 
 ## Disclaimer
 
-OurWallpaper is an independent open-source project and is **not affiliated with, endorsed by, or sponsored by Valve Corporation or Steam**. The local library scanner only reads wallpaper files already present on the user's own computer.
+OurWallpaper is an independent open-source engine and is **not affiliated with, endorsed by, or sponsored by Valve Corporation or Steam**. The built-in `Discover` catalog contains only curated royalty-free wallpapers; users are solely responsible for any local files or custom third-party URLs they choose to import.
 
 ## License
 

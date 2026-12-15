@@ -1355,7 +1355,7 @@ impl ControlPanelApp {
             video_thumb_in_flight: HashSet::new(),
             thumb_rx,
             custom_thumb_job_tx,
-            discover_category: DiscoverCategory::Trending,
+            discover_category: DiscoverCategory::All,
             discover_quality: DiscoverQuality::default(),
             discover_search_input: String::new(),
             discover_active_query: String::new(),
@@ -1410,17 +1410,23 @@ impl ControlPanelApp {
             for i in 1..=6 {
                 app.discover_items.push(DiscoverItem {
                     id: format!("stress_{i}"),
-                    title: format!("Cyberpunk Neon Skyline Wallpaper #{i} 4K Ultra HD"),
+                    title: format!("Northern Lights Alpine Horizon Wallpaper #{i} 4K Ultra HD"),
+                    category: "Space".to_string(),
                     quality_badge: "4K".to_string(),
                     has_4k: true,
-                    has_2k: true,
+                    has_2k: false,
                     has_1080p: true,
-                    page_url: "https://motionbgs.com/stress".to_string(),
+                    fps: 30,
+                    duration_sec: 12,
+                    size_4k_mb: 42.5,
+                    size_1080p_mb: 24.0,
+                    page_url: "https://github.com/itsALONE/OurWallpaper".to_string(),
                     thumb_url: String::new(),
                     preview_url: None,
                     download_url_4k: None,
-                    download_url_2k: None,
+                    download_url_4k_light: None,
                     download_url_hd: String::new(),
+                    download_url_hd_light: None,
                 });
                 app.discover_thumbs_failed.insert(format!("stress_{i}"));
             }
@@ -4931,7 +4937,7 @@ impl ControlPanelApp {
                                 switch_resolution = Some(DiscoverResolution::Hd1080p);
                             }
                             if !self.discover_active_query.is_empty()
-                                && ui.button("Back to Trending").clicked()
+                                && ui.button("Back to All").clicked()
                             {
                                 clear_search = true;
                             }
@@ -5128,10 +5134,8 @@ impl ControlPanelApp {
         } else if let Some(new_res) = switch_resolution {
             self.discover_confirm_delete_id = None;
             self.discover_quality.resolution = new_res;
-            // When browsing Trending (no active search), switching 4K <-> 1080p switches cleanly between `/4k/` and `/`.
-            if self.discover_active_query.is_empty()
-                && self.discover_category == DiscoverCategory::Trending
-            {
+            // Refresh curated category results cleanly for strict 4K vs 1080p browsing
+            if self.discover_active_query.is_empty() {
                 let url = self
                     .discover_category
                     .page_url_with_4k_filter(1, new_res.is_4k());
@@ -9967,21 +9971,25 @@ fn draw_discover_card(
                     cw.verified_specs_badge()
                         .unwrap_or_else(|| "Saved in My Wallpapers · Click to apply".to_string())
                 } else if !selected_quality.resolution.is_4k() {
-                    if selected_quality.best_quality {
-                        "1080p Master (1920×1080) · Best Quality".to_string()
+                    if item.size_1080p_mb > 0.1 {
+                        format!(
+                            "1080p · {} FPS · {:.1} MB · {}",
+                            item.fps, item.size_1080p_mb, item.category
+                        )
                     } else {
-                        "1080p Light (1920×1080) · Faster download".to_string()
+                        format!("1080p Full HD · {} FPS · {}", item.fps, item.category)
                     }
                 } else if item.has_4k {
-                    if selected_quality.best_quality {
-                        "4K Master (3840×2160) · Best Quality".to_string()
+                    if item.size_4k_mb > 0.1 {
+                        format!(
+                            "4K UHD · {} FPS · {:.1} MB · {}",
+                            item.fps, item.size_4k_mb, item.category
+                        )
                     } else {
-                        "4K Light (3840×2160) · Faster download".to_string()
+                        format!("4K UHD · {} FPS · {}", item.fps, item.category)
                     }
-                } else if item.has_2k {
-                    "2K QHD Live Wallpaper".to_string()
                 } else {
-                    "1080p Full HD Live Wallpaper".to_string()
+                    format!("1080p · {} FPS · {}", item.fps, item.category)
                 };
                 text_ui.add(
                     egui::Label::new(
