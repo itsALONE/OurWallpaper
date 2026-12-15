@@ -16,11 +16,13 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 static BACKEND_PART_SEQ: AtomicU64 = AtomicU64::new(0);
+static YT_DLP_REFRESH_ATTEMPTED: AtomicBool = AtomicBool::new(false);
+static DETECTED_JS_RUNTIME_ARGS: OnceLock<Vec<String>> = OnceLock::new();
 const APP_USER_AGENT: &str = concat!("OurWallpaper/", env!("CARGO_PKG_VERSION"), " (Windows)");
 const MAX_ADVERTISED_BYTES: u64 = 100 * 1024 * 1024 * 1024; // 100 GB sanity ceiling
 
@@ -29,11 +31,14 @@ const MIN_LOCAL_BIN_BYTES: u64 = 1_000_000; // > 1 MB sanity check to reject cor
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const YT_DLP_DOWNLOAD_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
+const YT_DLP_RELEASES_API: &str =
+    "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
+const YT_DLP_STALE_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
 const FINAL_PATH_PREFIX: &str = "OURWALLPAPER_FILE:";
 const FINAL_TITLE_PREFIX: &str = "OURWALLPAPER_TITLE:";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum QualityTier {
     P480,
     P720,
@@ -125,6 +130,7 @@ impl TierAvailability {
 /// imports can bypass single-stream YouTube throttling via our 8-connection Rust HTTP Range accelerator.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ResolvedYtStream {
+    pub format_id: String,
     pub url: String,
     pub extension: String,
     pub headers: Vec<(String, String)>,
@@ -132,6 +138,7 @@ pub struct ResolvedYtStream {
     pub is_estimated: bool,
     pub is_direct_range_eligible: bool,
     pub vcodec: String,
+    pub bitrate_kbps: u32,
     pub fps: u32,
 }
 
@@ -427,49 +434,59 @@ fn tier_min_height_for(max_height: u32) -> u32 {
 /// - Falls back cleanly to combined `.mp4` streams for X/Twitter, Instagram, TikTok, and Reddit.
 pub fn build_format_selector(max_height: u32, max_fps: u32) -> String {
     let min_h = tier_min_height_for(max_height);
+    let min_w = match max_height {
+        2000.. => 3600,
+        1350..2000 => 2400,
+        1000..1350 => 1800,
+        680..1000 => 1200,
+        _ => 800,
+    };
     let fps_cap = max_fps.saturating_add(1);
 
     if max_height <= 1080 {
+        // Unlock crisp high-bitrate VP9/AV1 alongside H.264/MP4 and support cinemascope widths
+        // (e.g., 1920x800 -> 1080p) as well as vertical 9:16 Reels/Shorts (`1080x1920`).
         format!(
-            "bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4][vcodec^=avc1][protocol=https]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4][vcodec^=avc1]/\
-             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][fps<={fps_cap}][ext=mp4][vcodec^=avc1]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4]/\
-             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][fps<={fps_cap}][ext=mp4]/\
-             best[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4]/\
+            "bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][protocol=https]/\
+             bestvideo[width>={min_w}][height<={max_height}][fps<={fps_cap}][protocol=https]/\
+             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][fps<={fps_cap}][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}]/\
+             bestvideo[width>={min_w}][height<={max_height}][fps<={fps_cap}]/\
+             best[height>={min_h}][height<={max_height}][fps<={fps_cap}][ext=mp4]/\
              best[width>={min_h}][width<={max_height}][height>={min_h}][fps<={fps_cap}][ext=mp4]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4][vcodec^=avc1][protocol=https]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4][vcodec^=avc1]/\
-             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][ext=mp4][vcodec^=avc1]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4]/\
-             best[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4]/\
-             best[width>={min_h}][width<={max_height}][height>={min_h}][ext=mp4]/\
-             bestvideo[height<={max_height}][fps<={fps_cap}][ext=mp4][vcodec^=avc1]/\
+             bestvideo[height>={min_h}][height<={max_height}][protocol=https]/\
+             bestvideo[width>={min_w}][height<={max_height}][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}]/\
+             best[height>={min_h}][height<={max_height}][ext=mp4]/\
              bestvideo[height<={max_height}][fps<={fps_cap}]/\
              best[height<={max_height}][ext=mp4]/\
              best[width<={max_height}][ext=mp4]/\
              best[ext=mp4]/best"
         )
     } else {
-        let min_w = if max_height >= 2160 { 3200 } else { 2200 };
+        // 2K / 4K streams on YouTube are served in VP9 (`vp9`/`vp09`) and AV1 (`av01`) video-only.
+        // Prefer direct `https` VP9 first (hardware NV12 decodable + 8x Range speed), then AV1/any codec,
+        // supporting both standard 16:9 (`3840x2160`) and cinemascope (`3780x1574`, `3840x1608`, `2560x1066`).
         format!(
-            "bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][vcodec^=vp9][protocol=https]/\
+            "bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][vcodec^=vp9][protocol=https]/\
              bestvideo[width>={min_w}][height<={max_height}][fps<={fps_cap}][vcodec^=vp9][protocol=https]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][vcodec^=vp9]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][vcodec^=vp09]/\
-             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][fps<={fps_cap}][vcodec^=vp9]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4][protocol=https]/\
-             bestvideo[width>={min_w}][height<={max_height}][fps<={fps_cap}][ext=mp4][protocol=https]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][fps<={fps_cap}][ext=mp4]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][vcodec^=vp9][protocol=https]/\
-             bestvideo[width>={min_w}][height<={max_height}][vcodec^=vp9]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][vcodec^=vp9]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][vcodec^=vp09]/\
-             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][vcodec^=vp9]/\
-             bestvideo[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4]/\
-             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][ext=mp4]/\
-             best[height>={min_h}][height<={max_height}][width>={min_h}][ext=mp4]/\
-             best[width>={min_h}][width<={max_height}][height>={min_h}][ext=mp4]/\
+             bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][vcodec^=vp09][protocol=https]/\
+             bestvideo[width>={min_w}][height<={max_height}][fps<={fps_cap}][vcodec^=vp09][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][protocol=https]/\
+             bestvideo[width>={min_w}][height<={max_height}][fps<={fps_cap}][protocol=https]/\
+             bestvideo[width>={min_h}][width<={max_height}][height>={min_h}][fps<={fps_cap}][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][vcodec^=vp9]/\
+             bestvideo[width>={min_w}][height<={max_height}][fps<={fps_cap}][vcodec^=vp9]/\
+             bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][vcodec^=vp09]/\
+             bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}]/\
+             bestvideo[width>={min_w}][height<={max_height}][fps<={fps_cap}]/\
+             bestvideo[height>={min_h}][height<={max_height}][vcodec^=vp9][protocol=https]/\
+             bestvideo[width>={min_w}][height<={max_height}][vcodec^=vp9][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][protocol=https]/\
+             bestvideo[width>={min_w}][height<={max_height}][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}]/\
+             bestvideo[width>={min_w}][height<={max_height}]/\
+             best[height>={min_h}][height<={max_height}][ext=mp4]/\
              bestvideo[height<={max_height}][fps<={fps_cap}]/\
              best[height<={max_height}][ext=mp4]/\
              best[ext=mp4]/best"
@@ -478,27 +495,87 @@ pub fn build_format_selector(max_height: u32, max_fps: u32) -> String {
 }
 
 /// Alternate fallback selectors used automatically if post-download decode verification fails:
-/// tries VP9 WebM at exact target resolution/FPS, then MP4 at target resolution, then combined MP4.
+/// tries hardware-friendly VP9 / H.264 MP4 at exact target resolution/FPS (including cinemascope widths).
 fn build_fallback_format_selectors(max_height: u32, max_fps: u32) -> Vec<String> {
     let min_h = tier_min_height_for(max_height);
+    let min_w = match max_height {
+        2000.. => 3600,
+        1350..2000 => 2400,
+        1000..1350 => 1800,
+        680..1000 => 1200,
+        _ => 800,
+    };
     let fps_cap = max_fps.saturating_add(1);
     let mut fallbacks = Vec::new();
     if max_height <= 1080 {
         fallbacks.push(format!(
-            "bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][vcodec^=vp9][protocol=https]/\
+            "bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][vcodec^=avc1][protocol=https]/\
+             bestvideo[width>={min_w}][height<={max_height}][fps<={fps_cap}][vcodec^=avc1][protocol=https]/\
              bestvideo[height>={min_h}][height<={max_height}][vcodec^=vp9][protocol=https]/\
-             bestvideo[height>={min_h}][height<={max_height}][vcodec^=vp9]"
+             bestvideo[width>={min_w}][height<={max_height}][vcodec^=vp9]"
         ));
     } else {
         fallbacks.push(format!(
-            "bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][ext=mp4][protocol=https]/\
-             bestvideo[height>={min_h}][height<={max_height}][ext=mp4]"
+            "bestvideo[height>={min_h}][height<={max_height}][fps<={fps_cap}][vcodec^=vp9][protocol=https]/\
+             bestvideo[width>={min_w}][height<={max_height}][fps<={fps_cap}][vcodec^=vp9][protocol=https]/\
+             bestvideo[height>={min_h}][height<={max_height}][ext=mp4][protocol=https]/\
+             bestvideo[width>={min_w}][height<={max_height}][ext=mp4]"
         ));
     }
     fallbacks.push(format!(
         "best[height<={max_height}][ext=mp4]/best[width<={max_height}][ext=mp4]/best[ext=mp4]/best"
     ));
     fallbacks
+}
+
+/// Silently detect installed local JavaScript runtimes (`deno`, `node`, `bun`, `quickjs`) so
+/// `yt-dlp` can solve YouTube web JS/n-challenges automatically whenever any runtime is available.
+fn detect_js_runtime_args() -> &'static [String] {
+    DETECTED_JS_RUNTIME_ARGS.get_or_init(|| {
+        let mut args = Vec::new();
+        let mut found_names: Vec<&'static str> = Vec::new();
+
+        let search_dirs: Vec<PathBuf> = {
+            let mut dirs = Vec::new();
+            if let Some(p) = std::env::var_os("PATH") {
+                dirs.extend(std::env::split_paths(&p));
+            }
+            if let Some(pf) = std::env::var_os("ProgramFiles") {
+                dirs.push(PathBuf::from(pf).join("nodejs"));
+            }
+            if let Some(up) = std::env::var_os("USERPROFILE") {
+                let home = PathBuf::from(up);
+                dirs.push(home.join(".deno").join("bin"));
+                dirs.push(home.join(".bun").join("bin"));
+            }
+            dirs
+        };
+
+        let candidates: &[(&'static str, &[&'static str])] = &[
+            ("deno", &["deno.exe"]),
+            ("node", &["node.exe"]),
+            ("bun", &["bun.exe"]),
+            ("quickjs", &["qjs.exe", "quickjs.exe"]),
+        ];
+
+        for &(rt_name, bins) in candidates {
+            if found_names.contains(&rt_name) {
+                continue;
+            }
+            'dir_scan: for dir in &search_dirs {
+                for bin in bins {
+                    let p = dir.join(bin);
+                    if is_valid_binary(&p, 1) {
+                        args.push("--js-runtimes".to_string());
+                        args.push(format!("{rt_name}:{}", p.to_string_lossy()));
+                        found_names.push(rt_name);
+                        break 'dir_scan;
+                    }
+                }
+            }
+        }
+        args
+    })
 }
 
 pub fn build_download_args_with_options(
@@ -517,6 +594,8 @@ pub fn build_download_args_with_options(
     let mut args = vec![
         "-f".to_string(),
         format_sel.to_string(),
+        "-S".to_string(),
+        "vbr,tbr".to_string(),
         "--concurrent-fragments".to_string(),
         "8".to_string(),
         "--buffer-size".to_string(),
@@ -539,6 +618,7 @@ pub fn build_download_args_with_options(
         "-o".to_string(),
         file_tpl,
     ];
+    args.extend(detect_js_runtime_args().iter().cloned());
 
     if speed_limit_kbps > 0 {
         args.push("--limit-rate".to_string());
@@ -788,82 +868,182 @@ fn estimate_format_bytes(fmt: &serde_json::Value, duration_secs: Option<f64>) ->
     (0, false)
 }
 
-fn effective_tier_height(width: u32, height: u32) -> u32 {
+/// Classify any video stream resolution into its true quality tier:
+/// - Landscape & Cinemascope / Ultrawide (e.g., `3840x2160`, `3780x1574`, `3840x1608`, `2560x1066`,
+///   `2560x1080`, `1920x800`): classifies by long-edge width OR standard height threshold so
+///   2.39:1 / 21:9 4K and 2K cinema uploads never get misclassified down a tier.
+/// - Vertical 9:16 Reels / Shorts / TikTok (`1080x1920`, `2160x3840`): classifies by short side (`width`).
+/// - Missing-width JSON entries (`width == 0`): classifies directly by `height`.
+pub fn classify_video_tier(width: u32, height: u32) -> Option<QualityTier> {
     match (width, height) {
-        (0, 0) => 0,
-        (0, h) => h,
-        (w, 0) => w,
-        (w, h) if w >= h => {
-            // Landscape or ultrawide/cinemascope (e.g., 3840x1608 2.39:1 4K movie clips):
-            // normalize width to equivalent 16:9 height so 4K cinemascope unlocks the 4K tier!
-            h.max((w.saturating_mul(9)) / 16)
+        (0, 0) => None,
+        (0, h) => {
+            if h >= 2000 {
+                Some(QualityTier::P2160)
+            } else if h >= 1350 {
+                Some(QualityTier::P1440)
+            } else if h >= 1000 {
+                Some(QualityTier::P1080)
+            } else if h >= 680 {
+                Some(QualityTier::P720)
+            } else if h >= 440 {
+                Some(QualityTier::P480)
+            } else {
+                None
+            }
         }
-        // Vertical 9:16 Reels/TikTok/Shorts (`1080x1920`): use short side (`1080`).
-        (w, _h) => w,
+        (w, 0) => {
+            if w >= 3600 {
+                Some(QualityTier::P2160)
+            } else if w >= 2400 {
+                Some(QualityTier::P1440)
+            } else if w >= 1800 {
+                Some(QualityTier::P1080)
+            } else if w >= 1200 {
+                Some(QualityTier::P720)
+            } else if w >= 800 {
+                Some(QualityTier::P480)
+            } else {
+                None
+            }
+        }
+        (w, h) if w >= h => {
+            if w >= 3600 || h >= 2000 {
+                Some(QualityTier::P2160)
+            } else if w >= 2400 || h >= 1350 {
+                Some(QualityTier::P1440)
+            } else if w >= 1800 || h >= 1000 {
+                Some(QualityTier::P1080)
+            } else if w >= 1200 || h >= 680 {
+                Some(QualityTier::P720)
+            } else if w >= 800 || h >= 440 {
+                Some(QualityTier::P480)
+            } else {
+                None
+            }
+        }
+        (w, _h) => {
+            if w >= 2000 {
+                Some(QualityTier::P2160)
+            } else if w >= 1350 {
+                Some(QualityTier::P1440)
+            } else if w >= 1000 {
+                Some(QualityTier::P1080)
+            } else if w >= 680 {
+                Some(QualityTier::P720)
+            } else if w >= 440 {
+                Some(QualityTier::P480)
+            } else {
+                None
+            }
+        }
     }
 }
 
-fn tier_for_short_side(short_side: u32) -> Option<QualityTier> {
-    QualityTier::ALL
-        .iter()
-        .rev()
-        .copied()
-        .find(|t| short_side >= t.bucket_min_height() && short_side <= t.height() + 16)
+fn extract_format_bitrate_kbps(
+    fmt: &serde_json::Value,
+    bytes: u64,
+    duration_secs: Option<f64>,
+) -> f64 {
+    if let Some(vbr) = fmt
+        .get("vbr")
+        .and_then(|v| v.as_f64())
+        .filter(|&r| r.is_finite() && r > 0.0)
+    {
+        return vbr;
+    }
+    if let Some(tbr) = fmt
+        .get("tbr")
+        .and_then(|v| v.as_f64())
+        .filter(|&r| r.is_finite() && r > 0.0)
+    {
+        return tbr;
+    }
+    if bytes > 0
+        && let Some(dur) = duration_secs.filter(|&d| d > 0.5)
+    {
+        return (bytes as f64 * 8.0) / (dur * 1000.0);
+    }
+    0.0
 }
 
+#[allow(clippy::too_many_arguments)]
 fn score_yt_format_for_tier(
     tier: QualityTier,
     vcodec: &str,
     acodec: &str,
     ext: &str,
     protocol: &str,
+    bitrate_kbps: f64,
     has_size: bool,
     has_url: bool,
-) -> i32 {
+) -> i64 {
     let vc = vcodec.to_ascii_lowercase();
     let ac = acodec.to_ascii_lowercase();
     let ex = ext.to_ascii_lowercase();
     let pr = protocol.to_ascii_lowercase();
     let is_direct_https = pr == "https" || pr == "http" || pr.is_empty();
+    let is_m3u8 = pr.contains("m3u8");
     let is_video_only = ac == "none" || ac.is_empty();
 
-    let mut score = 0i32;
+    let mut score = 0i64;
+    // Direct HTTPS DASH streams carry exact filesize + true average VBR and support our 8-connection
+    // Rust HTTP Range accelerator (20-30+ MB/s), whereas HLS m3u8 reports ~5x inflated peak BANDWIDTH.
     if is_direct_https {
-        score += 400;
-    } else if pr.contains("m3u8") || pr.contains("dash") {
-        score -= 100;
+        score += 1_000_000;
+    } else if is_m3u8 {
+        score += 100_000;
+    } else {
+        score += 200_000;
     }
     if is_video_only {
+        score += 20_000;
+    }
+
+    // Rank strictly by highest real video bitrate within the same protocol tier so crisp high-bitrate
+    // VP9 / AV1 / H.264 streams always beat low-bitrate ~760 kbps encodes across every resolution.
+    let effective_kbps = if is_m3u8 {
+        // Normalize inflated HLS peak BANDWIDTH to approximate average bitrate for fair comparison
+        bitrate_kbps * 0.25
+    } else {
+        bitrate_kbps
+    };
+    score += (effective_kbps.clamp(0.0, 80_000.0) * 10.0).round() as i64;
+
+    // Gentle codec tie-breaker favoring hardware NV12-decodable VP9 & H.264 when bitrates match,
+    // while keeping AV1 (av01) fully unlocked whenever it offers the highest bitrate or sole 4K/2K stream.
+    let is_vp9 = vc.starts_with("vp9") || vc.starts_with("vp09");
+    let is_avc = vc.starts_with("avc1") || vc.starts_with("h264");
+    let is_av1 = vc.starts_with("av01");
+    if tier.height() > 1080 {
+        if is_vp9 {
+            score += 450;
+        } else if is_avc {
+            score += 350;
+        } else if is_av1 {
+            score += 150;
+        }
+    } else if is_avc && ex == "mp4" {
+        score += 350;
+    } else if is_vp9 {
+        score += 300;
+    } else if is_av1 {
+        score += 150;
+    }
+
+    if has_size {
         score += 120;
     }
-    if tier.height() <= 1080 {
-        if vc.starts_with("avc1") && ex == "mp4" {
-            score += 300;
-        } else if ex == "mp4" {
-            score += 200;
-        } else if vc.starts_with("vp9") || vc.starts_with("vp09") {
-            score += 140;
-        }
-    } else if vc.starts_with("vp9") || vc.starts_with("vp09") {
-        score += 300;
-    } else if ex == "mp4" && !vc.starts_with("av01") {
-        score += 220;
-    } else if ex == "mp4" {
-        score += 160;
-    }
-    if has_size {
-        score += 40;
-    }
     if has_url {
-        score += 20;
+        score += 60;
     }
     score
 }
 
 /// Parse video metadata JSON (`-J`) into available resolution tiers (`480p`..`4K`), FPS capabilities,
-/// per-tier exact/estimated file sizes, duration, and direct range-eligible stream URLs.
-/// Uses `min(width, height)` so both vertical Reels/TikToks (`1080x1920`) and landscape videos
-/// (`3840x2160`) map accurately to `480p`, `720p`, `1080p`, `2K`, and `4K`.
+/// per-tier exact/estimated file sizes, duration, and direct range-eligible highest-bitrate stream URLs.
+/// Unlocks VP9 & AV1 across all tiers and classifies cinemascope (`3780x1574`, `3840x1608`, `2560x1066`,
+/// `2560x1080`, `1920x800`) and vertical 9:16 Reels/Shorts accurately.
 pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbeInfo> {
     let root: serde_json::Value =
         serde_json::from_str(json_str).context("Failed to read video quality information")?;
@@ -875,8 +1055,8 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
         .filter(|&d| d.is_finite() && d > 0.0);
     let root_headers = extract_http_headers(&root);
 
-    let mut video_streams: Vec<(u32, f64)> = Vec::new();
-    let mut best_streams: HashMap<(QualityTier, u32), (i32, ResolvedYtStream)> = HashMap::new();
+    let mut video_streams: Vec<(QualityTier, f64)> = Vec::new();
+    let mut best_streams: HashMap<(QualityTier, u32), (i64, ResolvedYtStream)> = HashMap::new();
 
     let mut inspect_fmt = |fmt: &serde_json::Value| -> bool {
         let vcodec = fmt.get("vcodec").and_then(|v| v.as_str()).unwrap_or("");
@@ -885,68 +1065,75 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
         }
         let width = fmt.get("width").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
         let height = fmt.get("height").and_then(|v| v.as_u64()).unwrap_or(0) as u32;
-        let short_side = effective_tier_height(width, height);
-        if short_side == 0 {
+        let Some(tier) = classify_video_tier(width, height) else {
             return false;
-        }
+        };
         let fps = fmt.get("fps").and_then(|v| v.as_f64()).unwrap_or(30.0);
-        video_streams.push((short_side, fps));
+        video_streams.push((tier, fps));
 
-        if let Some(tier) = tier_for_short_side(short_side) {
-            let fps_bucket = if fps > 30.5 { 60 } else { 30 };
-            let (bytes, is_est) = estimate_format_bytes(fmt, duration_secs);
-            let acodec = fmt.get("acodec").and_then(|v| v.as_str()).unwrap_or("");
-            let ext = fmt
-                .get("ext")
-                .and_then(|v| v.as_str())
-                .unwrap_or("mp4")
-                .to_string();
-            let protocol = fmt.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
-            let fmt_url = fmt
-                .get("url")
-                .and_then(|v| v.as_str())
-                .unwrap_or("")
-                .to_string();
-            let mut headers = extract_http_headers(fmt);
-            if headers.is_empty() {
-                headers = root_headers.clone();
+        let fps_bucket = if fps > 30.5 { 60 } else { 30 };
+        let (bytes, is_est) = estimate_format_bytes(fmt, duration_secs);
+        let bitrate_kbps = extract_format_bitrate_kbps(fmt, bytes, duration_secs);
+        let format_id = fmt
+            .get("format_id")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .trim()
+            .to_string();
+        let acodec = fmt.get("acodec").and_then(|v| v.as_str()).unwrap_or("");
+        let ext = fmt
+            .get("ext")
+            .and_then(|v| v.as_str())
+            .unwrap_or("mp4")
+            .to_string();
+        let protocol = fmt.get("protocol").and_then(|v| v.as_str()).unwrap_or("");
+        let fmt_url = fmt
+            .get("url")
+            .and_then(|v| v.as_str())
+            .unwrap_or("")
+            .to_string();
+        let mut headers = extract_http_headers(fmt);
+        if headers.is_empty() {
+            headers = root_headers.clone();
+        }
+        let pr_low = protocol.to_ascii_lowercase();
+        let is_range_eligible = fmt_url.starts_with("https://")
+            && (pr_low == "https" || pr_low == "http" || pr_low.is_empty())
+            && !fmt_url.contains(".m3u8")
+            && !fmt_url.contains(".mpd");
+
+        let score = score_yt_format_for_tier(
+            tier,
+            vcodec,
+            acodec,
+            &ext,
+            protocol,
+            bitrate_kbps,
+            bytes > 0,
+            !fmt_url.is_empty(),
+        );
+        let candidate = ResolvedYtStream {
+            format_id,
+            url: fmt_url,
+            extension: ext,
+            headers,
+            filesize: bytes,
+            is_estimated: is_est,
+            is_direct_range_eligible: is_range_eligible,
+            vcodec: vcodec.to_string(),
+            bitrate_kbps: bitrate_kbps.round().clamp(0.0, u32::MAX as f64) as u32,
+            fps: fps.round().clamp(1.0, 240.0) as u32,
+        };
+
+        let replace = match best_streams.get(&(tier, fps_bucket)) {
+            None => true,
+            Some((prev_score, prev)) => {
+                score > *prev_score
+                    || (score == *prev_score && candidate.filesize > prev.filesize)
             }
-            let pr_low = protocol.to_ascii_lowercase();
-            let is_range_eligible = fmt_url.starts_with("https://")
-                && (pr_low == "https" || pr_low == "http" || pr_low.is_empty())
-                && !fmt_url.contains(".m3u8")
-                && !fmt_url.contains(".mpd");
-
-            let score = score_yt_format_for_tier(
-                tier,
-                vcodec,
-                acodec,
-                &ext,
-                protocol,
-                bytes > 0,
-                !fmt_url.is_empty(),
-            );
-            let candidate = ResolvedYtStream {
-                url: fmt_url,
-                extension: ext,
-                headers,
-                filesize: bytes,
-                is_estimated: is_est,
-                is_direct_range_eligible: is_range_eligible,
-                vcodec: vcodec.to_string(),
-                fps: fps.round().clamp(1.0, 240.0) as u32,
-            };
-
-            let replace = match best_streams.get(&(tier, fps_bucket)) {
-                None => true,
-                Some((prev_score, prev)) => {
-                    score > *prev_score
-                        || (score == *prev_score && candidate.filesize > prev.filesize)
-                }
-            };
-            if replace {
-                best_streams.insert((tier, fps_bucket), (score, candidate));
-            }
+        };
+        if replace {
+            best_streams.insert((tier, fps_bucket), (score, candidate));
         }
         true
     };
@@ -966,7 +1153,7 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
     }
     drop(inspect_fmt);
 
-    let max_short_side = video_streams.iter().map(|(s, _)| *s).max().unwrap_or(0);
+    let max_tier = video_streams.iter().map(|(t, _)| *t).max();
     let mut tiers = [TierAvailability::unavailable(QualityTier::P480); 5];
     let mut yt_streams = HashMap::new();
     for (k, (_, stream)) in best_streams {
@@ -974,12 +1161,13 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
     }
 
     for (idx, tier) in QualityTier::ALL.iter().copied().enumerate() {
-        let target_h = tier.height();
-        let available = max_short_side >= target_h;
+        let available = max_tier.is_some_and(|m| tier <= m)
+            || yt_streams.contains_key(&(tier, 30))
+            || yt_streams.contains_key(&(tier, 60));
         let has_60fps = available
-            && video_streams.iter().any(|&(s, fps)| {
-                s >= tier.bucket_min_height() && s <= target_h + 16 && fps > 30.5
-            });
+            && video_streams
+                .iter()
+                .any(|&(t, fps)| t == tier && fps > 30.5);
         let (s30, e30) = yt_streams
             .get(&(tier, 30))
             .map(|s| (s.filesize, s.is_estimated))
@@ -1175,6 +1363,108 @@ enum BackendOutcome {
     Cancelled,
 }
 
+fn read_yt_dlp_version(path: &Path) -> Option<String> {
+    let out = Command::new(path)
+        .arg("--version")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
+    if ver.is_empty() { None } else { Some(ver) }
+}
+
+fn fetch_latest_yt_dlp_tag() -> Option<String> {
+    let tls = ureq::tls::TlsConfig::builder()
+        .provider(ureq::tls::TlsProvider::NativeTls)
+        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
+        .build();
+    let agent = ureq::Agent::config_builder()
+        .tls_config(tls)
+        .timeout_connect(Some(Duration::from_secs(4)))
+        .timeout_recv_response(Some(Duration::from_secs(5)))
+        .timeout_per_read(Some(Duration::from_secs(4)))
+        .build()
+        .new_agent();
+    let body = agent
+        .get(YT_DLP_RELEASES_API)
+        .header("User-Agent", APP_USER_AGENT)
+        .header("Accept", "application/vnd.github+json")
+        .call()
+        .ok()?
+        .body_mut()
+        .read_to_string()
+        .ok()?;
+    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
+    val.get("tag_name")
+        .and_then(|v| v.as_str())
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Silently refresh our managed `%APPDATA%\OurWallpaper\bin\yt-dlp.exe` once per session if it is
+/// older than 14 days (or when `force_check` is triggered after a YouTube extraction failure),
+/// preventing stale extractors from hiding 4K/2K formats or throttling downloads to ~0.4 MB/s.
+fn maybe_refresh_stale_managed_yt_dlp(
+    managed_path: &Path,
+    force_check: bool,
+    cancel: &AtomicBool,
+) -> bool {
+    let local = local_yt_dlp_path();
+    if !managed_path.eq_ignore_ascii_case(&local) {
+        return false;
+    }
+    if cancel.load(Ordering::Relaxed) {
+        return false;
+    }
+    if !force_check {
+        let is_stale = std::fs::metadata(managed_path)
+            .and_then(|m| m.modified())
+            .ok()
+            .and_then(|mt| mt.elapsed().ok())
+            .is_some_and(|age| age >= YT_DLP_STALE_MAX_AGE);
+        if !is_stale {
+            return false;
+        }
+    }
+    if YT_DLP_REFRESH_ATTEMPTED.swap(true, Ordering::SeqCst) {
+        return false;
+    }
+    let Some(latest_tag) = fetch_latest_yt_dlp_tag() else {
+        return false;
+    };
+    let current_ver = read_yt_dlp_version(managed_path).unwrap_or_default();
+    if !current_ver.is_empty() && current_ver == latest_tag {
+        return false;
+    }
+    log::info!(
+        "Updating managed video engine {} -> {}...",
+        if current_ver.is_empty() {
+            "unknown"
+        } else {
+            &current_ver
+        },
+        latest_tag
+    );
+    let mut noop = |_: Option<f32>, _: String| {};
+    matches!(download_managed_yt_dlp(cancel, &mut noop), Ok(BackendOutcome::Ready(_)))
+}
+
+trait PathEqIgnoreCase {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
+}
+impl PathEqIgnoreCase for Path {
+    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
+        self.to_string_lossy()
+            .eq_ignore_ascii_case(&other.to_string_lossy())
+    }
+}
+
 fn ensure_video_backend<F>(cancel: &AtomicBool, on_progress: &mut F) -> Result<BackendOutcome>
 where
     F: FnMut(Option<f32>, String),
@@ -1185,9 +1475,17 @@ where
 
     if let Some(existing) = find_existing_yt_dlp() {
         log::info!("Located existing video engine at {}", existing.display());
+        let _ = maybe_refresh_stale_managed_yt_dlp(&existing, false, cancel);
         return Ok(BackendOutcome::Ready(existing));
     }
 
+    download_managed_yt_dlp(cancel, on_progress)
+}
+
+fn download_managed_yt_dlp<F>(cancel: &AtomicBool, on_progress: &mut F) -> Result<BackendOutcome>
+where
+    F: FnMut(Option<f32>, String),
+{
     let dest_dir = bin_dir();
     std::fs::create_dir_all(&dest_dir)
         .with_context(|| format!("Failed to create {}", dest_dir.display()))?;
@@ -1532,75 +1830,123 @@ where
         "Checking available qualities...".to_string(),
     ));
 
-    let mut child_guard = ChildKillGuard::new(
-        Command::new(&engine_path)
-            .args(["-J", "--no-playlist", "--no-warnings", &url])
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .context("Failed to start video quality check")?,
-    );
+    let run_probe_once = |bin_path: &Path| -> Result<Result<String, String>> {
+        let mut cmd_args: Vec<String> = vec![
+            "-J".to_string(),
+            "--no-playlist".to_string(),
+            "--no-warnings".to_string(),
+        ];
+        cmd_args.extend(detect_js_runtime_args().iter().cloned());
+        cmd_args.push(url.clone());
 
-    let stdout = child_guard.as_mut().and_then(|c| c.stdout.take());
-    let stderr = child_guard.as_mut().and_then(|c| c.stderr.take());
+        let mut child_guard = ChildKillGuard::new(
+            Command::new(bin_path)
+                .args(&cmd_args)
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .creation_flags(CREATE_NO_WINDOW)
+                .spawn()
+                .context("Failed to start video quality check")?,
+        );
 
-    let stdout_handle = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut out) = stdout {
-            let _ = out.read_to_string(&mut s);
-        }
-        s
-    });
-    let stderr_handle = std::thread::spawn(move || {
-        let mut s = String::new();
-        if let Some(mut err) = stderr {
-            let _ = err.read_to_string(&mut s);
-        }
-        s
-    });
+        let stdout = child_guard.as_mut().and_then(|c| c.stdout.take());
+        let stderr = child_guard.as_mut().and_then(|c| c.stderr.take());
 
-    let start = Instant::now();
-    let exit_status = loop {
-        if cancel.load(Ordering::Relaxed) {
-            child_guard.kill_now();
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            on_update(ProbeUpdate::Cancelled);
-            return Ok(());
-        }
-        if start.elapsed() >= PROBE_TIMEOUT {
-            child_guard.kill_now();
-            let _ = stdout_handle.join();
-            let _ = stderr_handle.join();
-            bail!("Timed out while checking video qualities (20s). Check the link and try again.");
-        }
-        let Some(child) = child_guard.as_mut() else {
-            bail!("Video quality check ended unexpectedly.");
-        };
-        match child.try_wait()? {
-            Some(status) => {
-                child_guard.disarm();
-                break status;
+        let stdout_handle = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut out) = stdout {
+                let _ = out.read_to_string(&mut s);
             }
-            None => std::thread::sleep(Duration::from_millis(50)),
+            s
+        });
+        let stderr_handle = std::thread::spawn(move || {
+            let mut s = String::new();
+            if let Some(mut err) = stderr {
+                let _ = err.read_to_string(&mut s);
+            }
+            s
+        });
+
+        let start = Instant::now();
+        let exit_status = loop {
+            if cancel.load(Ordering::Relaxed) {
+                child_guard.kill_now();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                return Ok(Err("__CANCELLED__".to_string()));
+            }
+            if start.elapsed() >= PROBE_TIMEOUT {
+                child_guard.kill_now();
+                let _ = stdout_handle.join();
+                let _ = stderr_handle.join();
+                bail!(
+                    "Timed out while checking video qualities (20s). Check the link and try again."
+                );
+            }
+            let Some(child) = child_guard.as_mut() else {
+                bail!("Video quality check ended unexpectedly.");
+            };
+            match child.try_wait()? {
+                Some(status) => {
+                    child_guard.disarm();
+                    break status;
+                }
+                None => std::thread::sleep(Duration::from_millis(50)),
+            }
+        };
+
+        let json_text = stdout_handle.join().unwrap_or_default();
+        let err_text = stderr_handle.join().unwrap_or_default();
+        if exit_status.success() {
+            Ok(Ok(json_text))
+        } else {
+            Ok(Err(err_text))
         }
     };
 
-    let json_text = stdout_handle.join().unwrap_or_default();
-    let err_text = stderr_handle.join().unwrap_or_default();
-
-    if !exit_status.success() {
-        log::warn!("Video quality check stderr for '{url}': {err_text}");
-        bail!(
-            "{}",
-            friendly_video_engine_error(
-                &err_text,
-                "Could not read video qualities. Verify the link is public and valid."
-            )
-        );
-    }
+    let json_text = match run_probe_once(&engine_path)? {
+        Ok(text) => text,
+        Err(ref e) if e == "__CANCELLED__" => {
+            on_update(ProbeUpdate::Cancelled);
+            return Ok(());
+        }
+        Err(err_text) => {
+            // If YouTube broke an older managed yt-dlp build, silently refresh once & retry!
+            let updated = maybe_refresh_stale_managed_yt_dlp(&engine_path, true, &cancel);
+            if updated && !cancel.load(Ordering::Relaxed) {
+                on_update(ProbeUpdate::Status(
+                    "Refreshing video engine & retrying...".to_string(),
+                ));
+                match run_probe_once(&engine_path)? {
+                    Ok(text) => text,
+                    Err(ref e) if e == "__CANCELLED__" => {
+                        on_update(ProbeUpdate::Cancelled);
+                        return Ok(());
+                    }
+                    Err(err2) => {
+                        log::warn!("Video quality check stderr after refresh for '{url}': {err2}");
+                        bail!(
+                            "{}",
+                            friendly_video_engine_error(
+                                &err2,
+                                "Could not read video qualities. Verify the link is public and valid."
+                            )
+                        );
+                    }
+                }
+            } else {
+                log::warn!("Video quality check stderr for '{url}': {err_text}");
+                bail!(
+                    "{}",
+                    friendly_video_engine_error(
+                        &err_text,
+                        "Could not read video qualities. Verify the link is public and valid."
+                    )
+                );
+            }
+        }
+    };
 
     let info = parse_video_metadata_json(&url, &json_text)?;
     on_update(ProbeUpdate::Ready(Box::new(info)));
@@ -1883,7 +2229,7 @@ pub(crate) fn try_remux_or_transcode_with_ffmpeg(
             "-preset",
             "veryfast",
             "-crf",
-            "20",
+            "18",
             "-pix_fmt",
             "yuv420p",
             "-movflags",
@@ -2214,7 +2560,17 @@ where
     };
 
     let primary_sel = build_format_selector(tier.height(), max_fps);
-    let mut selectors = vec![(primary_sel, None)];
+    let mut selectors: Vec<(String, Option<String>)> = Vec::new();
+    // If Inspect Link already resolved the exact highest-bitrate format ID (e.g. `313` 4K VP9),
+    // target that exact stream first (critical for `--download-sections` clips & WYSIWYG size match).
+    if let Some(stream) = resolved_stream
+        && !stream.format_id.is_empty()
+    {
+        selectors.push((stream.format_id.clone(), None));
+        selectors.push((primary_sel, Some("hq".to_string())));
+    } else {
+        selectors.push((primary_sel, None));
+    }
     for (idx, fb) in build_fallback_format_selectors(tier.height(), max_fps)
         .into_iter()
         .enumerate()
@@ -4322,17 +4678,100 @@ mod tests {
     #[test]
     fn builds_dynamic_format_selectors_for_hd_vertical_and_4k() {
         let f1080 = build_format_selector(1080, 60);
-        assert!(f1080.contains(
-            "bestvideo[height>=900][height<=1080][width>=900][fps<=61][ext=mp4][vcodec^=avc1]"
-        ));
-        assert!(f1080.contains("best[width>=900][width<=1080][height>=900][fps<=61][ext=mp4]"));
+        assert!(f1080.contains("bestvideo[height>=900][height<=1080][fps<=61][protocol=https]"));
+        assert!(f1080.contains("bestvideo[width>=1800][height<=1080][fps<=61][protocol=https]"));
         assert!(f1080.contains("best[ext=mp4]/best"));
 
         let f4k = build_format_selector(2160, 60);
-        assert!(
-            f4k.contains("bestvideo[height>=1800][height<=2160][width>=1800][fps<=61][vcodec^=vp9]")
+        assert!(f4k.contains("bestvideo[height>=1800][height<=2160][fps<=61][vcodec^=vp9][protocol=https]"));
+        assert!(f4k.contains("bestvideo[width>=3600][height<=2160][fps<=61][vcodec^=vp9][protocol=https]"));
+        assert!(f4k.contains("bestvideo[width>=3600][height<=2160][fps<=61][protocol=https]"));
+    }
+
+    #[test]
+    fn classifies_cinemascope_ultrawide_and_vertical_4k_2k_tiers_accurately() {
+        // Real YouTube 4K & 2K cinemascope / ultrawide uploads (e.g. Thv-D1eMBsI 3780x1574, 2.39:1 3840x1608)
+        assert_eq!(classify_video_tier(3840, 2160), Some(QualityTier::P2160));
+        assert_eq!(classify_video_tier(3780, 1574), Some(QualityTier::P2160));
+        assert_eq!(classify_video_tier(3840, 1608), Some(QualityTier::P2160));
+        assert_eq!(classify_video_tier(2560, 1440), Some(QualityTier::P1440));
+        assert_eq!(classify_video_tier(2560, 1066), Some(QualityTier::P1440));
+        assert_eq!(classify_video_tier(2560, 1080), Some(QualityTier::P1440));
+        assert_eq!(classify_video_tier(1920, 1080), Some(QualityTier::P1080));
+        assert_eq!(classify_video_tier(1920, 800), Some(QualityTier::P1080));
+        assert_eq!(classify_video_tier(1280, 720), Some(QualityTier::P720));
+        assert_eq!(classify_video_tier(854, 480), Some(QualityTier::P480));
+        // Vertical 9:16 Reels / Shorts / TikTok
+        assert_eq!(classify_video_tier(1080, 1920), Some(QualityTier::P1080));
+        assert_eq!(classify_video_tier(2160, 3840), Some(QualityTier::P2160));
+    }
+
+    #[test]
+    fn ranks_highest_real_bitrate_vp9_and_av1_across_all_tiers_and_avoids_inflated_m3u8() {
+        // Real-world wODFuP0rx-U + cinemascope matrix: VP9/AV1 4K & 2K must unlock, direct HTTPS
+        // highest real VBR must defeat inflated HLS m3u8 & blurry low-bitrate streams, and
+        // high-bitrate 1080p VP9 must beat low-bitrate 760 kbps H.264!
+        let sample = r#"{
+            "id": "wODFuP0rx-U",
+            "title": "Amazing Shots of MINDHUNTER",
+            "duration": 224,
+            "formats": [
+                {"format_id": "137", "vcodec": "avc1.640028", "acodec": "none", "ext": "mp4", "protocol": "https", "width": 1920, "height": 1080, "fps": 24, "vbr": 761.8, "filesize": 21301855, "url": "https://rr1.googlevideo.com/137"},
+                {"format_id": "248", "vcodec": "vp9", "acodec": "none", "ext": "webm", "protocol": "https", "width": 1920, "height": 1080, "fps": 24, "vbr": 4200.0, "filesize": 117600000, "url": "https://rr1.googlevideo.com/248"},
+                {"format_id": "271", "vcodec": "vp9", "acodec": "none", "ext": "webm", "protocol": "https", "width": 2560, "height": 1080, "fps": 24, "vbr": 2983.0, "filesize": 37397867, "url": "https://rr1.googlevideo.com/271"},
+                {"format_id": "400", "vcodec": "av01.0.12M.08", "acodec": "none", "ext": "mp4", "protocol": "https", "width": 2560, "height": 1080, "fps": 24, "vbr": 640.0, "filesize": 17884857, "url": "https://rr1.googlevideo.com/400"},
+                {"format_id": "625", "vcodec": "vp09.00.50.08", "acodec": "none", "ext": "mp4", "protocol": "m3u8_native", "width": 3840, "height": 1608, "fps": 24, "vbr": 22566.0, "url": "https://manifest.googlevideo.com/625.m3u8"},
+                {"format_id": "313", "vcodec": "vp9", "acodec": "none", "ext": "webm", "protocol": "https", "width": 3840, "height": 1608, "fps": 24, "vbr": 4273.9, "filesize": 119499185, "url": "https://rr1.googlevideo.com/313"},
+                {"format_id": "401", "vcodec": "av01.0.12M.08", "acodec": "none", "ext": "mp4", "protocol": "https", "width": 3840, "height": 1608, "fps": 24, "vbr": 1243.5, "filesize": 34768252, "url": "https://rr1.googlevideo.com/401"}
+            ]
+        }"#;
+        let info = parse_video_metadata_json("https://www.youtube.com/watch?v=wODFuP0rx-U", sample)
+            .expect("parse real YouTube JSON");
+        assert!(info.tier_info(QualityTier::P2160).available, "4K cinemascope must unlock");
+        assert!(info.tier_info(QualityTier::P1440).available, "2K ultrawide must unlock");
+
+        // 4K must pick direct HTTPS VP9 `313` (119.5 MB, 4274k) over AV1 `401` (34.8 MB) and HLS `625`
+        let st4k = info
+            .resolved_yt_stream_for(QualityTier::P2160, 30)
+            .expect("resolved 4K stream");
+        assert_eq!(st4k.format_id, "313");
+        assert_eq!(st4k.filesize, 119_499_185);
+        assert!(st4k.is_direct_range_eligible);
+        assert!(st4k.bitrate_kbps >= 4200);
+
+        // 2K must pick VP9 `271` (2983k) over lower-bitrate AV1 `400` (640k)
+        let st2k = info
+            .resolved_yt_stream_for(QualityTier::P1440, 30)
+            .expect("resolved 2K stream");
+        assert_eq!(st2k.format_id, "271");
+
+        // 1080p must pick crisp 4200k VP9 `248` over blurry 762k H.264 `137`!
+        let st1080 = info
+            .resolved_yt_stream_for(QualityTier::P1080, 30)
+            .expect("resolved 1080p stream");
+        assert_eq!(st1080.format_id, "248");
+        assert_eq!(st1080.filesize, 117_600_000);
+
+        // AV1-only 4K video must still unlock 4K cleanly
+        let av1_only = r#"{
+            "id": "av1only4k",
+            "title": "AV1 Only 4K Cinema",
+            "duration": 60,
+            "formats": [
+                {"format_id": "401", "vcodec": "av01.0.12M.08", "acodec": "none", "ext": "mp4", "protocol": "https", "width": 3780, "height": 1574, "fps": 60, "vbr": 8500.0, "filesize": 63750000, "url": "https://rr1.googlevideo.com/av1_4k"}
+            ]
+        }"#;
+        let info_av1 = parse_video_metadata_json("https://www.youtube.com/watch?v=av1only4k", av1_only)
+            .expect("parse AV1-only 4K");
+        assert!(info_av1.tier_info(QualityTier::P2160).available);
+        assert!(info_av1.tier_info(QualityTier::P2160).has_60fps);
+        assert_eq!(
+            info_av1
+                .resolved_yt_stream_for(QualityTier::P2160, 60)
+                .unwrap()
+                .format_id,
+            "401"
         );
-        assert!(f4k.contains("bestvideo[height>=1800][height<=2160][width>=1800][ext=mp4]"));
     }
 
     #[test]
@@ -4872,5 +5311,149 @@ mod tests {
         assert!(!title.is_empty());
         assert!(cands.iter().any(|c| c.url.contains("/dl/4k/9999/")));
         assert!(cands.iter().any(|c| c.url == "https://cdn.example.com/hero_4k.mp4"));
+    }
+
+    /// Live YouTube 4K/2K probe, 8x Range download, and Media Foundation NV12 + ffprobe verification
+    /// against `wODFuP0rx-U` (standard 4K 3840x2160) & `Thv-D1eMBsI` (cinemascope 4K 3780x1574).
+    /// Run explicitly via: `cargo test live_youtube_mindhunter_4k_probe_and_download -- --ignored --nocapture`
+    #[test]
+    #[ignore]
+    fn live_youtube_mindhunter_4k_probe_and_download() {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let url_mh = "https://www.youtube.com/watch?v=wODFuP0rx-U";
+        let mut probed_mh: Option<VideoProbeInfo> = None;
+        probe_video_qualities(url_mh, Arc::clone(&cancel), |upd| {
+            if let ProbeUpdate::Ready(info) = upd {
+                probed_mh = Some(*info);
+            }
+        })
+        .expect("probe wODFuP0rx-U");
+        let info_mh = probed_mh.expect("VideoProbeInfo for wODFuP0rx-U");
+        println!(
+            "[PROBE wODFuP0rx-U] title='{}' | dur={:?}s",
+            info_mh.title, info_mh.duration_secs
+        );
+        for t in info_mh.tiers {
+            let st = info_mh.resolved_yt_stream_for(t.tier, 30);
+            println!(
+                "  tier={:<5} avail={} 60fps={} sz30={:.1}MB fmt={:?} vcodec={:?} vbr={}k",
+                t.tier.label(),
+                t.available,
+                t.has_60fps,
+                t.size_30fps_bytes as f64 / (1024.0 * 1024.0),
+                st.map(|s| s.format_id.as_str()),
+                st.map(|s| s.vcodec.as_str()),
+                st.map(|s| s.bitrate_kbps).unwrap_or(0)
+            );
+        }
+        assert!(info_mh.tier_info(QualityTier::P2160).available, "4K must be unlocked on wODFuP0rx-U");
+        assert!(info_mh.tier_info(QualityTier::P1440).available, "2K must be unlocked on wODFuP0rx-U");
+        let st4k = info_mh
+            .resolved_yt_stream_for(QualityTier::P2160, 30)
+            .expect("4K resolved stream on wODFuP0rx-U");
+        assert!(
+            st4k.filesize > 50 * 1024 * 1024,
+            "Expected high-bitrate 4K > 50 MB, got {} bytes",
+            st4k.filesize
+        );
+
+        // Also verify cinemascope 4K (3780x1574) on Thv-D1eMBsI unlocks 4K & 2K
+        let url_gz = "https://www.youtube.com/watch?v=Thv-D1eMBsI";
+        let mut probed_gz: Option<VideoProbeInfo> = None;
+        probe_video_qualities(url_gz, Arc::clone(&cancel), |upd| {
+            if let ProbeUpdate::Ready(info) = upd {
+                probed_gz = Some(*info);
+            }
+        })
+        .expect("probe Thv-D1eMBsI");
+        let info_gz = probed_gz.expect("VideoProbeInfo for Thv-D1eMBsI");
+        let gz4k = info_gz
+            .resolved_yt_stream_for(QualityTier::P2160, 30)
+            .expect("4K stream on Thv-D1eMBsI");
+        println!(
+            "[PROBE Thv-D1eMBsI] title='{}' | 4K avail={} ({:.1} MB, fmt={}, {}k) | 2K avail={}",
+            info_gz.title,
+            info_gz.tier_info(QualityTier::P2160).available,
+            gz4k.filesize as f64 / (1024.0 * 1024.0),
+            gz4k.format_id,
+            gz4k.bitrate_kbps,
+            info_gz.tier_info(QualityTier::P1440).available,
+        );
+        assert!(info_gz.tier_info(QualityTier::P2160).available);
+        assert!(info_gz.tier_info(QualityTier::P1440).available);
+
+        // Download full 4K wODFuP0rx-U via our 8x Range accelerator & verify Media Foundation + ffprobe
+        let tmp_dir = std::env::temp_dir().join(format!(
+            "ourwallpaper_yt_wODFuP0rx_live_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        std::fs::create_dir_all(&tmp_dir).expect("create temp dir");
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+        let _guard = Cleanup(tmp_dir.clone());
+
+        let t0 = Instant::now();
+        let mut completed: Option<DownloadedVideo> = None;
+        download_youtube_wallpaper_with_options(
+            url_mh,
+            &tmp_dir,
+            Some(&info_mh.title),
+            QualityTier::P2160,
+            30,
+            None,
+            0,
+            None,
+            Some(st4k),
+            Arc::clone(&cancel),
+            |upd| {
+                if let DownloadUpdate::Completed(dv) = upd {
+                    completed = Some(dv);
+                }
+            },
+        )
+        .expect("4K download wODFuP0rx-U");
+        let elapsed = t0.elapsed().as_secs_f64().max(0.05);
+        let dv = completed.expect("Completed event for wODFuP0rx-U 4K");
+        let specs = probe_video_specs(&dv.path.to_string_lossy()).expect("MF probe 4K");
+        let mb = specs.file_size_bytes as f64 / (1024.0 * 1024.0);
+        let speed_mbs = mb / elapsed;
+        println!(
+            "[LIVE 4K DOWNLOAD] file='{}' | {:.2} MB in {:.2}s ({:.1} MB/s) | {}x{} @ {} FPS | {:.2} Mbps | decoder={}",
+            dv.path.display(),
+            mb,
+            elapsed,
+            speed_mbs,
+            specs.width,
+            specs.height,
+            specs.fps,
+            specs.bitrate_mbps,
+            specs.decoder_desc
+        );
+        if let Ok(out) = Command::new("ffprobe")
+            .args([
+                "-v",
+                "error",
+                "-select_streams",
+                "v:0",
+                "-show_entries",
+                "stream=codec_name,width,height,r_frame_rate",
+                "-show_entries",
+                "format=duration,bit_rate,size",
+                "-of",
+                "compact=p=0:nk=0",
+                &dv.path.to_string_lossy(),
+            ])
+            .output()
+        {
+            println!("[FFPROBE] {}", String::from_utf8_lossy(&out.stdout).trim());
+        }
+        assert!(specs.width >= 3840, "expected 3840w 4K, got {}x{}", specs.width, specs.height);
+        assert!(mb > 80.0, "expected high-bitrate 4K > 80 MB, got {mb:.1} MB");
+        assert!(speed_mbs > 2.0, "expected fast accelerated speed > 2 MB/s (not 0.4 MB/s), got {speed_mbs:.2} MB/s");
     }
 }
