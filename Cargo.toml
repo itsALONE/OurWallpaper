@@ -1,6 +1,6 @@
 [package]
 name = "ourwallpaper"
-version = "1.0.2"
+version = "1.0.3"
 edition = "2024"
 description = "Ultra-lightweight open-source Windows live wallpaper engine written in pure Rust & wgpu"
 license = "MIT"

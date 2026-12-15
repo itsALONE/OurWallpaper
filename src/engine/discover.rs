@@ -1579,10 +1579,29 @@ mod tests {
         assert!(only_4k.len() >= 65);
         assert!(only_4k.len() < all_hd.len());
 
-        // Stale remote catalog (v1) must never downgrade a newer embedded catalog (v2),
+        // Movies & TV must never contain off-theme nature/travel/architecture filler
+        let movies_filler = [
+            "desert", "canyon", "cathedral", "fortress", "helicopter", "temple", "citadel",
+            "fireplace", "campfire", "volcano",
+        ];
+        for it in items
+            .iter()
+            .filter(|i| DiscoverCategory::MoviesTv.matches_category_label(&i.category))
+        {
+            let tl = it.title.to_lowercase();
+            for bad in movies_filler {
+                assert!(
+                    !tl.contains(bad),
+                    "Off-theme filler keyword '{bad}' found in Movies & TV item '{}'",
+                    it.title
+                );
+            }
+        }
+
+        // Stale remote catalog (v3) must never downgrade a newer embedded catalog (v4),
         // while remote >= embedded upgrades cleanly.
         let (emb_ver, emb_items) = parse_catalog_document(EMBEDDED_CATALOG_JSON).unwrap();
-        assert!(emb_ver >= 3);
+        assert!(emb_ver >= 4);
         let (used_old, chosen_old) = select_preferred_catalog(
             Some((emb_ver - 1, vec![emb_items[0].clone()])),
             (emb_ver, emb_items.clone()),
