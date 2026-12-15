@@ -1,20 +1,27 @@
-//! Reproducible 4x4 supersampled (16 samples/pixel) brand asset generator for OurWallpaper.
+//! Reproducible brand asset pipeline for OurWallpaper.
 //!
 //! Run with: `cargo run --release --example generate_brand_assets`
 //!
+//! If `assets/icon_custom.png` or `assets/icon_custom.png.png` exists, it ingests that
+//! official logo artwork using border-seeded exterior flood-fill (preserving 100% solid
+//! opaque inner white geometry), edge de-fringing, tight trim + 4.5% Windows 11 margin,
+//! and 16-bit premultiplied-alpha Lanczos3 resampling. Otherwise it loads the already-
+//! exported `assets/icon_1024.png` master to regenerate derived icon sizes & banner assets.
+//!
 //! Produces:
-//! - `assets/icon_1024.png` (master high-resolution flagship emblem)
-//! - `assets/icon_128.png`  (compact embedded PNG for Control Panel window & Left Sidebar badge)
-//! - `assets/icon_32.png`   (compact embedded PNG tuned for Windows 11 dark & light system tray)
+//! - `assets/icon_1024.png` (1024x1024 transparent RGBA master)
+//! - `assets/icon_128.png`  (128x128 embedded PNG for Control Panel titlebar/taskbar & Sidebar)
+//! - `assets/icon_32.png`   (32x32 embedded PNG for Windows 11 dark & light system tray)
 //! - `assets/icon.ico`      (7-size PNG-compressed Windows ICO: 16, 24, 32, 48, 64, 128, 256)
-//! - `assets/banner_bg.png` (1280x640 studio nebula canvas with composited emblem for `scripts/compose_banner.ps1`)
-//! - `target/icon_contact_sheet.png` (visual QA sheet across 256/128/64/32/24/16px on dark & light taskbars)
+//! - `target/banner_bg.png` (1280x640 studio backdrop with composited emblem for `scripts/compose_banner.ps1`)
+//! - `target/icon_contact_sheet.png` (QA sheet across 256..16px on dark & light taskbars)
 
 use image::imageops::FilterType;
-use image::{ImageEncoder, Rgba, RgbaImage};
+use image::{ImageBuffer, ImageEncoder, Rgba, RgbaImage};
+use std::collections::VecDeque;
 use std::fs::{self, File};
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 #[inline]
 fn clamp01(v: f32) -> f32 {
@@ -41,365 +48,281 @@ fn lerp3(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-/// Signed distance to a rounded box centered at `(cx, cy)` with half-extents `(hx, hy)` and corner radius `r`.
+/// Returns `true` if a pixel reachable from the outer image border belongs to the exterior
+/// background (either transparent/faint AI-cutout dust OR solid/near-white exterior paper).
+/// Strictly rejects saturated blue foreground pixels so BFS never crosses into the icon interior.
 #[inline]
-fn sd_rounded_box(px: f32, py: f32, cx: f32, cy: f32, hx: f32, hy: f32, r: f32) -> f32 {
-    let qx = (px - cx).abs() - (hx - r);
-    let qy = (py - cy).abs() - (hy - r);
-    qx.max(0.0).hypot(qy.max(0.0)) + qx.max(qy).min(0.0) - r
+fn is_exterior_background_pixel(p: Rgba<u8>) -> bool {
+    let [r, g, b, a] = p.0;
+    if a <= 48 {
+        return true;
+    }
+    let max_c = r.max(g).max(b);
+    let min_c = r.min(g).min(b);
+    let chroma = max_c - min_c;
+    // Near-white low-chroma exterior background (never reached inside the closed blue perimeter)
+    r >= 225 && g >= 225 && b >= 225 && chroma <= 26
 }
 
-/// Signed distance to a smooth Apple/Linear-style superellipse squircle (n = 4.6).
-#[inline]
-fn sd_squircle(px: f32, py: f32, half_size: f32, power: f32) -> f32 {
-    let ax = (px.abs() / half_size).max(1e-6);
-    let ay = (py.abs() / half_size).max(1e-6);
-    let lp = (ax.powf(power) + ay.powf(power)).powf(1.0 / power);
-    (lp - 1.0) * half_size
-}
-
-/// Signed distance to an arbitrary triangle `(a, b, c)` (negative inside).
-#[inline]
-fn sd_triangle(p: [f32; 2], a: [f32; 2], b: [f32; 2], c: [f32; 2]) -> f32 {
-    let e0 = [b[0] - a[0], b[1] - a[1]];
-    let e1 = [c[0] - b[0], c[1] - b[1]];
-    let e2 = [a[0] - c[0], a[1] - c[1]];
-    let v0 = [p[0] - a[0], p[1] - a[1]];
-    let v1 = [p[0] - b[0], p[1] - b[1]];
-    let v2 = [p[0] - c[0], p[1] - c[1]];
-
-    let dot = |u: [f32; 2], v: [f32; 2]| u[0] * v[0] + u[1] * v[1];
-    let cross = |u: [f32; 2], v: [f32; 2]| u[0] * v[1] - u[1] * v[0];
-
-    let t0 = clamp01(dot(v0, e0) / dot(e0, e0));
-    let t1 = clamp01(dot(v1, e1) / dot(e1, e1));
-    let t2 = clamp01(dot(v2, e2) / dot(e2, e2));
-
-    let pq0 = [v0[0] - e0[0] * t0, v0[1] - e0[1] * t0];
-    let pq1 = [v1[0] - e1[0] * t1, v1[1] - e1[1] * t1];
-    let pq2 = [v2[0] - e2[0] * t2, v2[1] - e2[1] * t2];
-
-    let s = cross(e0, e2).signum();
-    let d0 = dot(pq0, pq0);
-    let d1 = dot(pq1, pq1);
-    let d2 = dot(pq2, pq2);
-    let min_d = d0.min(d1).min(d2);
-
-    let s0 = s * cross(v0, e0);
-    let s1 = s * cross(v1, e1);
-    let s2 = s * cross(v2, e2);
-    let min_s = s0.min(s1).min(s2);
-
-    -min_d.sqrt() * min_s.signum()
-}
-
-/// Evaluate one supersampled point `(x, y)` in normalized `[-1, 1] x [-1, 1]` icon coordinates.
-/// Returns premultiplied-ready linear-ish `[r, g, b, a]` in `0.0..=1.0`.
-fn eval_icon_sample(x: f32, y: f32, aa: f32) -> [f32; 4] {
-    // Palette matching OurWallpaper Studio UI
-    let cyan = [56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0]; // #38BDF8
-    let indigo = [99.0 / 255.0, 102.0 / 255.0, 241.0 / 255.0]; // #6366F1
-    let violet = [168.0 / 255.0, 85.0 / 255.0, 247.0 / 255.0]; // #A855F7
-    let ice = [224.0 / 255.0, 246.0 / 255.0, 1.0];
-
-    // 1. Outer Obsidian Squircle Container
-    let squircle_d = sd_squircle(x, y, 0.92, 4.8);
-    let outer_alpha = 1.0 - smoothstep(-aa, aa, squircle_d);
-    if outer_alpha <= 0.0005 {
-        return [0.0; 4];
+/// Premultiplied-alpha 16-bit Lanczos3 resampling: guarantees zero dark/white edge haloing
+/// when downscaling transparent icons to any target dimension.
+fn resize_premultiplied_lanczos3(src: &RgbaImage, dst_w: u32, dst_h: u32) -> RgbaImage {
+    let (sw, sh) = src.dimensions();
+    let mut pm: ImageBuffer<Rgba<u16>, Vec<u16>> = ImageBuffer::new(sw, sh);
+    for (x, y, p) in src.enumerate_pixels() {
+        let a = p[3] as f32 / 255.0;
+        let r = ((p[0] as f32 / 255.0) * a * 65535.0).round() as u16;
+        let g = ((p[1] as f32 / 255.0) * a * 65535.0).round() as u16;
+        let b = ((p[2] as f32 / 255.0) * a * 65535.0).round() as u16;
+        let a16 = (a * 65535.0).round() as u16;
+        pm.put_pixel(x, y, Rgba([r, g, b, a16]));
     }
 
-    // Deep obsidian base with subtle radial top-center elevation gradient (#0B101B -> #131B2E)
-    let rad_top = ((x * 0.85).hypot(y + 0.42) / 1.45).clamp(0.0, 1.0);
-    let mut col = lerp3(
-        [22.0 / 255.0, 31.0 / 255.0, 52.0 / 255.0],
-        [9.0 / 255.0, 13.0 / 255.0, 23.0 / 255.0],
-        rad_top.powf(0.9),
-    );
-
-    // Subtle ambient cyan/indigo halo inside the obsidian squircle behind the display portal
-    let halo_c = (-(x + 0.25).powi(2) * 2.2 - (y - 0.02).powi(2) * 2.6).exp();
-    let halo_i = (-(x - 0.28).powi(2) * 2.0 - (y + 0.14).powi(2) * 2.4).exp();
-    col[0] += cyan[0] * halo_c * 0.18 + indigo[0] * halo_i * 0.18;
-    col[1] += cyan[1] * halo_c * 0.18 + indigo[1] * halo_i * 0.18;
-    col[2] += cyan[2] * halo_c * 0.20 + indigo[2] * halo_i * 0.22;
-
-    // 2. Back 3D Layered Depth Portal Card (elevated behind the primary widescreen monitor)
-    let back_d = sd_rounded_box(x, y, 0.0, -0.22, 0.56, 0.34, 0.12);
-    let back_mask = 1.0 - smoothstep(-aa, aa, back_d);
-    if back_mask > 0.0 {
-        let bt = clamp01((x + 0.56) / 1.12);
-        let back_tint = lerp3(indigo, violet, bt);
-        let back_fill = lerp3(
-            [18.0 / 255.0, 24.0 / 255.0, 44.0 / 255.0],
-            back_tint,
-            0.30,
-        );
-        // Specular top edge highlight on the back 3D layer
-        let back_edge = (1.0 - smoothstep(0.0, 0.032, back_d.abs()))
-            * smoothstep(-0.15, -0.56, y);
-        let bcol = [
-            back_fill[0] + back_tint[0] * back_edge * 0.65,
-            back_fill[1] + back_tint[1] * back_edge * 0.65,
-            back_fill[2] + back_tint[2] * back_edge * 0.72,
-        ];
-        col = lerp3(col, bcol, back_mask * 0.92);
-    }
-
-    // Soft drop shadow cast by primary widescreen display onto the obsidian backdrop
-    let shadow_d = sd_rounded_box(x, y, 0.0, 0.04, 0.72, 0.45, 0.14);
-    let shadow = (1.0 - smoothstep(-0.04, 0.14, shadow_d)) * 0.46;
-    col[0] *= 1.0 - shadow;
-    col[1] *= 1.0 - shadow;
-    col[2] *= 1.0 - shadow;
-
-    // 3. Sleek Floating Horizon / Monitor Stand Glow Bar underneath the display
-    let stand_d = sd_rounded_box(x, y, 0.0, 0.59, 0.27, 0.038, 0.036);
-    let stand_mask = 1.0 - smoothstep(-aa, aa, stand_d);
-    let stand_glow = (-((y - 0.59) / 0.095).powi(2) - (x / 0.42).powi(2)).exp();
-    let st = clamp01((x + 0.30) / 0.60);
-    let stand_col = lerp3(cyan, indigo, st);
-    col[0] += stand_col[0] * stand_glow * 0.32;
-    col[1] += stand_col[1] * stand_glow * 0.32;
-    col[2] += stand_col[2] * stand_glow * 0.35;
-    if stand_mask > 0.0 {
-        let bar_bright = lerp3(stand_col, [1.0, 1.0, 1.0], 0.35);
-        col = lerp3(col, bar_bright, stand_mask * 0.95);
-    }
-
-    // 4. Primary Widescreen 3D Display Portal Frame
-    let frame_d = sd_rounded_box(x, y, 0.0, -0.02, 0.72, 0.46, 0.13);
-    let frame_mask = 1.0 - smoothstep(-aa, aa, frame_d);
-    if frame_mask > 0.0 {
-        let screen_d = sd_rounded_box(x, y, 0.0, -0.02, 0.655, 0.395, 0.09);
-        let screen_mask = 1.0 - smoothstep(-aa, aa, screen_d);
-
-        // Bezel metallic cyan->indigo->violet gradient
-        let fx = clamp01((x + 0.72) / 1.44);
-        let fy = clamp01((y + 0.48) / 0.92);
-        let bezel_accent = if fx < 0.55 {
-            lerp3(cyan, indigo, fx / 0.55)
+    let resized_pm = image::imageops::resize(&pm, dst_w, dst_h, FilterType::Lanczos3);
+    let mut out = RgbaImage::new(dst_w, dst_h);
+    for (x, y, p) in resized_pm.enumerate_pixels() {
+        let a = p[3] as f32 / 65535.0;
+        if a <= 0.002 {
+            out.put_pixel(x, y, Rgba([0, 0, 0, 0]));
         } else {
-            lerp3(indigo, violet, (fx - 0.55) / 0.45)
-        };
-        let top_sheen = (1.0 - fy).powf(1.8) * 0.55 + 0.45;
-        let bezel_col = lerp3(
-            [18.0 / 255.0, 26.0 / 255.0, 44.0 / 255.0],
-            bezel_accent,
-            0.78 * top_sheen,
-        );
-
-        // Interior Live Wallpaper Canvas: Deep Space + Glowing Multi-Band Aurora Nebula Wave
-        let sx = x / 0.655; // [-1, 1]
-        let sy = (y + 0.02) / 0.395; // [-1, 1]
-
-        // Deep cosmic slate base inside display
-        let mut sc = lerp3(
-            [10.0 / 255.0, 16.0 / 255.0, 34.0 / 255.0],
-            [20.0 / 255.0, 18.0 / 255.0, 48.0 / 255.0],
-            clamp01(sx * 0.5 + 0.5),
-        );
-
-        // Primary flowing aurora ribbon (rich saturated cyan -> electric indigo -> violet, no blowout)
-        let wave1_y = 0.28 * (sx * 2.25 - 0.35).sin() - 0.14 * sx + 0.16;
-        let dist1 = sy - wave1_y;
-        let ribbon1_core = (-dist1 * dist1 * 16.0).exp();
-        let ribbon1_glow = (-dist1 * dist1 * 3.2).exp();
-
-        // Secondary upper aurora curtain
-        let wave2_y = -0.22 * (sx * 2.5 + 0.65).cos() - 0.34;
-        let dist2 = sy - wave2_y;
-        let ribbon2_core = (-dist2 * dist2 * 18.0).exp();
-        let ribbon2_glow = (-dist2 * dist2 * 4.0).exp();
-
-        // Lower horizon nebula pool
-        let lower_glow = (-(sy - 0.78).powi(2) * 2.8).exp();
-
-        let grad_t = clamp01(sx * 0.5 + 0.5);
-        let aurora_col = if grad_t < 0.52 {
-            lerp3(cyan, indigo, grad_t / 0.52)
-        } else {
-            lerp3(indigo, violet, (grad_t - 0.52) / 0.48)
-        };
-        let upper_col = lerp3(cyan, violet, clamp01(grad_t * 0.85 + 0.15));
-
-        // Combine rich luminous aurora layers (keep vibrant cyan/indigo/violet saturation!)
-        sc[0] += aurora_col[0] * (ribbon1_core * 0.78 + ribbon1_glow * 0.42)
-            + upper_col[0] * (ribbon2_core * 0.48 + ribbon2_glow * 0.24)
-            + indigo[0] * lower_glow * 0.34;
-        sc[1] += aurora_col[1] * (ribbon1_core * 0.80 + ribbon1_glow * 0.42)
-            + upper_col[1] * (ribbon2_core * 0.48 + ribbon2_glow * 0.24)
-            + cyan[1] * lower_glow * 0.26;
-        sc[2] += aurora_col[2] * (ribbon1_core * 0.90 + ribbon1_glow * 0.48)
-            + upper_col[2] * (ribbon2_core * 0.54 + ribbon2_glow * 0.28)
-            + violet[2] * lower_glow * 0.44;
-
-        // Subtle crisp wave crest sheen (restrained so the central play prism pops starkly!)
-        let crest = (-dist1 * dist1 * 64.0).exp() * 0.20;
-        sc[0] += ice[0] * crest;
-        sc[1] += ice[1] * crest;
-        sc[2] += ice[2] * crest;
-
-        // Crisp pinpoint cosmic stars inside upper display corners
-        for &(stx, sty, strad, stbright) in &[
-            (-0.72f32, -0.60f32, 0.024f32, 0.95f32),
-            (-0.48, -0.74, 0.017, 0.78),
-            (0.70, -0.64, 0.022, 0.92),
-            (0.54, -0.36, 0.015, 0.72),
-            (-0.75, 0.48, 0.017, 0.65),
-            (0.76, 0.44, 0.019, 0.75),
-        ] {
-            let sd = (sx - stx).hypot(sy - sty);
-            let s_glow = (-((sd / strad).powi(2)) * 2.5).exp() * stbright;
-            sc[0] += ice[0] * s_glow;
-            sc[1] += ice[1] * s_glow;
-            sc[2] += ice[2] * s_glow;
-        }
-
-        // Diagonal top-left glass reflection sheen over the display portal
-        let diag = (sx * 0.55 + sy * 0.85 + 0.55).clamp(-1.0, 1.0);
-        let glass_sheen = (1.0 - smoothstep(-0.08, 0.22, diag)) * 0.10;
-        sc[0] += glass_sheen;
-        sc[1] += glass_sheen * 1.08;
-        sc[2] += glass_sheen * 1.15;
-
-        // Deep subtle backdrop contrast well behind central play prism so silhouette is razor-sharp at 16px!
-        let center_d = (x - 0.02).hypot(y + 0.02);
-        let contrast_well = (-(center_d / 0.36).powi(2)).exp() * 0.48;
-        sc[0] *= 1.0 - contrast_well;
-        sc[1] *= 1.0 - contrast_well;
-        sc[2] *= 1.0 - contrast_well;
-
-        let mut portal_col = lerp3(bezel_col, sc, screen_mask);
-
-        // Crisp inner specular rim along display opening
-        let inner_rim = 1.0 - smoothstep(0.0, 0.016, screen_d.abs());
-        let inner_rim_col = lerp3(ice, cyan, 0.5);
-        portal_col = lerp3(portal_col, inner_rim_col, inner_rim * 0.34);
-
-        col = lerp3(col, portal_col, frame_mask);
-    }
-
-    // 5. Luminous Rounded Motion / Play Prism at the Center ("Live Animated Wallpapers")
-    // Optically centered slightly right (+0.03) with smooth rounded corners (`-0.040` fillet)
-    let p_a = [-0.150, -0.215];
-    let p_b = [-0.150, 0.175];
-    let p_c = [0.235, -0.020];
-    let tri_d = sd_triangle([x, y], p_a, p_b, p_c) - 0.040;
-
-    // Crisp drop shadow right behind the play prism for instant figure-ground separation at 16px
-    let tri_shadow_d = sd_triangle([x, y - 0.025], p_a, p_b, p_c) - 0.045;
-    let tri_shadow = (1.0 - smoothstep(-0.02, 0.11, tri_shadow_d)) * 0.62;
-    col[0] *= 1.0 - tri_shadow;
-    col[1] *= 1.0 - tri_shadow;
-    col[2] *= 1.0 - tri_shadow;
-
-    // Subtle electric cyan rim aura around play prism
-    let prism_glow = (-(tri_d.max(0.0) / 0.11).powi(2)).exp() * 0.36;
-    col[0] += cyan[0] * prism_glow * 0.80;
-    col[1] += cyan[1] * prism_glow * 0.92;
-    col[2] += cyan[2] * prism_glow * 1.05;
-
-    let prism_mask = 1.0 - smoothstep(-aa, aa, tri_d);
-    if prism_mask > 0.0 {
-        let pt = clamp01((y + 0.24) / 0.45);
-        let px_t = clamp01((x + 0.18) / 0.45);
-        let mut prism_col = lerp3([1.0, 1.0, 1.0], ice, pt * 0.45 + px_t * 0.22);
-        let edge_t = smoothstep(-0.070, -0.005, tri_d) * pt;
-        prism_col = lerp3(prism_col, cyan, edge_t * 0.30);
-        col = lerp3(col, prism_col, prism_mask);
-    }
-
-    // 6. Crisp Thin Outer Squircle Specular Glass Rim Highlight
-    let rim_band = (1.0 - smoothstep(0.0, 0.019, (squircle_d + 0.010).abs()))
-        * (1.0 - smoothstep(-aa, aa, squircle_d));
-    if rim_band > 0.0 {
-        let rim_dir = clamp01((-x * 0.55 - y * 0.85) * 0.5 + 0.5);
-        let rim_col = lerp3(
-            [40.0 / 255.0, 54.0 / 255.0, 86.0 / 255.0],
-            lerp3(cyan, [1.0, 1.0, 1.0], 0.48),
-            rim_dir.powf(1.25),
-        );
-        col = lerp3(col, rim_col, rim_band * (0.42 + 0.48 * rim_dir));
-    }
-
-    [
-        clamp01(col[0]),
-        clamp01(col[1]),
-        clamp01(col[2]),
-        clamp01(outer_alpha),
-    ]
-}
-
-fn render_master_icon(size: u32) -> RgbaImage {
-    let mut img = RgbaImage::new(size, size);
-    let ss = 4usize; // 4x4 = 16x supersampling AA
-    let inv_size = 2.0 / size as f32;
-    let inv_ss = 1.0 / ss as f32;
-    let aa = (1.15 / size as f32).max(0.0012);
-
-    for py in 0..size {
-        for px in 0..size {
-            let mut acc_r = 0.0f32;
-            let mut acc_g = 0.0f32;
-            let mut acc_b = 0.0f32;
-            let mut acc_a = 0.0f32;
-            for sy in 0..ss {
-                let fy = (py as f32 + (sy as f32 + 0.5) * inv_ss) * inv_size - 1.0;
-                for sx in 0..ss {
-                    let fx = (px as f32 + (sx as f32 + 0.5) * inv_ss) * inv_size - 1.0;
-                    let s = eval_icon_sample(fx, fy, aa);
-                    // Premultiply RGB by alpha for halo-free anti-aliasing
-                    acc_r += s[0] * s[3];
-                    acc_g += s[1] * s[3];
-                    acc_b += s[2] * s[3];
-                    acc_a += s[3];
-                }
-            }
-            let n = (ss * ss) as f32;
-            let a = (acc_a / n).clamp(0.0, 1.0);
-            let (r, g, b) = if a > 0.0005 {
-                (
-                    (acc_r / acc_a).clamp(0.0, 1.0),
-                    (acc_g / acc_a).clamp(0.0, 1.0),
-                    (acc_b / acc_a).clamp(0.0, 1.0),
-                )
-            } else {
-                (0.0, 0.0, 0.0)
-            };
-            img.put_pixel(
-                px,
-                py,
+            let r = ((p[0] as f32 / 65535.0) / a).clamp(0.0, 1.0);
+            let g = ((p[1] as f32 / 65535.0) / a).clamp(0.0, 1.0);
+            let b = ((p[2] as f32 / 65535.0) / a).clamp(0.0, 1.0);
+            out.put_pixel(
+                x,
+                y,
                 Rgba([
                     (r * 255.0).round() as u8,
                     (g * 255.0).round() as u8,
                     (b * 255.0).round() as u8,
-                    (a * 255.0).round() as u8,
+                    (a.clamp(0.0, 1.0) * 255.0).round() as u8,
                 ]),
             );
         }
     }
-    img
+    out
 }
 
-/// Downscale cleanly with Lanczos3, applying subtle optical contrast & crisp rim lift at small
-/// sizes (16px..32px) so the emblem reads razor-sharp in the Windows System Tray and Titlebar.
-fn make_sized_icon(master: &RgbaImage, size: u32) -> RgbaImage {
-    let mut resized = image::imageops::resize(master, size, size, FilterType::Lanczos3);
-    if size <= 32 {
-        let boost = if size <= 16 { 1.16f32 } else { 1.08f32 };
-        for p in resized.pixels_mut() {
-            if p[3] > 20 {
-                // Slight vibrancy/contrast lift so small 16px/24px/32px tray icons never look muddy
-                for c in 0..3 {
-                    let v = p[c] as f32 / 255.0;
-                    let lifted = ((v - 0.06) * boost + 0.06).clamp(0.0, 1.0);
-                    p[c] = (lifted * 255.0).round() as u8;
+/// Process a raw logo image into a crisp 1024x1024 transparent RGBA master:
+/// 1. Border-seeded flood-fill marks ONLY exterior pixels outside the cobalt rounded square.
+/// 2. Interior white emblem & cobalt square are sealed 100% opaque (never touched by keying).
+/// 3. Outer 2px anti-aliased boundary is color-defringed toward true local cobalt blue so there
+///    is zero white/gray halo on dark or light Windows 11 taskbars.
+/// 4. Tightly trimmed to the squircle bounds and centered in 1024x1024 with ~4.5% balanced padding.
+fn process_custom_logo_to_master(src_path: &Path) -> RgbaImage {
+    let mut img = image::open(src_path)
+        .unwrap_or_else(|e| panic!("Failed to open custom icon {}: {e}", src_path.display()))
+        .to_rgba8();
+    let (w, h) = img.dimensions();
+    let total = (w as usize) * (h as usize);
+
+    // 1. Border-seeded BFS flood-fill (4-connected) strictly over exterior background pixels.
+    let mut exterior = vec![false; total];
+    let mut queue: VecDeque<(u32, u32)> = VecDeque::new();
+
+    let try_seed = |x: u32, y: u32, ext: &mut [bool], q: &mut VecDeque<(u32, u32)>| {
+        let idx = (y as usize) * (w as usize) + (x as usize);
+        if !ext[idx] && is_exterior_background_pixel(*img.get_pixel(x, y)) {
+            ext[idx] = true;
+            q.push_back((x, y));
+        }
+    };
+
+    for x in 0..w {
+        try_seed(x, 0, &mut exterior, &mut queue);
+        try_seed(x, h - 1, &mut exterior, &mut queue);
+    }
+    for y in 0..h {
+        try_seed(0, y, &mut exterior, &mut queue);
+        try_seed(w - 1, y, &mut exterior, &mut queue);
+    }
+
+    while let Some((x, y)) = queue.pop_front() {
+        let neighbors = [
+            (x.wrapping_sub(1), y),
+            (x + 1, y),
+            (x, y.wrapping_sub(1)),
+            (x, y + 1),
+        ];
+        for (nx, ny) in neighbors {
+            if nx < w && ny < h {
+                let nidx = (ny as usize) * (w as usize) + (nx as usize);
+                if !exterior[nidx] && is_exterior_background_pixel(*img.get_pixel(nx, ny)) {
+                    exterior[nidx] = true;
+                    queue.push_back((nx, ny));
                 }
             }
         }
     }
-    resized
+
+    // 2. Compute distance (0..=4) from exterior so we distinguish:
+    //    - Pure exterior (exterior == true)
+    //    - 2px outer AA transition rim (distance 1..=2 inside, or 1 outside with blue chroma)
+    //    - Deep interior (distance >= 3 inside -> seal 100% opaque A=255)
+    let mut near_exterior = vec![false; total];
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y as usize) * (w as usize) + (x as usize);
+            if exterior[idx] {
+                continue;
+            }
+            let mut touches_ext = false;
+            'outer: for dy in -2i32..=2 {
+                for dx in -2i32..=2 {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx >= 0 && nx < w as i32 && ny >= 0 && ny < h as i32 {
+                        let nidx = (ny as usize) * (w as usize) + (nx as usize);
+                        if exterior[nidx] {
+                            touches_ext = true;
+                            break 'outer;
+                        }
+                    }
+                }
+            }
+            near_exterior[idx] = touches_ext;
+        }
+    }
+
+    // Sample average pure opaque rim color from clean interior pixels just behind the AA rim (3..=6px in)
+    let mut sum_r = 0u64;
+    let mut sum_g = 0u64;
+    let mut sum_b = 0u64;
+    let mut cnt = 0u64;
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y as usize) * (w as usize) + (x as usize);
+            if !exterior[idx] && !near_exterior[idx] {
+                let p = *img.get_pixel(x, y);
+                // Only count saturated cobalt rim pixels (skip interior white emblem)
+                if p[3] >= 250 && p[2] > p[0].saturating_add(80) {
+                    sum_r += p[0] as u64;
+                    sum_g += p[1] as u64;
+                    sum_b += p[2] as u64;
+                    cnt += 1;
+                }
+            }
+        }
+    }
+    let rim_rgb: [u8; 3] = [
+        sum_r.checked_div(cnt).unwrap_or(40) as u8,
+        sum_g.checked_div(cnt).unwrap_or(66) as u8,
+        sum_b.checked_div(cnt).unwrap_or(226) as u8,
+    ];
+    println!(
+        "  Detected solid cobalt rim color: RGB({}, {}, {}) from {} samples",
+        rim_rgb[0], rim_rgb[1], rim_rgb[2], cnt
+    );
+
+    // 3. Clean exterior dust, defringe outer AA rim, and seal deep interior to A=255.
+    let src_copy = img.clone();
+    for y in 0..h {
+        for x in 0..w {
+            let idx = (y as usize) * (w as usize) + (x as usize);
+            let p = *src_copy.get_pixel(x, y);
+            if exterior[idx] {
+                // Check if this exterior pixel is immediately adjacent (1px) to solid interior AND
+                // already holds a valid bluish AA sub-pixel (not stray gray/white dust).
+                let mut adj_interior = false;
+                for (dx, dy) in [(-1i32, 0), (1, 0), (0, -1), (0, 1)] {
+                    let nx = x as i32 + dx;
+                    let ny = y as i32 + dy;
+                    if nx >= 0 && nx < w as i32 && ny >= 0 && ny < h as i32 {
+                        let nidx = (ny as usize) * (w as usize) + (nx as usize);
+                        if !exterior[nidx] {
+                            adj_interior = true;
+                            break;
+                        }
+                    }
+                }
+                if adj_interior && p[3] > 2 && p[2] > p[0].saturating_add(40) {
+                    // Preserve smooth outer sub-pixel alpha but replace contaminated RGB with pure cobalt!
+                    img.put_pixel(x, y, Rgba([rim_rgb[0], rim_rgb[1], rim_rgb[2], p[3]]));
+                } else {
+                    img.put_pixel(x, y, Rgba([0, 0, 0, 0]));
+                }
+            } else if near_exterior[idx] {
+                // On the outer 2px boundary of the cobalt squircle:
+                // If original was matte-blended against white (`A == 255` with elevated R/G), recover alpha;
+                // otherwise keep smooth alpha and replace RGB with clean cobalt rim color to kill any halo.
+                let alpha = if p[3] < 252 {
+                    p[3]
+                } else {
+                    // Check if white-matted (R & G lifted proportionally toward 255 compared to rim_rgb)
+                    let lift_r = (p[0] as f32 - rim_rgb[0] as f32) / (255.0 - rim_rgb[0] as f32);
+                    let lift_g = (p[1] as f32 - rim_rgb[1] as f32) / (255.0 - rim_rgb[1] as f32);
+                    let white_frac = lift_r.min(lift_g).clamp(0.0, 1.0);
+                    if white_frac > 0.08 {
+                        ((1.0 - white_frac) * 255.0).round() as u8
+                    } else {
+                        255
+                    }
+                };
+                if alpha < 252 {
+                    img.put_pixel(x, y, Rgba([rim_rgb[0], rim_rgb[1], rim_rgb[2], alpha]));
+                } else {
+                    img.put_pixel(x, y, Rgba([p[0], p[1], p[2], 255]));
+                }
+            } else {
+                // Deep interior (cobalt body + pure white interlocking frames): guarantee 100% solid opaque!
+                img.put_pixel(x, y, Rgba([p[0], p[1], p[2], 255]));
+            }
+        }
+    }
+
+    // 4. Tightly measure opaque bounding box (`A >= 128`) and keep +2px AA margin around it.
+    let mut min_x = w;
+    let mut max_x = 0u32;
+    let mut min_y = h;
+    let mut max_y = 0u32;
+    for y in 0..h {
+        for x in 0..w {
+            if img.get_pixel(x, y)[3] >= 128 {
+                min_x = min_x.min(x);
+                max_x = max_x.max(x);
+                min_y = min_y.min(y);
+                max_y = max_y.max(y);
+            }
+        }
+    }
+    assert!(min_x < max_x && min_y < max_y, "Custom icon appears empty");
+
+    let crop_x0 = min_x.saturating_sub(2);
+    let crop_y0 = min_y.saturating_sub(2);
+    let crop_x1 = (max_x + 2).min(w - 1);
+    let crop_y1 = (max_y + 2).min(h - 1);
+    let cw = crop_x1 - crop_x0 + 1;
+    let ch = crop_y1 - crop_y0 + 1;
+    let side = cw.max(ch);
+
+    // Center cropped emblem into an exact square before scaling so aspect ratio is 100% preserved.
+    let mut square = RgbaImage::from_pixel(side, side, Rgba([0, 0, 0, 0]));
+    let off_x = (side - cw) / 2;
+    let off_y = (side - ch) / 2;
+    for y in 0..ch {
+        for x in 0..cw {
+            let p = *img.get_pixel(crop_x0 + x, crop_y0 + y);
+            square.put_pixel(off_x + x, off_y + y, p);
+        }
+    }
+
+    // 5. Place into 1024x1024 master with ~4.5% balanced padding (46px each side -> 932x932 emblem),
+    // matching native Windows 11 taskbar / Fluent icon optical scale.
+    let master_sz = 1024u32;
+    let pad = 46u32; // 46 / 1024 = 4.49% margin
+    let inner_sz = master_sz - pad * 2; // 932x932
+    let scaled = resize_premultiplied_lanczos3(&square, inner_sz, inner_sz);
+
+    let mut master = RgbaImage::from_pixel(master_sz, master_sz, Rgba([0, 0, 0, 0]));
+    for y in 0..inner_sz {
+        for x in 0..inner_sz {
+            master.put_pixel(pad + x, pad + y, *scaled.get_pixel(x, y));
+        }
+    }
+    println!(
+        "  Trimmed ({w}x{h} -> bbox {min_x}..{max_x}, {min_y}..{max_y}) -> 1024x1024 with 4.5% padding ({inner_sz}x{inner_sz} emblem)"
+    );
+    master
 }
 
 fn encode_png_bytes(img: &RgbaImage) -> Vec<u8> {
@@ -449,22 +372,25 @@ fn write_multi_res_ico(path: &Path, frames: &[(u32, Vec<u8>)]) {
     f.write_all(&out).expect("Failed to write assets/icon.ico");
 }
 
-/// Render a rich 1280x640 deep obsidian nebula + aurora horizon backdrop with the flagship
-/// emblem composited on the left, ready for crisp native Windows 11 typography overlay.
+/// Render a rich 1280x640 deep obsidian nebula + cobalt/cyan horizon backdrop with the official
+/// OurWallpaper cobalt emblem composited on the left with subtle ambient glow and soft shadow.
 fn render_banner_background(master_icon: &RgbaImage) -> RgbaImage {
     let w = 1280u32;
     let h = 640u32;
     let mut img = RgbaImage::new(w, h);
 
-    let cyan = [56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0];
-    let indigo = [99.0 / 255.0, 102.0 / 255.0, 241.0 / 255.0];
-    let violet = [168.0 / 255.0, 85.0 / 255.0, 247.0 / 255.0];
+    let cobalt = [40.0 / 255.0, 66.0 / 255.0, 226.0 / 255.0]; // #2842E2 official icon blue
+    let cyan = [56.0 / 255.0, 189.0 / 255.0, 248.0 / 255.0]; // #38BDF8 studio cyan
+    let indigo = [99.0 / 255.0, 102.0 / 255.0, 241.0 / 255.0]; // #6366F1 studio indigo
+    let violet = [139.0 / 255.0, 92.0 / 255.0, 246.0 / 255.0]; // #8B5CF6 accent violet
 
     // Deterministic starfield hash
     let mut stars: Vec<(f32, f32, f32, f32)> = Vec::new();
     let mut seed: u64 = 0x5EED_4099_1234_ABCD;
     let mut next_f32 = || -> f32 {
-        seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+        seed = seed
+            .wrapping_mul(6364136223846793005)
+            .wrapping_add(1442695040888963407);
         ((seed >> 40) as f32) / ((1u64 << 24) as f32)
     };
     for _ in 0..170 {
@@ -480,18 +406,18 @@ fn render_banner_background(master_icon: &RgbaImage) -> RgbaImage {
         for px in 0..w {
             let u = px as f32 / w as f32;
 
-            // Deep studio obsidian canvas (#050810 -> #0A101D) for crisp high-contrast typography
+            // Deep studio obsidian canvas (#050810 -> #0A101F)
             let mut r = lerp(5.0 / 255.0, 10.0 / 255.0, (1.0 - v) * 0.55 + u * 0.18);
             let mut g = lerp(8.0 / 255.0, 15.0 / 255.0, (1.0 - v) * 0.55 + u * 0.18);
-            let mut b = lerp(16.0 / 255.0, 29.0 / 255.0, (1.0 - v) * 0.55 + u * 0.22);
+            let mut b = lerp(16.0 / 255.0, 31.0 / 255.0, (1.0 - v) * 0.55 + u * 0.22);
 
-            // Soft luminous emblem halo behind left emblem center (u=0.22, v=0.50)
+            // Cohesive cobalt + electric-cyan halo behind the official emblem center (u=0.22, v=0.50)
             let dx_e = (u - 0.22) * 2.0;
             let dy_e = v - 0.50;
-            let emblem_glow = (-dx_e * dx_e * 2.9 - dy_e * dy_e * 4.2).exp();
-            r += cyan[0] * emblem_glow * 0.20 + indigo[0] * emblem_glow * 0.14;
-            g += cyan[1] * emblem_glow * 0.22 + indigo[1] * emblem_glow * 0.12;
-            b += cyan[2] * emblem_glow * 0.26 + indigo[2] * emblem_glow * 0.20;
+            let emblem_glow = (-dx_e * dx_e * 2.8 - dy_e * dy_e * 4.0).exp();
+            r += cobalt[0] * emblem_glow * 0.34 + cyan[0] * emblem_glow * 0.14;
+            g += cobalt[1] * emblem_glow * 0.34 + cyan[1] * emblem_glow * 0.16;
+            b += cobalt[2] * emblem_glow * 0.40 + cyan[2] * emblem_glow * 0.18;
 
             // Sweeping atmospheric aurora nebula ribbon kept subtle behind right-side copy
             let wave_a = 0.64 + 0.14 * (u * 5.0 - 0.8).sin() - 0.20 * u;
@@ -499,41 +425,45 @@ fn render_banner_background(master_icon: &RgbaImage) -> RgbaImage {
             let aura_a = (-da * da * 18.0).exp() * 0.20 + (-da * da * 4.5).exp() * 0.10;
             let wave_b = 0.24 - 0.09 * (u * 4.2 + 0.9).cos() + 0.12 * u;
             let db = v - wave_b;
-            let aura_b = (-db * db * 22.0).exp() * 0.14 + (-db * db * 5.5).exp() * 0.07;
+            let aura_b = (-db * db * 22.0).exp() * 0.13 + (-db * db * 5.5).exp() * 0.06;
 
             let ct = clamp01(u * 1.1 - 0.05);
             let wave_col = if ct < 0.55 {
-                lerp3(cyan, indigo, ct / 0.55)
+                lerp3(cyan, cobalt, ct / 0.55)
             } else {
-                lerp3(indigo, violet, (ct - 0.55) / 0.45)
+                lerp3(cobalt, violet, (ct - 0.55) / 0.45)
             };
-            r += wave_col[0] * aura_a + violet[0] * aura_b * 0.72;
-            g += wave_col[1] * aura_a + cyan[1] * aura_b * 0.50;
-            b += wave_col[2] * aura_a + indigo[2] * aura_b * 0.95;
+            r += wave_col[0] * aura_a + violet[0] * aura_b * 0.65;
+            g += wave_col[1] * aura_a + indigo[1] * aura_b * 0.48;
+            b += wave_col[2] * aura_a + cobalt[2] * aura_b * 0.95;
 
-            // Subtle architectural studio dot-grid texture (very faint 3% opacity)
+            // Subtle architectural studio dot-grid texture
             let gx = (px % 32) as f32;
             let gy = (py % 32) as f32;
             if gx < 1.2 && gy < 1.2 {
                 let grid_fade = (1.0 - (u - 0.55).abs() * 1.4).clamp(0.0, 1.0)
                     * (1.0 - (v - 0.5).abs() * 1.5).clamp(0.0, 1.0);
-                r += 0.032 * grid_fade;
-                g += 0.048 * grid_fade;
-                b += 0.072 * grid_fade;
+                r += 0.030 * grid_fade;
+                g += 0.046 * grid_fade;
+                b += 0.078 * grid_fade;
             }
 
-            // Subtle geometric orbital ring accent radiating softly from the emblem
-            let ring_dist = ((px as f32 - 280.0).hypot(py as f32 - 320.0) - 210.0).abs();
-            let ring = (1.0 - smoothstep(0.0, 2.2, ring_dist)) * 0.14;
-            let ring2_dist = ((px as f32 - 280.0).hypot(py as f32 - 320.0) - 295.0).abs();
-            let ring2 = (1.0 - smoothstep(0.0, 1.8, ring2_dist)) * 0.07;
-            r += cyan[0] * ring + indigo[0] * ring2;
-            g += cyan[1] * ring + indigo[1] * ring2;
-            b += cyan[2] * ring + indigo[2] * ring2;
+            // Geometric orbital ring accents radiating softly around the emblem
+            let dist_emblem = (px as f32 - 280.0).hypot(py as f32 - 320.0);
+            let ring = (1.0 - smoothstep(0.0, 2.2, (dist_emblem - 210.0).abs())) * 0.15;
+            let ring2 = (1.0 - smoothstep(0.0, 1.8, (dist_emblem - 295.0).abs())) * 0.07;
+            r += cyan[0] * ring + cobalt[0] * ring2;
+            g += cyan[1] * ring + cobalt[1] * ring2;
+            b += cyan[2] * ring + cobalt[2] * ring2;
 
-            // Gentle corner vignette for premium studio focus
+            // Soft grounding elevation shadow behind the cobalt emblem (offset +16px down)
+            let sh_dx = (px as f32 - 280.0) / 145.0;
+            let sh_dy = (py as f32 - 338.0) / 145.0;
+            let shadow = (-sh_dx * sh_dx * 1.65 - sh_dy * sh_dy * 1.65).exp() * 0.42;
+
+            // Gentle corner vignette
             let vig = 1.0 - (((u - 0.5) * 1.35).powi(2) + ((v - 0.5) * 1.35).powi(2)) * 0.34;
-            let vig = vig.clamp(0.55, 1.0);
+            let vig = vig.clamp(0.55, 1.0) * (1.0 - shadow);
 
             img.put_pixel(
                 px,
@@ -568,9 +498,9 @@ fn render_banner_background(master_icon: &RgbaImage) -> RgbaImage {
         }
     }
 
-    // Composite the 300x300 flagship emblem cleanly on the left (center at x=280, y=320)
+    // Composite the 300x300 official emblem cleanly on the left (center at x=280, y=320)
     let icon_sz = 300u32;
-    let emblem = image::imageops::resize(master_icon, icon_sz, icon_sz, FilterType::Lanczos3);
+    let emblem = resize_premultiplied_lanczos3(master_icon, icon_sz, icon_sz);
     let ox = 280 - (icon_sz as i32 / 2);
     let oy = 320 - (icon_sz as i32 / 2);
     for ey in 0..icon_sz {
@@ -594,7 +524,8 @@ fn render_banner_background(master_icon: &RgbaImage) -> RgbaImage {
     img
 }
 
-/// Visual QA contact sheet showing the icon across all Windows resolutions on BOTH dark and light taskbars.
+/// Visual QA contact sheet showing the icon across all 7 Windows resolutions on BOTH dark
+/// (`#0E121C`) and light (`#EEF1F7`) Windows 11 taskbars so any white/gray halo is impossible to miss.
 fn render_contact_sheet(frames: &[(u32, RgbaImage)]) -> RgbaImage {
     let w = 960u32;
     let h = 420u32;
@@ -615,7 +546,7 @@ fn render_contact_sheet(frames: &[(u32, RgbaImage)]) -> RgbaImage {
         let scaled = if sz == draw_sz {
             img.clone()
         } else {
-            image::imageops::resize(img, draw_sz, draw_sz, FilterType::Lanczos3)
+            resize_premultiplied_lanczos3(img, draw_sz, draw_sz)
         };
         for row in 0..2u32 {
             let cy = if row == 0 { h / 4 } else { (h * 3) / 4 };
@@ -643,22 +574,47 @@ fn render_contact_sheet(frames: &[(u32, RgbaImage)]) -> RgbaImage {
     sheet
 }
 
+fn find_custom_source(assets_dir: &Path) -> Option<PathBuf> {
+    for name in ["icon_custom.png", "icon_custom.png.png"] {
+        let p = assets_dir.join(name);
+        if p.is_file() {
+            return Some(p);
+        }
+    }
+    None
+}
+
 fn main() {
     let assets_dir = Path::new("assets");
     fs::create_dir_all(assets_dir).expect("Failed to create assets/");
 
-    println!("Rendering 1024x1024 flagship OurWallpaper emblem (4x4 = 16x SSAA)...");
-    let master = render_master_icon(1024);
-    let master_png = encode_png_bytes(&master);
-    fs::write(assets_dir.join("icon_1024.png"), &master_png).expect("write icon_1024.png");
-    println!("  Wrote assets/icon_1024.png ({} bytes)", master_png.len());
+    let master = if let Some(custom_src) = find_custom_source(assets_dir) {
+        println!(
+            "Processing official logo from {} (border-seeded exterior cleanup + 16-bit premultiplied Lanczos3)...",
+            custom_src.display()
+        );
+        let processed = process_custom_logo_to_master(&custom_src);
+        let master_png = encode_png_bytes(&processed);
+        fs::write(assets_dir.join("icon_1024.png"), &master_png).expect("write icon_1024.png");
+        println!("  Wrote assets/icon_1024.png ({} bytes)", master_png.len());
+        processed
+    } else {
+        let master_path = assets_dir.join("icon_1024.png");
+        println!(
+            "Loading existing master emblem {}...",
+            master_path.display()
+        );
+        image::open(&master_path)
+            .expect("assets/icon_1024.png must exist when no custom source is present")
+            .to_rgba8()
+    };
 
     let ico_sizes = [16u32, 24, 32, 48, 64, 128, 256];
     let mut ico_frames_png: Vec<(u32, Vec<u8>)> = Vec::new();
     let mut sheet_frames: Vec<(u32, RgbaImage)> = Vec::new();
 
     for &sz in &ico_sizes {
-        let img = make_sized_icon(&master, sz);
+        let img = resize_premultiplied_lanczos3(&master, sz, sz);
         let png = encode_png_bytes(&img);
         if sz == 128 {
             fs::write(assets_dir.join("icon_128.png"), &png).expect("write icon_128.png");
@@ -683,7 +639,8 @@ fn main() {
     println!("Rendering 1280x640 studio banner canvas...");
     let banner_bg = render_banner_background(&master);
     fs::create_dir_all("target").ok();
-    fs::write("target/banner_bg.png", encode_png_bytes(&banner_bg)).expect("write target/banner_bg.png");
+    fs::write("target/banner_bg.png", encode_png_bytes(&banner_bg))
+        .expect("write target/banner_bg.png");
     let sheet = render_contact_sheet(&sheet_frames);
     fs::write("target/icon_contact_sheet.png", encode_png_bytes(&sheet))
         .expect("write target/icon_contact_sheet.png");
