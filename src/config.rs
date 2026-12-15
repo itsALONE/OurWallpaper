@@ -579,6 +579,11 @@ impl AppConfig {
             migrated = true;
         }
 
+        if self.max_download_size_mb == Some(0) {
+            self.max_download_size_mb = None;
+            migrated = true;
+        }
+
         migrated
     }
 
@@ -1867,5 +1872,11 @@ mod tests {
         let reloaded: AppConfig = toml::from_str(&raw).unwrap();
         assert!(reloaded.auto_update);
         assert_eq!(reloaded.max_download_size_mb, Some(100));
+
+        // Hand-edited `max_download_size_mb = 0` normalizes cleanly to `None` (Unlimited).
+        let mut zero_cap: AppConfig = toml::from_str("max_download_size_mb = 0\n").unwrap();
+        assert!(zero_cap.sanitize_and_migrate());
+        assert_eq!(zero_cap.max_download_size_mb, None);
+        assert_eq!(zero_cap.max_download_size_bytes(), None);
     }
 }

@@ -107,7 +107,9 @@ pub fn extract_steam_workshop_id(raw_url: &str) -> Option<String> {
     }
 
     for pair in query_part.split('&') {
-        let (k, v) = pair.split_once('=')?;
+        let Some((k, v)) = pair.split_once('=') else {
+            continue;
+        };
         if k.eq_ignore_ascii_case("id") {
             let id = v.trim().trim_end_matches('/');
             if !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
@@ -2008,6 +2010,13 @@ mod tests {
             )
             .as_deref(),
             Some("99887766")
+        );
+        assert_eq!(
+            extract_steam_workshop_id(
+                "https://steamcommunity.com/sharedfiles/filedetails/?flagonly&id=77665544"
+            )
+            .as_deref(),
+            Some("77665544")
         );
         assert!(is_steam_workshop_url(
             "https://steamcommunity.com/sharedfiles/filedetails/?id=3737783343"

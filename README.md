@@ -7,7 +7,7 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.0.5"><img src="https://img.shields.io/badge/release-v1.0.5-2842E2?style=flat-square" alt="Release v1.0.5" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.0.6"><img src="https://img.shields.io/badge/release-v1.0.6-2842E2?style=flat-square" alt="Release v1.0.6" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
   <img src="https://img.shields.io/badge/size-~15%20MB%20Portable-10B981?style=flat-square" alt="~15 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
@@ -18,7 +18,7 @@
 
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.0.5-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.0.6-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ---
@@ -41,7 +41,7 @@
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.0.5** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.0.6** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | **~16–33 MB** working set | ~60–180 MB | ~150–400+ MB |

@@ -918,15 +918,40 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                         }
                     }
                     UiIpcCmd::NextWallpaper { seq } => {
+                        let prev_active = match send_request(IpcRequest::GetStatus) {
+                            Ok(IpcResponse::Status { telemetry }) => {
+                                Some(telemetry.active_wallpaper)
+                            }
+                            _ => None,
+                        };
                         match send_or_autostart_daemon(IpcRequest::NextWallpaper) {
                             Ok(IpcResponse::Ok) => {
                                 if let Ok(IpcResponse::Status { telemetry }) =
                                     send_request(IpcRequest::GetStatus)
                                 {
-                                    emit(UiIpcEvent::Toast {
-                                        kind: ToastKind::Success,
-                                        message: "Switched to next wallpaper".to_string(),
-                                    });
+                                    let changed = prev_active
+                                        .as_deref()
+                                        .is_none_or(|p| p != telemetry.active_wallpaper);
+                                    let (kind, msg) = if changed {
+                                        let active_name = telemetry
+                                            .config
+                                            .custom_wallpapers
+                                            .iter()
+                                            .find(|w| w.id == telemetry.active_wallpaper)
+                                            .map(|w| w.name.clone())
+                                            .or_else(|| {
+                                                find_builtin(&telemetry.active_wallpaper)
+                                                    .map(|b| b.name.to_string())
+                                            })
+                                            .unwrap_or_else(|| "next wallpaper".to_string());
+                                        (ToastKind::Success, format!("Switched to '{active_name}'"))
+                                    } else {
+                                        (
+                                            ToastKind::Info,
+                                            "Add more wallpapers to cycle through them".to_string(),
+                                        )
+                                    };
+                                    emit(UiIpcEvent::Toast { kind, message: msg });
                                     let stats = telemetry.config.wallpapers_folder_stats();
                                     emit(UiIpcEvent::Telemetry {
                                         seq,
@@ -2404,6 +2429,14 @@ impl ControlPanelApp {
                 let ctx_u = bg_ctx.clone();
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
                     if let Some(ws_details) = steam_workshop {
+                        if let Some(mb) = max_size_mb.filter(|&m| m > 0)
+                            && ws_details.file_size > mb.saturating_mul(1024 * 1024)
+                        {
+                            let actual_mb = ws_details.file_size as f64 / (1024.0 * 1024.0);
+                            anyhow::bail!(
+                                "This Steam Workshop item ({actual_mb:.1} MB) exceeds your Max Download Size limit ({mb} MB). Increase or remove the limit in Settings."
+                            );
+                        }
                         download_steam_workshop_wallpaper(
                             &ws_details,
                             &out_dir,
@@ -10473,11 +10506,11 @@ fn draw_discover_card(
     (action, wants_preview)
 }
 
-/// Safely read Unicode text from the Windows clipboard (trimmed, max 4096 UTF-16 code units).
+/// Safely read Unicode text from the Windows clipboard (trimmed, bounded by `GlobalSize`, max 4096 UTF-16 code units).
 fn read_windows_clipboard_text() -> Option<String> {
     use windows::Win32::Foundation::HGLOBAL;
     use windows::Win32::System::DataExchange::{CloseClipboard, GetClipboardData, OpenClipboard};
-    use windows::Win32::System::Memory::{GlobalLock, GlobalUnlock};
+    use windows::Win32::System::Memory::{GlobalLock, GlobalSize, GlobalUnlock};
 
     const CF_UNICODETEXT: u32 = 13;
     const MAX_CHARS: usize = 4096;
@@ -10487,6 +10520,15 @@ fn read_windows_clipboard_text() -> Option<String> {
         fn drop(&mut self) {
             unsafe {
                 let _ = CloseClipboard();
+            }
+        }
+    }
+
+    struct GlobalLockGuard(HGLOBAL);
+    impl Drop for GlobalLockGuard {
+        fn drop(&mut self) {
+            unsafe {
+                let _ = GlobalUnlock(self.0);
             }
         }
     }
@@ -10501,17 +10543,22 @@ fn read_windows_clipboard_text() -> Option<String> {
             return None;
         }
         let hglobal = HGLOBAL(handle.0);
+        let byte_size = GlobalSize(hglobal);
+        if byte_size < 2 {
+            return None;
+        }
+        let max_u16 = (byte_size / 2).min(MAX_CHARS);
         let ptr = GlobalLock(hglobal) as *const u16;
         if ptr.is_null() {
             return None;
         }
+        let _lock_guard = GlobalLockGuard(hglobal);
         let mut len = 0usize;
-        while len < MAX_CHARS && *ptr.add(len) != 0 {
+        while len < max_u16 && *ptr.add(len) != 0 {
             len += 1;
         }
         let slice = std::slice::from_raw_parts(ptr, len);
         let text = String::from_utf16_lossy(slice);
-        let _ = GlobalUnlock(hglobal);
         let cleaned = text
             .lines()
             .map(str::trim)

@@ -390,8 +390,18 @@ pub fn run_daemon() -> Result<()> {
                 }
                 TrayAction::TogglePause => {
                     let now_paused = pause_sm.toggle(last_auto_pause_all, &last_auto_reason);
+                    let (_, _, next_reason) = pause_sm.evaluate(
+                        last_auto_pause_all,
+                        effective_can_release_vram,
+                        &last_auto_reason,
+                    );
                     if let Some(ref t) = tray {
                         t.set_paused_label(now_paused);
+                        t.set_status_tooltip(
+                            &active_wallpaper_display_name(&config),
+                            now_paused,
+                            &next_reason,
+                        );
                     }
                 }
                 TrayAction::SelectWallpaper(wp_id) => {
@@ -427,13 +437,7 @@ pub fn run_daemon() -> Result<()> {
                 }
                 TrayAction::NextWallpaper => {
                     let all_builtins = builtin_ids();
-                    let ids = config.all_wallpaper_ids(&all_builtins);
-                    if !ids.is_empty() {
-                        let cur = ids
-                            .iter()
-                            .position(|x| x == &config.active_wallpaper)
-                            .unwrap_or(0);
-                        let next = ids[(cur + 1) % ids.len()].clone();
+                    if let Some(next) = pick_next_cycle_wallpaper(&config, &all_builtins) {
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
                         pause_sm.clear_manual_pause();
@@ -466,6 +470,11 @@ pub fn run_daemon() -> Result<()> {
                                 t.sync_wallpapers(
                                     &config.custom_wallpapers,
                                     &config.active_wallpaper,
+                                );
+                                t.set_status_tooltip(
+                                    &active_wallpaper_display_name(&config),
+                                    false,
+                                    "",
                                 );
                             }
                             let _ = config.save();
@@ -554,17 +563,22 @@ pub fn run_daemon() -> Result<()> {
                             }
                         }
                     }
+                    let (reported_paused, _, reported_reason) = pause_sm.evaluate(
+                        last_auto_pause_all,
+                        effective_can_release_vram,
+                        &last_auto_reason,
+                    );
                     let telemetry = DaemonTelemetry {
                         ram_mb: current_process_ram_mb(),
-                        fps: if effective_paused { 0.0 } else { smoothed_fps },
-                        state: if effective_paused {
+                        fps: if reported_paused { 0.0 } else { smoothed_fps },
+                        state: if reported_paused {
                             EngineRunState::Paused
                         } else {
                             EngineRunState::Rendering
                         },
-                        pause_reason: pause_reason.clone(),
+                        pause_reason: reported_reason,
                         active_wallpaper: config.active_wallpaper.clone(),
-                        vram_mode: renderer.vram_mode_label_for(effective_paused).to_string(),
+                        vram_mode: renderer.vram_mode_label_for(reported_paused).to_string(),
                         attach_mode: renderer.attach_mode,
                         monitors: renderer.monitors.clone(),
                         video_frames_rendered: renderer.video_frames_rendered,
@@ -639,16 +653,7 @@ pub fn run_daemon() -> Result<()> {
                 }
                 IpcRequest::NextWallpaper => {
                     let all_builtins = builtin_ids();
-                    let ids = config.all_wallpaper_ids(&all_builtins);
-                    if let Some(next) = if ids.is_empty() {
-                        None
-                    } else {
-                        let cur = ids
-                            .iter()
-                            .position(|x| x == &config.active_wallpaper)
-                            .unwrap_or(0);
-                        Some(ids[(cur + 1) % ids.len()].clone())
-                    } {
+                    if let Some(next) = pick_next_cycle_wallpaper(&config, &all_builtins) {
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
                         pause_sm.clear_manual_pause();
@@ -669,6 +674,7 @@ pub fn run_daemon() -> Result<()> {
                                 last_error = None;
                                 effective_paused = false;
                                 sync_video_decoders(&renderer, &mut video_slots, &config);
+                                playlist_cycler.reset(Instant::now());
                                 for slot in video_slots.values() {
                                     slot.decoder.set_paused(false);
                                 }
@@ -677,6 +683,11 @@ pub fn run_daemon() -> Result<()> {
                                     t.sync_wallpapers(
                                         &config.custom_wallpapers,
                                         &config.active_wallpaper,
+                                    );
+                                    t.set_status_tooltip(
+                                        &active_wallpaper_display_name(&config),
+                                        false,
+                                        "",
                                     );
                                 }
                                 let _ = config.save();
@@ -751,15 +762,35 @@ pub fn run_daemon() -> Result<()> {
                 }
                 IpcRequest::TogglePause => {
                     let now_paused = pause_sm.toggle(last_auto_pause_all, &last_auto_reason);
+                    let (_, _, next_reason) = pause_sm.evaluate(
+                        last_auto_pause_all,
+                        effective_can_release_vram,
+                        &last_auto_reason,
+                    );
                     if let Some(ref t) = tray {
                         t.set_paused_label(now_paused);
+                        t.set_status_tooltip(
+                            &active_wallpaper_display_name(&config),
+                            now_paused,
+                            &next_reason,
+                        );
                     }
                     IpcResponse::Ok
                 }
                 IpcRequest::SetPaused { paused } => {
                     pause_sm.set_manual(paused, last_auto_pause_all, &last_auto_reason);
+                    let (now_paused, _, next_reason) = pause_sm.evaluate(
+                        last_auto_pause_all,
+                        effective_can_release_vram,
+                        &last_auto_reason,
+                    );
                     if let Some(ref t) = tray {
-                        t.set_paused_label(paused);
+                        t.set_paused_label(now_paused);
+                        t.set_status_tooltip(
+                            &active_wallpaper_display_name(&config),
+                            now_paused,
+                            &next_reason,
+                        );
                     }
                     IpcResponse::Ok
                 }
@@ -825,7 +856,18 @@ pub fn run_daemon() -> Result<()> {
                         match Renderer::new(&host, &config) {
                             Ok(new_renderer) => {
                                 renderer = new_renderer;
+                                pause_sm.clear_manual_pause();
                                 effective_paused = false;
+                                effective_can_release_vram = false;
+                                pause_reason.clear();
+                                if let Some(ref t) = tray {
+                                    t.set_paused_label(false);
+                                    t.set_status_tooltip(
+                                        &active_wallpaper_display_name(&config),
+                                        false,
+                                        "",
+                                    );
+                                }
                                 sync_video_decoders(&renderer, &mut video_slots, &config);
                                 last_error = None;
                                 IpcResponse::Ok
@@ -1387,7 +1429,11 @@ pub fn run_daemon() -> Result<()> {
     log::info!("Shutting down OurWallpaper daemon and restoring native Windows desktop...");
     video_slots.clear();
     drop(renderer);
+    if let Some(ref t) = tray {
+        t.hide_before_exit();
+    }
     drop(tray);
+    pump_win32_messages();
     cleanup_desktop_and_restore_wallpaper();
     if let Some(staged) = crate::engine::updater::find_pending_staged_update()
         && let Err(err) = crate::engine::updater::apply_staged_update(&staged, false, false)
@@ -1395,6 +1441,35 @@ pub fn run_daemon() -> Result<()> {
         log::warn!("Could not apply staged update v{} on daemon exit: {err}", staged.version);
     }
     Ok(())
+}
+
+/// Choose the next distinct valid wallpaper for `Next Wallpaper` (tray or Control Panel).
+/// Returns `None` cleanly when the library has `0` or `1` total wallpaper (avoiding redundant
+/// surface rebuilds) and skips over missing/corrupt custom files automatically.
+fn pick_next_cycle_wallpaper(config: &AppConfig, builtins: &[&str]) -> Option<String> {
+    let ids = config.all_wallpaper_ids(builtins);
+    if ids.len() <= 1 {
+        return None;
+    }
+    let cur = ids
+        .iter()
+        .position(|x| x == &config.active_wallpaper)
+        .unwrap_or(0);
+    for offset in 1..ids.len() {
+        let cand = &ids[(cur + offset) % ids.len()];
+        if cand == &config.active_wallpaper {
+            continue;
+        }
+        if find_builtin(cand).is_some() {
+            return Some(cand.clone());
+        }
+        if let Some(cw) = config.custom_wallpapers.iter().find(|w| w.id == *cand)
+            && std::path::Path::new(&cw.path).is_file()
+        {
+            return Some(cand.clone());
+        }
+    }
+    None
 }
 
 fn pick_valid_playlist_candidate(config: &AppConfig, start_id: &str) -> Option<String> {
@@ -1528,6 +1603,72 @@ mod tests {
         let ok_html = tmp.join("index.html");
         std::fs::write(&ok_html, "<!doctype html>").unwrap();
         assert!(validate_wallpaper_asset(&ok_html, &CustomWallpaperKind::Web3D).is_ok());
+
+        let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn pick_next_cycle_wallpaper_handles_zero_one_many_and_skips_missing_files() {
+        let tmp = std::env::temp_dir().join(format!(
+            "ourwallpaper_cycle_test_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&tmp);
+        std::fs::create_dir_all(&tmp).unwrap();
+
+        // 0 wallpapers (empty builtins + 0 custom) -> None
+        let empty_cfg = AppConfig::default();
+        assert_eq!(pick_next_cycle_wallpaper(&empty_cfg, &[]), None);
+
+        // 1 wallpaper (only Starfield Nebula) -> None (no redundant rebuild)
+        assert_eq!(
+            pick_next_cycle_wallpaper(&empty_cfg, &[DEFAULT_WALLPAPER_ID]),
+            None
+        );
+
+        // Multiple wallpapers where next entry is missing on disk -> skips missing and picks valid one!
+        let valid_mp4 = tmp.join("valid.mp4");
+        std::fs::write(&valid_mp4, b"dummy").unwrap();
+        let missing_mp4 = tmp.join("missing.mp4");
+
+        let mut cfg = AppConfig {
+            active_wallpaper: DEFAULT_WALLPAPER_ID.to_string(),
+            ..Default::default()
+        };
+        cfg.custom_wallpapers = vec![
+            CustomWallpaper {
+                id: "wp_missing".to_string(),
+                name: "Missing".to_string(),
+                kind: CustomWallpaperKind::Video,
+                path: missing_mp4.to_string_lossy().to_string(),
+                description: String::new(),
+                video_width: None,
+                video_height: None,
+                video_fps: None,
+                file_size_bytes: None,
+            },
+            CustomWallpaper {
+                id: "wp_valid".to_string(),
+                name: "Valid".to_string(),
+                kind: CustomWallpaperKind::Video,
+                path: valid_mp4.to_string_lossy().to_string(),
+                description: String::new(),
+                video_width: None,
+                video_height: None,
+                video_fps: None,
+                file_size_bytes: None,
+            },
+        ];
+
+        assert_eq!(
+            pick_next_cycle_wallpaper(&cfg, &[DEFAULT_WALLPAPER_ID]).as_deref(),
+            Some("wp_valid")
+        );
+        cfg.active_wallpaper = "wp_valid".to_string();
+        assert_eq!(
+            pick_next_cycle_wallpaper(&cfg, &[DEFAULT_WALLPAPER_ID]).as_deref(),
+            Some(DEFAULT_WALLPAPER_ID)
+        );
 
         let _ = std::fs::remove_dir_all(&tmp);
     }

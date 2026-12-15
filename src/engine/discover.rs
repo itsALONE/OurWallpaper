@@ -1217,6 +1217,9 @@ where
                     .header("Referer", "https://motionbgs.com/")
                     .header("Range", &format!("bytes={range_start}-{range_end}"))
                     .call()?;
+                if cancel_c.load(Ordering::Relaxed) || failed_c.load(Ordering::Relaxed) {
+                    return Ok(());
+                }
                 if resp.status().as_u16() != 206 {
                     bail!("Server ignored Range header (HTTP {})", resp.status().as_u16());
                 }
@@ -1438,7 +1441,10 @@ where
                 if let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&target_path, &cancel)
                     && let Ok(s) = probe_video_specs(&fixed.to_string_lossy())
                 {
-                    target_path = fixed;
+                    let _ = std::fs::remove_file(&target_path);
+                    if std::fs::rename(&fixed, &target_path).is_err() {
+                        target_path = fixed;
+                    }
                     s
                 } else {
                     let _ = std::fs::remove_file(&target_path);
@@ -1867,5 +1873,54 @@ mod tests {
         let b1080 = s1080.formatted_badge_with_size();
         assert!(b1080.starts_with("1080p · 1920×1080 · 24 FPS"));
         assert!(!b1080.contains("4K"));
+    }
+
+    #[test]
+    fn max_size_filter_allows_unknown_zero_mb_and_enforces_exact_caps() {
+        let mk = |id: &str, s4k: f32, shd: f32| DiscoverItem {
+            id: id.to_string(),
+            title: id.to_string(),
+            category: "Nature".to_string(),
+            quality_badge: "4K".to_string(),
+            has_4k: true,
+            has_2k: false,
+            has_1080p: true,
+            fps: 60,
+            duration_sec: 10,
+            size_4k_mb: s4k,
+            size_1080p_mb: shd,
+            page_url: "https://example.com".to_string(),
+            thumb_url: "https://example.com/t.jpg".to_string(),
+            preview_url: None,
+            download_url_4k: Some("https://example.com/4k.mp4".to_string()),
+            download_url_4k_light: None,
+            download_url_hd: "https://example.com/hd.mp4".to_string(),
+            download_url_hd_light: None,
+        };
+        let items = vec![
+            mk("unknown", 0.0, 0.0),
+            mk("small", 24.5, 9.2),
+            mk("exact50", 50.0, 18.0),
+            mk("big72", 72.3, 35.0),
+        ];
+
+        // 0 MB unknown metadata must NEVER be falsely blocked under a 50 MB cap.
+        let under_50_4k = filter_items_for_max_size(&items, DiscoverResolution::Uhd4k, Some(50));
+        let ids_4k: Vec<&str> = under_50_4k.iter().map(|i| i.id.as_str()).collect();
+        assert_eq!(ids_4k, vec!["unknown", "small", "exact50"]);
+
+        // Switching to 1080p includes `big72` because its 1080p stream is 35 MB (<= 50 MB).
+        let under_50_hd = filter_items_for_max_size(&items, DiscoverResolution::Hd1080p, Some(50));
+        assert_eq!(under_50_hd.len(), 4);
+
+        // `Some(0)` or `None` behaves identically as Unlimited.
+        assert_eq!(
+            filter_items_for_max_size(&items, DiscoverResolution::Uhd4k, Some(0)).len(),
+            4
+        );
+        assert_eq!(
+            filter_items_for_max_size(&items, DiscoverResolution::Uhd4k, None).len(),
+            4
+        );
     }
 }

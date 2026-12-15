@@ -192,6 +192,12 @@ impl SystemTray {
         self.item_startup.set_checked(checked);
     }
 
+    /// Hide the Windows notification icon explicitly right before dropping so Explorer
+    /// never leaves a stale ghost tray icon after daemon shutdown.
+    pub fn hide_before_exit(&self) {
+        let _ = self._tray.set_visible(false);
+    }
+
     pub fn poll_actions(&self) -> Vec<TrayAction> {
         let mut actions = Vec::new();
 

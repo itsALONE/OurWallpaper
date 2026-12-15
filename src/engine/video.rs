@@ -1119,7 +1119,18 @@ fn copy_rgb32_to_bgra(
     stride: i32,
     dst: &mut [u8],
 ) -> Result<()> {
-    let row_bytes = (width as usize) * 4;
+    if width == 0 || height == 0 {
+        bail!("Invalid RGB32 dimensions {width}x{height}");
+    }
+    let row_bytes = (width as usize).saturating_mul(4);
+    let dst_required = row_bytes.saturating_mul(height as usize);
+    if dst.len() < dst_required {
+        bail!(
+            "Destination BGRA buffer too small ({} < {})",
+            dst.len(),
+            dst_required
+        );
+    }
     let abs_stride = stride.unsigned_abs() as usize;
     let src_stride = abs_stride.max(row_bytes);
     let required = src_stride.saturating_mul(height as usize);
@@ -1765,5 +1776,18 @@ mod tests {
                 pacer.reset_for_loop(cursor);
             }
         }
+    }
+
+    #[test]
+    fn copy_rgb32_to_bgra_rejects_zero_dims_and_undersized_dst_without_panicking() {
+        let src = vec![0xAAu8; 64];
+        let mut tiny_dst = vec![0u8; 8];
+        assert!(copy_rgb32_to_bgra(&src, 0, 4, 16, &mut tiny_dst).is_err());
+        assert!(copy_rgb32_to_bgra(&src, 4, 0, 16, &mut tiny_dst).is_err());
+        assert!(copy_rgb32_to_bgra(&src, 4, 4, 16, &mut tiny_dst).is_err());
+
+        let mut ok_dst = vec![0u8; 64];
+        assert!(copy_rgb32_to_bgra(&src, 4, 4, 16, &mut ok_dst).is_ok());
+        assert_eq!(ok_dst[0], 0xAA);
     }
 }

@@ -1124,6 +1124,7 @@ where
 
     let mut final_path: Option<PathBuf> = None;
     let mut final_title: Option<String> = None;
+    let mut saw_max_filesize_abort = false;
 
     let exit_status = loop {
         while let Ok((_is_err, line)) = line_rx.try_recv() {
@@ -1138,8 +1139,14 @@ where
                 if !t.is_empty() {
                     final_title = Some(t.to_string());
                 }
-            } else if let Some((fraction, message)) = parse_download_progress(trimmed) {
-                on_update(DownloadUpdate::Progress { fraction, message });
+            } else {
+                let low = trimmed.to_ascii_lowercase();
+                if low.contains("max-filesize") || low.contains("file is larger than") {
+                    saw_max_filesize_abort = true;
+                }
+                if let Some((fraction, message)) = parse_download_progress(trimmed) {
+                    on_update(DownloadUpdate::Progress { fraction, message });
+                }
             }
         }
 
@@ -1175,7 +1182,21 @@ where
             if !t.is_empty() {
                 final_title = Some(t.to_string());
             }
+        } else {
+            let low = trimmed.to_ascii_lowercase();
+            if low.contains("max-filesize") || low.contains("file is larger than") {
+                saw_max_filesize_abort = true;
+            }
         }
+    }
+
+    if saw_max_filesize_abort
+        && let Some(mb) = max_download_size_mb.filter(|&m| m > 0)
+    {
+        cleanup_partial_downloads(out_dir, started_at);
+        bail!(
+            "This video exceeds your Max Download Size limit ({mb} MB). Increase or remove the limit in Settings."
+        );
     }
 
     if !exit_status.success() {
@@ -1359,6 +1380,14 @@ where
             "Fetching Steam Workshop details...".to_string(),
         ));
         let details = fetch_workshop_details(&workshop_id, &cancel)?;
+        if let Some(mb) = max_download_size_mb.filter(|&m| m > 0)
+            && details.file_size > mb.saturating_mul(1024 * 1024)
+        {
+            let actual_mb = details.file_size as f64 / (1024.0 * 1024.0);
+            bail!(
+                "This Steam Workshop item ({actual_mb:.1} MB) exceeds your Max Download Size limit ({mb} MB). Increase or remove the limit in Settings."
+            );
+        }
         return download_steam_workshop_wallpaper(&details, out_dir, custom_name, cancel, on_update);
     }
 
@@ -2351,7 +2380,11 @@ fn extract_inline_script_video_urls(script_body: &str) -> Vec<String> {
                 }
                 i += 1;
             }
-            if i > start && i - start <= 512 {
+            if i > start
+                && i - start <= 512
+                && script_body.is_char_boundary(start)
+                && script_body.is_char_boundary(i)
+            {
                 let raw = &script_body[start..i];
                 let unescaped = raw.replace("\\/", "/");
                 let l = unescaped.to_ascii_lowercase();
@@ -2485,8 +2518,12 @@ pub fn extract_html_video_candidates(
             continue;
         } else if tag_name == "a" {
             let attrs = parse_html_attributes(tag_l);
-            // Capture anchor inner text up to `</a>` (bounded to 1500 bytes for safety)
-            let search_end = (end + 1 + 1500).min(bytes.len());
+            // Capture anchor inner text up to `</a>` (bounded to 1500 bytes, snapped cleanly
+            // to a UTF-8 char boundary so multi-byte Arabic/CJK/emoji HTML never panics).
+            let mut search_end = (end + 1 + 1500).min(bytes.len());
+            while search_end > end + 1 && !lower.is_char_boundary(search_end) {
+                search_end -= 1;
+            }
             let inner_text = lower[end + 1..search_end]
                 .find("</a>")
                 .map(|close_rel| strip_html_tags(&html[end + 1..end + 1 + close_rel]))
@@ -3195,7 +3232,8 @@ where
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(12)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
-        .timeout_recv_body(Some(Duration::from_secs(300)))
+        .timeout_per_read(Some(Duration::from_secs(1)))
+        .max_redirects(8)
         .build()
         .into();
 
@@ -3893,5 +3931,21 @@ mod tests {
             sites.len(),
             downloads_verified
         );
+    }
+
+    #[test]
+    fn extract_html_video_candidates_handles_multibyte_utf8_beyond_1500_bytes_without_panicking() {
+        // Place multi-byte Arabic, CJK, and emoji text right across the 1500-byte anchor scan boundary.
+        let unicode_pad = "خلفيات متحركة 4K 🌌 日本語壁紙 ".repeat(70);
+        let html = format!(
+            r#"<!doctype html><html><head><title>خلفية فضاء 4K</title></head><body>
+            <a href="/dl/4k/9999/">{unicode_pad}Download 3840x2160 4K MP4</a>
+            <script>var bad = "المسار\\"; var clip = "https://cdn.example.com/hero_4k.mp4";</script>
+            </body></html>"#
+        );
+        let (title, cands) = extract_html_video_candidates(&html, "https://motionbgs.com/test");
+        assert!(!title.is_empty());
+        assert!(cands.iter().any(|c| c.url.contains("/dl/4k/9999/")));
+        assert!(cands.iter().any(|c| c.url == "https://cdn.example.com/hero_4k.mp4"));
     }
 }
