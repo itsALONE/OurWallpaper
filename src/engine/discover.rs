@@ -1582,7 +1582,7 @@ mod tests {
         // Stale remote catalog (v1) must never downgrade a newer embedded catalog (v2),
         // while remote >= embedded upgrades cleanly.
         let (emb_ver, emb_items) = parse_catalog_document(EMBEDDED_CATALOG_JSON).unwrap();
-        assert!(emb_ver >= 2);
+        assert!(emb_ver >= 3);
         let (used_old, chosen_old) = select_preferred_catalog(
             Some((emb_ver - 1, vec![emb_items[0].clone()])),
             (emb_ver, emb_items.clone()),

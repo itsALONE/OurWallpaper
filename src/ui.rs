@@ -29,7 +29,8 @@ use crate::engine::updater::{
 };
 use crate::engine::youtube::{
     DownloadUpdate, DownloadedVideo, ProbeUpdate, QualityTier, VideoProbeInfo,
-    download_youtube_wallpaper, probe_video_qualities, sanitize_video_title,
+    download_direct_web_stream, download_youtube_wallpaper, probe_video_qualities,
+    sanitize_video_title,
 };
 use crate::ipc::{DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, send_request};
 use crate::platform::win32_desktop::{
@@ -1479,6 +1480,7 @@ impl ControlPanelApp {
                     default_tier: QualityTier::P2160,
                     default_fps: 60,
                     steam_workshop: None,
+                    direct_streams: HashMap::new(),
                 },
                 custom_name: "Stress Test 4K Video".to_string(),
                 selected_tier: QualityTier::P2160,
@@ -2331,6 +2333,7 @@ impl ControlPanelApp {
 
         let url = info.url.clone();
         let steam_workshop = info.steam_workshop.clone();
+        let direct_stream = info.direct_stream_for(selected_tier).cloned();
         let out_dir = self.local_config.resolved_wallpapers_dir();
         let clean_name = sanitize_video_title(&custom_name);
         let name_clone = clean_name.clone();
@@ -2341,6 +2344,8 @@ impl ControlPanelApp {
 
         let initial_status = if steam_workshop.is_some() {
             "Downloading Workshop wallpaper...".to_string()
+        } else if direct_stream.is_some() {
+            format!("Downloading {} video stream...", selected_tier.label())
         } else {
             "Connecting across 8 parallel streams...".to_string()
         };
@@ -2368,6 +2373,18 @@ impl ControlPanelApp {
                             &ws_details,
                             &out_dir,
                             Some(&name_clone),
+                            cancel_bg,
+                            move |u| {
+                                let _ = tx_u.send(u);
+                                ctx_u.request_repaint();
+                            },
+                        )
+                    } else if let Some(stream) = direct_stream {
+                        download_direct_web_stream(
+                            &stream,
+                            &out_dir,
+                            Some(&name_clone),
+                            selected_tier,
                             cancel_bg,
                             move |u| {
                                 let _ = tx_u.send(u);
@@ -10165,6 +10182,7 @@ mod tests {
             default_tier: QualityTier::P1080,
             default_fps: 60,
             steam_workshop: None,
+            direct_streams: HashMap::new(),
         }
     }
 
