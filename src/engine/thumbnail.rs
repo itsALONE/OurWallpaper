@@ -106,7 +106,23 @@ where
     Ok(())
 }
 
-fn create_headless_thumb_device() -> Result<(wgpu::Device, wgpu::Queue)> {
+static HEADLESS_GPU_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+/// RAII headless `wgpu` context that serializes concurrent offscreen DX12/WARP
+/// initialization/teardown and guarantees `queue` & `device` drop before `_adapter`
+/// and `_instance`, preventing `d3d12warp.dll` / FXC race crashes on headless hosts.
+struct HeadlessGpu {
+    queue: wgpu::Queue,
+    device: wgpu::Device,
+    _adapter: wgpu::Adapter,
+    _instance: wgpu::Instance,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+fn create_headless_thumb_device() -> Result<HeadlessGpu> {
+    let lock = HEADLESS_GPU_LOCK
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
     // Try DX12 first so we avoid loading the Vulkan ICD (~120 MB extra RAM) when DX12 is available.
     for backend in [wgpu::Backends::DX12, wgpu::Backends::VULKAN] {
         let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
@@ -148,7 +164,13 @@ fn create_headless_thumb_device() -> Result<(wgpu::Device, wgpu::Queue)> {
                 ..Default::default()
             }))
         {
-            return Ok((device, queue));
+            return Ok(HeadlessGpu {
+                queue,
+                device,
+                _adapter: adapter,
+                _instance: instance,
+                _lock: lock,
+            });
         }
     }
 
@@ -157,8 +179,8 @@ fn create_headless_thumb_device() -> Result<(wgpu::Device, wgpu::Queue)> {
 
 /// Fallback helper that creates a temporary headless `wgpu` device if no shared device is available.
 pub fn render_builtin_shader_thumbnails_headless() -> Result<HashMap<String, Vec<u8>>> {
-    let (device, queue) = create_headless_thumb_device()?;
-    render_builtin_shader_thumbnails(&device, &queue)
+    let gpu = create_headless_thumb_device()?;
+    render_builtin_shader_thumbnails(&gpu.device, &gpu.queue)
 }
 
 /// Render an offscreen `640×360` `wgpu` 3D preview thumbnail of any imported `.glb` or `.gltf` model.
@@ -210,8 +232,8 @@ pub fn render_3d_model_thumbnail_rgba(
 }
 
 pub fn render_3d_model_thumbnail_headless(model_path: &Path) -> Result<Vec<u8>> {
-    let (device, queue) = create_headless_thumb_device()?;
-    render_3d_model_thumbnail_rgba(&device, &queue, model_path)
+    let gpu = create_headless_thumb_device()?;
+    render_3d_model_thumbnail_rgba(&gpu.device, &gpu.queue, model_path)
 }
 
 /// Render an offscreen `640×360` `wgpu` preview thumbnail of a 2.5D/3D Multi-Layer Parallax Scene.
@@ -278,8 +300,8 @@ pub fn render_parallax_thumbnail_rgba(
 }
 
 pub fn render_parallax_thumbnail_headless(manifest_path: &Path) -> Result<Vec<u8>> {
-    let (device, queue) = create_headless_thumb_device()?;
-    render_parallax_thumbnail_rgba(&device, &queue, manifest_path)
+    let gpu = create_headless_thumb_device()?;
+    render_parallax_thumbnail_rgba(&gpu.device, &gpu.queue, manifest_path)
 }
 
 /// Load a `640×360` preview thumbnail for a `3D Web` (`index.html`) wallpaper:
@@ -867,10 +889,10 @@ pub fn render_static_sync_frame_png(
         }
     } else {
         let shader = find_builtin(wallpaper_id).unwrap_or(&BUILTIN_SHADERS[0]);
-        let (device, queue) = create_headless_thumb_device()?;
+        let gpu = create_headless_thumb_device()?;
         render_builtin_shader_frame_sized(
-            &device,
-            &queue,
+            &gpu.device,
+            &gpu.queue,
             shader,
             dst_w,
             dst_h,
