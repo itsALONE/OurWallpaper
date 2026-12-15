@@ -65,7 +65,7 @@
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run unit tests (70 tests across config, NV12, WGSL, Discover, HTML extractor, updater & UI)
+# Run unit tests (75 tests across config, NV12, WGSL, Discover, HTML extractor, updater & UI)
 cargo test
 
 # Live desktop attachment, GPU render & VRAM pause/resume verification
@@ -86,7 +86,7 @@ cargo test
 
 ## Disclaimer
 
-OurWallpaper is an independent open-source engine and is **not affiliated with, endorsed by, or sponsored by Valve Corporation or Steam**. The built-in `Discover` catalog contains only curated royalty-free wallpapers; users are solely responsible for any local files or custom third-party URLs they choose to import.
+OurWallpaper is an independent open-source engine and is not affiliated with, endorsed by, or sponsored by Valve Corporation or Steam. The repository hosts zero video files; the built-in Discover catalog links to publicly accessible third-party wallpaper streams, and users are solely responsible for any local files or custom URLs they choose to import.
 
 ## License
 
