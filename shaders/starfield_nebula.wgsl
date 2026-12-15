@@ -55,7 +55,7 @@ fn fbm(p_in: vec2<f32>) -> f32 {
     return acc;
 }
 
-fn star_layer(uv: vec2<f32>, scale: f32, t: f32, seed: f32) -> vec3<f32> {
+fn star_layer(uv: vec2<f32>, scale: f32, t: f32, seed: f32, blur_norm: f32) -> vec3<f32> {
     let gv = fract(uv * scale) - 0.5;
     let id = floor(uv * scale);
     var acc = vec3<f32>(0.0);
@@ -68,9 +68,9 @@ fn star_layer(uv: vec2<f32>, scale: f32, t: f32, seed: f32) -> vec3<f32> {
             if (n > 0.78) {
                 let jitter = vec2<f32>(fract(n * 34.12) - 0.5, fract(n * 192.7) - 0.5) * 0.72;
                 let d = length(gv - offs - jitter);
-                let size = mix(0.015, 0.055, fract(n * 88.3));
-                let core = 1.0 - smoothstep(0.0, size, d);
-                let halo = exp(-d * 18.0) * 0.35;
+                let size = mix(0.015, 0.055, fract(n * 88.3)) * (1.0 + blur_norm * 2.4);
+                let core = (1.0 - smoothstep(0.0, size, d)) * (1.0 - blur_norm * 0.55);
+                let halo = exp(-d * mix(18.0, 5.5, blur_norm)) * mix(0.35, 0.42, blur_norm);
                 let twinkle = 0.72 + 0.28 * sin(t * (1.8 + fract(n * 13.0) * 4.5) + n * 62.8);
                 let temp = fract(n * 51.7);
                 let star_col = mix(
@@ -94,6 +94,10 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     let t = u.iTimeParams.x;
     let parallax = (u.iMouse.zw - vec2<f32>(0.5, 0.5)) * 0.24;
+    let has_vis = u.iAudioLevels.w > 0.5;
+    let contrast = clamp(select(1.0, u.iAudioLevels.x, has_vis), 0.5, 1.5);
+    let saturation = clamp(select(1.0, u.iAudioLevels.y, has_vis), 0.0, 2.0);
+    let blur_norm = clamp(select(0.0, u.iAudioLevels.z, has_vis) / 10.0, 0.0, 1.0);
 
     // Deep obsidian cosmic void base
     var col = vec3<f32>(0.008, 0.010, 0.024);
@@ -114,7 +118,7 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
 
     let cloud_mask = smoothstep(0.32, 0.82, n1);
     let core_mask = smoothstep(0.48, 0.88, n2) * cloud_mask;
-    let dust_lanes = 1.0 - smoothstep(0.30, 0.55, fbm(neb_p * 2.8 + q * 2.2));
+    let dust_lanes = 1.0 - smoothstep(0.30, 0.55, fbm(neb_p * 2.8 + q * 2.2)) * (1.0 - blur_norm * 0.65);
 
     var nebula = mix(violet, teal, smoothstep(0.28, 0.76, n2)) * cloud_mask * 0.68;
     nebula = nebula + mix(rose, gold, smoothstep(0.45, 0.85, n1)) * core_mask * 0.48;
@@ -130,13 +134,16 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
         let fade = smoothstep(0.0, 0.22, depth) * (1.0 - smoothstep(0.78, 1.0, depth));
         let layer_uv = p * (1.2 - depth * 0.35) + parallax * (0.18 + depth * 0.55)
             + vec2<f32>(t * (0.01 + depth * 0.025), fi * 3.7);
-        col = col + star_layer(layer_uv, scale, t, fi + 1.0) * fade * 0.65;
+        col = col + star_layer(layer_uv, scale, t, fi + 1.0, blur_norm) * fade * 0.65;
     }
 
-    // Filmic tone-map & subtle vignette
+    // Filmic tone-map, subtle vignette, and GPU visual adjustments (Contrast, Saturation, Brightness)
     col = col / (vec3<f32>(1.0) + col * 0.35);
     let vig = 1.0 - dot(p * vec2<f32>(0.45, 0.55), p * vec2<f32>(0.45, 0.55));
     col = col * clamp(vig, 0.58, 1.0);
+    col = clamp((col - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+    col = clamp(mix(vec3<f32>(luma), col, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
     let bright = select(u.iResolution.w, 1.0, u.iResolution.w <= 0.001);
     col = col * clamp(bright, 0.3, 1.0);
 

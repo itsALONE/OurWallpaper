@@ -1012,6 +1012,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
             brightness: 0.58,
             playback_speed: 1.5,
             fit_mode: VideoScaling::Fit,
+            ..Default::default()
         };
         if let Ok(IpcResponse::Status { telemetry }) = send_request(IpcRequest::GetStatus) {
             let mut cfg = telemetry.config;

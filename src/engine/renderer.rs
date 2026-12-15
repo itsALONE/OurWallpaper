@@ -1,4 +1,6 @@
-use crate::config::{AppConfig, CustomWallpaperKind, MonitorLayout, VideoScaling};
+use crate::config::{
+    AppConfig, CustomWallpaperKind, MonitorLayout, WallpaperTuning,
+};
 use crate::engine::scene3d::{
     GpuParallaxSceneState, GpuScene3DState, ParallaxPipelines, Scene3DPipelines, Scene3DSource,
 };
@@ -46,6 +48,7 @@ struct VideoSurfaceState {
     uv_texture: Option<wgpu::Texture>,
     bind_group: Option<wgpu::BindGroup>,
     uniform_buffer: wgpu::Buffer,
+    last_loop_fade: f32,
     has_frame: bool,
 }
 
@@ -507,8 +510,7 @@ impl Renderer {
         &mut self,
         surface_idx: usize,
         frame: &VideoFrameBuffer,
-        scaling: VideoScaling,
-        brightness: f32,
+        tuning: &WallpaperTuning,
     ) {
         let max_dim = self.device.limits().max_texture_dimension_2d.max(256);
         if self.vram_released
@@ -568,13 +570,30 @@ impl Renderer {
 
         if let (Some(primary_tex), Some(uv_tex)) = (&vs.primary_texture, &vs.uv_texture) {
             write_video_frame_to_textures(&self.queue, primary_tex, uv_tex, frame);
+            let (brightness, contrast, saturation, blur_radius) =
+                crate::engine::uniforms::clamp_visual_params(
+                    tuning.brightness,
+                    tuning.contrast,
+                    tuning.saturation,
+                    tuning.blur,
+                );
+            let loop_fade = if frame.loop_fade.is_finite() {
+                frame.loop_fade.clamp(0.05, 1.0)
+            } else {
+                1.0
+            };
+            vs.last_loop_fade = loop_fade;
             let vu = VideoUniforms {
                 screen_size: [surf.config.width as f32, surf.config.height as f32],
                 video_size: [frame.width as f32, frame.height as f32],
-                scaling_mode: scaling.as_u32(),
+                scaling_mode: tuning.fit_mode.as_u32(),
                 pixel_format: frame.format.uniform_code(),
-                brightness: brightness.clamp(0.30, 1.0),
-                _pad: 0,
+                brightness,
+                contrast,
+                saturation,
+                blur_radius,
+                loop_fade,
+                _pad: 0.0,
             };
             self.queue
                 .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
@@ -721,7 +740,14 @@ impl Renderer {
         for surf in &mut self.surfaces {
             let is_mon_paused = paused_monitors.contains(&surf.monitor_name);
             let tuning = config.effective_tuning_for(&surf.wallpaper_id);
-            let brightness = tuning.brightness;
+            let (brightness, contrast, saturation, blur_radius) =
+                crate::engine::uniforms::clamp_visual_params(
+                    tuning.brightness,
+                    tuning.contrast,
+                    tuning.saturation,
+                    tuning.blur,
+                );
+            let visual_params = [contrast, saturation, blur_radius, 1.0];
             let speed = tuning.playback_speed;
             if !is_mon_paused {
                 surf.shader_time += (dt as f64) * (speed as f64);
@@ -809,7 +835,7 @@ impl Renderer {
                         i_resolution: [w, h, w / h, brightness],
                         i_time_params: [elapsed, dt * speed, self.frame_counter as f32, 0.0],
                         i_mouse: [mx, my, nx, ny],
-                        i_audio_levels: [0.0; 4],
+                        i_audio_levels: visual_params,
                         i_audio: [[0.0; 4]; 16],
                     };
                     self.queue
@@ -853,7 +879,11 @@ impl Renderer {
                         scaling_mode: tuning.fit_mode.as_u32(),
                         pixel_format: vs.pixel_format.uniform_code(),
                         brightness,
-                        _pad: 0,
+                        contrast,
+                        saturation,
+                        blur_radius,
+                        loop_fade: vs.last_loop_fade,
+                        _pad: 0.0,
                     };
                     self.queue
                         .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
@@ -912,6 +942,7 @@ impl Renderer {
                         nx,
                         ny,
                         brightness,
+                        visual_params,
                     );
                     drew_shader = true;
                 }
@@ -937,6 +968,7 @@ impl Renderer {
                         nx,
                         ny,
                         brightness,
+                        visual_params,
                     );
                     drew_shader = true;
                 }
@@ -977,7 +1009,11 @@ impl Renderer {
                     scaling_mode: 0,
                     pixel_format: VideoPixelFormat::Nv12.uniform_code(),
                     brightness: 1.0,
-                    _pad: 0,
+                    contrast: 1.0,
+                    saturation: 1.0,
+                    blur_radius: 0.0,
+                    loop_fade: 1.0,
+                    _pad: 0.0,
                 };
                 let uniform_buffer =
                     self.device
@@ -995,6 +1031,7 @@ impl Renderer {
                     uv_texture: None,
                     bind_group: None,
                     uniform_buffer,
+                    last_loop_fade: 1.0,
                     has_frame: false,
                 }))
             }

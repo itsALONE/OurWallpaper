@@ -1,9 +1,11 @@
 use crate::config::{
-    AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MAX_BRIGHTNESS,
-    MAX_FPS_CAP, MAX_PLAYBACK_SPEED, MIN_BRIGHTNESS, MIN_FPS_CAP, MIN_PLAYBACK_SPEED,
-    MonitorLayout, PauseMode, PlaylistSource, VideoScaling, WallpaperTuning,
-    deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path, normalize_path_key,
-    sanitize_fps_cap,
+    AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MAX_BLUR,
+    MAX_BRIGHTNESS, MAX_CONTRAST, MAX_FPS_CAP, MAX_PLAYBACK_SPEED, MAX_SATURATION, MAX_TRIM_END,
+    MAX_TRIM_START, MIN_BLUR, MIN_BRIGHTNESS, MIN_CONTRAST, MIN_FPS_CAP, MIN_PLAYBACK_SPEED,
+    MIN_SATURATION, MIN_TRIM_END, MIN_TRIM_START, MonitorLayout, PauseMode, PlaylistSource,
+    VideoScaling, WallpaperTuning, deterministic_file_wallpaper_id,
+    infer_wallpaper_kind_from_path, normalize_app_rule_name, normalize_path_key,
+    sanitize_fps_cap, sanitize_trim_bounds,
 };
 use crate::engine::discover::{
     DiscoverCategory, DiscoverItem, DiscoverPage, DiscoverQuality, DiscoverResolution,
@@ -479,6 +481,10 @@ enum UiIpcCmd {
         seq: u64,
         enabled: bool,
     },
+    SyncStaticFrame {
+        wallpaper_id: Option<String>,
+        label: String,
+    },
 }
 
 enum UiIpcEvent {
@@ -496,6 +502,7 @@ enum UiIpcEvent {
         seq: u64,
         enabled: bool,
     },
+    StaticSyncFinished,
     Toast {
         kind: ToastKind,
         message: String,
@@ -1005,6 +1012,48 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             _ => {}
                         }
                     }
+                    UiIpcCmd::SyncStaticFrame {
+                        wallpaper_id,
+                        label,
+                    } => {
+                        let outcome = match send_request(IpcRequest::SyncStaticFrame {
+                            wallpaper_id: wallpaper_id.clone(),
+                        }) {
+                            Ok(IpcResponse::Ok) => Ok(()),
+                            Ok(IpcResponse::Error { message }) => Err(message),
+                            Err(_) => {
+                                // Daemon offline: render & apply directly in the IPC worker thread.
+                                let cfg = AppConfig::load();
+                                let target_id = wallpaper_id
+                                    .filter(|id| !id.trim().is_empty())
+                                    .unwrap_or_else(|| cfg.active_wallpaper.clone());
+                                let out_path = crate::config::static_sync_frame_path();
+                                crate::engine::thumbnail::render_static_sync_frame_png(
+                                    &cfg,
+                                    &target_id,
+                                    &out_path,
+                                )
+                                .and_then(|()| {
+                                    crate::platform::win32_desktop::set_static_desktop_wallpaper(
+                                        &out_path,
+                                    )
+                                })
+                                .map_err(|e| format!("Static frame sync failed: {e}"))
+                            }
+                            _ => Ok(()),
+                        };
+                        match outcome {
+                            Ok(()) => emit(UiIpcEvent::Toast {
+                                kind: ToastKind::Success,
+                                message: format!("Synced static boot frame for '{label}'"),
+                            }),
+                            Err(msg) => emit(UiIpcEvent::Toast {
+                                kind: ToastKind::Error,
+                                message: msg,
+                            }),
+                        }
+                        emit(UiIpcEvent::StaticSyncFinished);
+                    }
                 }
             }
         });
@@ -1310,6 +1359,11 @@ struct ControlPanelApp {
     updater_banner_dismissed: bool,
     updater_relaunching: bool,
 
+    // v1.0.9 Per-App Auto-Pause rule inputs & Static Boot Frame sync state
+    pause_app_input: String,
+    never_pause_app_input: String,
+    static_sync_in_flight: bool,
+
     // Automated `--ui-smoke-test` & `--ui-stress-test` 3-pane geometry verification state
     test_mode: UiTestMode,
     smoke_started: Instant,
@@ -1463,6 +1517,9 @@ impl ControlPanelApp {
             updater_startup_checked: false,
             updater_banner_dismissed: false,
             updater_relaunching: false,
+            pause_app_input: String::new(),
+            never_pause_app_input: String::new(),
+            static_sync_in_flight: false,
             test_mode,
             smoke_started: Instant::now(),
             stress_step: 0,
@@ -1589,6 +1646,16 @@ impl ControlPanelApp {
         });
     }
 
+    fn trigger_static_sync_ipc(&mut self, wallpaper_id: Option<String>, label: String) {
+        if self.static_sync_in_flight {
+            return;
+        }
+        self.static_sync_in_flight = true;
+        let _ = self
+            .ipc_tx
+            .send(UiIpcCmd::SyncStaticFrame { wallpaper_id, label });
+    }
+
     fn poll_ipc_events(&mut self) {
         let mut config_updated = false;
         while let Ok(ev) = self.ipc_rx.try_recv() {
@@ -1627,6 +1694,9 @@ impl ControlPanelApp {
                     if seq >= self.mutation_seq {
                         self.start_with_windows = enabled;
                     }
+                }
+                UiIpcEvent::StaticSyncFinished => {
+                    self.static_sync_in_flight = false;
                 }
                 UiIpcEvent::Toast { kind, message } => {
                     self.toasts.push(kind, message);
@@ -4391,8 +4461,294 @@ impl ControlPanelApp {
                         format!("Reset properties for '{active_title}'"),
                     );
                     commit_immediate = true;
-                } else if live_changed || commit_immediate {
-                    self.local_config.set_tuning_for(&active_id, tuning);
+                } else {
+                    // Collapsible GPU Visual Adjustments (`Contrast`, `Saturation`, `Blur`)
+                    ui.add_space(9.0);
+                    let has_vis = tuning.has_visual_adjustments();
+                    let vis_title = if has_vis {
+                        "Visual Adjustments · Active"
+                    } else {
+                        "Visual Adjustments"
+                    };
+                    egui::CollapsingHeader::new(
+                        RichText::new(vis_title)
+                            .font(font_semibold(11.6))
+                            .color(if has_vis { ACCENT_CYAN } else { TEXT_SECONDARY }),
+                    )
+                    .id_salt(("insp_visual_adj", &active_id))
+                    .default_open(false)
+                    .show(ui, |ui| {
+                        ui.add_space(4.0);
+                        // Contrast (50% - 150%)
+                        let con_pct = (tuning.contrast * 100.0).round() as u32;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Contrast")
+                                    .font(font_semibold(11.6))
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{con_pct:>3}%"))
+                                        .font(font_tabular(11.2))
+                                        .color(ACCENT_CYAN),
+                                );
+                            });
+                        });
+                        let con_resp = studio_slider(
+                            ui,
+                            ("insp_contrast", &active_id),
+                            &mut tuning.contrast,
+                            MIN_CONTRAST,
+                            MAX_CONTRAST,
+                            Some(0.05),
+                            Some(1.0),
+                            ACCENT_INDIGO,
+                            ACCENT_CYAN,
+                        );
+                        if con_resp.changed {
+                            tuning.contrast = tuning.contrast.clamp(MIN_CONTRAST, MAX_CONTRAST);
+                            live_changed = true;
+                        }
+                        if con_resp.drag_stopped {
+                            commit_immediate = true;
+                        }
+
+                        ui.add_space(6.0);
+                        // Saturation (0% - 200%)
+                        let sat_pct = (tuning.saturation * 100.0).round() as u32;
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Saturation")
+                                    .font(font_semibold(11.6))
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{sat_pct:>3}%"))
+                                        .font(font_tabular(11.2))
+                                        .color(ACCENT_CYAN),
+                                );
+                            });
+                        });
+                        let sat_resp = studio_slider(
+                            ui,
+                            ("insp_saturation", &active_id),
+                            &mut tuning.saturation,
+                            MIN_SATURATION,
+                            MAX_SATURATION,
+                            Some(0.05),
+                            Some(1.0),
+                            ACCENT_INDIGO,
+                            ACCENT_CYAN,
+                        );
+                        if sat_resp.changed {
+                            tuning.saturation =
+                                tuning.saturation.clamp(MIN_SATURATION, MAX_SATURATION);
+                            live_changed = true;
+                        }
+                        if sat_resp.drag_stopped {
+                            commit_immediate = true;
+                        }
+
+                        ui.add_space(6.0);
+                        // Blur (0.0 - 10.0 px)
+                        ui.horizontal(|ui| {
+                            ui.label(
+                                RichText::new("Blur")
+                                    .font(font_semibold(11.6))
+                                    .color(TEXT_SECONDARY),
+                            );
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                ui.label(
+                                    RichText::new(format!("{:.1} px", tuning.blur))
+                                        .font(font_tabular(11.2))
+                                        .color(ACCENT_CYAN),
+                                );
+                            });
+                        });
+                        let blur_resp = studio_slider(
+                            ui,
+                            ("insp_blur", &active_id),
+                            &mut tuning.blur,
+                            MIN_BLUR,
+                            MAX_BLUR,
+                            Some(0.2),
+                            None,
+                            ACCENT_INDIGO,
+                            ACCENT_CYAN,
+                        );
+                        if blur_resp.changed {
+                            tuning.blur = tuning.blur.clamp(MIN_BLUR, MAX_BLUR);
+                            live_changed = true;
+                        }
+                        if blur_resp.drag_stopped {
+                            commit_immediate = true;
+                        }
+
+                        if tuning.has_visual_adjustments() {
+                            ui.add_space(6.0);
+                            ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                if compact_segment_pill(ui, "insp_reset_visuals", "Reset", true)
+                                    .on_hover_text("Reset contrast, saturation & blur to defaults")
+                                    .clicked()
+                                {
+                                    tuning.reset_visual_adjustments();
+                                    live_changed = true;
+                                    commit_immediate = true;
+                                }
+                            });
+                        }
+                    });
+
+                    // Collapsible Video Trim & Smooth Loop (visible ONLY for video wallpapers)
+                    let active_is_video = self
+                        .local_config
+                        .custom_wallpapers
+                        .iter()
+                        .find(|w| w.id == active_id)
+                        .is_some_and(|w| w.kind.is_video());
+                    if active_is_video {
+                        ui.add_space(5.0);
+                        let has_loop = tuning.has_trim_or_smooth_loop();
+                        let loop_title = if has_loop {
+                            "Playback & Loop · Active"
+                        } else {
+                            "Playback & Loop"
+                        };
+                        egui::CollapsingHeader::new(
+                            RichText::new(loop_title)
+                                .font(font_semibold(11.6))
+                                .color(if has_loop { ACCENT_CYAN } else { TEXT_SECONDARY }),
+                        )
+                        .id_salt(("insp_playback_loop", &active_id))
+                        .default_open(false)
+                        .show(ui, |ui| {
+                            ui.add_space(4.0);
+                            // Trim Start (0% - 90%)
+                            let ts_pct = (tuning.trim_start_pct * 100.0).round() as u32;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Trim Start")
+                                        .font(font_semibold(11.6))
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{ts_pct:>3}%"))
+                                            .font(font_tabular(11.2))
+                                            .color(ACCENT_CYAN),
+                                    );
+                                });
+                            });
+                            let ts_resp = studio_slider(
+                                ui,
+                                ("insp_trim_start", &active_id),
+                                &mut tuning.trim_start_pct,
+                                MIN_TRIM_START,
+                                MAX_TRIM_START,
+                                Some(0.01),
+                                None,
+                                ACCENT_INDIGO,
+                                ACCENT_CYAN,
+                            );
+                            if ts_resp.changed {
+                                let (s, e) = sanitize_trim_bounds(
+                                    tuning.trim_start_pct,
+                                    tuning.trim_end_pct,
+                                );
+                                tuning.trim_start_pct = s;
+                                tuning.trim_end_pct = e;
+                                live_changed = true;
+                            }
+                            if ts_resp.drag_stopped {
+                                commit_immediate = true;
+                            }
+
+                            ui.add_space(6.0);
+                            // Trim End (10% - 100%)
+                            let te_pct = (tuning.trim_end_pct * 100.0).round() as u32;
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Trim End")
+                                        .font(font_semibold(11.6))
+                                        .color(TEXT_SECONDARY),
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    ui.label(
+                                        RichText::new(format!("{te_pct:>3}%"))
+                                            .font(font_tabular(11.2))
+                                            .color(ACCENT_CYAN),
+                                    );
+                                });
+                            });
+                            let te_resp = studio_slider(
+                                ui,
+                                ("insp_trim_end", &active_id),
+                                &mut tuning.trim_end_pct,
+                                MIN_TRIM_END,
+                                MAX_TRIM_END,
+                                Some(0.01),
+                                None,
+                                ACCENT_INDIGO,
+                                ACCENT_CYAN,
+                            );
+                            if te_resp.changed {
+                                let (s, e) = sanitize_trim_bounds(
+                                    tuning.trim_start_pct,
+                                    tuning.trim_end_pct,
+                                );
+                                tuning.trim_start_pct = s;
+                                tuning.trim_end_pct = e;
+                                live_changed = true;
+                            }
+                            if te_resp.drag_stopped {
+                                commit_immediate = true;
+                            }
+
+                            ui.add_space(8.0);
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new("Smooth Loop")
+                                        .font(font_semibold(11.6))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .on_hover_text(
+                                    "Subtle 0.35s crossfade across the loop seam so non-looping clips wrap smoothly",
+                                );
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if animated_switch(
+                                        ui,
+                                        ("insp_smooth_loop", &active_id),
+                                        &mut tuning.smooth_loop,
+                                    )
+                                    .changed()
+                                    {
+                                        live_changed = true;
+                                        commit_immediate = true;
+                                    }
+                                });
+                            });
+
+                            if tuning.has_trim_or_smooth_loop() {
+                                ui.add_space(6.0);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if compact_segment_pill(ui, "insp_reset_loop", "Reset", true)
+                                        .on_hover_text("Reset trim range and smooth loop")
+                                        .clicked()
+                                    {
+                                        tuning.reset_trim_and_loop();
+                                        live_changed = true;
+                                        commit_immediate = true;
+                                    }
+                                });
+                            }
+                        });
+                    }
+
+                    if live_changed || commit_immediate {
+                        self.local_config.set_tuning_for(&active_id, tuning);
+                    }
                 }
 
                 ui.add_space(10.0);
@@ -4597,6 +4953,7 @@ impl ControlPanelApp {
         let mut request_rename: Option<(String, String)> = None;
         let mut reveal_path: Option<String> = None;
         let mut toggle_fav_id: Option<String> = None;
+        let mut sync_static_wp: Option<(String, String)> = None;
         let monitors_snapshot = self.known_monitors.clone();
         let time_secs = ui.ctx().input(|i| i.time);
 
@@ -4682,6 +5039,9 @@ impl ControlPanelApp {
                             }
                             VideoCardAction::ShowInExplorer => {
                                 reveal_path = Some(cw.path.clone());
+                            }
+                            VideoCardAction::SyncStaticFrame => {
+                                sync_static_wp = Some((cw.id.clone(), cw.name.clone()));
                             }
                             VideoCardAction::RequestDelete => {
                                 request_confirm_id = Some(cw.id.clone());
@@ -4868,6 +5228,10 @@ impl ControlPanelApp {
                             ShaderCardAction::ToggleFavorite => {
                                 toggle_fav_id = Some(shader.id.to_string());
                             }
+                            ShaderCardAction::SyncStaticFrame => {
+                                sync_static_wp =
+                                    Some((shader.id.to_string(), shader.name.to_string()));
+                            }
                             ShaderCardAction::None => {}
                         }
                     }
@@ -4900,6 +5264,8 @@ impl ControlPanelApp {
         }
         if let Some(fid) = toggle_fav_id {
             self.toggle_favorite_async(&fid);
+        } else if let Some((sid, sname)) = sync_static_wp {
+            self.trigger_static_sync_ipc(Some(sid), sname);
         } else if let Some(path) = reveal_path {
             reveal_file_in_explorer(Path::new(&path));
         } else if let Some((rid, rname)) = request_rename {
@@ -5428,6 +5794,7 @@ impl ControlPanelApp {
         let mut request_rename: Option<(String, String)> = None;
         let mut reveal_path: Option<String> = None;
         let mut toggle_fav_id: Option<String> = None;
+        let mut sync_static_wp: Option<(String, String)> = None;
 
         let strict_4k = self.discover_quality.resolution.is_4k();
         let size_range = self.discover_size_range;
@@ -5593,6 +5960,11 @@ impl ControlPanelApp {
                                     reveal_path = Some(cw.path);
                                 }
                             }
+                            DiscoverCardAction::SyncStaticFrameInstalled => {
+                                if let Some(cw) = installed {
+                                    sync_static_wp = Some((cw.id, cw.name));
+                                }
+                            }
                             DiscoverCardAction::CancelDownload => {
                                 clicked_cancel_id = Some(item.id.clone());
                             }
@@ -5665,6 +6037,8 @@ impl ControlPanelApp {
 
         if let Some(fid) = toggle_fav_id {
             self.toggle_favorite_async(&fid);
+        } else if let Some((sid, sname)) = sync_static_wp {
+            self.trigger_static_sync_ipc(Some(sid), sname);
         } else if let Some(path) = reveal_path {
             reveal_file_in_explorer(Path::new(&path));
         } else if let Some((rid, rname)) = request_rename {
@@ -7139,6 +7513,205 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
+        // Card 2B: Per-App Auto-Pause Rules (Windowed Pause List + Never-Pause Exclusions)
+        Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(12))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .inner_margin(Margin::same(18))
+            .show(ui, |ui| {
+                let inner_w = (ui.available_width() - 4.0).max(280.0);
+                ui.set_width(inner_w);
+                ui.label(
+                    RichText::new("Per-App Auto-Pause Rules")
+                        .font(font_semibold(15.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(
+                        "Pause automatically when heavy creative apps run (even in windowed mode), or whitelist apps to never pause your wallpaper.",
+                    )
+                    .font(FontId::proportional(12.0))
+                    .color(TEXT_MUTED),
+                );
+                ui.add_space(12.0);
+
+                // Subsection A: Pause When Running (Even Windowed)
+                ui.label(
+                    RichText::new("Pause when running (even windowed)")
+                        .font(font_semibold(12.4))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(6.0);
+                let mut add_pause_app: Option<String> = None;
+                let mut remove_pause_idx: Option<usize> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    for (chip_lbl, exe) in [
+                        ("+ blender.exe", "blender.exe"),
+                        ("+ obs64.exe", "obs64.exe"),
+                        ("+ Premiere", "Adobe Premiere Pro.exe"),
+                        ("+ Resolve", "Resolve.exe"),
+                    ] {
+                        let already = self
+                            .local_config
+                            .pause_apps
+                            .iter()
+                            .any(|e| e.eq_ignore_ascii_case(exe));
+                        let chip = egui::Button::new(
+                            RichText::new(chip_lbl)
+                                .font(font_semibold(11.0))
+                                .color(if already { TEXT_MUTED } else { ACCENT_CYAN }),
+                        )
+                        .fill(if already { BG_INPUT } else { BG_CARD_HOVER })
+                        .stroke(Stroke::new(
+                            1.0,
+                            if already {
+                                BORDER_PANEL
+                            } else {
+                                ACCENT_CYAN.linear_multiply(0.55)
+                            },
+                        ))
+                        .corner_radius(CornerRadius::same(14))
+                        .min_size(Vec2::new(0.0, 26.0));
+                        if ui.add_enabled(!already, chip).clicked() {
+                            add_pause_app = Some(exe.to_string());
+                        }
+                    }
+                });
+                ui.add_space(7.0);
+                let input_w = (inner_w - 76.0).max(140.0);
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.pause_app_input)
+                            .id_salt("settings_pause_app_input")
+                            .hint_text("Add app .exe (e.g. photoshop.exe)")
+                            .desired_width(input_w),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let add_btn = egui::Button::new(
+                        RichText::new("Add")
+                            .font(font_semibold(11.6))
+                            .color(Color32::from_rgb(8, 12, 20)),
+                    )
+                    .fill(ACCENT_CYAN)
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(58.0, 28.0));
+                    if (ui.add(add_btn).clicked() || enter)
+                        && !self.pause_app_input.trim().is_empty()
+                    {
+                        add_pause_app = Some(self.pause_app_input.clone());
+                        self.pause_app_input.clear();
+                    }
+                });
+                if !self.local_config.pause_apps.is_empty() {
+                    ui.add_space(7.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for (idx, exe) in self.local_config.pause_apps.iter().enumerate() {
+                            if removable_app_tag_pill(ui, ("pause_tag", idx), exe, ACCENT_CYAN) {
+                                remove_pause_idx = Some(idx);
+                            }
+                        }
+                    });
+                }
+
+                ui.add_space(14.0);
+
+                // Subsection B: Never Pause For (Exclude from Fullscreen / Maximized)
+                ui.label(
+                    RichText::new("Never pause for (exclude from fullscreen/maximized)")
+                        .font(font_semibold(12.4))
+                        .color(TEXT_SECONDARY),
+                );
+                ui.add_space(7.0);
+                let mut add_never_app: Option<String> = None;
+                let mut remove_never_idx: Option<usize> = None;
+                ui.horizontal(|ui| {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.never_pause_app_input)
+                            .id_salt("settings_never_pause_app_input")
+                            .hint_text("Whitelist .exe (e.g. discord.exe, spotify.exe)")
+                            .desired_width(input_w),
+                    );
+                    let enter = resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let add_btn = egui::Button::new(
+                        RichText::new("Add")
+                            .font(font_semibold(11.6))
+                            .color(TEXT_PRIMARY),
+                    )
+                    .fill(BG_CARD_HOVER)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(7))
+                    .min_size(Vec2::new(58.0, 28.0));
+                    if (ui.add(add_btn).clicked() || enter)
+                        && !self.never_pause_app_input.trim().is_empty()
+                    {
+                        add_never_app = Some(self.never_pause_app_input.clone());
+                        self.never_pause_app_input.clear();
+                    }
+                });
+                if !self.local_config.never_pause_apps.is_empty() {
+                    ui.add_space(7.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                        for (idx, exe) in self.local_config.never_pause_apps.iter().enumerate() {
+                            if removable_app_tag_pill(ui, ("never_tag", idx), exe, ACCENT_INDIGO) {
+                                remove_never_idx = Some(idx);
+                            }
+                        }
+                    });
+                }
+
+                if let Some(raw) = add_pause_app
+                    && let Some(norm) = normalize_app_rule_name(&raw)
+                {
+                    self.local_config
+                        .never_pause_apps
+                        .retain(|e| !e.eq_ignore_ascii_case(&norm));
+                    if !self
+                        .local_config
+                        .pause_apps
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&norm))
+                    {
+                        self.local_config.pause_apps.push(norm);
+                        dirty = true;
+                    }
+                }
+                if let Some(idx) = remove_pause_idx
+                    && idx < self.local_config.pause_apps.len()
+                {
+                    self.local_config.pause_apps.remove(idx);
+                    dirty = true;
+                }
+                if let Some(raw) = add_never_app
+                    && let Some(norm) = normalize_app_rule_name(&raw)
+                {
+                    self.local_config
+                        .pause_apps
+                        .retain(|e| !e.eq_ignore_ascii_case(&norm));
+                    if !self
+                        .local_config
+                        .never_pause_apps
+                        .iter()
+                        .any(|e| e.eq_ignore_ascii_case(&norm))
+                    {
+                        self.local_config.never_pause_apps.push(norm);
+                        dirty = true;
+                    }
+                }
+                if let Some(idx) = remove_never_idx
+                    && idx < self.local_config.never_pause_apps.len()
+                {
+                    self.local_config.never_pause_apps.remove(idx);
+                    dirty = true;
+                }
+            });
+
+        ui.add_space(12.0);
+
         // Card 3: Auto-Cycle Playlist (rotates Favorites or My Wallpapers while respecting Auto-Pause)
         Frame::new()
             .fill(BG_CARD)
@@ -7420,6 +7993,49 @@ impl ControlPanelApp {
                 }
 
                 ui.add_space(10.0);
+                if animated_toggle_row(
+                    ui,
+                    "toggle_sync_static_wallpaper",
+                    &mut self.local_config.sync_static_wallpaper,
+                    "Sync Static Desktop Frame",
+                    "Mirrors active wallpaper to the Windows static background on switch for zero-flash boot & unlock",
+                ) {
+                    dirty = true;
+                }
+                ui.add_space(8.0);
+                let sync_busy = self.static_sync_in_flight;
+                let sync_lbl = if sync_busy {
+                    "Syncing Static Frame..."
+                } else {
+                    "Sync Static Frame Now"
+                };
+                let sync_btn = egui::Button::new(
+                    RichText::new(sync_lbl)
+                        .font(font_semibold(11.8))
+                        .color(if sync_busy { TEXT_MUTED } else { ACCENT_CYAN }),
+                )
+                .fill(BG_CARD_HOVER)
+                .stroke(Stroke::new(
+                    1.0,
+                    if sync_busy {
+                        BORDER_PANEL
+                    } else {
+                        ACCENT_CYAN.linear_multiply(0.65)
+                    },
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(178.0, 30.0));
+                if ui
+                    .add_enabled(!sync_busy, sync_btn)
+                    .on_hover_text("Render current active wallpaper frame to static_sync.png and apply via Windows wallpaper API")
+                    .clicked()
+                {
+                    let active_id = self.current_active_wallpaper_id();
+                    let active_name = self.wallpaper_display_name(&active_id);
+                    self.trigger_static_sync_ipc(Some(active_id), active_name);
+                }
+
+                ui.add_space(12.0);
                 let mut startup_enabled = self.start_with_windows;
                 if animated_toggle_row(
                     ui,
@@ -9358,6 +9974,94 @@ fn compact_segment_pill(
     resp
 }
 
+fn animated_switch(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    value: &mut bool,
+) -> egui::Response {
+    let id = ui.scope_id().with(id_salt);
+    let anim = ui.ctx().animate_bool_with_time(id, *value, 0.14);
+    let switch_size = Vec2::new(34.0, 18.0);
+    let (rect, mut resp) = ui.allocate_exact_size(switch_size, Sense::click());
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+    }
+    if resp.clicked() {
+        *value = !*value;
+        resp.mark_changed();
+    }
+
+    let track_off = Color32::from_rgb(30, 38, 56);
+    let track_on = lerp_color(ACCENT_INDIGO, ACCENT_CYAN, 0.65);
+    let track_col = lerp_color(track_off, track_on, anim);
+    let border_col = lerp_color(BORDER_SUBTLE, ACCENT_CYAN, anim);
+
+    ui.painter()
+        .rect_filled(rect, CornerRadius::same(9), track_col);
+    ui.painter().rect_stroke(
+        rect,
+        CornerRadius::same(9),
+        Stroke::new(1.0, border_col),
+        StrokeKind::Inside,
+    );
+
+    let radius = 6.5;
+    let x_off = rect.left() + radius + 2.5;
+    let x_on = rect.right() - radius - 2.5;
+    let knob_x = x_off + (x_on - x_off) * anim;
+    let knob_col = lerp_color(Color32::from_rgb(180, 192, 215), Color32::WHITE, anim);
+    ui.painter()
+        .circle_filled(pos2(knob_x, rect.center().y), radius, knob_col);
+    resp
+}
+
+fn removable_app_tag_pill(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    label: &str,
+    accent: Color32,
+) -> bool {
+    let mut removed = false;
+    Frame::new()
+        .fill(Color32::from_rgba_unmultiplied(
+            accent.r(),
+            accent.g(),
+            accent.b(),
+            20,
+        ))
+        .corner_radius(CornerRadius::same(13))
+        .stroke(Stroke::new(
+            0.9,
+            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 105),
+        ))
+        .inner_margin(Margin::symmetric(9, 3))
+        .show(ui, |ui| {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 5.0;
+                ui.label(
+                    RichText::new(label)
+                        .font(font_semibold(11.0))
+                        .color(TEXT_PRIMARY),
+                );
+                if vector_icon_button(
+                    ui,
+                    id_salt,
+                    StudioIcon::Close,
+                    15.0,
+                    TEXT_MUTED,
+                    ACCENT_ROSE,
+                    Color32::from_rgba_unmultiplied(244, 63, 94, 28),
+                    "Remove rule",
+                )
+                .clicked()
+                {
+                    removed = true;
+                }
+            });
+        });
+    removed
+}
+
 fn animated_toggle_row(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -9581,6 +10285,7 @@ enum ShaderCardAction {
     Apply,
     ApplyToMonitor(Option<String>),
     ToggleFavorite,
+    SyncStaticFrame,
 }
 
 /// Full-bleed 16:9 Studio card for the built-in shader with smooth GPU scrim, rounded clipping,
@@ -9655,6 +10360,14 @@ fn draw_studio_shader_card(
                     STUDIO_AMBER,
                 ) {
                     action = ShaderCardAction::ToggleFavorite;
+                }
+                if context_menu_item(
+                    ui,
+                    StudioIcon::Monitor,
+                    "Sync as Static Boot Frame",
+                    ACCENT_CYAN,
+                ) {
+                    action = ShaderCardAction::SyncStaticFrame;
                 }
             });
 
@@ -9811,6 +10524,7 @@ enum VideoCardAction {
     ToggleFavorite,
     Rename,
     ShowInExplorer,
+    SyncStaticFrame,
     RequestDelete,
     ConfirmDelete,
     CancelDelete,
@@ -9932,6 +10646,14 @@ fn draw_studio_video_card(
                     }
                     if context_menu_item(ui, StudioIcon::Folder, "Show in Explorer", ACCENT_CYAN) {
                         action = VideoCardAction::ShowInExplorer;
+                    }
+                    if context_menu_item(
+                        ui,
+                        StudioIcon::Monitor,
+                        "Sync as Static Boot Frame",
+                        ACCENT_CYAN,
+                    ) {
+                        action = VideoCardAction::SyncStaticFrame;
                     }
                     ui.separator();
                     if context_menu_item(
@@ -10313,6 +11035,7 @@ enum DiscoverCardAction {
     ToggleFavoriteInstalled,
     RenameInstalled,
     ShowInstalledInExplorer,
+    SyncStaticFrameInstalled,
     CancelDownload,
     RequestDelete,
     ConfirmDelete,
@@ -10452,6 +11175,14 @@ fn draw_discover_card(
                     }
                     if context_menu_item(ui, StudioIcon::Folder, "Show in Explorer", ACCENT_CYAN) {
                         action = DiscoverCardAction::ShowInstalledInExplorer;
+                    }
+                    if context_menu_item(
+                        ui,
+                        StudioIcon::Monitor,
+                        "Sync as Static Boot Frame",
+                        ACCENT_CYAN,
+                    ) {
+                        action = DiscoverCardAction::SyncStaticFrameInstalled;
                     }
                     ui.separator();
                     if context_menu_item(

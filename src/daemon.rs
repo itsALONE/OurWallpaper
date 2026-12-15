@@ -27,10 +27,46 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+static STATIC_SYNC_SEQ: AtomicU64 = AtomicU64::new(0);
+
+/// Render and apply the Seamless Static Boot Frame (`%APPDATA%\OurWallpaper\cache\static_sync.png`)
+/// on a short-lived background thread so wallpaper switches never block the live GPU render loop.
+fn trigger_static_sync_async(config: AppConfig, wallpaper_id: String) {
+    let seq = STATIC_SYNC_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
+    let _ = std::thread::Builder::new()
+        .name("ourwallpaper-static-sync".to_string())
+        .spawn(move || {
+            let out_path = crate::config::static_sync_frame_path();
+            if let Err(err) = crate::engine::thumbnail::render_static_sync_frame_png(
+                &config,
+                &wallpaper_id,
+                &out_path,
+            ) {
+                log::warn!("Static boot frame render failed for '{wallpaper_id}': {err}");
+                return;
+            }
+            // Drop stale writes if a newer wallpaper switch already superseded this job.
+            if STATIC_SYNC_SEQ.load(Ordering::SeqCst) != seq {
+                return;
+            }
+            if let Err(err) =
+                crate::platform::win32_desktop::set_static_desktop_wallpaper(&out_path)
+            {
+                log::warn!("Static boot frame apply failed: {err}");
+            } else {
+                log::info!(
+                    "Synced static Windows boot frame for '{}' -> {}",
+                    wallpaper_id,
+                    out_path.display()
+                );
+            }
+        });
+}
 
 struct VideoSlot {
     decoder: VideoDecoder,
@@ -461,6 +497,9 @@ pub fn run_daemon() -> Result<()> {
                             t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
                         }
                         let _ = config.save();
+                        if config.sync_static_wallpaper {
+                            trigger_static_sync_async(config.clone(), config.active_wallpaper.clone());
+                        }
                     }
                 }
                 TrayAction::NextWallpaper => {
@@ -515,6 +554,12 @@ pub fn run_daemon() -> Result<()> {
                                 );
                             }
                             let _ = config.save();
+                            if config.sync_static_wallpaper {
+                                trigger_static_sync_async(
+                                    config.clone(),
+                                    config.active_wallpaper.clone(),
+                                );
+                            }
                         }
                     }
                 }
@@ -683,6 +728,9 @@ pub fn run_daemon() -> Result<()> {
                                 );
                             }
                             let _ = config.save();
+                            if config.sync_static_wallpaper {
+                                trigger_static_sync_async(config.clone(), wallpaper_id.clone());
+                            }
                             log::info!(
                                 "Applied wallpaper '{}' (target={:?})",
                                 wallpaper_id,
@@ -749,6 +797,12 @@ pub fn run_daemon() -> Result<()> {
                                     );
                                 }
                                 let _ = config.save();
+                                if config.sync_static_wallpaper {
+                                    trigger_static_sync_async(
+                                        config.clone(),
+                                        config.active_wallpaper.clone(),
+                                    );
+                                }
                                 IpcResponse::Ok
                             }
                             Err(err) => {
@@ -811,6 +865,12 @@ pub fn run_daemon() -> Result<()> {
                                     );
                                 }
                                 let _ = config.save();
+                                if config.sync_static_wallpaper {
+                                    trigger_static_sync_async(
+                                        config.clone(),
+                                        config.active_wallpaper.clone(),
+                                    );
+                                }
                                 IpcResponse::Ok
                             }
                             Err(err) => {
@@ -914,9 +974,16 @@ pub fn run_daemon() -> Result<()> {
                     config.favorites = new_cfg.favorites;
                     config.playlist_interval_mins = new_cfg.playlist_interval_mins;
                     config.playlist_source = new_cfg.playlist_source;
+                    let prev_sync_static = config.sync_static_wallpaper;
                     config.auto_update = new_cfg.auto_update;
+                    config.sync_static_wallpaper = new_cfg.sync_static_wallpaper;
+                    config.pause_apps = new_cfg.pause_apps;
+                    config.never_pause_apps = new_cfg.never_pause_apps;
                     config.max_download_size_mb = new_cfg.max_download_size_mb;
                     config.sanitize_and_migrate();
+                    if !prev_sync_static && config.sync_static_wallpaper {
+                        trigger_static_sync_async(config.clone(), config.active_wallpaper.clone());
+                    }
 
                     if folder_changed {
                         let _ = config.switch_wallpapers_dir(&old_dir, &new_dir);
@@ -1310,6 +1377,42 @@ pub fn run_daemon() -> Result<()> {
                         IpcResponse::Ok
                     }
                 }
+                IpcRequest::SyncStaticFrame { wallpaper_id } => {
+                    let target_id = wallpaper_id
+                        .filter(|id| !id.trim().is_empty())
+                        .unwrap_or_else(|| config.active_wallpaper.clone());
+                    let cfg_bg = config.clone();
+                    let reply_tx = cmd.reply_tx;
+                    let _ = std::thread::Builder::new()
+                        .name("ourwallpaper-static-sync-ipc".to_string())
+                        .spawn(move || {
+                            let out_path = crate::config::static_sync_frame_path();
+                            let resp = match crate::engine::thumbnail::render_static_sync_frame_png(
+                                &cfg_bg,
+                                &target_id,
+                                &out_path,
+                            )
+                            .and_then(|()| {
+                                crate::platform::win32_desktop::set_static_desktop_wallpaper(
+                                    &out_path,
+                                )
+                            }) {
+                                Ok(()) => {
+                                    log::info!(
+                                        "Synced static Windows boot frame on demand for '{}' -> {}",
+                                        target_id,
+                                        out_path.display()
+                                    );
+                                    IpcResponse::Ok
+                                }
+                                Err(err) => IpcResponse::Error {
+                                    message: format!("Static frame sync failed: {err}"),
+                                },
+                            };
+                            let _ = reply_tx.send(resp);
+                        });
+                    continue;
+                }
                 IpcRequest::Shutdown => {
                     request_shutdown();
                     IpcResponse::Ok
@@ -1328,6 +1431,8 @@ pub fn run_daemon() -> Result<()> {
                 config.pause_mode,
                 config.pause_on_battery,
                 renderer.monitors.len(),
+                &config.pause_apps,
+                &config.never_pause_apps,
             )
             .clone();
         last_auto_pause_all = decision.pause_all;
@@ -1471,6 +1576,9 @@ pub fn run_daemon() -> Result<()> {
                     t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
                 }
                 let _ = config.save();
+                if config.sync_static_wallpaper {
+                    trigger_static_sync_async(config.clone(), valid_next.clone());
+                }
                 log::info!("Auto-cycle playlist switched wallpaper -> '{valid_next}'");
             } else {
                 config.active_wallpaper = prev_active;
@@ -1490,12 +1598,7 @@ pub fn run_daemon() -> Result<()> {
                         .get(surf_idx)
                         .map(|s| config.effective_tuning_for(&s.wallpaper_id))
                         .unwrap_or_default();
-                    renderer.upload_video_frame(
-                        surf_idx,
-                        &slot.frame_buf,
-                        tuning.fit_mode,
-                        tuning.brightness,
-                    );
+                    renderer.upload_video_frame(surf_idx, &slot.frame_buf, &tuning);
                 }
             } else if slot.last_seq == 0
                 && let Some(err) = slot.decoder.last_error()
@@ -1678,12 +1781,7 @@ fn reupload_cached_video_frames(
                     .get(surf_idx)
                     .map(|s| config.effective_tuning_for(&s.wallpaper_id))
                     .unwrap_or_default();
-                renderer.upload_video_frame(
-                    surf_idx,
-                    &slot.frame_buf,
-                    tuning.fit_mode,
-                    tuning.brightness,
-                );
+                renderer.upload_video_frame(surf_idx, &slot.frame_buf, &tuning);
             }
         }
     }
@@ -1695,18 +1793,19 @@ fn sync_video_decoders(
     config: &AppConfig,
     initially_paused: bool,
 ) {
-    let mut desired: HashMap<String, (String, f32, Vec<usize>)> = HashMap::new();
+    let mut desired: HashMap<String, (String, crate::config::WallpaperTuning, Vec<usize>)> =
+        HashMap::new();
     for idx in 0..renderer.surfaces.len() {
         if let Some(path) = renderer.surface_video_path(idx) {
             let key = normalize_path_key(path);
-            let speed = renderer
+            let tuning = renderer
                 .surfaces
                 .get(idx)
-                .map(|s| config.effective_tuning_for(&s.wallpaper_id).playback_speed)
-                .unwrap_or(config.playback_speed);
+                .map(|s| config.effective_tuning_for(&s.wallpaper_id))
+                .unwrap_or_default();
             desired
                 .entry(key)
-                .or_insert_with(|| (path.to_string(), speed, Vec::new()))
+                .or_insert_with(|| (path.to_string(), tuning, Vec::new()))
                 .2
                 .push(idx);
         }
@@ -1714,15 +1813,26 @@ fn sync_video_decoders(
 
     video_slots.retain(|key, _| desired.contains_key(key));
 
-    for (key, (path, speed, indices)) in desired {
+    for (key, (path, tuning, indices)) in desired {
         if let Some(slot) = video_slots.get_mut(&key) {
             slot.surface_indices = indices;
-            slot.decoder.set_playback_speed(speed);
+            slot.decoder.set_playback_speed(tuning.playback_speed);
+            slot.decoder.set_trim_and_loop(
+                tuning.trim_start_pct,
+                tuning.trim_end_pct,
+                tuning.smooth_loop,
+            );
             if initially_paused {
                 slot.decoder.set_paused(true);
             }
         } else {
-            let decoder = VideoDecoder::start_with_speed(path, speed);
+            let decoder = VideoDecoder::start_with_options(
+                path,
+                tuning.playback_speed,
+                tuning.trim_start_pct,
+                tuning.trim_end_pct,
+                tuning.smooth_loop,
+            );
             if initially_paused {
                 decoder.set_paused(true);
             }

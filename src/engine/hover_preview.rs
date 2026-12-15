@@ -531,6 +531,7 @@ mod tests {
             uv_height: 6,
             uv_stride: 256,
             pts_100ns: 0,
+            loop_fade: 1.0,
             seq: 1,
         };
         let mut out = vec![0u8; 16 * 9 * 4];
@@ -556,6 +557,7 @@ mod tests {
             uv_height: 0,
             uv_stride: 0,
             pts_100ns: 0,
+            loop_fade: 1.0,
             seq: 2,
         };
         assert!(scale_video_frame_to_preview_rgba(&bgra, 16, 9, &mut out));
@@ -588,6 +590,7 @@ mod tests {
             uv_height: 0,
             uv_stride: 0,
             pts_100ns: 0,
+            loop_fade: 1.0,
             seq: 3,
         };
         let mut out_p = vec![0u8; 16 * 9 * 4];

@@ -1,9 +1,10 @@
+use crate::config::{AppConfig, CustomWallpaperKind, VideoScaling};
 use crate::engine::scene3d::{
     GpuParallaxSceneState, GpuScene3DState, ParallaxPipelines, Scene3DPipelines, Scene3DSource,
 };
-use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader};
-use crate::engine::uniforms::ShaderUniforms;
-use crate::engine::video::extract_first_frame_bgra;
+use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
+use crate::engine::uniforms::{ShaderUniforms, apply_visual_grade_cpu, clamp_visual_params};
+use crate::engine::video::{extract_first_frame_bgra, extract_frame_at_pct_bgra};
 use anyhow::{Context, Result};
 use image::imageops::{FilterType, crop_imm, resize};
 use image::{ImageBuffer, Rgba};
@@ -114,14 +115,26 @@ fn create_headless_thumb_device() -> Result<(wgpu::Device, wgpu::Queue)> {
         desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
         let instance = wgpu::Instance::new(desc);
 
-        let Ok(adapter) = pollster::block_on(instance.request_adapter(
+        let adapter_opt = pollster::block_on(instance.request_adapter(
             &wgpu::RequestAdapterOptions {
                 power_preference: wgpu::PowerPreference::LowPower,
                 compatible_surface: None,
                 force_fallback_adapter: false,
                 ..Default::default()
             },
-        )) else {
+        ))
+        .ok()
+        .or_else(|| {
+            // Headless Windows CI runners (no hardware GPU) provide Microsoft Basic Render Driver (WARP).
+            pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
+                power_preference: wgpu::PowerPreference::LowPower,
+                compatible_surface: None,
+                force_fallback_adapter: true,
+                ..Default::default()
+            }))
+            .ok()
+        });
+        let Some(adapter) = adapter_opt else {
             continue;
         };
 
@@ -251,6 +264,7 @@ pub fn render_parallax_thumbnail_rgba(
         0.58,
         0.46,
         1.0,
+        [1.0, 1.0, 0.0, 1.0],
     );
     readback_texture_rgba(
         device,
@@ -390,6 +404,7 @@ fn render_scene3d_thumb_into(
         0.64,
         0.44,
         1.0,
+        [1.0, 1.0, 0.0, 1.0],
     );
     readback_texture_rgba(
         device,
@@ -674,6 +689,398 @@ fn resize_bgra_cover_to_rgba(
     resize_rgba_cover(&rgba, src_w, src_h, dst_w, dst_h)
 }
 
+/// Fit/letterbox, stretch, or cover-crop an RGBA buffer to `dst_w × dst_h` and apply GPU-matched
+/// visual grading (`brightness`, `contrast`, `saturation`) for Seamless Static Boot Frame Sync.
+#[allow(clippy::too_many_arguments)]
+fn compose_static_frame_rgba(
+    src_rgba: &[u8],
+    src_w: u32,
+    src_h: u32,
+    dst_w: u32,
+    dst_h: u32,
+    fit: VideoScaling,
+    brightness: f32,
+    contrast: f32,
+    saturation: f32,
+) -> Vec<u8> {
+    let mut out = match fit {
+        VideoScaling::Fill => resize_rgba_cover(src_rgba, src_w, src_h, dst_w, dst_h),
+        VideoScaling::Stretch => {
+            if let Some(img) = ImageBuffer::<Rgba<u8>, _>::from_raw(src_w, src_h, src_rgba.to_vec())
+            {
+                resize(&img, dst_w, dst_h, FilterType::Lanczos3).into_raw()
+            } else {
+                vec![0u8; (dst_w * dst_h * 4) as usize]
+            }
+        }
+        VideoScaling::Fit => {
+            let mut canvas = vec![0u8; (dst_w * dst_h * 4) as usize];
+            for px in canvas.as_chunks_mut::<4>().0 {
+                px[0] = 5;
+                px[1] = 5;
+                px[2] = 8;
+                px[3] = 255;
+            }
+            if src_w > 0
+                && src_h > 0
+                && let Some(img) =
+                    ImageBuffer::<Rgba<u8>, _>::from_raw(src_w, src_h, src_rgba.to_vec())
+            {
+                let src_a = src_w as f64 / src_h as f64;
+                let dst_a = dst_w as f64 / dst_h as f64;
+                let (rw, rh) = if src_a > dst_a {
+                    (dst_w, ((dst_w as f64 / src_a).round() as u32).clamp(1, dst_h))
+                } else {
+                    (((dst_h as f64 * src_a).round() as u32).clamp(1, dst_w), dst_h)
+                };
+                let scaled = resize(&img, rw, rh, FilterType::Lanczos3).into_raw();
+                let ox = (dst_w - rw) / 2;
+                let oy = (dst_h - rh) / 2;
+                for y in 0..rh as usize {
+                    let s0 = y * rw as usize * 4;
+                    let d0 = ((oy as usize + y) * dst_w as usize + ox as usize) * 4;
+                    canvas[d0..d0 + rw as usize * 4]
+                        .copy_from_slice(&scaled[s0..s0 + rw as usize * 4]);
+                }
+            }
+            canvas
+        }
+    };
+
+    let needs_grade = (brightness - 1.0).abs() > 0.005
+        || (contrast - 1.0).abs() > 0.005
+        || (saturation - 1.0).abs() > 0.005;
+    if needs_grade {
+        for px in out.as_chunks_mut::<4>().0 {
+            let graded = apply_visual_grade_cpu(
+                [
+                    px[0] as f32 / 255.0,
+                    px[1] as f32 / 255.0,
+                    px[2] as f32 / 255.0,
+                ],
+                brightness,
+                contrast,
+                saturation,
+            );
+            px[0] = (graded[0] * 255.0).round().clamp(0.0, 255.0) as u8;
+            px[1] = (graded[1] * 255.0).round().clamp(0.0, 255.0) as u8;
+            px[2] = (graded[2] * 255.0).round().clamp(0.0, 255.0) as u8;
+            px[3] = 255;
+        }
+    }
+    out
+}
+
+/// Render a crisp static desktop PNG frame (`1920×1080` or primary monitor resolution up to `2560×1440`)
+/// of `wallpaper_id` honoring its saved visual tuning (`brightness`, `contrast`, `saturation`, `fit_mode`,
+/// `trim_start_pct`) and save it atomically to `out_path` for `SPI_SETDESKWALLPAPER`.
+pub fn render_static_sync_frame_png(
+    config: &AppConfig,
+    wallpaper_id: &str,
+    out_path: &Path,
+) -> Result<()> {
+    let (_, _, pm_w, pm_h) = crate::platform::win32_desktop::primary_monitor_bounds();
+    let dst_w = pm_w.clamp(1280, 2560);
+    let dst_h = pm_h.clamp(720, 1440);
+    let tuning = config.effective_tuning_for(wallpaper_id);
+    let (brightness, contrast, saturation, blur_radius) = clamp_visual_params(
+        tuning.brightness,
+        tuning.contrast,
+        tuning.saturation,
+        tuning.blur,
+    );
+
+    let rgba: Vec<u8> = if let Some(cw) = config
+        .custom_wallpapers
+        .iter()
+        .find(|w| w.id == wallpaper_id)
+    {
+        match cw.kind {
+            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => {
+                let (sw, sh, bgra) = extract_frame_at_pct_bgra(&cw.path, tuning.trim_start_pct)?;
+                let mut src_rgba = vec![0u8; (sw as usize) * (sh as usize) * 4];
+                for (s, d) in bgra
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(src_rgba.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    d[0] = s[2];
+                    d[1] = s[1];
+                    d[2] = s[0];
+                    d[3] = 255;
+                }
+                compose_static_frame_rgba(
+                    &src_rgba,
+                    sw,
+                    sh,
+                    dst_w,
+                    dst_h,
+                    tuning.fit_mode,
+                    brightness,
+                    contrast,
+                    saturation,
+                )
+            }
+            CustomWallpaperKind::Scene3D => {
+                let thumb = render_3d_model_thumbnail_headless(Path::new(&cw.path))?;
+                compose_static_frame_rgba(
+                    &thumb,
+                    THUMB_WIDTH,
+                    THUMB_HEIGHT,
+                    dst_w,
+                    dst_h,
+                    VideoScaling::Fill,
+                    brightness,
+                    contrast,
+                    saturation,
+                )
+            }
+            CustomWallpaperKind::Parallax3D => {
+                let thumb = render_parallax_thumbnail_headless(Path::new(&cw.path))?;
+                compose_static_frame_rgba(
+                    &thumb,
+                    THUMB_WIDTH,
+                    THUMB_HEIGHT,
+                    dst_w,
+                    dst_h,
+                    VideoScaling::Fill,
+                    brightness,
+                    contrast,
+                    saturation,
+                )
+            }
+            CustomWallpaperKind::Web3D => {
+                let thumb = extract_web3d_thumbnail_rgba(Path::new(&cw.path))?;
+                compose_static_frame_rgba(
+                    &thumb,
+                    THUMB_WIDTH,
+                    THUMB_HEIGHT,
+                    dst_w,
+                    dst_h,
+                    VideoScaling::Fill,
+                    brightness,
+                    contrast,
+                    saturation,
+                )
+            }
+        }
+    } else {
+        let shader = find_builtin(wallpaper_id).unwrap_or(&BUILTIN_SHADERS[0]);
+        let (device, queue) = create_headless_thumb_device()?;
+        render_builtin_shader_frame_sized(
+            &device,
+            &queue,
+            shader,
+            dst_w,
+            dst_h,
+            brightness,
+            [contrast, saturation, blur_radius, 1.0],
+        )?
+    };
+
+    if let Some(parent) = out_path.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("Creating static sync directory '{}'", parent.display()))?;
+    }
+    let img = ImageBuffer::<Rgba<u8>, _>::from_raw(dst_w, dst_h, rgba)
+        .context("Constructing RGBA image for static boot frame")?;
+    let tmp = out_path.with_extension(format!("png.{}.tmp", std::process::id()));
+    img.save_with_format(&tmp, image::ImageFormat::Png)
+        .with_context(|| format!("Writing static boot frame '{}'", tmp.display()))?;
+    if let Err(err) = std::fs::rename(&tmp, out_path) {
+        let _ = std::fs::remove_file(out_path);
+        if std::fs::rename(&tmp, out_path).is_err() {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err).with_context(|| format!("Replacing '{}'", out_path.display()));
+        }
+    }
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_builtin_shader_frame_sized(
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    shader: &BuiltinShader,
+    width: u32,
+    height: u32,
+    brightness: f32,
+    visual_params: [f32; 4],
+) -> Result<Vec<u8>> {
+    let format = wgpu::TextureFormat::Rgba8Unorm;
+    let unpadded_row = width * 4;
+    let align = wgpu::COPY_BYTES_PER_ROW_ALIGNMENT;
+    let padded_row = unpadded_row.div_ceil(align) * align;
+
+    let target_tex = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("Static Sync Shader Texture"),
+        size: wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format,
+        usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+        view_formats: &[],
+    });
+    let target_view = target_tex.create_view(&wgpu::TextureViewDescriptor::default());
+    let readback_buf = device.create_buffer(&wgpu::BufferDescriptor {
+        label: Some("Static Sync Readback Buffer"),
+        size: (padded_row * height) as u64,
+        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+        mapped_at_creation: false,
+    });
+
+    let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+        label: Some("Static Sync Shader BGL"),
+        entries: &[wgpu::BindGroupLayoutEntry {
+            binding: 0,
+            visibility: wgpu::ShaderStages::FRAGMENT | wgpu::ShaderStages::VERTEX,
+            ty: wgpu::BindingType::Buffer {
+                ty: wgpu::BufferBindingType::Uniform,
+                has_dynamic_offset: false,
+                min_binding_size: None,
+            },
+            count: None,
+        }],
+    });
+    let pipeline_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some("Static Sync Pipeline Layout"),
+        bind_group_layouts: &[Some(&bgl)],
+        immediate_size: 0,
+    });
+    let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+        label: Some(shader.id),
+        source: wgpu::ShaderSource::Wgsl(shader.wgsl_source.into()),
+    });
+    let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(shader.id),
+        layout: Some(&pipeline_layout),
+        vertex: wgpu::VertexState {
+            module: &module,
+            entry_point: Some("vs_main"),
+            buffers: &[],
+            compilation_options: Default::default(),
+        },
+        fragment: Some(wgpu::FragmentState {
+            module: &module,
+            entry_point: Some("fs_main"),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend: None,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+            compilation_options: Default::default(),
+        }),
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        multiview_mask: None,
+        cache: None,
+    });
+
+    let uniforms = ShaderUniforms {
+        i_resolution: [
+            width as f32,
+            height as f32,
+            width as f32 / height as f32,
+            brightness,
+        ],
+        i_time_params: [4.2, 1.0 / 60.0, 240.0, 0.0],
+        i_mouse: [width as f32 * 0.5, height as f32 * 0.5, 0.5, 0.5],
+        i_audio_levels: visual_params,
+        i_audio: [[0.0; 4]; 16],
+    };
+    let ubuf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+        label: Some("Static Sync Uniform Buffer"),
+        contents: bytemuck::bytes_of(&uniforms),
+        usage: wgpu::BufferUsages::UNIFORM,
+    });
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("Static Sync BindGroup"),
+        layout: &bgl,
+        entries: &[wgpu::BindGroupEntry {
+            binding: 0,
+            resource: ubuf.as_entire_binding(),
+        }],
+    });
+
+    let mut encoder = device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+        label: Some("Static Sync Encoder"),
+    });
+    {
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("Static Sync Pass"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: &target_view,
+                resolve_target: None,
+                depth_slice: None,
+                ops: wgpu::Operations {
+                    load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            occlusion_query_set: None,
+            timestamp_writes: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(&pipeline);
+        pass.set_bind_group(0, &bg, &[]);
+        pass.draw(0..3, 0..1);
+    }
+    encoder.copy_texture_to_buffer(
+        wgpu::TexelCopyTextureInfo {
+            texture: &target_tex,
+            mip_level: 0,
+            origin: wgpu::Origin3d::ZERO,
+            aspect: wgpu::TextureAspect::All,
+        },
+        wgpu::TexelCopyBufferInfo {
+            buffer: &readback_buf,
+            layout: wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(padded_row),
+                rows_per_image: Some(height),
+            },
+        },
+        wgpu::Extent3d {
+            width,
+            height,
+            depth_or_array_layers: 1,
+        },
+    );
+    queue.submit(Some(encoder.finish()));
+
+    let slice = readback_buf.slice(..);
+    let (tx, rx) = std::sync::mpsc::channel();
+    slice.map_async(wgpu::MapMode::Read, move |res| {
+        let _ = tx.send(res);
+    });
+    let _ = device.poll(wgpu::PollType::wait_indefinitely());
+    rx.recv()
+        .context("Static sync GPU readback channel closed")?
+        .context("Static sync GPU readback failed")?;
+
+    let mapped = slice
+        .get_mapped_range()
+        .context("Static sync mapped GPU range failed")?;
+    let mut out = vec![0u8; (unpadded_row * height) as usize];
+    for row in 0..height as usize {
+        let s0 = row * padded_row as usize;
+        let d0 = row * unpadded_row as usize;
+        out[d0..d0 + unpadded_row as usize]
+            .copy_from_slice(&mapped[s0..s0 + unpadded_row as usize]);
+    }
+    drop(mapped);
+    readback_buf.unmap();
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -702,5 +1109,22 @@ mod tests {
             non_zero_rgb > 5000,
             "Expected visible cosmic nebula & stars in 640x360 thumbnail, got only {non_zero_rgb} lit pixels"
         );
+    }
+
+    #[test]
+    fn static_boot_frame_renders_valid_png_for_builtin_shader() {
+        let cfg = AppConfig::default();
+        let out = std::env::temp_dir().join(format!(
+            "ourwallpaper_static_sync_test_{}.png",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&out);
+        render_static_sync_frame_png(&cfg, crate::config::DEFAULT_WALLPAPER_ID, &out)
+            .expect("Static boot frame PNG render must succeed");
+        crate::config::validate_static_frame_path(&out)
+            .expect("Rendered static boot frame must pass PNG validation");
+        let meta = std::fs::metadata(&out).expect("PNG metadata");
+        assert!(meta.len() > 20_000, "Expected crisp full-res PNG, got {} bytes", meta.len());
+        let _ = std::fs::remove_file(&out);
     }
 }

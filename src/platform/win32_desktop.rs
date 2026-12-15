@@ -43,6 +43,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW,
     RegisterWindowMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
     SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
+    SPIF_UPDATEINIFILE,
     SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
     SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
     SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos,
@@ -516,6 +517,29 @@ pub fn cleanup_desktop_and_restore_wallpaper() {
     }
 
     refresh_native_wallpaper();
+}
+
+/// Persist and apply a validated PNG image as the native Windows static desktop wallpaper
+/// (`SPI_SETDESKWALLPAPER | SPIF_UPDATEINIFILE | SPIF_SENDCHANGE`) so Windows boot, lock-screen
+/// unlock, and monitor wake show the current live wallpaper frame with zero old-wallpaper flash.
+pub fn set_static_desktop_wallpaper(image_path: &std::path::Path) -> Result<()> {
+    crate::config::validate_static_frame_path(image_path)?;
+    let abs = std::fs::canonicalize(image_path).unwrap_or_else(|_| image_path.to_path_buf());
+    // Strip Windows extended verbatim prefix (`\\?\`) because `SPI_SETDESKWALLPAPER` prefers standard Win32 paths.
+    let raw = abs.to_string_lossy();
+    let clean = raw.strip_prefix(r"\\?\").unwrap_or(&raw);
+    let mut wide: Vec<u16> = clean.encode_utf16().collect();
+    wide.push(0);
+    unsafe {
+        SystemParametersInfoW(
+            SPI_SETDESKWALLPAPER,
+            0,
+            Some(wide.as_mut_ptr() as *mut c_void),
+            SPIF_UPDATEINIFILE | SPIF_SENDCHANGE,
+        )
+        .context("SystemParametersInfoW(SPI_SETDESKWALLPAPER) failed")?;
+    }
+    Ok(())
 }
 
 /// Refresh the native Windows desktop wallpaper via `SystemParametersInfoW` so no ghost frame remains.

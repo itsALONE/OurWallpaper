@@ -1,0 +1,131 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag to build & publish (defaults to current ref)'
+        required: false
+        type: string
+
+permissions:
+  contents: write
+  id-token: write
+  attestations: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  build-and-release:
+    name: Build, Attest & Publish Windows x64 Release
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust stable toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Verify Clippy & Unit Tests
+        run: |
+          cargo clippy --all-targets -- -W clippy::all -D warnings
+          cargo test
+
+      - name: Build optimized release binary
+        run: cargo build --release
+
+      - name: Package portable binary, ZIP archive & SHA256SUMS
+        id: pkg
+        shell: pwsh
+        run: |
+          $tag = "${{ inputs.tag }}"
+          if ([string]::IsNullOrWhiteSpace($tag)) {
+            $tag = "${{ github.ref_name }}"
+          }
+          $exeSrc = "target\release\ourwallpaper.exe"
+          $sizeMb = [math]::Round((Get-Item $exeSrc).Length / 1MB, 2)
+          Write-Host "Built ourwallpaper.exe ($sizeMb MB)"
+          if ((Get-Item $exeSrc).Length -ge 20MB) {
+            throw "Release binary exceeded 20 MB budget ($sizeMb MB)"
+          }
+
+          New-Item -ItemType Directory -Force -Path "dist\stage" | Out-Null
+          Copy-Item $exeSrc "dist\ourwallpaper.exe" -Force
+          Copy-Item $exeSrc "dist\stage\ourwallpaper.exe" -Force
+          Copy-Item "README.md" "dist\stage\README.md" -Force
+          Copy-Item "LICENSE" "dist\stage\LICENSE" -Force
+
+          $zipName = "OurWallpaper-$tag-win-x64.zip"
+          $zipPath = "dist\$zipName"
+          Compress-Archive -Path "dist\stage\*" -DestinationPath $zipPath -Force
+          Remove-Item -Recurse -Force "dist\stage"
+
+          $hExe = (Get-FileHash -Algorithm SHA256 "dist\ourwallpaper.exe").Hash.ToLower()
+          $hZip = (Get-FileHash -Algorithm SHA256 $zipPath).Hash.ToLower()
+          $sums = "$hExe  ourwallpaper.exe`n$hZip  $zipName`n"
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist\SHA256SUMS.txt"), $sums, [System.Text.Encoding]::ASCII)
+
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "zip_name=$zipName" >> $env:GITHUB_OUTPUT
+          "sha_exe=$hExe" >> $env:GITHUB_OUTPUT
+          "sha_zip=$hZip" >> $env:GITHUB_OUTPUT
+          "size_mb=$sizeMb" >> $env:GITHUB_OUTPUT
+
+      - name: Generate cryptographic Build Provenance Attestation
+        uses: actions/attest-build-provenance@v2
+        with:
+          subject-path: |
+            dist/ourwallpaper.exe
+            dist/OurWallpaper-*.zip
+
+      - name: Write release notes with checksums & provenance verification
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.pkg.outputs.tag }}"
+          $zip = "${{ steps.pkg.outputs.zip_name }}"
+          $shaExe = "${{ steps.pkg.outputs.sha_exe }}"
+          $shaZip = "${{ steps.pkg.outputs.sha_zip }}"
+          $sizeMb = "${{ steps.pkg.outputs.size_mb }}"
+
+          $tpl = @'
+          ## OurWallpaper __TAG__
+
+          Built transparently on GitHub-hosted Windows runners (`windows-latest`) with cryptographic **GitHub Build Provenance Attestation**.
+
+          ### Quick Download
+          - **Portable Executable:** `ourwallpaper.exe` (~__SIZE__ MB, zero installer, zero Electron/Chromium)
+          - **Portable Archive:** `__ZIP__` (includes `ourwallpaper.exe`, `README.md`, and `LICENSE`)
+
+          ### 🛡️ Windows SmartScreen & Security Verification
+          Because `ourwallpaper.exe` is an independent open-source release without a paid code-signing certificate, Windows Defender SmartScreen may show an **"Unrecognized app"** prompt on first run. Click **More info → Run anyway** to launch it.
+
+          - **SHA-256 (`ourwallpaper.exe`):** `__SHA_EXE__`
+          - **SHA-256 (`__ZIP__`):** `__SHA_ZIP__`
+          - **Build Provenance:** Verify this binary was built directly from this repository on GitHub Actions using GitHub CLI:
+            ```powershell
+            gh attestation verify ourwallpaper.exe --repo itsALONE/OurWallpaper
+            ```
+          '@
+          $body = $tpl.Replace('__TAG__', $tag).Replace('__ZIP__', $zip).Replace('__SHA_EXE__', $shaExe).Replace('__SHA_ZIP__', $shaZip).Replace('__SIZE__', $sizeMb)
+          [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist\RELEASE_NOTES.md"), $body, [System.Text.Encoding]::UTF8)
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.pkg.outputs.tag }}
+          name: OurWallpaper ${{ steps.pkg.outputs.tag }}
+          body_path: dist/RELEASE_NOTES.md
+          generate_release_notes: true
+          files: |
+            dist/ourwallpaper.exe
+            dist/OurWallpaper-*.zip
+            dist/SHA256SUMS.txt

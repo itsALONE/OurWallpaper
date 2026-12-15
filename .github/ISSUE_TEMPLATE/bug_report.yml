@@ -1,0 +1,55 @@
+name: Bug Report
+description: Report a crash, rendering issue, or unexpected behavior in OurWallpaper
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for reporting an issue! Please fill out the details below so we can reproduce and fix it quickly.
+  - type: input
+    id: version
+    attributes:
+      label: OurWallpaper Version
+      description: Shown in Settings -> Updates (e.g. v1.0.9)
+      placeholder: "v1.0.9"
+    validations:
+      required: true
+  - type: dropdown
+    id: windows
+    attributes:
+      label: Windows Version
+      options:
+        - Windows 11 24H2+
+        - Windows 11 23H2 or earlier
+        - Windows 10 (x64)
+    validations:
+      required: true
+  - type: input
+    id: gpu
+    attributes:
+      label: GPU & Driver
+      placeholder: "e.g. NVIDIA RTX 4070 Ti / AMD RX 7800 XT / Intel Arc"
+    validations:
+      required: true
+  - type: input
+    id: monitors
+    attributes:
+      label: Monitor Layout
+      placeholder: "e.g. Dual monitors: 2560x1440 (144Hz) + 1920x1080 (60Hz), Per-Monitor mode"
+    validations:
+      required: true
+  - type: textarea
+    id: description
+    attributes:
+      label: What happened & steps to reproduce
+      description: Describe the issue and how to reproduce it.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Diagnostic Log Snippet (`%APPDATA%\OurWallpaper\ourwallpaper.log`)
+      description: Paste the last ~50 lines of `%APPDATA%\OurWallpaper\ourwallpaper.log` (no personal tokens).
+      render: text
+    validations:
+      required: false

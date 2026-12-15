@@ -60,6 +60,7 @@ pub struct FrameUniforms3D {
     pub rim_color_a: [f32; 4],
     pub rim_color_b: [f32; 4],
     pub viewport_params: [f32; 4],
+    pub visual_params: [f32; 4],
 }
 
 #[repr(C)]
@@ -77,6 +78,7 @@ pub struct ParallaxUniforms {
     pub mouse_offset: [f32; 2],
     pub depth_scale: [f32; 2],
     pub time_bright: [f32; 4],
+    pub visual_params: [f32; 4],
 }
 
 // =========================================================================
@@ -1218,7 +1220,16 @@ impl GpuScene3DState {
         width: u32,
         height: u32,
     ) -> Self {
-        let init_frame = build_frame_uniforms(width.max(1), height.max(1), 0.0, 0.5, 0.5, 1.0, cpu.is_procedural_showcase);
+        let init_frame = build_frame_uniforms(
+            width.max(1),
+            height.max(1),
+            0.0,
+            0.5,
+            0.5,
+            1.0,
+            [1.0, 1.0, 0.0, 1.0],
+            cpu.is_procedural_showcase,
+        );
         let frame_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
             label: Some("Scene3D Frame Uniform Buffer"),
             contents: bytemuck::bytes_of(&init_frame),
@@ -1422,6 +1433,7 @@ impl GpuScene3DState {
         mouse_nx: f32,
         mouse_ny: f32,
         brightness: f32,
+        visual_params: [f32; 4],
     ) {
         if self.meshes.is_empty() {
             return;
@@ -1447,6 +1459,7 @@ impl GpuScene3DState {
             self.smooth_mx,
             self.smooth_my,
             brightness,
+            visual_params,
             self.is_procedural,
         );
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&uniforms));
@@ -1524,6 +1537,7 @@ fn create_depth_target(
     (tex, view)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn build_frame_uniforms(
     width: u32,
     height: u32,
@@ -1531,6 +1545,7 @@ fn build_frame_uniforms(
     mouse_nx: f32,
     mouse_ny: f32,
     brightness: f32,
+    visual_params: [f32; 4],
     is_procedural: bool,
 ) -> FrameUniforms3D {
     let aspect = width.max(1) as f32 / height.max(1) as f32;
@@ -1578,6 +1593,7 @@ fn build_frame_uniforms(
             if is_procedural { 0.45 } else { 0.15 }, // #818CF8 indigo + iridescence
         ],
         viewport_params: [width as f32, height as f32, mouse_nx, mouse_ny],
+        visual_params,
     }
 }
 
@@ -1792,6 +1808,7 @@ impl GpuParallaxSceneState {
                 mouse_offset: [0.0, 0.0],
                 depth_scale: [spec.depth, spec.scale],
                 time_bright: [0.0, 1.0, layers.len() as f32, 0.0],
+                visual_params: [1.0, 1.0, 0.0, 1.0],
             };
             let uniform_buf = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("Parallax Uniform Buffer"),
@@ -1870,6 +1887,7 @@ impl GpuParallaxSceneState {
         mouse_nx: f32,
         mouse_ny: f32,
         brightness: f32,
+        visual_params: [f32; 4],
     ) {
         if self.layers.is_empty() {
             return;
@@ -1887,6 +1905,7 @@ impl GpuParallaxSceneState {
                 mouse_offset: [self.smooth_mx, self.smooth_my],
                 depth_scale: [layer.depth, layer.scale],
                 time_bright: [elapsed, brightness.clamp(0.30, 1.0), idx as f32, 0.0],
+                visual_params,
             };
             queue.write_buffer(&layer.uniform_buf, 0, bytemuck::bytes_of(&u));
         }

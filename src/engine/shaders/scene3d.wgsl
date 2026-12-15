@@ -13,6 +13,7 @@ struct FrameUniforms {
     rim_color_a: vec4<f32>,     // rgb = cyan rim color, w = intensity
     rim_color_b: vec4<f32>,     // rgb = violet/indigo rim color, w = iridescence factor
     viewport_params: vec4<f32>, // x = width, y = height, z = mouse_nx, w = mouse_ny
+    visual_params: vec4<f32>,   // x = contrast, y = saturation, z = blur_radius, w = active_flag (1.0)
 };
 
 struct MaterialUniforms {
@@ -68,6 +69,15 @@ fn aces_tonemap(x: vec3<f32>) -> vec3<f32> {
     return clamp((x * (a * x + b)) / (x * (c * x + d) + e), vec3<f32>(0.0), vec3<f32>(1.0));
 }
 
+fn apply_visual_grade_3d(srgb_in: vec3<f32>) -> vec3<f32> {
+    let has_vis = u_frame.visual_params.w > 0.5;
+    let contrast = clamp(select(1.0, u_frame.visual_params.x, has_vis), 0.5, 1.5);
+    let saturation = clamp(select(1.0, u_frame.visual_params.y, has_vis), 0.0, 2.0);
+    var col = clamp((srgb_in - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
+    let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
+    return clamp(mix(vec3<f32>(luma), col, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
+}
+
 @fragment
 fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
     let aspect = max(u_frame.viewport_params.x, 1.0) / max(u_frame.viewport_params.y, 1.0);
@@ -102,7 +112,7 @@ fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
 
     let mapped = aces_tonemap(col) * clamp(u_frame.light_dir.w, 0.30, 1.0);
     let srgb = pow(max(mapped, vec3<f32>(0.0001)), vec3<f32>(1.0 / 2.2));
-    return vec4<f32>(srgb, 1.0);
+    return vec4<f32>(apply_visual_grade_3d(srgb), 1.0);
 }
 
 // -----------------------------------------------------------------------------
@@ -210,5 +220,5 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
 
     let mapped = aces_tonemap(lit) * clamp(u_frame.light_dir.w, 0.30, 1.0);
     let srgb = pow(max(mapped, vec3<f32>(0.0001)), vec3<f32>(1.0 / 2.2));
-    return vec4<f32>(srgb, alpha);
+    return vec4<f32>(apply_visual_grade_3d(srgb), alpha);
 }

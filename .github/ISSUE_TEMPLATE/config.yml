@@ -1,0 +1,5 @@
+blank_issues_enabled: false
+contact_links:
+  - name: Releases & Downloads
+    url: https://github.com/itsALONE/OurWallpaper/releases/latest
+    about: Download the latest verified Windows x64 portable release

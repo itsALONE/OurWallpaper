@@ -121,7 +121,6 @@ impl VideoPixelFormat {
 
 /// Pre-allocated, 256-byte row-aligned frame plane container swapped directly between the
 /// Media Foundation worker thread and the GPU upload thread with zero per-frame heap allocations.
-#[derive(Default)]
 pub struct VideoFrameBuffer {
     pub width: u32,
     pub height: u32,
@@ -137,7 +136,70 @@ pub struct VideoFrameBuffer {
     pub uv_stride: u32,
     /// Presentation timestamp in 100ns ticks (Media Foundation clock).
     pub pts_100ns: i64,
+    /// Smooth-loop crossfade luminance multiplier (`0.18..=1.0`, always `1.0` when `smooth_loop` is off).
+    pub loop_fade: f32,
     pub seq: u64,
+}
+
+impl Default for VideoFrameBuffer {
+    fn default() -> Self {
+        Self {
+            width: 0,
+            height: 0,
+            format: VideoPixelFormat::Bgra,
+            primary: Vec::new(),
+            primary_stride: 0,
+            uv: Vec::new(),
+            uv_width: 0,
+            uv_height: 0,
+            uv_stride: 0,
+            pts_100ns: 0,
+            loop_fade: 1.0,
+            seq: 0,
+        }
+    }
+}
+
+/// Convert normalized trim bounds (`start_pct`, `end_pct`) and total duration (`100ns` ticks)
+/// into concrete `(start_100ns, end_100ns)` seek/cut timestamps.
+pub fn compute_trim_window_100ns(duration_100ns: i64, start_pct: f32, end_pct: f32) -> (i64, i64) {
+    if duration_100ns <= 0 {
+        return (0, 0);
+    }
+    let (s, e) = crate::config::sanitize_trim_bounds(start_pct, end_pct);
+    let dur = duration_100ns as f64;
+    let start_ticks = ((dur * s as f64).round() as i64).clamp(0, duration_100ns.saturating_sub(1));
+    let end_ticks = ((dur * e as f64).round() as i64).clamp(start_ticks + 1, duration_100ns);
+    (start_ticks, end_ticks)
+}
+
+/// Smooth luminance crossfade multiplier across the first/final `0.35s` of a trimmed loop segment
+/// so non-seamless clips wrap cleanly without jarring jumps when `smooth_loop` is enabled.
+pub fn compute_smooth_loop_fade(
+    pts_100ns: i64,
+    start_100ns: i64,
+    end_100ns: i64,
+    smooth_loop: bool,
+) -> f32 {
+    if !smooth_loop || end_100ns <= start_100ns {
+        return 1.0;
+    }
+    let span = end_100ns - start_100ns;
+    // 0.35s fade window capped to 25% of the trimmed clip length so short clips stay bright in the middle.
+    let fade_window = 3_500_000i64.min(span / 4);
+    if fade_window <= 0 {
+        return 1.0;
+    }
+    let from_start = pts_100ns.saturating_sub(start_100ns).max(0);
+    let to_end = end_100ns.saturating_sub(pts_100ns).max(0);
+    let edge_dist = from_start.min(to_end);
+    if edge_dist >= fade_window {
+        return 1.0;
+    }
+    let t = (edge_dist as f32 / fade_window as f32).clamp(0.0, 1.0);
+    // Smoothstep S-curve dipping smoothly to 0.14 right at the seam instead of a harsh full-black flash.
+    let s = t * t * (3.0 - 2.0 * t);
+    0.14 + 0.86 * s
 }
 
 /// Wall-clock PTS synchronizer that anchors playback to `playback_start + (sample_pts / speed)`,
@@ -317,6 +379,11 @@ struct SharedVideoState {
     /// Fixed-point live playback speed (`speed * 1000`, e.g. `1000` = `1.00x`, range `250..=2000`).
     speed_x1000: AtomicU32,
     speed_gen: AtomicU32,
+    /// Fixed-point normalized trim bounds (`pct * 10000`, e.g. `0..=9000` and `1000..=10000`).
+    trim_start_x10000: AtomicU32,
+    trim_end_x10000: AtomicU32,
+    smooth_loop: AtomicBool,
+    trim_gen: AtomicU32,
     paused: AtomicBool,
     stop: AtomicBool,
     wake_mutex: Mutex<()>,
@@ -334,16 +401,29 @@ pub struct VideoDecoder {
 
 impl VideoDecoder {
     pub fn start(path: String) -> Self {
-        Self::start_with_speed(path, 1.0)
+        Self::start_with_options(path, 1.0, 0.0, 1.0, false)
     }
 
     pub fn start_with_speed(path: String, speed: f32) -> Self {
+        Self::start_with_options(path, speed, 0.0, 1.0, false)
+    }
+
+    pub fn start_with_options(
+        path: String,
+        speed: f32,
+        trim_start_pct: f32,
+        trim_end_pct: f32,
+        smooth_loop: bool,
+    ) -> Self {
         let safe_speed = if speed.is_finite() {
             speed.clamp(0.25, 2.0)
         } else {
             1.0
         };
         let clamped_x1000 = ((safe_speed * 1000.0).round() as u32).clamp(250, 2000);
+        let (ts, te) = crate::config::sanitize_trim_bounds(trim_start_pct, trim_end_pct);
+        let ts_x10000 = ((ts * 10_000.0).round() as u32).clamp(0, 9000);
+        let te_x10000 = ((te * 10_000.0).round() as u32).clamp(1000, 10_000);
         let shared = Arc::new(SharedVideoState {
             latest_frame: Mutex::new(VideoFrameBuffer::default()),
             last_error: Mutex::new(None),
@@ -351,6 +431,10 @@ impl VideoDecoder {
             dropped_frames: AtomicU64::new(0),
             speed_x1000: AtomicU32::new(clamped_x1000),
             speed_gen: AtomicU32::new(0),
+            trim_start_x10000: AtomicU32::new(ts_x10000),
+            trim_end_x10000: AtomicU32::new(te_x10000),
+            smooth_loop: AtomicBool::new(smooth_loop),
+            trim_gen: AtomicU32::new(0),
             paused: AtomicBool::new(false),
             stop: AtomicBool::new(false),
             wake_mutex: Mutex::new(()),
@@ -371,6 +455,26 @@ impl VideoDecoder {
             path,
             shared,
             handle,
+        }
+    }
+
+    pub fn set_trim_and_loop(&self, trim_start_pct: f32, trim_end_pct: f32, smooth_loop: bool) {
+        let (ts, te) = crate::config::sanitize_trim_bounds(trim_start_pct, trim_end_pct);
+        let ts_x10000 = ((ts * 10_000.0).round() as u32).clamp(0, 9000);
+        let te_x10000 = ((te * 10_000.0).round() as u32).clamp(1000, 10_000);
+        self.shared.smooth_loop.store(smooth_loop, Ordering::SeqCst);
+        let prev_s = self
+            .shared
+            .trim_start_x10000
+            .swap(ts_x10000, Ordering::SeqCst);
+        let prev_e = self
+            .shared
+            .trim_end_x10000
+            .swap(te_x10000, Ordering::SeqCst);
+        if prev_s != ts_x10000 || prev_e != te_x10000 {
+            self.shared.trim_gen.fetch_add(1, Ordering::SeqCst);
+            let _g = self.shared.wake_mutex.lock();
+            self.shared.wake_cvar.notify_all();
         }
     }
 
@@ -491,6 +595,7 @@ struct OpenedReader {
     stride: i32,
     pixel_format: VideoPixelFormat,
     frame_duration: Duration,
+    duration_100ns: i64,
     mode_label: &'static str,
 }
 
@@ -499,11 +604,13 @@ fn sleep_until_or_interrupt(
     target: Instant,
     shared: &SharedVideoState,
     speed_gen_snapshot: u32,
+    trim_gen_snapshot: u32,
 ) {
     loop {
         if shared.stop.load(Ordering::Relaxed)
             || shared.paused.load(Ordering::Relaxed)
             || shared.speed_gen.load(Ordering::Relaxed) != speed_gen_snapshot
+            || shared.trim_gen.load(Ordering::Relaxed) != trim_gen_snapshot
         {
             return;
         }
@@ -566,6 +673,18 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
     let mut was_paused = false;
     let mut consecutive_eos = 0u32;
     let mut consecutive_read_errors = 0u32;
+    let mut seen_trim_gen = shared.trim_gen.load(Ordering::Relaxed);
+
+    // Honor initial non-zero Trim Start immediately on decoder open.
+    let init_ts = shared.trim_start_x10000.load(Ordering::Relaxed) as f32 / 10_000.0;
+    let init_te = shared.trim_end_x10000.load(Ordering::Relaxed) as f32 / 10_000.0;
+    let (init_start_100ns, _) = compute_trim_window_100ns(opened.duration_100ns, init_ts, init_te);
+    if init_start_100ns > 0 {
+        let pos = make_i64_propvariant(init_start_100ns);
+        unsafe {
+            let _ = opened.reader.SetCurrentPosition(&GUID::zeroed(), &pos);
+        }
+    }
 
     while !shared.stop.load(Ordering::Relaxed) {
         if shared.paused.load(Ordering::Relaxed) {
@@ -583,6 +702,22 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
         if was_paused {
             was_paused = false;
             pacer.on_resume(Instant::now());
+        }
+
+        let trim_start_pct = shared.trim_start_x10000.load(Ordering::Relaxed) as f32 / 10_000.0;
+        let trim_end_pct = shared.trim_end_x10000.load(Ordering::Relaxed) as f32 / 10_000.0;
+        let smooth_loop = shared.smooth_loop.load(Ordering::Relaxed);
+        let (trim_start_100ns, trim_end_100ns) =
+            compute_trim_window_100ns(opened.duration_100ns, trim_start_pct, trim_end_pct);
+
+        let cur_trim_gen = shared.trim_gen.load(Ordering::Relaxed);
+        if cur_trim_gen != seen_trim_gen {
+            seen_trim_gen = cur_trim_gen;
+            let seek_pos = make_i64_propvariant(trim_start_100ns);
+            unsafe {
+                let _ = opened.reader.SetCurrentPosition(&GUID::zeroed(), &seek_pos);
+            }
+            pacer.reset_for_loop(Instant::now());
         }
 
         let live_speed = shared.speed_x1000.load(Ordering::Relaxed) as f64 / 1000.0;
@@ -613,6 +748,12 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                 // while keeping the last valid GPU texture frozen cleanly on screen.
                 if let Ok(reopened) = open_mf_reader(path) {
                     opened = reopened;
+                    if trim_start_100ns > 0 {
+                        let seek_pos = make_i64_propvariant(trim_start_100ns);
+                        unsafe {
+                            let _ = opened.reader.SetCurrentPosition(&GUID::zeroed(), &seek_pos);
+                        }
+                    }
                     pacer.reset_for_loop(Instant::now());
                     consecutive_read_errors = 0;
                     log::info!("Recovered video decoder cleanly after transient ReadSample error on '{path}'");
@@ -632,13 +773,21 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
             pacer.set_frame_duration(opened.frame_duration);
         }
 
-        if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 {
-            consecutive_eos = consecutive_eos.saturating_add(1);
-            let zero_pos = make_i64_propvariant(0);
+        let hit_trim_end = trim_end_100ns > trim_start_100ns
+            && trim_end_pct < 0.998
+            && timestamp_100ns >= trim_end_100ns;
+
+        if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 || hit_trim_end {
+            if !hit_trim_end {
+                consecutive_eos = consecutive_eos.saturating_add(1);
+            } else {
+                consecutive_eos = 0;
+            }
+            let loop_pos = make_i64_propvariant(trim_start_100ns);
             let seek_ok = unsafe {
                 opened
                     .reader
-                    .SetCurrentPosition(&GUID::zeroed(), &zero_pos)
+                    .SetCurrentPosition(&GUID::zeroed(), &loop_pos)
                     .is_ok()
             };
             pacer.reset_for_loop(Instant::now());
@@ -654,6 +803,12 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                 }
                 if let Ok(reopened) = open_mf_reader(path) {
                     opened = reopened;
+                    if trim_start_100ns > 0 {
+                        let seek_pos = make_i64_propvariant(trim_start_100ns);
+                        unsafe {
+                            let _ = opened.reader.SetCurrentPosition(&GUID::zeroed(), &seek_pos);
+                        }
+                    }
                 } else {
                     set_video_error(
                         shared,
@@ -666,8 +821,16 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
         }
 
         if let Some(sample) = sample_opt {
+            // Skip pre-roll keyframe samples decoded slightly before the user's trimmed start boundary.
+            if trim_start_100ns > 0
+                && timestamp_100ns + ((opened.frame_duration.as_nanos() / 100) as i64)
+                    < trim_start_100ns
+            {
+                continue;
+            }
             consecutive_eos = 0;
             let gen_before_sleep = shared.speed_gen.load(Ordering::Relaxed);
+            let trim_gen_before_sleep = seen_trim_gen;
             match pacer.evaluate(timestamp_100ns, Instant::now(), seq > 0) {
                 PacerAction::DropStale { .. } => {
                     shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
@@ -684,9 +847,11 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                             target_instant,
                             shared,
                             gen_before_sleep,
+                            trim_gen_before_sleep,
                         );
                         if shared.stop.load(Ordering::Relaxed)
                             || shared.paused.load(Ordering::Relaxed)
+                            || shared.trim_gen.load(Ordering::Relaxed) != trim_gen_before_sleep
                         {
                             continue;
                         }
@@ -702,6 +867,12 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                         seq = seq.wrapping_add(1);
                         work_buf.seq = seq;
                         work_buf.pts_100ns = effective_pts_100ns;
+                        work_buf.loop_fade = compute_smooth_loop_fade(
+                            timestamp_100ns,
+                            trim_start_100ns,
+                            trim_end_100ns,
+                            smooth_loop,
+                        );
                         if let Ok(mut slot) = shared.latest_frame.lock() {
                             std::mem::swap(&mut *slot, &mut work_buf);
                         }
@@ -832,6 +1003,7 @@ fn try_open_mf_reader(
             });
 
         let frame_duration = Duration::from_secs_f64(1.0 / fps);
+        let duration_100ns = read_reader_duration_100ns(&reader);
         Ok(OpenedReader {
             reader,
             width,
@@ -840,6 +1012,7 @@ fn try_open_mf_reader(
             stride: default_stride,
             pixel_format,
             frame_duration,
+            duration_100ns,
             mode_label,
         })
     }
@@ -1331,7 +1504,17 @@ fn set_video_error(shared: &SharedVideoState, msg: String) {
 /// Decode a single video frame into BGRA via Windows Media Foundation (supports NV12 and RGB32).
 /// Used for first-frame thumbnail extraction (seeks ~1s in first).
 pub fn extract_first_frame_bgra(path: &str) -> Result<(u32, u32, Vec<u8>)> {
-    extract_frame_bgra_with_seek(path, true)
+    extract_frame_bgra_with_seek(path, true, None)
+}
+
+/// Decode a single video frame at normalized timestamp `pct` (`0.0..=1.0`, or ~1s intro skip when `0.0`)
+/// for Seamless Static Boot Frame Sync.
+pub fn extract_frame_at_pct_bgra(path: &str, pct: f32) -> Result<(u32, u32, Vec<u8>)> {
+    if pct > 0.005 {
+        extract_frame_bgra_with_seek(path, false, Some(pct.clamp(0.0, 0.95)))
+    } else {
+        extract_frame_bgra_with_seek(path, true, None)
+    }
 }
 
 fn refresh_reader_metrics(opened: &mut OpenedReader, stream_index: u32) {
@@ -1403,27 +1586,31 @@ impl VideoSpecs {
     }
 }
 
-fn read_reader_duration_secs(reader: &IMFSourceReader) -> f64 {
+fn read_reader_duration_100ns(reader: &IMFSourceReader) -> i64 {
     unsafe {
         let Ok(pv) = reader.GetPresentationAttribute(
             MF_SOURCE_READER_MEDIASOURCE.0 as u32,
             &MF_PD_DURATION,
         ) else {
-            return 0.0;
+            return 0;
         };
         let vt = pv.Anonymous.Anonymous.vt;
-        let raw_100ns = if vt == VT_UI8 {
-            pv.Anonymous.Anonymous.Anonymous.uhVal
+        if vt == VT_UI8 {
+            pv.Anonymous.Anonymous.Anonymous.uhVal.min(i64::MAX as u64) as i64
         } else if vt == VT_I8 {
-            pv.Anonymous.Anonymous.Anonymous.hVal.max(0) as u64
+            pv.Anonymous.Anonymous.Anonymous.hVal.max(0)
         } else {
             0
-        };
-        if raw_100ns > 0 {
-            raw_100ns as f64 / 10_000_000.0
-        } else {
-            0.0
         }
+    }
+}
+
+fn read_reader_duration_secs(reader: &IMFSourceReader) -> f64 {
+    let raw_100ns = read_reader_duration_100ns(reader);
+    if raw_100ns > 0 {
+        raw_100ns as f64 / 10_000_000.0
+    } else {
+        0.0
     }
 }
 
@@ -1493,20 +1680,37 @@ pub fn verify_video_decodes(path: &str) -> Result<(u32, u32, String)> {
     Ok((specs.width, specs.height, specs.decoder_desc))
 }
 
-fn extract_frame_bgra_with_seek(path: &str, seek_past_intro: bool) -> Result<(u32, u32, Vec<u8>)> {
+fn extract_frame_bgra_with_seek(
+    path: &str,
+    seek_past_intro: bool,
+    target_pct: Option<f32>,
+) -> Result<(u32, u32, Vec<u8>)> {
     let _guard = ComMfGuard::init()?;
     let mut opened = open_mf_reader(path)?;
     let stream_index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
     let mut dst = vec![0u8; (opened.width as usize) * (opened.height as usize) * 4];
 
-    if seek_past_intro {
+    let did_seek = if let Some(pct) = target_pct
+        && opened.duration_100ns > 0
+    {
+        let ticks = ((opened.duration_100ns as f64 * pct.clamp(0.0, 0.95) as f64).round() as i64)
+            .max(0);
+        let pos = make_i64_propvariant(ticks);
+        unsafe {
+            let _ = opened.reader.SetCurrentPosition(&GUID::zeroed(), &pos);
+        }
+        true
+    } else if seek_past_intro {
         let seek_1s = make_i64_propvariant(10_000_000);
         unsafe {
             let _ = opened.reader.SetCurrentPosition(&GUID::zeroed(), &seek_1s);
         }
-    }
+        true
+    } else {
+        false
+    };
 
-    let attempts = if seek_past_intro { 2 } else { 1 };
+    let attempts = if did_seek { 2 } else { 1 };
     for attempt in 0..attempts {
         if attempt == 1 {
             let zero_pos = make_i64_propvariant(0);
@@ -1827,5 +2031,31 @@ mod tests {
         let mut ok_dst = vec![0u8; 64];
         assert!(copy_rgb32_to_bgra(&src, 4, 4, 16, &mut ok_dst).is_ok());
         assert_eq!(ok_dst[0], 0xAA);
+    }
+
+    #[test]
+    fn trim_window_and_smooth_loop_fade_stay_smooth_and_bounded() {
+        // 10-second video (100_000_000 100ns ticks), trimmed 20%..80% -> [2.0s, 8.0s]
+        let dur = 100_000_000i64;
+        let (s, e) = compute_trim_window_100ns(dur, 0.20, 0.80);
+        assert!((s - 20_000_000).abs() <= 10, "unexpected start={s}");
+        assert!((e - 80_000_000).abs() <= 10, "unexpected end={e}");
+
+        // Zero duration yields safe (0, 0)
+        assert_eq!(compute_trim_window_100ns(0, 0.2, 0.8), (0, 0));
+
+        // Disabled smooth_loop always returns 1.0
+        assert!((compute_smooth_loop_fade(s, s, e, false) - 1.0).abs() < 1e-5);
+        assert!((compute_smooth_loop_fade(e, s, e, false) - 1.0).abs() < 1e-5);
+
+        // Enabled smooth_loop fades smoothly at start and end edges, and stays 1.0 in middle
+        let fade_edge = compute_smooth_loop_fade(s, s, e, true);
+        let fade_mid_edge = compute_smooth_loop_fade(s + 1_750_000, s, e, true);
+        let fade_center = compute_smooth_loop_fade(50_000_000, s, e, true);
+        let fade_end_edge = compute_smooth_loop_fade(e, s, e, true);
+        assert!(fade_edge < 0.25 && fade_edge > 0.05);
+        assert!(fade_mid_edge > fade_edge && fade_mid_edge < 0.95);
+        assert!((fade_center - 1.0).abs() < 1e-5);
+        assert!((fade_end_edge - fade_edge).abs() < 1e-5);
     }
 }

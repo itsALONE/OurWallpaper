@@ -222,6 +222,8 @@ impl ActivityMonitor {
         mode: PauseMode,
         pause_on_battery: bool,
         total_monitors: usize,
+        pause_apps: &[String],
+        never_pause_apps: &[String],
     ) -> &ActivityDecision {
         if let Some(prev) = self.last_poll
             && prev.elapsed() < self.poll_interval
@@ -230,8 +232,14 @@ impl ActivityMonitor {
         }
         let now = Instant::now();
         self.last_poll = Some(now);
-        let raw =
-            evaluate_desktop_activity(mode, pause_on_battery, total_monitors.max(1), self.self_pid);
+        let raw = evaluate_desktop_activity(
+            mode,
+            pause_on_battery,
+            total_monitors.max(1),
+            self.self_pid,
+            pause_apps,
+            never_pause_apps,
+        );
         self.last_decision = self.debouncer.filter(raw, now);
         &self.last_decision
     }
@@ -283,11 +291,63 @@ fn check_battery_or_power_saver(pause_on_battery: bool) -> Option<&'static str> 
     }
 }
 
+/// Result of checking a running executable name against user-configured per-app rules.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AppRuleMatch {
+    /// Explicitly whitelisted in `never_pause_apps` (excluded from fullscreen/maximized auto-pause).
+    NeverPause,
+    /// Explicitly listed in `pause_apps` (pauses wallpaper even in windowed mode).
+    ForcePause,
+    /// No custom rule matched; follow standard fullscreen/maximized behavior.
+    Normal,
+}
+
+fn matches_app_rule_entry(exe_lower: &str, rule: &str) -> bool {
+    let r = rule.trim().to_ascii_lowercase();
+    if r.is_empty() {
+        return false;
+    }
+    if exe_lower == r {
+        return true;
+    }
+    if !r.ends_with(".exe") && exe_lower == format!("{r}.exe") {
+        return true;
+    }
+    false
+}
+
+/// Evaluate user per-app pause/exclude rules case-insensitively (`never_pause_apps` takes precedence).
+pub fn evaluate_app_rule_match(
+    exe_name: &str,
+    pause_apps: &[String],
+    never_pause_apps: &[String],
+) -> AppRuleMatch {
+    let exe_lower = exe_name.trim().to_ascii_lowercase();
+    if exe_lower.is_empty() {
+        return AppRuleMatch::Normal;
+    }
+    if never_pause_apps
+        .iter()
+        .any(|r| matches_app_rule_entry(&exe_lower, r))
+    {
+        return AppRuleMatch::NeverPause;
+    }
+    if pause_apps
+        .iter()
+        .any(|r| matches_app_rule_entry(&exe_lower, r))
+    {
+        return AppRuleMatch::ForcePause;
+    }
+    AppRuleMatch::Normal
+}
+
 fn evaluate_desktop_activity(
     mode: PauseMode,
     pause_on_battery: bool,
     total_monitors: usize,
     self_pid: u32,
+    pause_apps: &[String],
+    never_pause_apps: &[String],
 ) -> ActivityDecision {
     // Never auto-pause while the user is actively interacting with OurWallpaper Control Panel.
     unsafe {
@@ -309,99 +369,133 @@ fn evaluate_desktop_activity(
         };
     }
 
-    if mode == PauseMode::AlwaysRun {
+    if mode == PauseMode::AlwaysRun && pause_apps.is_empty() {
         return ActivityDecision::active();
     }
 
     // 1. Reliable Shell notification states ONLY (exclusive D3D fullscreen, presentation mode, lock screen).
     // Intentionally excludes QUNS_BUSY (2) which fires falsely on Win11 Focus Assist / DND.
-    unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
-            let fg = GetForegroundWindow();
-            let fg_proc = if !fg.is_invalid() {
-                process_exe_name_for_hwnd(fg).unwrap_or_else(|| "Unknown".to_string())
-            } else {
-                "None".to_string()
-            };
-            let fg_class = if !fg.is_invalid() {
-                window_class_name(fg).unwrap_or_else(|| "Unknown".to_string())
-            } else {
-                "None".to_string()
-            };
+    if mode != PauseMode::AlwaysRun {
+        unsafe {
+            if let Ok(state) = SHQueryUserNotificationState() {
+                let fg = GetForegroundWindow();
+                let fg_proc = if !fg.is_invalid() {
+                    process_exe_name_for_hwnd(fg).unwrap_or_else(|| "Unknown".to_string())
+                } else {
+                    "None".to_string()
+                };
+                let fg_class = if !fg.is_invalid() {
+                    window_class_name(fg).unwrap_or_else(|| "Unknown".to_string())
+                } else {
+                    "None".to_string()
+                };
 
-            if state == QUNS_RUNNING_D3D_FULL_SCREEN {
-                // Ignore transient capture/overlay processes even if they trigger a shell D3D hint.
-                if !is_ignored_process_name(&fg_proc) {
+                if state == QUNS_RUNNING_D3D_FULL_SCREEN {
+                    // Ignore transient capture/overlay processes and user-whitelisted `never_pause_apps`.
+                    if !is_ignored_process_name(&fg_proc)
+                        && evaluate_app_rule_match(&fg_proc, pause_apps, never_pause_apps)
+                            != AppRuleMatch::NeverPause
+                    {
+                        return ActivityDecision {
+                            pause_all: true,
+                            // Only release VRAM on single-monitor exclusive D3D; on multi-monitor keep
+                            // other visible desktop monitors showing the frozen frame cleanly (0% GPU).
+                            can_release_vram: total_monitors <= 1,
+                            paused_monitors: HashSet::new(),
+                            reason: format!("Exclusive D3D fullscreen ({fg_proc})"),
+                            diagnostic: format!(
+                                "quns=D3D_FULLSCREEN, fg_proc='{fg_proc}', fg_class='{fg_class}', monitors={total_monitors}"
+                            ),
+                        };
+                    }
+                }
+                if state == QUNS_PRESENTATION_MODE {
                     return ActivityDecision {
                         pause_all: true,
-                        // Only release VRAM on single-monitor exclusive D3D; on multi-monitor keep
-                        // other visible desktop monitors showing the frozen frame cleanly (0% GPU).
-                        can_release_vram: total_monitors <= 1,
+                        can_release_vram: true,
                         paused_monitors: HashSet::new(),
-                        reason: format!("Exclusive D3D fullscreen ({fg_proc})"),
-                        diagnostic: format!(
-                            "quns=D3D_FULLSCREEN, fg_proc='{fg_proc}', fg_class='{fg_class}', monitors={total_monitors}"
-                        ),
+                        reason: "Windows presentation mode".to_string(),
+                        diagnostic: format!("quns=PRESENTATION_MODE, fg_proc='{fg_proc}', fg_class='{fg_class}'"),
                     };
                 }
-            }
-            if state == QUNS_PRESENTATION_MODE {
-                return ActivityDecision {
-                    pause_all: true,
-                    can_release_vram: true,
-                    paused_monitors: HashSet::new(),
-                    reason: "Windows presentation mode".to_string(),
-                    diagnostic: format!("quns=PRESENTATION_MODE, fg_proc='{fg_proc}', fg_class='{fg_class}'"),
-                };
-            }
-            if state == QUNS_NOT_PRESENT {
-                return ActivityDecision {
-                    pause_all: true,
-                    can_release_vram: true,
-                    paused_monitors: HashSet::new(),
-                    reason: "Screen locked / away".to_string(),
-                    diagnostic: "quns=NOT_PRESENT (locked/away)".to_string(),
-                };
+                if state == QUNS_NOT_PRESENT {
+                    return ActivityDecision {
+                        pause_all: true,
+                        can_release_vram: true,
+                        paused_monitors: HashSet::new(),
+                        reason: "Screen locked / away".to_string(),
+                        diagnostic: "quns=NOT_PRESENT (locked/away)".to_string(),
+                    };
+                }
             }
         }
     }
 
-    // 2. Scan visible non-minimized non-cloaked opaque top-level windows per monitor.
-    let (covered_monitors, fullscreen_monitors, first_reason, diagnostics) =
-        scan_covered_monitors(mode, self_pid);
-    if covered_monitors.is_empty() {
+    // 2. Scan visible non-minimized non-cloaked opaque top-level windows per monitor
+    //    (plus windowed `pause_apps` rules with zero extra syscalls when `pause_apps` is empty).
+    let scan = scan_covered_monitors(mode, self_pid, pause_apps, never_pause_apps);
+
+    if let Some(app_proc) = scan.forced_app_proc {
+        let all_fullscreen =
+            !scan.covered.is_empty() && scan.fullscreen.len() >= total_monitors;
+        return ActivityDecision {
+            pause_all: true,
+            // Windowed apps leave desktop visible -> visible freeze (0% GPU, zero native-wallpaper flash).
+            can_release_vram: all_fullscreen,
+            paused_monitors: scan.covered,
+            reason: format!("App pause rule ({app_proc})"),
+            diagnostic: format!("pause_app='{app_proc}', visible_freeze={}", !all_fullscreen),
+        };
+    }
+
+    if scan.covered.is_empty() {
         return ActivityDecision::active();
     }
 
-    let pause_all = covered_monitors.len() >= total_monitors;
+    let pause_all = scan.covered.len() >= total_monitors;
     // Only release VRAM / hide WebView2 surfaces when EVERY monitor is truly occluded by a
     // fullscreen window (not merely maximized above a translucent Windows 11 taskbar).
-    let can_release_vram = pause_all && fullscreen_monitors.len() >= total_monitors;
+    let can_release_vram = pause_all && scan.fullscreen.len() >= total_monitors;
     ActivityDecision {
         pause_all,
         can_release_vram,
-        paused_monitors: covered_monitors,
-        reason: first_reason.unwrap_or_else(|| "Fullscreen app active".to_string()),
-        diagnostic: diagnostics.join(" | "),
+        paused_monitors: scan.covered,
+        reason: scan
+            .reason
+            .unwrap_or_else(|| "Fullscreen app active".to_string()),
+        diagnostic: scan.diagnostics.join(" | "),
     }
+}
+
+struct MonitorScanResult {
+    covered: HashSet<String>,
+    fullscreen: HashSet<String>,
+    reason: Option<String>,
+    diagnostics: Vec<String>,
+    forced_app_proc: Option<String>,
 }
 
 fn scan_covered_monitors(
     mode: PauseMode,
     self_pid: u32,
-) -> (HashSet<String>, HashSet<String>, Option<String>, Vec<String>) {
-    struct ScanCtx {
+    pause_apps: &[String],
+    never_pause_apps: &[String],
+) -> MonitorScanResult {
+    struct ScanCtx<'a> {
         mode: PauseMode,
         self_pid: u32,
+        pause_apps: &'a [String],
+        never_pause_apps: &'a [String],
         covered: HashSet<String>,
         fullscreen: HashSet<String>,
         reason: Option<String>,
         diagnostics: Vec<String>,
+        forced_app_proc: Option<String>,
     }
 
     unsafe extern "system" fn enum_proc(hwnd: HWND, lparam: LPARAM) -> BOOL {
         unsafe {
-            let ctx = &mut *(lparam.0 as *mut ScanCtx);
+            let ctx = &mut *(lparam.0 as *mut ScanCtx<'_>);
             if hwnd.is_invalid()
                 || !IsWindowVisible(hwnd).as_bool()
                 || IsIconic(hwnd).as_bool()
@@ -418,7 +512,7 @@ fn scan_covered_monitors(
             }
 
             // Evaluate cheap monitor geometry FIRST so we only invoke `OpenProcess` on windows
-            // that actually cover a monitor (cuts background syscalls by >95%).
+            // that actually cover a monitor — UNLESS user explicitly configured windowed `pause_apps`.
             let hmon = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
             let mut mi = MONITORINFOEXW::default();
             mi.monitorInfo.cbSize = std::mem::size_of::<MONITORINFOEXW>() as u32;
@@ -426,18 +520,39 @@ fn scan_covered_monitors(
                 return BOOL(1);
             }
 
-            let is_fullscreen =
-                is_hwnd_true_fullscreen(hwnd, mi.monitorInfo.rcMonitor, mi.monitorInfo.rcWork);
+            let is_fullscreen = ctx.mode != PauseMode::AlwaysRun
+                && is_hwnd_true_fullscreen(hwnd, mi.monitorInfo.rcMonitor, mi.monitorInfo.rcWork);
             let is_maximized = ctx.mode == PauseMode::Maximized
                 && (is_hwnd_covering_work_area(hwnd, mi.monitorInfo.rcWork)
                     || (IsZoomed(hwnd).as_bool()
                         && is_hwnd_mostly_covering_rect(hwnd, mi.monitorInfo.rcWork)));
 
-            if !(is_fullscreen || is_maximized) {
+            let check_windowed_rule =
+                ctx.forced_app_proc.is_none() && !ctx.pause_apps.is_empty();
+
+            if !(is_fullscreen || is_maximized || check_windowed_rule) {
                 return BOOL(1);
             }
 
             if is_ignored_window(hwnd, ctx.self_pid) {
+                return BOOL(1);
+            }
+
+            let proc_name =
+                process_exe_name_for_hwnd(hwnd).unwrap_or_else(|| "App".to_string());
+            let rule = evaluate_app_rule_match(&proc_name, ctx.pause_apps, ctx.never_pause_apps);
+
+            if rule == AppRuleMatch::ForcePause && ctx.forced_app_proc.is_none() {
+                // Ensure the window actually has visible area on screen (avoid 0x0 helper windows).
+                if let Some(rc) = dwm_or_window_rect(hwnd)
+                    && (rc.right - rc.left) >= 120
+                    && (rc.bottom - rc.top) >= 80
+                {
+                    ctx.forced_app_proc = Some(proc_name.clone());
+                }
+            }
+
+            if !(is_fullscreen || is_maximized) || rule == AppRuleMatch::NeverPause {
                 return BOOL(1);
             }
 
@@ -448,8 +563,6 @@ fn scan_covered_monitors(
                 .unwrap_or(mi.szDevice.len());
             let mon_name = String::from_utf16_lossy(&mi.szDevice[..nul]);
 
-            let proc_name =
-                process_exe_name_for_hwnd(hwnd).unwrap_or_else(|| "App".to_string());
             let cls_name = window_class_name(hwnd).unwrap_or_else(|| "Unknown".to_string());
             if ctx.reason.is_none() {
                 ctx.reason = Some(if is_fullscreen {
@@ -475,15 +588,24 @@ fn scan_covered_monitors(
     let mut ctx = ScanCtx {
         mode,
         self_pid,
+        pause_apps,
+        never_pause_apps,
         covered: HashSet::new(),
         fullscreen: HashSet::new(),
         reason: None,
         diagnostics: Vec::new(),
+        forced_app_proc: None,
     };
     unsafe {
-        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut ScanCtx as isize));
+        let _ = EnumWindows(Some(enum_proc), LPARAM(&mut ctx as *mut ScanCtx<'_> as isize));
     }
-    (ctx.covered, ctx.fullscreen, ctx.reason, ctx.diagnostics)
+    MonitorScanResult {
+        covered: ctx.covered,
+        fullscreen: ctx.fullscreen,
+        reason: ctx.reason,
+        diagnostics: ctx.diagnostics,
+        forced_app_proc: ctx.forced_app_proc,
+    }
 }
 
 /// Detect true borderless fullscreen games and fullscreen video players (Chrome/Edge/Firefox/VLC)
@@ -881,5 +1003,37 @@ mod tests {
         // Uncovering resumes instantaneously (0 ms delay)
         let resumed = debouncer.filter(ActivityDecision::active(), t0 + Duration::from_millis(1110));
         assert!(!resumed.pause_all && resumed.paused_monitors.is_empty());
+    }
+
+    #[test]
+    fn per_app_pause_and_never_pause_rules_match_case_insensitively() {
+        let pause = vec![
+            "blender.exe".to_string(),
+            "obs64.exe".to_string(),
+            "Adobe Premiere Pro.exe".to_string(),
+        ];
+        let never = vec!["discord.exe".to_string(), "obs64.exe".to_string()];
+
+        assert_eq!(
+            evaluate_app_rule_match("BLENDER.EXE", &pause, &never),
+            AppRuleMatch::ForcePause
+        );
+        assert_eq!(
+            evaluate_app_rule_match("adobe premiere pro.exe", &pause, &never),
+            AppRuleMatch::ForcePause
+        );
+        assert_eq!(
+            evaluate_app_rule_match("Discord.exe", &pause, &never),
+            AppRuleMatch::NeverPause
+        );
+        // If present in both lists, `never_pause_apps` takes deterministic precedence
+        assert_eq!(
+            evaluate_app_rule_match("OBS64.EXE", &pause, &never),
+            AppRuleMatch::NeverPause
+        );
+        assert_eq!(
+            evaluate_app_rule_match("chrome.exe", &pause, &never),
+            AppRuleMatch::Normal
+        );
     }
 }

@@ -1,0 +1,29 @@
+name: Feature Request
+description: Suggest a lightweight improvement or new wallpaper engine capability
+labels: ["enhancement"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        OurWallpaper aims to stay ultra-lightweight (<20 MB portable binary, zero Electron/Chromium bloat, 0% GPU when paused). Share your idea below!
+  - type: textarea
+    id: summary
+    attributes:
+      label: Feature Summary
+      description: Clearly describe the feature you would like to see.
+    validations:
+      required: true
+  - type: textarea
+    id: use_case
+    attributes:
+      label: Why is this useful?
+      description: Describe the workflow or problem this solves.
+    validations:
+      required: true
+  - type: textarea
+    id: notes
+    attributes:
+      label: Additional Context or Mockups
+      description: Optional links, screenshots, or design suggestions.
+    validations:
+      required: false

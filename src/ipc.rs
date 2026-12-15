@@ -98,6 +98,10 @@ pub enum IpcRequest {
         #[serde(default)]
         use_recycle_bin: bool,
     },
+    SyncStaticFrame {
+        #[serde(default)]
+        wallpaper_id: Option<String>,
+    },
     Shutdown,
 }
 

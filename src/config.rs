@@ -35,10 +35,130 @@ pub fn verified_tier_label_from_dims(width: u32, height: u32) -> String {
 
 pub const MIN_BRIGHTNESS: f32 = 0.30;
 pub const MAX_BRIGHTNESS: f32 = 1.00;
+pub const MIN_CONTRAST: f32 = 0.50;
+pub const MAX_CONTRAST: f32 = 1.50;
+pub const MIN_SATURATION: f32 = 0.00;
+pub const MAX_SATURATION: f32 = 2.00;
+pub const MIN_BLUR: f32 = 0.0;
+pub const MAX_BLUR: f32 = 10.0;
 pub const MIN_PLAYBACK_SPEED: f32 = 0.25;
 pub const MAX_PLAYBACK_SPEED: f32 = 2.00;
+pub const MIN_TRIM_START: f32 = 0.0;
+pub const MAX_TRIM_START: f32 = 0.90;
+pub const MIN_TRIM_END: f32 = 0.10;
+pub const MAX_TRIM_END: f32 = 1.00;
+pub const MIN_TRIM_GAP: f32 = 0.05;
 pub const MIN_FPS_CAP: u32 = 15;
 pub const MAX_FPS_CAP: u32 = 240;
+
+/// Enforce safe normalized trim bounds: `start` in `0.0..=0.90`, `end` in `0.10..=1.0`,
+/// and `end - start >= 0.05`.
+pub fn sanitize_trim_bounds(start_pct: f32, end_pct: f32) -> (f32, f32) {
+    let mut s = if start_pct.is_finite() {
+        start_pct.clamp(MIN_TRIM_START, MAX_TRIM_START)
+    } else {
+        0.0
+    };
+    let mut e = if end_pct.is_finite() {
+        end_pct.clamp(MIN_TRIM_END, MAX_TRIM_END)
+    } else {
+        1.0
+    };
+    if e - s < MIN_TRIM_GAP {
+        if s + MIN_TRIM_GAP <= MAX_TRIM_END {
+            e = (s + MIN_TRIM_GAP).clamp(MIN_TRIM_END, MAX_TRIM_END);
+        } else {
+            e = MAX_TRIM_END;
+            s = (e - MIN_TRIM_GAP).clamp(MIN_TRIM_START, MAX_TRIM_START);
+        }
+        if e - s < MIN_TRIM_GAP {
+            s = (e - MIN_TRIM_GAP).clamp(MIN_TRIM_START, MAX_TRIM_START);
+        }
+    }
+    (s, e)
+}
+
+/// Normalize a user-supplied executable rule entry (e.g. `"C:\\Program Files\\Blender\\blender.exe"`,
+/// `"obs64"`, or `"Adobe Premiere Pro.exe"`) into a clean lowercase `.exe` filename.
+pub fn normalize_app_rule_name(raw: &str) -> Option<String> {
+    let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
+    if trimmed.is_empty() {
+        return None;
+    }
+    let file_part = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
+    if file_part.is_empty() || file_part.len() > 120 {
+        return None;
+    }
+    if file_part
+        .chars()
+        .any(|c| c.is_control() || matches!(c, '<' | '>' | ':' | '"' | '|' | '?' | '*'))
+    {
+        return None;
+    }
+    let lower = file_part.to_ascii_lowercase();
+    if lower == ".exe" || lower.trim_matches('.').is_empty() {
+        return None;
+    }
+    if lower.ends_with(".exe") {
+        Some(lower)
+    } else {
+        Some(format!("{lower}.exe"))
+    }
+}
+
+/// Normalize and deduplicate a list of executable names case-insensitively (capped at 64 entries).
+pub fn sanitize_app_rule_list(items: &mut Vec<String>) -> bool {
+    let mut seen = HashSet::new();
+    let mut cleaned = Vec::with_capacity(items.len().min(64));
+    for raw in items.iter() {
+        if let Some(norm) = normalize_app_rule_name(raw)
+            && seen.insert(norm.clone())
+        {
+            cleaned.push(norm);
+            if cleaned.len() >= 64 {
+                break;
+            }
+        }
+    }
+    if cleaned != *items {
+        *items = cleaned;
+        true
+    } else {
+        false
+    }
+}
+
+/// Validate that a candidate static desktop wallpaper sync path is a safe, existing PNG file
+/// with no traversal components and valid 8-byte PNG signature.
+pub fn validate_static_frame_path(path: &Path) -> Result<()> {
+    use std::path::Component;
+    if path.as_os_str().is_empty() {
+        anyhow::bail!("Static frame path cannot be empty");
+    }
+    if path
+        .components()
+        .any(|c| matches!(c, Component::ParentDir))
+    {
+        anyhow::bail!("Static frame path must not contain parent-directory traversal");
+    }
+    let is_png = path
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case("png"));
+    if !is_png {
+        anyhow::bail!("Static frame path must end with .png");
+    }
+    let mut f = std::fs::File::open(path)
+        .with_context(|| format!("Opening static frame '{}'", path.display()))?;
+    let mut sig = [0u8; 8];
+    use std::io::Read;
+    f.read_exact(&mut sig)
+        .with_context(|| format!("Reading PNG header of '{}'", path.display()))?;
+    if &sig != b"\x89PNG\r\n\x1a\n" {
+        anyhow::bail!("Static frame '{}' is not a valid PNG image", path.display());
+    }
+    Ok(())
+}
 
 /// `0` stays Unlimited; any other value is clamped into `MIN_FPS_CAP..=MAX_FPS_CAP`.
 pub fn sanitize_fps_cap(fps: u32) -> u32 {
@@ -113,21 +233,34 @@ impl VideoScaling {
     }
 }
 
-/// Per-wallpaper saved rendering properties (`Brightness`, `Playback Speed`, `Fit Mode`).
+/// Per-wallpaper saved rendering properties (`Brightness`, `Contrast`, `Saturation`, `Blur`,
+/// `Playback Speed`, `Fit Mode`, and video `Trim Start/End` + `Smooth Loop`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WallpaperTuning {
     pub brightness: f32,
+    pub contrast: f32,
+    pub saturation: f32,
+    pub blur: f32,
     pub playback_speed: f32,
     pub fit_mode: VideoScaling,
+    pub trim_start_pct: f32,
+    pub trim_end_pct: f32,
+    pub smooth_loop: bool,
 }
 
 impl Default for WallpaperTuning {
     fn default() -> Self {
         Self {
             brightness: 1.0,
+            contrast: 1.0,
+            saturation: 1.0,
+            blur: 0.0,
             playback_speed: 1.0,
             fit_mode: VideoScaling::Fill,
+            trim_start_pct: 0.0,
+            trim_end_pct: 1.0,
+            smooth_loop: false,
         }
     }
 }
@@ -139,19 +272,65 @@ impl WallpaperTuning {
         } else {
             1.0
         };
+        self.contrast = if self.contrast.is_finite() {
+            self.contrast.clamp(MIN_CONTRAST, MAX_CONTRAST)
+        } else {
+            1.0
+        };
+        self.saturation = if self.saturation.is_finite() {
+            self.saturation.clamp(MIN_SATURATION, MAX_SATURATION)
+        } else {
+            1.0
+        };
+        self.blur = if self.blur.is_finite() {
+            self.blur.clamp(MIN_BLUR, MAX_BLUR)
+        } else {
+            0.0
+        };
         self.playback_speed = if self.playback_speed.is_finite() {
             self.playback_speed
                 .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
         } else {
             1.0
         };
+        let (ts, te) = sanitize_trim_bounds(self.trim_start_pct, self.trim_end_pct);
+        self.trim_start_pct = ts;
+        self.trim_end_pct = te;
         self
+    }
+
+    pub fn has_visual_adjustments(&self) -> bool {
+        (self.contrast - 1.0).abs() >= 0.005
+            || (self.saturation - 1.0).abs() >= 0.005
+            || self.blur >= 0.05
+    }
+
+    pub fn has_trim_or_smooth_loop(&self) -> bool {
+        self.trim_start_pct >= 0.005 || self.trim_end_pct <= 0.995 || self.smooth_loop
+    }
+
+    pub fn reset_visual_adjustments(&mut self) {
+        self.contrast = 1.0;
+        self.saturation = 1.0;
+        self.blur = 0.0;
+    }
+
+    pub fn reset_trim_and_loop(&mut self) {
+        self.trim_start_pct = 0.0;
+        self.trim_end_pct = 1.0;
+        self.smooth_loop = false;
     }
 
     pub fn approx_eq(&self, other: &Self) -> bool {
         (self.brightness - other.brightness).abs() < 0.005
+            && (self.contrast - other.contrast).abs() < 0.005
+            && (self.saturation - other.saturation).abs() < 0.005
+            && (self.blur - other.blur).abs() < 0.05
             && (self.playback_speed - other.playback_speed).abs() < 0.005
             && self.fit_mode == other.fit_mode
+            && (self.trim_start_pct - other.trim_start_pct).abs() < 0.002
+            && (self.trim_end_pct - other.trim_end_pct).abs() < 0.002
+            && self.smooth_loop == other.smooth_loop
     }
 }
 
@@ -377,6 +556,14 @@ pub struct AppConfig {
     pub playlist_source: PlaylistSource,
     /// Opt-in hands-free background GitHub Releases auto-update (default `false`).
     pub auto_update: bool,
+    /// Opt-in automatic sync of a static PNG desktop frame via `SPI_SETDESKWALLPAPER` on wallpaper
+    /// switch so Windows boot, lock-screen unlock, and monitor wake show zero old-wallpaper flash.
+    pub sync_static_wallpaper: bool,
+    /// Executable names (case-insensitive, e.g. `blender.exe`, `obs64.exe`) that trigger automatic
+    /// pause even while running in windowed mode.
+    pub pause_apps: Vec<String>,
+    /// Executable names excluded from fullscreen/maximized automatic pause.
+    pub never_pause_apps: Vec<String>,
     /// Optional download size cap in megabytes (`None` = Unlimited). Synced between Discover & Settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_download_size_mb: Option<u64>,
@@ -403,6 +590,9 @@ impl Default for AppConfig {
             playlist_interval_mins: 0,
             playlist_source: PlaylistSource::FavoritesOrMyWallpapers,
             auto_update: false,
+            sync_static_wallpaper: false,
+            pause_apps: Vec::new(),
+            never_pause_apps: Vec::new(),
             max_download_size_mb: None,
             custom_wallpapers: Vec::new(),
         }
@@ -432,6 +622,11 @@ pub fn default_wallpapers_dir() -> PathBuf {
 
 pub fn bin_dir() -> PathBuf {
     app_data_dir().join("bin")
+}
+
+/// Destination PNG path for the optional Seamless Static Boot Frame (`%APPDATA%\OurWallpaper\cache\static_sync.png`).
+pub fn static_sync_frame_path() -> PathBuf {
+    app_data_dir().join("cache").join("static_sync.png")
 }
 
 /// Atomically write text to `path` via a sibling temp file + rename so crashes or concurrent readers
@@ -552,13 +747,30 @@ impl AppConfig {
         for tuning in self.wallpaper_overrides.values_mut() {
             let clean = tuning.sanitized();
             if tuning.brightness.is_nan()
+                || tuning.contrast.is_nan()
+                || tuning.saturation.is_nan()
+                || tuning.blur.is_nan()
                 || tuning.playback_speed.is_nan()
+                || tuning.trim_start_pct.is_nan()
+                || tuning.trim_end_pct.is_nan()
                 || (clean.brightness - tuning.brightness).abs() > f32::EPSILON
+                || (clean.contrast - tuning.contrast).abs() > f32::EPSILON
+                || (clean.saturation - tuning.saturation).abs() > f32::EPSILON
+                || (clean.blur - tuning.blur).abs() > f32::EPSILON
                 || (clean.playback_speed - tuning.playback_speed).abs() > f32::EPSILON
+                || (clean.trim_start_pct - tuning.trim_start_pct).abs() > f32::EPSILON
+                || (clean.trim_end_pct - tuning.trim_end_pct).abs() > f32::EPSILON
             {
                 *tuning = clean;
                 migrated = true;
             }
+        }
+
+        if sanitize_app_rule_list(&mut self.pause_apps) {
+            migrated = true;
+        }
+        if sanitize_app_rule_list(&mut self.never_pause_apps) {
+            migrated = true;
         }
 
         // Deduplicate favorites and remove retired built-in IDs.
@@ -696,6 +908,7 @@ impl AppConfig {
             brightness: self.brightness,
             playback_speed: self.playback_speed,
             fit_mode: self.video_scaling,
+            ..Default::default()
         }
         .sanitized()
     }
@@ -712,6 +925,7 @@ impl AppConfig {
             brightness: self.brightness,
             playback_speed: self.playback_speed,
             fit_mode: self.video_scaling,
+            ..Default::default()
         }
         .sanitized();
         if clean.approx_eq(&baseline) {
@@ -1805,6 +2019,7 @@ mod tests {
             brightness: 0.62,
             playback_speed: 1.5,
             fit_mode: VideoScaling::Fit,
+            ..Default::default()
         };
         cfg.set_tuning_for("wp_tune_a", custom);
         assert!(cfg.has_custom_tuning("wp_tune_a"));
@@ -1946,5 +2161,80 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn v109_config_migration_trim_bounds_app_rules_and_static_frame_validation() {
+        // Legacy pre-v1.0.9 WallpaperTuning TOML (missing contrast/saturation/blur/trim/smooth_loop)
+        let legacy_toml = r#"
+fps_cap = 60
+[wallpaper_overrides.demo]
+brightness = 0.85
+playback_speed = 1.25
+fit_mode = "fit"
+"#;
+        let mut cfg: AppConfig = toml::from_str(legacy_toml).unwrap();
+        assert!(!cfg.sync_static_wallpaper);
+        assert!(cfg.pause_apps.is_empty());
+        assert!(cfg.never_pause_apps.is_empty());
+        let t = cfg.effective_tuning_for("demo");
+        assert!((t.brightness - 0.85).abs() < 0.001);
+        assert!((t.contrast - 1.0).abs() < 0.001);
+        assert!((t.saturation - 1.0).abs() < 0.001);
+        assert!((t.blur - 0.0).abs() < 0.001);
+        assert!((t.trim_start_pct - 0.0).abs() < 0.001);
+        assert!((t.trim_end_pct - 1.0).abs() < 0.001);
+        assert!(!t.smooth_loop);
+
+        // Trim bounds clamping & minimum 0.05 gap enforcement
+        let (s1, e1) = sanitize_trim_bounds(0.88, 0.89);
+        assert!(e1 - s1 >= MIN_TRIM_GAP - 1e-5);
+        let (s2, e2) = sanitize_trim_bounds(f32::NAN, f32::INFINITY);
+        assert!((s2 - 0.0).abs() < 1e-5 && (e2 - 1.0).abs() < 1e-5);
+        let (s3, e3) = sanitize_trim_bounds(0.99, 0.01);
+        assert!(s3 <= MAX_TRIM_START + 1e-5 && e3 >= MIN_TRIM_END - 1e-5 && e3 - s3 >= MIN_TRIM_GAP - 1e-5);
+
+        // Extreme visual values clamp safely during sanitize_and_migrate
+        cfg.wallpaper_overrides.insert(
+            "extreme".to_string(),
+            WallpaperTuning {
+                brightness: 5.0,
+                contrast: 9.0,
+                saturation: -2.0,
+                blur: 99.0,
+                playback_speed: 10.0,
+                fit_mode: VideoScaling::Fill,
+                trim_start_pct: 0.95,
+                trim_end_pct: 0.96,
+                smooth_loop: true,
+            },
+        );
+        cfg.pause_apps = vec![
+            r"C:\Program Files\Blender\Blender.EXE".to_string(),
+            "obs64".to_string(),
+            "blender.exe".to_string(),
+            "   ".to_string(),
+        ];
+        cfg.never_pause_apps = vec!["Discord.exe".to_string(), "discord".to_string()];
+        assert!(cfg.sanitize_and_migrate());
+        let ex = cfg.effective_tuning_for("extreme");
+        assert!((ex.contrast - MAX_CONTRAST).abs() < 1e-5);
+        assert!((ex.saturation - MIN_SATURATION).abs() < 1e-5);
+        assert!((ex.blur - MAX_BLUR).abs() < 1e-5);
+        assert!(ex.trim_end_pct - ex.trim_start_pct >= MIN_TRIM_GAP - 1e-5);
+        assert!(ex.smooth_loop);
+        assert_eq!(cfg.pause_apps, vec!["blender.exe", "obs64.exe"]);
+        assert_eq!(cfg.never_pause_apps, vec!["discord.exe"]);
+
+        // Static frame path validator rejects traversal, non-PNG, missing files, and invalid headers
+        assert!(validate_static_frame_path(Path::new(r"C:\tmp\..\evil.png")).is_err());
+        assert!(validate_static_frame_path(Path::new(r"C:\tmp\photo.jpg")).is_err());
+
+        let tmp = std::env::temp_dir().join(format!("ourwallpaper_static_val_{}.png", std::process::id()));
+        std::fs::write(&tmp, b"not a png").unwrap();
+        assert!(validate_static_frame_path(&tmp).is_err());
+        std::fs::write(&tmp, b"\x89PNG\r\n\x1a\nfakebody").unwrap();
+        assert!(validate_static_frame_path(&tmp).is_ok());
+        let _ = std::fs::remove_file(&tmp);
     }
 }
