@@ -74,6 +74,28 @@ enum SurfaceContent {
     Web3D(Box<WebViewWallpaperHost>),
 }
 
+impl SurfaceContent {
+    // A partially occluded display can lose its meshes without entering a global pause.
+    fn restore_visible_scene(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        scene: Option<&Scene3DPipelines>,
+        parallax: Option<&ParallaxPipelines>,
+        size: (u32, u32),
+    ) -> Result<()> {
+        match self {
+            Self::Scene3D(model) if model.is_released() => model.reload_if_released(
+                device, queue, scene.context("Missing scene pipeline")?, size.0, size.1,
+            ),
+            Self::Parallax3D(layers) if !layers.has_layers() => layers.reload_if_released(
+                device, queue, parallax.context("Missing parallax pipeline")?,
+            ),
+            _ => Ok(()),
+        }
+    }
+}
+
 pub struct RenderSurface {
     pub window: Arc<WallpaperWindow>,
     pub monitor_name: String,
@@ -81,6 +103,7 @@ pub struct RenderSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     content: SurfaceContent,
+    last_scene_failure: Option<Instant>,
     shader_time: f64,
 }
 
@@ -396,6 +419,7 @@ impl Renderer {
                 surface,
                 config: surf_config,
                 content,
+                last_scene_failure: None,
                 shader_time: 0.0,
             });
         }
@@ -526,6 +550,7 @@ impl Renderer {
             let is_web = matches!(content, SurfaceContent::Web3D(_));
             // Drop any previous WebView2 host BEFORE showing the wgpu window (zero flicker / zombie WebView2).
             self.surfaces[idx].content = content;
+            self.surfaces[idx].last_scene_failure = None;
             self.surfaces[idx].wallpaper_id = resolved.id.clone();
             if was_web && !is_web {
                 crate::platform::win32_desktop::pump_win32_messages();
@@ -1056,6 +1081,21 @@ impl Renderer {
             if is_mon_paused {
                 continue;
             }
+            if surf.last_scene_failure.is_some_and(|last| last.elapsed().as_secs() < 5) {
+                continue;
+            }
+            if let Err(err) = surf.content.restore_visible_scene(
+                &self.device,
+                &self.queue,
+                self.scene3d_pipelines.as_ref(),
+                self.parallax_pipelines.as_ref(),
+                (surf.config.width, surf.config.height),
+            ) {
+                surf.last_scene_failure = Some(Instant::now());
+                log::warn!("Could not restore scene on {}: {err}", surf.monitor_name);
+                continue;
+            }
+            surf.last_scene_failure = None;
             // Skip redundant video GPU blits/presents when neither a new decoded frame nor a
             // visual tuning/size change occurred since the last presented frame (cuts 30 FPS video
             // GPU usage by ~50% at 60 FPS cap).
@@ -1838,4 +1878,46 @@ pub fn resolve_wallpaper(id: &str, config: &AppConfig) -> Result<ResolvedWallpap
     }
 
     bail!("Unknown wallpaper ID '{id}'")
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn partial_monitor_resume_rebuilds_meshes_and_layers_without_global_pause() {
+        let dir = std::env::temp_dir().join(format!("ow_gpu_scene_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let glb = dir.join("model.glb");
+        let manifest = dir.join("layers.json");
+        let image = dir.join("layer.png");
+        let triangle = crate::engine::scene3d::tests::build_minimal_valid_glb([0.0; 3], 1.0);
+        std::fs::write(&glb, triangle).unwrap();
+        std::fs::write(&image, include_bytes!("../../assets/icon_32.png")).unwrap();
+        std::fs::write(&manifest, r#"{"layers":[{"path":"layer.png","depth":0.5,"scale":1.1}]}"#).unwrap();
+        crate::engine::thumbnail::with_test_device(|device, queue| {
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let scene = Scene3DPipelines::new(device, queue, format);
+            let layers = ParallaxPipelines::new(device, format);
+            let model = GpuScene3DState::from_source(
+                device, queue, &scene, Scene3DSource::GltfPath(glb.clone()), 320, 180,
+            ).unwrap();
+            let par = GpuParallaxSceneState::load(device, queue, &layers, &manifest).unwrap();
+            let mut model = SurfaceContent::Scene3D(Box::new(model));
+            let mut par = SurfaceContent::Parallax3D(Box::new(par));
+            for size in [(320, 180), (180, 320), (640, 180)] {
+                if let SurfaceContent::Scene3D(m) = &mut model { m.release_vram() }
+                if let SurfaceContent::Parallax3D(p) = &mut par { p.release_vram() }
+                for content in [&mut model, &mut par] {
+                    content.restore_visible_scene(device, queue, Some(&scene), Some(&layers), size).unwrap();
+                }
+                assert!(matches!(&model, SurfaceContent::Scene3D(m) if m.has_meshes()));
+                assert!(matches!(&par, SurfaceContent::Parallax3D(p) if p.has_layers()));
+            }
+        });
+        for file in [glb, image, manifest] {
+            std::fs::remove_file(file).unwrap();
+        }
+        std::fs::remove_dir(dir).unwrap();
+    }
 }

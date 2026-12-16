@@ -277,7 +277,15 @@ pub fn run_ui_stress_test() -> Result<()> {
     run_control_panel_inner(UiTestMode::Stress)
 }
 
-fn build_native_options() -> eframe::NativeOptions {
+fn panel_title(mode: UiTestMode) -> &'static str {
+    match mode {
+        UiTestMode::Normal => CONTROL_PANEL_TITLE,
+        UiTestMode::Smoke => "OurWallpaper UI Smoke Test",
+        UiTestMode::Stress => "OurWallpaper UI Stress Test",
+    }
+}
+
+fn build_native_options(test_mode: UiTestMode) -> eframe::NativeOptions {
     let (icon_rgba, icon_w, icon_h) = load_app_icon_rgba();
     let icon = IconData {
         rgba: icon_rgba,
@@ -299,7 +307,7 @@ fn build_native_options() -> eframe::NativeOptions {
 
     eframe::NativeOptions {
         viewport: ViewportBuilder::default()
-            .with_title(CONTROL_PANEL_TITLE)
+            .with_title(panel_title(test_mode))
             .with_inner_size([DEFAULT_WIN_W, DEFAULT_WIN_H])
             .with_min_inner_size([960.0, 580.0])
             .with_position([pos_x, pos_y])
@@ -310,6 +318,24 @@ fn build_native_options() -> eframe::NativeOptions {
         centered: false,
         ..Default::default()
     }
+}
+
+fn new_smoke_state() -> Arc<std::sync::Mutex<UiSmokeVerification>> {
+    Arc::new(std::sync::Mutex::new(UiSmokeVerification {
+        verified: false,
+        hwnd: 0,
+        rect: (0, 0, 0, 0),
+        width: 0,
+        height: 0,
+        left_rect: Rect::NOTHING,
+        center_rect: Rect::NOTHING,
+        right_rect: Rect::NOTHING,
+        thumbs_loaded: 0,
+        init_ms: 0.0,
+        stress_checks: Vec::new(),
+        stress_failures: Vec::new(),
+        error: None,
+    }))
 }
 
 fn run_control_panel_inner(test_mode: UiTestMode) -> Result<()> {
@@ -336,29 +362,15 @@ fn run_control_panel_inner(test_mode: UiTestMode) -> Result<()> {
     let smoke_test = test_mode != UiTestMode::Normal;
     log::info!("Launching OurWallpaper 3-Pane Studio UI (mode={test_mode:?})...");
 
-    let smoke_state = Arc::new(std::sync::Mutex::new(UiSmokeVerification {
-        verified: false,
-        hwnd: 0,
-        rect: (0, 0, 0, 0),
-        width: 0,
-        height: 0,
-        left_rect: Rect::NOTHING,
-        center_rect: Rect::NOTHING,
-        right_rect: Rect::NOTHING,
-        thumbs_loaded: 0,
-        init_ms: 0.0,
-        stress_checks: Vec::new(),
-        stress_failures: Vec::new(),
-        error: None,
-    }));
+    let smoke_state = new_smoke_state();
     let smoke_done = Arc::new(AtomicBool::new(false));
     let smoke_state_app = Arc::clone(&smoke_state);
     let smoke_done_app = Arc::clone(&smoke_done);
 
-    let options = build_native_options();
+    let options = build_native_options(test_mode);
 
     let run_res = eframe::run_native(
-        CONTROL_PANEL_TITLE,
+        panel_title(test_mode),
         options,
         Box::new(move |cc| {
             apply_studio_theme(&cc.egui_ctx);
@@ -630,6 +642,11 @@ enum UiIpcEvent {
     PollFinished,
 }
 
+fn engine_still_running() -> bool {
+    crate::ipc::read_running_endpoint()
+        .is_some_and(|ep| crate::platform::win32_desktop::is_process_alive(ep.pid))
+}
+
 fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIpcEvent>) {
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiIpcCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<UiIpcEvent>();
@@ -656,9 +673,7 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             }
                             Ok(_) => {}
                             Err(_) => {
-                                if crate::ipc::read_running_endpoint().is_some_and(|ep|
-                                    crate::platform::win32_desktop::is_process_alive(ep.pid))
-                                {
+                                if engine_still_running() {
                                     emit(UiIpcEvent::PollFinished);
                                     continue;
                                 }
@@ -670,8 +685,8 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                                 if sync_folder && cfg.enrich_missing_video_specs(2) {
                                     dirty = true;
                                 }
-                                if dirty {
-                                    let _ = cfg.save();
+                                if dirty && let Err(err) = cfg.save() {
+                                    emit(UiIpcEvent::Error(format!("Failed to save library scan: {err}")));
                                 }
                                 let stats = cfg.wallpapers_folder_stats();
                                 emit(UiIpcEvent::OfflineConfig {
@@ -738,9 +753,7 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                                 emit(UiIpcEvent::Error(message));
                             }
                             Err(err) => {
-                                if crate::ipc::read_running_endpoint().is_some_and(|ep|
-                                    crate::platform::win32_desktop::is_process_alive(ep.pid))
-                                {
+                                if engine_still_running() {
                                     emit(UiIpcEvent::Error(format!("Could not confirm settings with the engine: {err}")));
                                     continue;
                                 }
@@ -849,11 +862,17 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                                 });
                                 emit(UiIpcEvent::Error(message));
                             }
+                            Err(err) if engine_still_running() => {
+                                emit(UiIpcEvent::Error(format!("Could not confirm library change: {err}")));
+                            }
                             Err(_) => {
                                 let mut cfg = AppConfig::load();
                                 match cfg.rename_custom_wallpaper(&id, &new_name) {
                                     Ok(clean) => {
-                                        let _ = cfg.save();
+                                        if let Err(err) = cfg.save() {
+                                            emit(UiIpcEvent::Error(format!("Failed to save library changes: {err}")));
+                                            continue;
+                                        }
                                         let stats = cfg.wallpapers_folder_stats();
                                         emit(UiIpcEvent::Toast {
                                             kind: ToastKind::Success,
@@ -910,12 +929,18 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             Ok(IpcResponse::Error { message }) => {
                                 emit(UiIpcEvent::Error(message));
                             }
+                            Err(err) if engine_still_running() => {
+                                emit(UiIpcEvent::Error(format!("Could not confirm library change: {err}")));
+                            }
                             Err(_) => {
                                 let mut cfg = AppConfig::load();
                                 let cur_fav = cfg.is_favorite(&wallpaper_id);
                                 if cur_fav != now_fav {
                                     cfg.toggle_favorite(&wallpaper_id);
-                                    let _ = cfg.save();
+                                    if let Err(err) = cfg.save() {
+                                        emit(UiIpcEvent::Error(format!("Failed to save library changes: {err}")));
+                                        continue;
+                                    }
                                 }
                                 let stats = cfg.wallpapers_folder_stats();
                                 emit(UiIpcEvent::Toast {
@@ -1655,7 +1680,7 @@ impl ControlPanelApp {
                 0,
                 CustomWallpaper {
                     id: "stress_custom_1".to_string(),
-                    name: "Stress Test Ultra-Wide 4K Cyberpunk Wallpaper Title".to_string(),
+                    name: "شفق星空🌌".repeat(20),
                     kind: CustomWallpaperKind::YouTubeVideo,
                     path: "C:\\stress_dummy.mp4".to_string(),
                     description: "TRUE 4K · 3840×2160 · 60 FPS".to_string(),
@@ -3280,47 +3305,28 @@ impl ControlPanelApp {
                             outcome.telemetry = Some(telemetry);
                         }
                     }
+                    Err(err) if engine_still_running() => {
+                        let message = format!("Could not confirm deletion with the engine: {err}");
+                        outcome.toast_kind = Some(ToastKind::Error);
+                        outcome.toast_msg = Some(message.clone());
+                        outcome.error = Some(message);
+                    }
                     Err(_) => {
                         // Daemon offline: run safe Recycle Bin move & config cleanup completely off-thread.
                         let mut cfg = AppConfig::load();
-                        let target_entry = cfg
-                            .custom_wallpapers
-                            .iter()
-                            .find(|w| w.id == id)
-                            .cloned();
-                        let p = Path::new(&path);
-                        let managed_dir = cfg.resolved_wallpapers_dir();
-                        let is_folder_bundle = target_entry.as_ref().is_some_and(|e| {
-                            matches!(
-                                e.kind,
-                                CustomWallpaperKind::Web3D
-                                    | CustomWallpaperKind::Parallax3D
-                                    | CustomWallpaperKind::Scene3D
-                            ) && p.parent().is_some_and(|par| {
-                                par != managed_dir && par.starts_with(&managed_dir)
-                            })
-                        });
-                        let mut recycled_ok = true;
-                        if is_folder_bundle && let Some(bundle_dir) = p.parent() {
-                            if let Err(err) =
-                                crate::config::delete_path_for_user(bundle_dir, true, true)
-                            {
-                                recycled_ok = false;
-                                let msg = format!("Could not delete scene folder: {err}");
-                                outcome.toast_kind = Some(ToastKind::Error);
-                                outcome.toast_msg = Some(msg.clone());
-                                outcome.error = Some(msg);
-                            }
-                        } else if p.is_file()
-                            && let Err(err) = crate::config::delete_path_for_user(p, false, true)
-                        {
-                            recycled_ok = false;
-                            let msg = format!("Could not delete wallpaper file: {err}");
+                        let result = cfg.custom_wallpapers.iter()
+                            .find(|w| w.id == id && w.path == path)
+                            .ok_or_else(|| std::io::Error::other("Wallpaper changed. Refresh the library."))
+                            .and_then(|entry| {
+                                let (target, is_dir) = cfg.removal_target(entry);
+                                crate::config::delete_path_for_user(&target, is_dir, true)
+                            });
+                        if let Err(err) = result {
+                            let msg = format!("Could not remove wallpaper: {err}");
                             outcome.toast_kind = Some(ToastKind::Error);
                             outcome.toast_msg = Some(msg.clone());
                             outcome.error = Some(msg);
-                        }
-                        if recycled_ok {
+                        } else {
                             cfg.custom_wallpapers.retain(|w| w.id != id);
                             cfg.prune_wallpaper_metadata(&id);
                             cfg.per_monitor_wallpapers.retain(|_, v| v != &id);
@@ -3328,10 +3334,15 @@ impl ControlPanelApp {
                                 cfg.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
                             }
                             let _ = cfg.sync_wallpapers_folder();
-                            let _ = cfg.save();
-                            outcome.toast_kind = Some(ToastKind::Info);
-                            outcome.toast_msg =
-                                Some(format!("Moved '{wp_name}' to Recycle Bin"));
+                            if let Err(err) = cfg.save() {
+                                let msg = format!("File removed, but saving the library failed: {err}");
+                                outcome.toast_kind = Some(ToastKind::Error);
+                                outcome.toast_msg = Some(msg.clone());
+                                outcome.error = Some(msg);
+                            } else {
+                                outcome.toast_kind = Some(ToastKind::Info);
+                                outcome.toast_msg = Some(format!("Moved '{wp_name}' to Recycle Bin"));
+                            }
                         }
                         outcome.folder_stats = Some(cfg.wallpapers_folder_stats());
                         outcome.offline_config = Some(Box::new(cfg));
@@ -9447,7 +9458,7 @@ impl ControlPanelApp {
         let elapsed = self.smoke_started.elapsed();
         if elapsed >= Duration::from_millis(400) {
             if let Some((hwnd, visible, left, top, right, bottom)) =
-                inspect_window_by_title(CONTROL_PANEL_TITLE)
+                inspect_window_by_title(panel_title(self.test_mode))
             {
                 let width = right - left;
                 let height = bottom - top;
@@ -10146,27 +10157,43 @@ impl Drop for ControlPanelApp {
     }
 }
 
+// Use modifiers from the press event. Frame-end modifiers can already have changed.
+fn studio_shortcut(events: &[egui::Event], target: egui::Key, editing: bool) -> bool {
+    !editing && events.iter().any(|event| {
+        matches!(event, egui::Event::Key {
+            key, pressed: true, repeat: false, modifiers, ..
+        } if *key == target
+            && !modifiers.alt && !modifiers.shift
+            && (modifiers.command || modifiers.ctrl) == (target != egui::Key::Space))
+    })
+}
+
 impl eframe::App for ControlPanelApp {
     fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if !self.focused_once {
             self.focused_once = true;
-            apply_dark_titlebar_to_window(CONTROL_PANEL_TITLE);
-            bring_window_to_foreground(CONTROL_PANEL_TITLE);
+            apply_dark_titlebar_to_window(panel_title(self.test_mode));
+            if self.test_mode == UiTestMode::Normal {
+                bring_window_to_foreground(CONTROL_PANEL_TITLE);
+            }
         }
 
         // Global Power-User Keyboard Shortcuts (`Ctrl+K`, `Ctrl+F`, `Ctrl+1..4`, guarded `Space`, `Esc`)
+        let focused = ui.ctx().memory(|memory| memory.focused());
+        let editing = !self.command_palette_open
+            && focused.is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
         let (esc, ctrl_k, ctrl_f, ctrl_1, ctrl_2, ctrl_3, ctrl_4, space_pressed, has_mods) =
             ui.input(|i| {
-                let ctrl = i.modifiers.command || i.modifiers.ctrl;
+                let shortcut = |key| studio_shortcut(&i.events, key, editing);
                 (
                     i.key_pressed(egui::Key::Escape),
-                    ctrl && i.key_pressed(egui::Key::K),
-                    ctrl && i.key_pressed(egui::Key::F),
-                    ctrl && i.key_pressed(egui::Key::Num1),
-                    ctrl && i.key_pressed(egui::Key::Num2),
-                    ctrl && i.key_pressed(egui::Key::Num3),
-                    ctrl && i.key_pressed(egui::Key::Num4),
-                    i.key_pressed(egui::Key::Space),
+                    shortcut(egui::Key::K),
+                    shortcut(egui::Key::F),
+                    shortcut(egui::Key::Num1),
+                    shortcut(egui::Key::Num2),
+                    shortcut(egui::Key::Num3),
+                    shortcut(egui::Key::Num4),
+                    shortcut(egui::Key::Space),
                     i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command,
                 )
             });
@@ -13503,6 +13530,89 @@ mod tests {
             steam_workshop: None,
             direct_streams: HashMap::new(),
             yt_streams: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn layout_handles_scaled_unicode_and_empty_views() {
+        use eframe::App;
+        let ctx = egui::Context::default();
+        apply_studio_theme(&ctx);
+        let mut frame = eframe::Frame::_new_kittest();
+        let mut app = ControlPanelApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            UiTestMode::Stress,
+            new_smoke_state(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        app.focused_once = true;
+        let render = |app: &mut ControlPanelApp, frame: &mut eframe::Frame, scale, size| {
+            let mut input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, size)),
+                ..Default::default()
+            };
+            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+            let mut output = ctx.run_ui(input, |ui| app.ui(ui, frame));
+            // This geometry test has no GPU painter to consume texture updates.
+            output.textures_delta.clear();
+            assert!(!output.shapes.is_empty());
+            assert!((ctx.pixels_per_point() - scale).abs() < 0.01);
+        };
+        for scale in [1.0, 1.25, 1.5, 2.0] {
+            for (w, h) in [(960.0, 640.0), (1180.0, 740.0), (2560.0, 1440.0), (3840.0, 1080.0)] {
+                for (view, filter, query) in [
+                    (ActiveView::Library, LibraryFilter::All, ""),
+                    (ActiveView::Library, LibraryFilter::Favorites, ""),
+                    (ActiveView::Library, LibraryFilter::All, "空🌌لايوجد"),
+                    (ActiveView::Discover, LibraryFilter::All, ""),
+                    (ActiveView::AddWallpaper, LibraryFilter::All, ""),
+                    (ActiveView::Settings, LibraryFilter::All, ""),
+                ] {
+                    app.view = view;
+                    app.library_filter = filter;
+                    app.search_query = query.to_string();
+                    for _ in 0..3 {
+                        render(&mut app, &mut frame, scale, Vec2::new(w, h));
+                    }
+                    let overflow = app.last_stage_content_right - app.last_stage_viewport_right;
+                    assert!(overflow <= 6.0, "{view:?}/{filter:?} {w} at {scale}: overflow {overflow}");
+                    assert!(app.last_center_rect.left() >= app.last_left_rect.right() - 2.0);
+                    assert!(app.last_center_rect.right() <= app.last_right_rect.left() + 2.0);
+                    if view == ActiveView::Settings {
+                        assert!(app.last_min_toggle_text_w >= STRESS_MIN_TOGGLE_TEXT_W);
+                        assert!(!app.last_settings_card_rects.is_empty());
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn test_windows_do_not_match_the_live_panel() {
+        assert_eq!(panel_title(UiTestMode::Normal), CONTROL_PANEL_TITLE);
+        assert_ne!(panel_title(UiTestMode::Smoke), CONTROL_PANEL_TITLE);
+        assert_ne!(panel_title(UiTestMode::Stress), CONTROL_PANEL_TITLE);
+        assert_ne!(panel_title(UiTestMode::Smoke), panel_title(UiTestMode::Stress));
+    }
+
+    #[test]
+    fn global_shortcuts_leave_text_input_and_ignore_repeats_and_altgr() {
+        for key in [egui::Key::K, egui::Key::F, egui::Key::Num1, egui::Key::Space] {
+            let press = |repeat, alt| egui::Event::Key {
+                key,
+                physical_key: None,
+                pressed: true,
+                repeat,
+                modifiers: egui::Modifiers {
+                    ctrl: key != egui::Key::Space,
+                    alt,
+                    ..Default::default()
+                },
+            };
+            assert!(studio_shortcut(&[press(false, false)], key, false));
+            assert!(!studio_shortcut(&[press(false, false)], key, true));
+            assert!(!studio_shortcut(&[press(true, false)], key, false));
+            assert!(!studio_shortcut(&[press(false, true)], key, false));
         }
     }
 

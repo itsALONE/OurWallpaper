@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
-use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx};
+use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
 use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
@@ -129,19 +129,23 @@ const WEBVIEW_INIT_SCRIPT: &str = r#"
 })();
 "#;
 
-fn ensure_com_sta_initialized() {
-    thread_local! {
-        static STA_INITIALIZED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+// Every successful CoInitializeEx, including S_FALSE, owns one thread-local reference.
+struct StaGuard(std::marker::PhantomData<std::rc::Rc<()>>);
+
+impl StaGuard {
+    fn acquire() -> Result<Self> {
+        unsafe { CoInitializeEx(None, COINIT_APARTMENTTHREADED) }
+            .ok()
+            .context("WebView2 needs a single-threaded COM apartment")?;
+        Ok(Self(std::marker::PhantomData))
     }
-    STA_INITIALIZED.with(|flag| {
-        if !flag.get() {
-            unsafe {
-                // S_OK, S_FALSE, or RPC_E_CHANGED_MODE are all acceptable when attaching WebView2 on the UI/daemon thread.
-                let _ = CoInitializeEx(None, COINIT_APARTMENTTHREADED);
-            }
-            flag.set(true);
-        }
-    });
+}
+
+impl Drop for StaGuard {
+    fn drop(&mut self) {
+        // The guard cannot move to another thread and outlives the WebView and WebContext.
+        unsafe { CoUninitialize() };
+    }
 }
 
 fn percent_encode_path_segment(input: &str) -> String {
@@ -412,6 +416,7 @@ pub struct WebViewWallpaperHost {
     last_mouse_push: Option<Instant>,
     last_cursor: Option<(i32, i32)>,
     last_brightness: f32,
+    _sta: StaGuard,
 }
 
 impl WebViewWallpaperHost {
@@ -424,7 +429,7 @@ impl WebViewWallpaperHost {
         height: u32,
         html_path: &str,
     ) -> Result<Self> {
-        ensure_com_sta_initialized();
+        let sta = StaGuard::acquire()?;
 
         let asset_server = LocalWebAssetServer::start(Path::new(html_path))?;
         let url = asset_server.entry_url();
@@ -485,6 +490,7 @@ impl WebViewWallpaperHost {
             last_mouse_push: None,
             last_cursor: None,
             last_brightness: 1.0,
+            _sta: sta,
         })
     }
 
@@ -610,6 +616,23 @@ impl Drop for WebViewWallpaperHost {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn nested_web_hosts_release_sta_and_respect_existing_mta() {
+        std::thread::spawn(|| {
+            use windows::Win32::System::Com::COINIT_MULTITHREADED;
+            let first = StaGuard::acquire().unwrap();
+            let second = StaGuard::acquire().unwrap();
+            drop(first);
+            assert!(unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.is_err());
+            drop(second);
+            unsafe { CoInitializeEx(None, COINIT_MULTITHREADED) }.ok().unwrap();
+            assert!(StaGuard::acquire().is_err());
+            unsafe { CoUninitialize() };
+        })
+        .join()
+        .unwrap();
+    }
 
     #[test]
     fn local_web_asset_server_serves_html_and_blocks_traversal() {

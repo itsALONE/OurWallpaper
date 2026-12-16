@@ -751,6 +751,37 @@ where
     Ok(staged)
 }
 
+// Only the first launch can roll back. A successful daemon may already own the new image.
+fn launch_after_swap(
+    current: &Path,
+    first_launch: bool,
+    mut launch: impl FnMut() -> std::io::Result<()>,
+) -> Result<()> {
+    let Err(err) = launch() else { return Ok(()) };
+    if !first_launch {
+        bail!("Updated engine started, but the Control Panel could not open: {err}");
+    }
+    let backup = old_binary_path_for(current);
+    std::fs::rename(&backup, current).with_context(|| {
+        format!("Launch failed ({err}). Could not restore {}", backup.display())
+    })?;
+    launch().context("Restored the previous executable, but could not restart it")?;
+    bail!("The update could not start ({err}). Restored and restarted the previous version.")
+}
+
+fn start_updated_process(current: &Path, arg: &str, first_launch: bool) -> Result<()> {
+    launch_after_swap(current, first_launch, || {
+        Command::new(current)
+            .arg(arg)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .map(|_| ())
+    })
+}
+
 /// Apply an already-staged update binary cleanly (either immediately with relaunch or silently on exit).
 pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: bool) -> Result<()> {
     let current_exe = std::env::current_exe().context("Could not locate running executable")?;
@@ -791,24 +822,11 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
                 }
                 std::thread::sleep(Duration::from_millis(60));
             }
-            let _ = Command::new(&current_exe)
-                .arg("--daemon")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn();
+            start_updated_process(&current_exe, "--daemon", true)?;
             std::thread::sleep(Duration::from_millis(250));
         }
         if reopen_ui {
-            Command::new(&current_exe)
-                .arg("--ui")
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .creation_flags(CREATE_NO_WINDOW)
-                .spawn()
-                .context("Updated binary installed, but failed to relaunch Control Panel")?;
+            start_updated_process(&current_exe, "--ui", !daemon_was_running)?;
         }
     }
     log::info!(
@@ -984,24 +1002,11 @@ where
 
     // Launch the updated daemon + Control Panel UI cleanly.
     if daemon_was_running {
-        let _ = Command::new(&current_exe)
-            .arg("--daemon")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn();
+        start_updated_process(&current_exe, "--daemon", true)?;
         std::thread::sleep(Duration::from_millis(250));
     }
     if reopen_ui {
-        Command::new(&current_exe)
-            .arg("--ui")
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .creation_flags(CREATE_NO_WINDOW)
-            .spawn()
-            .context("Updated binary installed, but failed to relaunch Control Panel")?;
+        start_updated_process(&current_exe, "--ui", !daemon_was_running)?;
     }
 
     on_event(UpdateInstallEvent::ReadyToRelaunch);
@@ -1060,7 +1065,7 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.0.14");
+        assert_eq!(CURRENT_VERSION, "1.0.15");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{
@@ -1108,6 +1113,31 @@ mod tests {
             }
             other => panic!("Expected ZIP UpdateAvailable, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn relaunch_restores_the_previous_binary_only_if_no_process_started() {
+        let root = std::env::temp_dir().join(format!("ow_launch_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let current = root.join("test.bin");
+        let old = old_binary_path_for(&current);
+        std::fs::write(&old, b"previous").unwrap();
+        std::fs::write(&current, b"new").unwrap();
+        let failure = || Err(std::io::Error::other("simulated launch failure"));
+        assert!(launch_after_swap(&current, false, failure).is_err());
+        assert_eq!(std::fs::read(&current).unwrap(), b"new");
+        let mut calls = 0;
+        let result = launch_after_swap(&current, true, || {
+            calls += 1;
+            if calls == 1 { return failure() }
+            assert_eq!(std::fs::read(&current).unwrap(), b"previous");
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(calls, 2);
+        assert!(!old.exists());
+        std::fs::remove_file(current).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

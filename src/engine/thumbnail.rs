@@ -119,6 +119,12 @@ struct HeadlessGpu {
     _lock: std::sync::MutexGuard<'static, ()>,
 }
 
+#[cfg(test)]
+pub(super) fn with_test_device(run: impl FnOnce(&wgpu::Device, &wgpu::Queue)) {
+    let gpu = create_headless_thumb_device().expect("headless test GPU");
+    run(&gpu.device, &gpu.queue);
+}
+
 fn create_headless_thumb_device() -> Result<HeadlessGpu> {
     let lock = HEADLESS_GPU_LOCK
         .lock()
@@ -667,7 +673,7 @@ pub(crate) fn resize_rgba_cover(
         (0, (src_h - ch) / 2, src_w, ch)
     };
 
-    if crop_x == 0 && crop_y == 0 && crop_w == dst_w && crop_h == dst_h {
+    if src_w == dst_w && src_h == dst_h {
         return img.into_raw();
     }
 
@@ -1106,6 +1112,16 @@ fn render_builtin_shader_frame_sized(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cover_discards_a_single_extra_column_or_row() {
+        for (w, h) in [(641, 360), (640, 361)] {
+            let source = vec![180; (w * h * 4) as usize];
+            let result = resize_rgba_cover(&source, w, h, 640, 360);
+            assert_eq!(result.len(), 640 * 360 * 4);
+            assert!(result.iter().all(|&byte| byte == 180));
+        }
+    }
 
     #[test]
     fn offscreen_wgpu_renders_crisp_640x360_builtin_thumbnail() {

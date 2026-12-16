@@ -106,12 +106,14 @@ fn vec3_cross(a: [f32; 3], b: [f32; 3]) -> [f32; 3] {
 }
 
 fn vec3_normalize(v: [f32; 3]) -> [f32; 3] {
-    let len = (v[0] * v[0] + v[1] * v[1] + v[2] * v[2]).sqrt();
-    if len > 1e-6 {
-        [v[0] / len, v[1] / len, v[2] / len]
-    } else {
-        [0.0, 1.0, 0.0]
+    // Small glTF scales and very large face normals can underflow/overflow a raw dot product.
+    let scale = v[0].abs().max(v[1].abs()).max(v[2].abs());
+    if scale == 0.0 || !v.iter().all(|c| c.is_finite()) {
+        return [0.0, 1.0, 0.0];
     }
+    let scaled = v.map(|c| c / scale);
+    let len = vec3_dot(scaled, scaled).sqrt();
+    scaled.map(|c| c / len)
 }
 
 fn mat4_identity() -> [[f32; 4]; 4] {
@@ -1936,11 +1938,11 @@ impl GpuParallaxSceneState {
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
     use crate::engine::shaders::validate_wgsl;
 
-    fn build_minimal_valid_glb(offset: [f32; 3], scale: f32) -> Vec<u8> {
+    pub(crate) fn build_minimal_valid_glb(offset: [f32; 3], scale: f32) -> Vec<u8> {
         // Construct a standards-compliant binary glTF 2.0 (.glb) single triangle with offset & scale.
         let pts: [[f32; 3]; 3] = [
             [offset[0], offset[1] + scale, offset[2]],
@@ -1994,6 +1996,18 @@ mod tests {
         glb.extend_from_slice(&0x004E_4942u32.to_le_bytes());
         glb.extend_from_slice(&bin);
         glb
+    }
+
+    #[test]
+    fn face_normals_keep_direction_across_model_scales() {
+        for scale in [1e-12_f32, 1.0, 1e30] {
+            let normal = vec3_normalize([scale, 0.0, -scale]);
+            assert!((normal[0] - std::f32::consts::FRAC_1_SQRT_2).abs() < 1e-6);
+            assert_eq!(normal[0], -normal[2]);
+        }
+        for x in [0.0, f32::INFINITY, f32::NAN] {
+            assert_eq!(vec3_normalize([x, 0.0, 0.0]), [0.0, 1.0, 0.0]);
+        }
     }
 
     #[test]

@@ -1,7 +1,7 @@
 use crate::config::{
     AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, PlaylistCycler,
-    deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path, normalize_dir_key,
-    normalize_path_key, sanitize_fps_cap,
+    deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path,
+    normalize_dir_key, normalize_path_key, sanitize_fps_cap,
 };
 use crate::engine::renderer::Renderer;
 use crate::engine::scene3d::{ParallaxManifest, verify_gltf_loads};
@@ -107,6 +107,70 @@ pub fn spawn_ui_process(existing: &mut Option<Child>) -> Result<()> {
     );
     *existing = Some(child);
     Ok(())
+}
+
+// Publish a library edit to the renderer and tray only after the config is durable.
+fn save_library_edit<T>(
+    config: &mut AppConfig,
+    path: &std::path::Path,
+    edit: impl FnOnce(&mut AppConfig) -> std::result::Result<T, String>,
+) -> std::result::Result<T, String> {
+    let mut next = config.clone();
+    let result = edit(&mut next)?;
+    next.save_to_path(path).map_err(|err| format!("Could not save library changes: {err}"))?;
+    *config = next;
+    Ok(result)
+}
+
+// A removed entry is invisible to ordinary bundle checks while its worker runs.
+struct RemovalScope {
+    key: String,
+    folder: bool,
+}
+
+impl RemovalScope {
+    fn new(path: &str, folder: bool) -> Self {
+        Self { key: normalize_dir_key(path), folder }
+    }
+
+    fn contains(&self, other: &Self) -> bool {
+        self.key == other.key
+            || (self.folder && other.key.strip_prefix(&self.key).is_some_and(|rest| rest.starts_with('\\')))
+    }
+
+    fn overlaps(&self, other: &Self) -> bool {
+        self.contains(other) || other.contains(self)
+    }
+}
+
+struct PendingRemoval {
+    scope: RemovalScope,
+    entry: CustomWallpaper,
+    position: usize,
+    result: mpsc::Receiver<IpcResponse>,
+    reply: mpsc::Sender<IpcResponse>,
+}
+
+impl PendingRemoval {
+    // The decoder is detached immediately. Commit metadata only when the worker finishes.
+    fn finish(&self, config: &mut AppConfig) -> Option<IpcResponse> {
+        let response = match self.result.try_recv() {
+            Err(mpsc::TryRecvError::Empty) => return None,
+            Err(mpsc::TryRecvError::Disconnected) => IpcResponse::Error {
+                message: "Wallpaper removal worker stopped unexpectedly.".into(),
+            },
+            Ok(response) => response,
+        };
+        if !config.custom_wallpapers.iter().any(|w| w.id == self.entry.id) {
+            if matches!(response, IpcResponse::Ok) {
+                config.prune_wallpaper_metadata(&self.entry.id);
+            } else {
+                let pos = self.position.min(config.custom_wallpapers.len());
+                config.custom_wallpapers.insert(pos, self.entry.clone());
+            }
+        }
+        Some(response)
+    }
 }
 
 /// Validate startup wallpaper selections so a missing or corrupt video file NEVER leaves
@@ -376,6 +440,7 @@ pub fn run_daemon() -> Result<()> {
     let mut last_error: Option<String> = None;
     let mut last_zorder_check = Instant::now();
     let mut last_folder_sync = Instant::now();
+    let mut removals = Vec::<PendingRemoval>::new();
 
     // Dedicated background metadata probe worker so `GetStatus` NEVER runs Media Foundation
     // synchronously on the render thread (eliminates 100-600ms frame freezes during folder sync).
@@ -637,6 +702,25 @@ pub fn run_daemon() -> Result<()> {
             }
         }
 
+        removals.retain(|job| {
+            let Some(mut response) = job.finish(&mut config) else { return true };
+            if let Some(t) = tray.as_mut() {
+                t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
+            }
+            if let Err(err) = config.save() {
+                let action = if matches!(response, IpcResponse::Ok) {
+                    "Wallpaper removed"
+                } else {
+                    "Removal failed"
+                };
+                response = IpcResponse::Error {
+                    message: format!("{action}. Could not save the library: {err}"),
+                };
+            }
+            let _ = job.reply.send(response);
+            false
+        });
+
         // 4. Process inbound IPC commands from the Control Panel UI.
         while let Ok(cmd) = ipc.rx.try_recv() {
             let reply = match cmd.request {
@@ -650,7 +734,7 @@ pub fn run_daemon() -> Result<()> {
                     }
                 },
                 IpcRequest::GetStatus => {
-                    if last_folder_sync.elapsed() >= Duration::from_secs(4) {
+                    if removals.is_empty() && last_folder_sync.elapsed() >= Duration::from_secs(4) {
                         last_folder_sync = Instant::now();
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
@@ -966,15 +1050,12 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 IpcRequest::ToggleFavorite { wallpaper_id } => {
-                    let is_fav = config.toggle_favorite(&wallpaper_id);
-                    let _ = config.save();
-                    log::info!(
-                        "{} '{}' {}",
-                        if is_fav { "Added" } else { "Removed" },
-                        wallpaper_id,
-                        if is_fav { "to Favorites" } else { "from Favorites" }
-                    );
-                    IpcResponse::Ok
+                    match save_library_edit(&mut config, &crate::config::config_file_path(), |cfg| {
+                        Ok(cfg.toggle_favorite(&wallpaper_id))
+                    }) {
+                        Ok(_) => IpcResponse::Ok,
+                        Err(message) => IpcResponse::Error { message },
+                    }
                 }
                 IpcRequest::TogglePause => {
                     let now_paused = pause_sm.toggle(last_auto_pause_all, &last_auto_reason);
@@ -1152,6 +1233,12 @@ pub fn run_daemon() -> Result<()> {
                     monitor,
                     apply,
                 } => 'import: {
+                    let candidate = RemovalScope::new(&path, false);
+                    if removals.iter().any(|job| job.scope.overlaps(&candidate)) {
+                        break 'import IpcResponse::Error {
+                            message: "This wallpaper is still being removed. Try again when removal finishes.".into(),
+                        };
+                    }
                     let path_ref = std::path::Path::new(&path);
                     let resolved_kind = kind
                         .unwrap_or_else(|| infer_wallpaper_kind_from_path(path_ref, from_youtube));
@@ -1303,7 +1390,7 @@ pub fn run_daemon() -> Result<()> {
                         if let Some(ref mut t) = tray {
                             t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
                         }
-                        let _ = config.save();
+                        let save_result = config.save();
                         let action_word = if apply { "Applied" } else { "Added" };
                         let kind_word = match resolved_kind {
                             CustomWallpaperKind::Scene3D => "3D scene",
@@ -1313,14 +1400,21 @@ pub fn run_daemon() -> Result<()> {
                                 "video wallpaper"
                             }
                         };
-                        IpcResponse::Imported {
-                            id,
-                            message: format!("{action_word} {kind_word} '{clean_name}'."),
+                        match save_result {
+                            Ok(()) => IpcResponse::Imported {
+                                id,
+                                message: format!("{action_word} {kind_word} '{clean_name}'."),
+                            },
+                            Err(err) => IpcResponse::Error {
+                                message: format!("Imported '{clean_name}' for this session, but saving failed: {err}"),
+                            },
                         }
                     }
                 }
                 IpcRequest::RenameCustomWallpaper { id, new_name } => {
-                    match config.rename_custom_wallpaper(&id, &new_name) {
+                    match save_library_edit(&mut config, &crate::config::config_file_path(), |cfg| {
+                        cfg.rename_custom_wallpaper(&id, &new_name)
+                    }) {
                         Ok(clean_name) => {
                             if let Some(ref mut t) = tray {
                                 t.sync_wallpapers(
@@ -1333,7 +1427,6 @@ pub fn run_daemon() -> Result<()> {
                                     &pause_reason,
                                 );
                             }
-                            let _ = config.save();
                             log::info!("Renamed wallpaper '{id}' -> '{clean_name}'");
                             IpcResponse::Ok
                         }
@@ -1345,12 +1438,25 @@ pub fn run_daemon() -> Result<()> {
                     delete_file,
                     use_recycle_bin,
                 } => {
-                    let target_entry = config
-                        .custom_wallpapers
-                        .iter()
-                        .find(|w| w.id == id)
-                        .cloned();
-                    let target_path = target_entry.as_ref().map(|w| w.path.clone());
+                    let Some(position) = config.custom_wallpapers.iter().position(|w| w.id == id) else {
+                        let _ = cmd.reply_tx.send(IpcResponse::Error {
+                            message: "Wallpaper no longer available or already being removed.".into(),
+                        });
+                        continue;
+                    };
+                    let delete_job = delete_file.then(|| config.removal_target(&config.custom_wallpapers[position]));
+                    let scope = match &delete_job {
+                        Some((target, folder)) => RemovalScope::new(&target.to_string_lossy(), *folder),
+                        None => RemovalScope::new(&config.custom_wallpapers[position].path, false),
+                    };
+                    if removals.iter().any(|job| job.scope.overlaps(&scope)) {
+                        let _ = cmd.reply_tx.send(IpcResponse::Error {
+                            message: "Another removal is using this wallpaper or its folder. Please retry shortly.".into(),
+                        });
+                        continue;
+                    }
+                    let entry = config.custom_wallpapers.remove(position);
+                    let target_path = entry.path.clone();
 
                     let global_deleted = config.active_wallpaper == id;
                     if global_deleted {
@@ -1366,9 +1472,6 @@ pub fn run_daemon() -> Result<()> {
                         config.per_monitor_wallpapers.remove(mon);
                     }
 
-                    config.custom_wallpapers.retain(|w| w.id != id);
-                    config.prune_wallpaper_metadata(&id);
-
                     // Detach ANY active VideoDecoder / WebView2 / 3D surface holding this wallpaper
                     // immediately on the render loop, moving removed `VideoSlot`s off-thread so
                     // joining Media Foundation + moving a 500 MB+ file to Recycle Bin NEVER freezes
@@ -1379,17 +1482,15 @@ pub fn run_daemon() -> Result<()> {
                         .filter(|s| s.wallpaper_id == id)
                         .map(|s| s.monitor_name.clone())
                         .collect();
-                    let was_web3d_active = target_entry
-                        .as_ref()
-                        .is_some_and(|e| e.kind == CustomWallpaperKind::Web3D)
+                    let was_web3d_active = entry.kind == CustomWallpaperKind::Web3D
                         && !surfaces_using_id.is_empty();
                     for mon in surfaces_using_id {
                         let fallback_wp = config.wallpaper_for_monitor(&mon).to_string();
                         let _ = renderer.apply_wallpaper(Some(&mon), &fallback_wp, &config);
                     }
                     let mut removed_slots: Vec<VideoSlot> = Vec::new();
-                    if let Some(ref p) = target_path {
-                        let key = normalize_path_key(p);
+                    {
+                        let key = normalize_path_key(&target_path);
                         let keys_to_remove: Vec<String> = video_slots
                             .iter()
                             .filter(|(_, slot)| normalize_path_key(&slot.decoder.path) == key)
@@ -1410,42 +1511,8 @@ pub fn run_daemon() -> Result<()> {
                             &pause_reason,
                         );
                     }
-                    let _ = config.save();
-
-                    let delete_job = if delete_file
-                        && let Some(ref entry) = target_entry
-                    {
-                        let p = std::path::PathBuf::from(&entry.path);
-                        let managed_key =
-                            normalize_dir_key(&config.resolved_wallpapers_dir().to_string_lossy());
-                        let managed_prefix = format!("{managed_key}\\");
-                        let is_folder_bundle = matches!(
-                            entry.kind,
-                            CustomWallpaperKind::Web3D
-                                | CustomWallpaperKind::Parallax3D
-                                | CustomWallpaperKind::Scene3D
-                        ) && p.parent().is_some_and(|par| {
-                            let par_key = normalize_dir_key(&par.to_string_lossy());
-                            if par_key == managed_key || !par_key.starts_with(&managed_prefix) {
-                                return false;
-                            }
-                            let bundle_prefix = format!("{par_key}\\");
-                            !config.custom_wallpapers.iter().any(|other| {
-                                normalize_dir_key(&other.path).starts_with(&bundle_prefix)
-                            })
-                        });
-                        if is_folder_bundle
-                            && let Some(bundle_dir) = p.parent().map(|d| d.to_path_buf())
-                        {
-                            Some((bundle_dir, true))
-                        } else {
-                            Some((p, false))
-                        }
-                    } else {
-                        None
-                    };
-
-                    let reply_tx = cmd.reply_tx;
+                    let (reply_tx, result) = mpsc::channel();
+                    removals.push(PendingRemoval { scope, entry, position, result, reply: cmd.reply_tx });
                     let probe_inflight = Arc::clone(&probed_ids_inflight);
                     let target_id = id.clone();
                     let _ = std::thread::Builder::new()
@@ -1470,53 +1537,44 @@ pub fn run_daemon() -> Result<()> {
                             }
 
                             let resp = if let Some((del_path, is_dir)) = delete_job {
-                                let should_delete = if is_dir {
-                                    del_path.exists()
-                                } else {
-                                    del_path.is_file()
-                                };
-                                if should_delete {
-                                    match crate::config::delete_path_for_user(
-                                        &del_path,
-                                        is_dir,
-                                        use_recycle_bin,
-                                    ) {
-                                        Ok(recycled) => {
-                                            log::info!(
-                                                "{} {} '{}'",
-                                                if recycled {
-                                                    "Moved to Recycle Bin"
-                                                } else {
-                                                    "Deleted"
-                                                },
+                                match crate::config::delete_path_for_user(
+                                    &del_path,
+                                    is_dir,
+                                    use_recycle_bin,
+                                ) {
+                                    Ok(recycled) => {
+                                        log::info!(
+                                            "{} {} '{}'",
+                                            if recycled {
+                                                "Moved to Recycle Bin"
+                                            } else {
+                                                "Deleted"
+                                            },
+                                            if is_dir {
+                                                "3D scene folder"
+                                            } else {
+                                                "wallpaper file"
+                                            },
+                                            del_path.display()
+                                        );
+                                        IpcResponse::Ok
+                                    }
+                                    Err(err) => {
+                                        log::warn!(
+                                            "Failed to delete '{}': {err}",
+                                            del_path.display()
+                                        );
+                                        IpcResponse::Error {
+                                            message: format!(
+                                                "Could not delete {}: {err}",
                                                 if is_dir {
-                                                    "3D scene folder"
+                                                    "scene folder"
                                                 } else {
                                                     "wallpaper file"
-                                                },
-                                                del_path.display()
-                                            );
-                                            IpcResponse::Ok
-                                        }
-                                        Err(err) => {
-                                            log::warn!(
-                                                "Failed to delete '{}': {err}",
-                                                del_path.display()
-                                            );
-                                            IpcResponse::Error {
-                                                message: format!(
-                                                    "Could not delete {}: {err}",
-                                                    if is_dir {
-                                                        "scene folder"
-                                                    } else {
-                                                        "wallpaper file"
-                                                    }
-                                                ),
-                                            }
+                                                }
+                                            ),
                                         }
                                     }
-                                } else {
-                                    IpcResponse::Ok
                                 }
                             } else {
                                 IpcResponse::Ok
@@ -1644,7 +1702,10 @@ pub fn run_daemon() -> Result<()> {
                     }
                     // Free GPU textures on occluded gaming monitors while leaving visible secondary
                     // displays cleanly frozen on their last presented swapchain frame.
-                    if !decision.paused_monitors.is_empty() {
+                    if !decision.paused_monitors.is_empty()
+                        && (config.monitor_layout != crate::config::MonitorLayout::SpanAll
+                            || span_fully_covered(&renderer.monitors, &decision.paused_monitors))
+                    {
                         renderer.release_occluded_monitor_vram(&decision.paused_monitors);
                     }
                     renderer.pause_visible_freeze();
@@ -2070,6 +2131,63 @@ fn sync_video_decoders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pending_removal_blocks_reimport_and_overlapping_bundle_only() {
+        let clip = RemovalScope::new(r"\\?\C:\Library\Scene\clip.mp4", false);
+        let bundle = RemovalScope::new("c:/library/scene/", true);
+        assert!(clip.overlaps(&RemovalScope::new("C:/Library/Scene/clip.mp4", false)));
+        assert!(clip.overlaps(&bundle));
+        assert!(bundle.overlaps(&clip));
+        assert!(!clip.overlaps(&RemovalScope::new("c:/library/scene/other.mp4", false)));
+        assert!(!bundle.overlaps(&RemovalScope::new("c:/library/scene2/clip.mp4", false)));
+    }
+
+    #[test]
+    fn delayed_removal_keeps_metadata_until_the_worker_commits() {
+        for success in [false, true] {
+            let mut cfg = AppConfig::default();
+            let entry = CustomWallpaper {
+                id: "clip".into(), name: "Saved title".into(), path: "clip.mp4".into(),
+                description: String::new(), kind: CustomWallpaperKind::Video,
+                video_width: None, video_height: None, video_fps: None, file_size_bytes: None,
+            };
+            cfg.toggle_favorite(&entry.id);
+            cfg.wallpaper_overrides.insert(entry.id.clone(), Default::default());
+            let (tx, result) = mpsc::channel();
+            let job = PendingRemoval {
+                scope: RemovalScope::new(&entry.path, false),
+                entry, position: 0, result, reply: mpsc::channel().0,
+            };
+            assert!(job.finish(&mut cfg).is_none());
+            assert!(cfg.is_favorite("clip"));
+            if success {
+                tx.send(IpcResponse::Ok).unwrap();
+            }
+            drop(tx);
+            assert!(job.finish(&mut cfg).is_some());
+            assert_eq!(cfg.is_favorite("clip"), !success);
+            assert_eq!(cfg.wallpaper_overrides.contains_key("clip"), !success);
+            assert_eq!(cfg.custom_wallpapers.is_empty(), success);
+        }
+    }
+
+    #[test]
+    fn failed_library_save_does_not_publish_the_edit() {
+        let mut cfg = AppConfig::default();
+        let base = std::env::temp_dir().join(format!("ow_edit_{}", std::process::id()));
+        std::fs::write(&base, b"file where a folder is expected").unwrap();
+        let result = save_library_edit(&mut cfg, &base.join("settings.toml"), |next| {
+            Ok(next.toggle_favorite("test-id"))
+        });
+        assert!(result.is_err());
+        assert!(!cfg.is_favorite("test-id"));
+        std::fs::remove_file(&base).unwrap();
+        save_library_edit(&mut cfg, &base, |next| Ok(next.toggle_favorite("test-id"))).unwrap();
+        assert!(cfg.is_favorite("test-id"));
+        assert!(AppConfig::load_from_path(&base).is_favorite("test-id"));
+        std::fs::remove_file(base).unwrap();
+    }
 
     #[test]
     fn validate_wallpaper_asset_rejects_corrupt_and_missing_files() {

@@ -233,8 +233,6 @@ pub fn compute_smooth_loop_fade(
 pub struct PtsPacer {
     playback_start: Instant,
     base_pts_100ns: Option<i64>,
-    prev_raw_pts_100ns: Option<i64>,
-    synthetic_pts_100ns: i64,
     last_published_wall_offset: Duration,
     last_effective_pts_100ns: i64,
     last_present_instant: Option<Instant>,
@@ -260,8 +258,6 @@ impl PtsPacer {
         Self {
             playback_start: now,
             base_pts_100ns: None,
-            prev_raw_pts_100ns: None,
-            synthetic_pts_100ns: 0,
             last_published_wall_offset: Duration::ZERO,
             last_effective_pts_100ns: 0,
             last_present_instant: None,
@@ -307,8 +303,6 @@ impl PtsPacer {
         self.loop_floor_instant = floor;
         self.playback_start = floor.unwrap_or(now);
         self.base_pts_100ns = None;
-        self.prev_raw_pts_100ns = None;
-        self.synthetic_pts_100ns = 0;
         self.last_published_wall_offset = Duration::ZERO;
         self.last_effective_pts_100ns = 0;
     }
@@ -338,8 +332,6 @@ impl PtsPacer {
         let effective_pts_100ns = match self.base_pts_100ns {
             None => {
                 self.base_pts_100ns = Some(raw_pts_100ns);
-                self.prev_raw_pts_100ns = Some(raw_pts_100ns);
-                self.synthetic_pts_100ns = raw_pts_100ns;
                 self.last_effective_pts_100ns = raw_pts_100ns;
                 let anchor = self
                     .loop_floor_instant
@@ -349,17 +341,11 @@ impl PtsPacer {
                 self.playback_start = anchor;
                 raw_pts_100ns
             }
-            Some(_) => {
-                if self.prev_raw_pts_100ns.is_some_and(|prev| raw_pts_100ns <= prev) {
-                    // Guard against duplicate or missing container timestamps by advancing synthetically.
-                    self.synthetic_pts_100ns = self.synthetic_pts_100ns.saturating_add(frame_100ns);
-                    self.synthetic_pts_100ns
-                } else {
-                    self.prev_raw_pts_100ns = Some(raw_pts_100ns);
-                    self.synthetic_pts_100ns = raw_pts_100ns;
-                    raw_pts_100ns
-                }
+            // A recovering container clock may still trail the synthetic timestamps.
+            Some(_) if raw_pts_100ns <= self.last_effective_pts_100ns => {
+                self.last_effective_pts_100ns.saturating_add(frame_100ns)
             }
+            Some(_) => raw_pts_100ns,
         };
         self.last_effective_pts_100ns = effective_pts_100ns;
 
@@ -789,6 +775,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
     let mut consecutive_eos = 0u32;
     let mut consecutive_trim_wraps = 0u32;
     let mut consecutive_read_errors = 0u32;
+    let mut conversion_failures = 0u8;
     let mut seen_trim_gen = shared.trim_gen.load(Ordering::Relaxed);
 
     while !shared.stop.load(Ordering::Relaxed) {
@@ -1049,7 +1036,14 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                     effective_pts_100ns,
                     mut wall_offset,
                 } => {
-                    if extract_sample_to_aligned_planes(&sample, opened, &mut work_buf).is_ok() {
+                    let converted = extract_sample_to_aligned_planes(&sample, opened, &mut work_buf);
+                    if let Err(err) = track_conversion(&mut conversion_failures, converted) {
+                        set_video_error(shared, format!("Video frame conversion failed for '{path}': {err}"));
+                        drop(opened_opt.take());
+                        shared.reader_unloaded.store(true, Ordering::Release);
+                        return;
+                    }
+                    if conversion_failures == 0 {
                         sleep_until_or_interrupt(
                             &sleeper,
                             target_instant,
@@ -1726,6 +1720,20 @@ pub fn convert_nv12_to_bgra_bt709_with_surface(
     Ok(())
 }
 
+// Do not spin forever when ReadSample succeeds but every frame fails conversion.
+fn track_conversion(failures: &mut u8, result: Result<()>) -> Result<()> {
+    match result {
+        Ok(()) => *failures = 0,
+        Err(err) => {
+            *failures = failures.saturating_add(1);
+            if *failures >= 4 {
+                return Err(err);
+            }
+        }
+    }
+    Ok(())
+}
+
 fn set_video_error(shared: &SharedVideoState, msg: String) {
     log::warn!("{msg}");
     if let Ok(mut g) = shared.last_error.lock() {
@@ -2187,6 +2195,21 @@ mod tests {
     }
 
     #[test]
+    fn recovering_vfr_clock_never_rewinds_after_duplicate_samples() {
+        let now = Instant::now();
+        let mut pacer = PtsPacer::new(Duration::from_millis(10), now);
+        for (raw, expected) in [(0, 0), (0, 100_000), (30_000, 200_000), (410_000, 410_000)] {
+            let PacerAction::Present { effective_pts_100ns, .. } = pacer.evaluate(raw, now, true)
+            else {
+                panic!("early samples should be scheduled");
+            };
+            assert_eq!(effective_pts_100ns, expected);
+        }
+        pacer.reset_for_loop(now);
+        assert!(matches!(pacer.evaluate(0, now, true), PacerAction::Present { effective_pts_100ns: 0, .. }));
+    }
+
+    #[test]
     fn pts_pacer_maintains_realtime_and_drops_stale_frames() {
         let t0 = Instant::now();
         let frame_dur = Duration::from_nanos(16_666_667); // 60 fps
@@ -2212,6 +2235,21 @@ mod tests {
             PacerAction::DropStale { .. } => {}
             other => panic!("Expected DropStale for late frame 2, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn persistent_frame_conversion_errors_stop_but_transient_ones_recover() {
+        let mut failures = 0;
+        let bad = || Err(anyhow::anyhow!("empty frame"));
+        for _ in 0..3 {
+            track_conversion(&mut failures, bad()).unwrap();
+        }
+        track_conversion(&mut failures, Ok(())).unwrap();
+        assert_eq!(failures, 0);
+        for _ in 0..3 {
+            track_conversion(&mut failures, bad()).unwrap();
+        }
+        assert!(track_conversion(&mut failures, bad()).is_err());
     }
 
     #[test]

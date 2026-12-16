@@ -53,12 +53,17 @@ struct HoverSession {
     worker: Option<JoinHandle<()>>,
 }
 
+fn preview_channel() -> (mpsc::SyncSender<HoverWorkerEvent>, Receiver<HoverWorkerEvent>) {
+    // One pending frame is enough. A minimized window may stop draining the receiver.
+    mpsc::sync_channel(1)
+}
+
 impl HoverSession {
     fn start(target: HoverPreviewTarget, egui_ctx: Option<egui::Context>) -> Self {
         let key = target.key().to_string();
         let cancel = Arc::new(AtomicBool::new(false));
         let cancel_bg = Arc::clone(&cancel);
-        let (tx, rx) = mpsc::channel::<HoverWorkerEvent>();
+        let (tx, rx) = preview_channel();
 
         let worker = std::thread::Builder::new()
             .name("ourwallpaper-hover-preview".to_string())
@@ -157,12 +162,6 @@ impl HoverPreviewController {
             }
         }
         self.reap_finished_workers();
-        while self.reaping.len() > MAX_REAPING_WORKERS {
-            let oldest = self.reaping.remove(0);
-            if oldest.is_finished() {
-                let _ = oldest.join();
-            }
-        }
     }
 
     /// Cancel AND return all active/reaping preview worker handles immediately (`< 0.1 ms`)
@@ -229,6 +228,9 @@ impl HoverPreviewController {
         self.reap_finished_workers();
 
         let now = Instant::now();
+        if self.failed_keys.len() >= 64 {
+            self.failed_keys.retain(|_, when| now.saturating_duration_since(*when) < HOVER_FAIL_RETRY_TTL);
+        }
         match hovered {
             None => {
                 if self.active.is_some() || self.candidate.is_some() {
@@ -275,7 +277,10 @@ impl HoverPreviewController {
                     self.candidate = Some((target, now));
                 }
                 if let Some((cand_target, since)) = self.candidate.as_ref() {
-                    if now.saturating_duration_since(*since) >= HOVER_TRIGGER_DELAY {
+                    // Backpressure new previews instead of detaching workers still holding files.
+                    if self.reaping.len() < MAX_REAPING_WORKERS
+                        && now.saturating_duration_since(*since) >= HOVER_TRIGGER_DELAY
+                    {
                         let start_target = cand_target.clone();
                         self.active = Some(HoverSession::start(start_target, Some(ctx.clone())));
                         self.active_texture = None;
@@ -385,13 +390,13 @@ impl Drop for HoverPreviewController {
 fn run_hover_preview_worker(
     target: HoverPreviewTarget,
     cancel: Arc<AtomicBool>,
-    tx: mpsc::Sender<HoverWorkerEvent>,
+    tx: mpsc::SyncSender<HoverWorkerEvent>,
     egui_ctx: Option<egui::Context>,
 ) {
     let video_path = match target {
         HoverPreviewTarget::LocalVideo { path, .. } => {
             if !std::path::Path::new(&path).is_file() {
-                let _ = tx.send(HoverWorkerEvent::Failed);
+                let _ = tx.try_send(HoverWorkerEvent::Failed);
                 return;
             }
             path
@@ -404,7 +409,7 @@ fn run_hover_preview_worker(
         } => match fetch_or_cached_preview_clip(&id, &preview_url, &page_url, &cancel) {
             Ok(p) => p.to_string_lossy().to_string(),
             Err(_) => {
-                let _ = tx.send(HoverWorkerEvent::Failed);
+                let _ = tx.try_send(HoverWorkerEvent::Failed);
                 if let Some(ctx) = egui_ctx {
                     ctx.request_repaint();
                 }
@@ -435,14 +440,11 @@ fn run_hover_preview_worker(
                 &mut rgba,
             ) {
                 last_emit = Some(Instant::now());
-                if tx
-                    .send(HoverWorkerEvent::Frame {
-                        width: HOVER_PREVIEW_W,
-                        height: HOVER_PREVIEW_H,
-                        rgba,
-                    })
-                    .is_err()
-                {
+                if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(HoverWorkerEvent::Frame {
+                    width: HOVER_PREVIEW_W,
+                    height: HOVER_PREVIEW_H,
+                    rgba,
+                }) {
                     break;
                 }
                 if let Some(ref ctx) = egui_ctx {
@@ -452,7 +454,7 @@ fn run_hover_preview_worker(
         } else if last_seq == 0
             && (decoder.last_error().is_some() || start_t.elapsed() > Duration::from_secs(6))
         {
-            let _ = tx.send(HoverWorkerEvent::Failed);
+            let _ = tx.try_send(HoverWorkerEvent::Failed);
             if let Some(ref ctx) = egui_ctx {
                 ctx.request_repaint();
             }
@@ -561,6 +563,43 @@ pub fn scale_video_frame_to_preview_rgba(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn busy_hover_workers_remain_joinable_during_rapid_card_changes() {
+        let mut ctrl = HoverPreviewController::new();
+        let (stop, rx) = mpsc::channel::<()>();
+        let rx = Arc::new(std::sync::Mutex::new(rx));
+        for _ in 0..MAX_REAPING_WORKERS {
+            let rx = Arc::clone(&rx);
+            ctrl.reaping.push(std::thread::spawn(move || {
+                let _ = rx.lock().unwrap().recv();
+            }));
+        }
+        let target = HoverPreviewTarget::LocalVideo { key: "test".into(), path: String::new() };
+        ctrl.candidate = Some((target.clone(), Instant::now() - HOVER_TRIGGER_DELAY));
+        ctrl.tick(&egui::Context::default(), Some(target));
+        drop(stop);
+        assert!(ctrl.active.is_none());
+        let workers = ctrl.take_workers_for_background_join();
+        assert_eq!(workers.len(), MAX_REAPING_WORKERS);
+        for worker in workers {
+            worker.join().unwrap();
+        }
+    }
+
+    #[test]
+    fn paused_ui_bounds_pending_frames_and_never_blocks_cancellation() {
+        let (tx, rx) = preview_channel();
+        let frame = || HoverWorkerEvent::Frame { width: 1, height: 1, rgba: vec![0; 4] };
+        assert!(tx.try_send(frame()).is_ok());
+        for _ in 0..500 {
+            assert!(matches!(tx.try_send(frame()), Err(mpsc::TrySendError::Full(_))));
+        }
+        assert!(rx.try_recv().is_ok());
+        assert!(tx.try_send(frame()).is_ok());
+        drop(rx);
+        assert!(matches!(tx.try_send(frame()), Err(mpsc::TrySendError::Disconnected(_))));
+    }
 
     #[test]
     fn direct_nv12_and_bgra_preview_scaler_handles_colors_and_odd_dims() {

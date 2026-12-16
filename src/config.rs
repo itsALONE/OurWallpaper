@@ -914,6 +914,27 @@ impl AppConfig {
             .map(|mb| mb.saturating_mul(1024 * 1024))
     }
 
+    /// Only remove a whole managed scene folder if no other library entry uses it.
+    pub fn removal_target(&self, entry: &CustomWallpaper) -> (PathBuf, bool) {
+        let file = PathBuf::from(&entry.path);
+        if matches!(entry.kind, CustomWallpaperKind::Web3D | CustomWallpaperKind::Parallax3D | CustomWallpaperKind::Scene3D)
+            && let Some(parent) = file.parent()
+        {
+            let root = normalize_dir_key(&self.resolved_wallpapers_dir().to_string_lossy());
+            let dir = normalize_dir_key(&parent.to_string_lossy());
+            let prefix = format!("{dir}\\");
+            if !root.is_empty()
+                && dir.starts_with(&format!("{root}\\"))
+                && !self.custom_wallpapers.iter().any(|other| {
+                    other.id != entry.id && normalize_dir_key(&other.path).starts_with(&prefix)
+                })
+            {
+                return (parent.to_path_buf(), true);
+            }
+        }
+        (file, false)
+    }
+
     /// Rename a custom wallpaper entry in-place with safe whitespace/control-char sanitization.
     pub fn rename_custom_wallpaper(&mut self, id: &str, new_name: &str) -> Result<String, String> {
         let clean: String = new_name
@@ -1131,15 +1152,22 @@ impl AppConfig {
     pub fn sync_wallpapers_folder_in(&mut self, dir: &Path) -> bool {
         let mut changed = false;
 
-        // 1. Prune entries whose video file no longer exists on disk.
+        // Missing media on a disconnected drive or a transient metadata error is not a deletion.
         let mut removed_ids: HashSet<String> = HashSet::new();
         self.custom_wallpapers.retain(|cw| {
-            let exists = Path::new(&cw.path).is_file();
-            if !exists {
+            let path = Path::new(&cw.path);
+            let deleted = match path.metadata() {
+                Ok(meta) => !meta.is_file(),
+                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+                    path.parent().is_some_and(Path::is_dir)
+                }
+                Err(_) => false,
+            };
+            if deleted {
                 removed_ids.insert(cw.id.clone());
                 changed = true;
             }
-            exists
+            !deleted
         });
 
         if !removed_ids.is_empty() {
@@ -1533,7 +1561,7 @@ pub fn move_to_recycle_bin_with_retry(path: &Path) -> std::io::Result<()> {
     let mut last_code = 0i32;
 
     for attempt in 0..14u64 {
-        if !norm.exists() {
+        if !norm.try_exists()? {
             return Ok(());
         }
         let wide: Vec<u16> = norm
@@ -1551,7 +1579,7 @@ pub fn move_to_recycle_bin_with_retry(path: &Path) -> std::io::Result<()> {
             ..Default::default()
         };
         let code = unsafe { SHFileOperationW(&mut op) };
-        if code == 0 && !op.fAnyOperationsAborted.as_bool() && !norm.exists() {
+        if code == 0 && !op.fAnyOperationsAborted.as_bool() && !norm.try_exists()? {
             return Ok(());
         }
         last_code = code;
@@ -1570,35 +1598,30 @@ pub fn move_to_recycle_bin_with_retry(path: &Path) -> std::io::Result<()> {
     )))
 }
 
-/// Delete a user wallpaper file or bundle folder.
-/// - When `use_recycle_bin` is `true`, safely moves the target to the Windows Recycle Bin first,
-///   falling back to direct removal only if the Recycle Bin itself rejects the volume/path
-///   (never silently permanently deleting a file locked by another process).
-/// - When `use_recycle_bin` is `false` (automated tests / temp cleanup), permanently deletes
-///   directly so tests never pollute the user's Windows Recycle Bin.
-///
-/// Returns `Ok(true)` if moved to the Recycle Bin, `Ok(false)` if deleted directly.
+/// Permanent deletion is allowed only when explicitly requested.
 pub fn delete_path_for_user(
     path: &Path,
     is_dir: bool,
     use_recycle_bin: bool,
 ) -> std::io::Result<bool> {
-    if !path.exists() {
+    delete_with_recycler(path, is_dir, use_recycle_bin, move_to_recycle_bin_with_retry)
+}
+
+fn delete_with_recycler(
+    path: &Path,
+    is_dir: bool,
+    use_recycle_bin: bool,
+    recycle: impl FnOnce(&Path) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
+    if !path.try_exists()? {
+        if use_recycle_bin && !path.parent().is_some_and(Path::is_dir) {
+            return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Wallpaper folder unavailable"));
+        }
         return Ok(use_recycle_bin);
     }
     if use_recycle_bin {
-        match move_to_recycle_bin_with_retry(path) {
-            Ok(()) => return Ok(true),
-            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
-                return Err(err);
-            }
-            Err(err) => {
-                log::warn!(
-                    "Recycle Bin move failed for '{}' ({err}); falling back to direct delete",
-                    path.display()
-                );
-            }
-        }
+        recycle(path)?;
+        return Ok(true);
     }
     remove_path_with_retry(path, is_dir)?;
     Ok(false)
@@ -1894,6 +1917,29 @@ mod tests {
     }
 
     #[test]
+    fn offline_folder_preserves_library_ids_favorites_and_tuning() {
+        let dir = std::env::temp_dir().join(format!("ow_offline_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let clip = dir.join("星空 🌃.mp4");
+        std::fs::write(&clip, [0; 2048]).unwrap();
+        let mut cfg = AppConfig::default();
+        assert!(cfg.sync_wallpapers_folder_in(&dir));
+        let id = cfg.custom_wallpapers[0].id.clone();
+        cfg.favorites.push(id.clone());
+        cfg.wallpaper_overrides.insert(id.clone(), Default::default());
+        std::fs::remove_file(&clip).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+        assert!(!cfg.sync_wallpapers_folder_in(&dir));
+        assert_eq!(cfg.custom_wallpapers[0].id, id);
+        assert!(cfg.favorites.contains(&id));
+        assert!(cfg.wallpaper_overrides.contains_key(&id));
+        std::fs::create_dir(&dir).unwrap();
+        assert!(cfg.sync_wallpapers_folder_in(&dir));
+        assert!(cfg.custom_wallpapers.is_empty());
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
     fn folder_sync_registers_new_videos_prunes_deleted_and_reports_stats() {
         let tmp = std::env::temp_dir().join(format!(
             "ourwallpaper_sync_test_{}",
@@ -2037,6 +2083,34 @@ mod tests {
         let serialized = toml::to_string_pretty(&cfg).unwrap();
         let reloaded: AppConfig = toml::from_str(&serialized).unwrap();
         assert_eq!(reloaded.custom_wallpapers[0].name, "Neon خلفية 4K");
+    }
+
+    #[test]
+    fn failed_recycle_keeps_the_file_and_shared_folder_intact() {
+        let root = std::env::temp_dir().join(format!("ow_recycle_{}", std::process::id()));
+        let folder = root.join("scene");
+        std::fs::create_dir_all(&folder).unwrap();
+        let file = folder.join("index.html");
+        std::fs::write(&file, b"example").unwrap();
+        let mut cfg = AppConfig {
+            wallpapers_dir: Some(root.to_string_lossy().into_owned()),
+            ..Default::default()
+        };
+        cfg.sync_wallpapers_folder_in(&root);
+        let item = cfg.custom_wallpapers[0].clone();
+        assert_eq!(cfg.removal_target(&item), (folder.clone(), true));
+        let mut other = item.clone();
+        other.id.push_str("_second");
+        other.path = folder.join("extra.mp4").to_string_lossy().into_owned();
+        cfg.custom_wallpapers.push(other);
+        assert_eq!(cfg.removal_target(&item), (file.clone(), false));
+        assert!(delete_with_recycler(&file, false, true, |_| {
+            Err(std::io::Error::other("cancelled"))
+        }).is_err());
+        assert_eq!(std::fs::read(&file).unwrap(), b"example");
+        std::fs::remove_file(file).unwrap();
+        std::fs::remove_dir(folder).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

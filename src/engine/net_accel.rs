@@ -202,6 +202,12 @@ impl TokenBucketLimiter {
         cancel: &AtomicBool,
         abort: Option<&AtomicBool>,
     ) -> bool {
+        let cancelled = || {
+            cancel.load(Ordering::Relaxed) || abort.is_some_and(|a| a.load(Ordering::Relaxed))
+        };
+        if cancelled() {
+            return false;
+        }
         if bytes == 0 {
             return true;
         }
@@ -222,15 +228,9 @@ impl TokenBucketLimiter {
             }
         };
 
-        if wait_dur.is_zero() {
-            return true;
-        }
-
         let deadline = Instant::now() + wait_dur;
         loop {
-            if cancel.load(Ordering::Relaxed)
-                || abort.is_some_and(|a| a.load(Ordering::Relaxed))
-            {
+            if cancelled() {
                 return false;
             }
             let now = Instant::now();
@@ -981,6 +981,17 @@ mod tests {
         assert_eq!(format_speed_limit_kbps(0), "Unlimited");
         assert_eq!(format_speed_limit_kbps(5120), "5 MB/s");
         assert_eq!(format_speed_limit_kbps(28_672), "28 MB/s");
+    }
+
+    #[test]
+    fn available_burst_does_not_override_cancellation_or_a_failed_peer() {
+        let limiter = TokenBucketLimiter::new(1024).unwrap();
+        let yes = AtomicBool::new(true);
+        let no = AtomicBool::new(false);
+        assert!(!limiter.acquire(64, &yes, None));
+        assert!(!limiter.acquire(64, &no, Some(&yes)));
+        assert_eq!(limiter.state.lock().unwrap().tokens, limiter.burst_bytes);
+        assert!(limiter.acquire(64, &no, Some(&no)));
     }
 
     #[test]

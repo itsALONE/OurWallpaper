@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.0.14"><img src="https://img.shields.io/badge/release-v1.0.14-2842E2?style=flat-square" alt="Release v1.0.14" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.0.15"><img src="https://img.shields.io/badge/release-v1.0.15-2842E2?style=flat-square" alt="Release v1.0.15" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
-  <img src="https://img.shields.io/badge/size-~16%20MB%20Portable-10B981?style=flat-square" alt="~16 MB Portable" />
+  <img src="https://img.shields.io/badge/size-~17%20MB%20Portable-10B981?style=flat-square" alt="~17 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -23,7 +23,7 @@
 
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.0.14-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.0.15-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ### 🛡️ Windows SmartScreen & Security Verification
@@ -33,7 +33,7 @@ Because `ourwallpaper.exe` is an independent open-source release without a paid 
   ```powershell
   gh attestation verify ourwallpaper.exe --repo itsALONE/OurWallpaper
   ```
-- **Release Checksums:** Verify downloads against [`SHA256SUMS.txt`](https://github.com/itsALONE/OurWallpaper/releases/download/v1.0.14/SHA256SUMS.txt) on the `v1.0.14` release (or scan the binary directly on [VirusTotal](https://www.virustotal.com/)).
+- **Release Checksums:** Verify downloads against [`SHA256SUMS.txt`](https://github.com/itsALONE/OurWallpaper/releases/download/v1.0.15/SHA256SUMS.txt) on the `v1.0.15` release (or scan the binary directly on [VirusTotal](https://www.virustotal.com/)).
 - **Verify Yourself:** The project is 100% open source — you can audit every line of code or compile it locally via `cargo build --release`.
 
 ---
@@ -56,14 +56,14 @@ Because `ourwallpaper.exe` is an independent open-source release without a paid 
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.0.14** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.0.15** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | **~16–33 MB** working set | ~60–180 MB | ~150–400+ MB |
 | **Daemon RAM (Paused)** | **< 1 MB** working set *(VRAM freed)* | ~40–90 MB | ~120–250 MB |
 | **GPU Usage When Gaming** | **0.0%** *(per-monitor auto-pause)* | ~0% | ~0–2% |
 | **Resume Latency** | **~3–4 ms** | ~50–200 ms | ~100–500 ms |
-| **Package Size** | **Single portable ~16 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
+| **Package Size** | **Single portable ~17 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
 | **Win11 24H2+ Raised Desktop** | Native auto-detection | Supported | Supported |
 | **License** | **MIT (Open Source)** | Proprietary | GPL-3.0 |
 
@@ -80,7 +80,7 @@ Because `ourwallpaper.exe` is an independent open-source release without a paid 
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run unit tests (90 tests across config, NV12, WGSL, 8x accelerator, YouTube VP9/AV1, Discover, updater & UI)
+# Run 124 unit tests by default (config, NV12, WGSL, 8x accelerator, YouTube VP9/AV1, Discover, updater & UI)
 cargo test
 
 # Live desktop attachment, GPU render & VRAM pause/resume verification

@@ -35,10 +35,11 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@v2
 
-      - name: Verify Clippy & Unit Tests
-        run: |
-          cargo clippy --all-targets -- -W clippy::all -D warnings
-          cargo test
+      - name: Run Clippy (all targets, deny warnings)
+        run: cargo clippy --all-targets -- -W clippy::all -D warnings
+
+      - name: Run unit tests
+        run: cargo test
 
       - name: Build optimized release binary
         run: cargo build --release
@@ -52,9 +53,9 @@ jobs:
             $tag = "${{ github.ref_name }}"
           }
           $exeSrc = "target\release\ourwallpaper.exe"
-          $sizeMb = [math]::Round((Get-Item $exeSrc).Length / 1MB, 2)
+          $sizeMb = [math]::Round((Get-Item $exeSrc).Length / 1000000, 2)
           Write-Host "Built ourwallpaper.exe ($sizeMb MB)"
-          if ((Get-Item $exeSrc).Length -ge 20MB) {
+          if ((Get-Item $exeSrc).Length -ge 20000000) {
             throw "Release binary exceeded 20 MB budget ($sizeMb MB)"
           }
 

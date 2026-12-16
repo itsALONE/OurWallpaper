@@ -3746,8 +3746,8 @@ fn clean_extracted_webpage_title(raw: &str) -> String {
     for suffix in [
         " Live Wallpaper 4K",
         " 4K Live Wallpaper",
-        " Live Wallpaper",
         " Free Live Wallpaper",
+        " Live Wallpaper",
         " Wallpaper",
     ] {
         if let Some(stripped) = s
@@ -5208,6 +5208,12 @@ mod tests {
             .expect("clipped 4K estimate");
         assert!(clip_est);
         assert_eq!(clip_bytes, 60_000_000);
+    }
+
+    #[test]
+    fn web_title_removes_the_complete_free_wallpaper_suffix() {
+        assert_eq!(clean_extracted_webpage_title("星空 🌃 Free Live Wallpaper"), "星空 🌃");
+        assert_eq!(clean_extracted_webpage_title("Free Fall Live Wallpaper"), "Free Fall");
     }
 
     #[test]
