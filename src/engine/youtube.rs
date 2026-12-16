@@ -16,13 +16,80 @@ use std::io::{BufRead, BufReader, Read, Write};
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, RwLock};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 static BACKEND_PART_SEQ: AtomicU64 = AtomicU64::new(0);
 static YT_DLP_REFRESH_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static DETECTED_JS_RUNTIME_ARGS: OnceLock<Vec<String>> = OnceLock::new();
+static ACTIVE_YT_COOKIES_BROWSER: OnceLock<RwLock<String>> = OnceLock::new();
+
+/// Configure the optional browser profile for `--cookies-from-browser` across YouTube probes
+/// and downloads (`""` disables cookies; allowed: `edge`, `chrome`, `brave`, `firefox`, `opera`).
+pub fn set_active_youtube_cookies_browser(browser: &str) {
+    let clean = crate::config::sanitize_cookies_browser(browser);
+    let lock = ACTIVE_YT_COOKIES_BROWSER.get_or_init(|| RwLock::new(String::new()));
+    if let Ok(mut guard) = lock.write() {
+        *guard = clean;
+    }
+}
+
+pub(crate) fn active_youtube_cookies_browser() -> Option<String> {
+    let lock = ACTIVE_YT_COOKIES_BROWSER.get_or_init(|| RwLock::new(String::new()));
+    lock.read()
+        .ok()
+        .map(|g| g.trim().to_string())
+        .filter(|s| !s.is_empty())
+}
+
+/// Shared CLI flags appended to every `yt-dlp` invocation:
+/// - `--force-ipv4` avoids YouTube's aggressive residential IPv6 `/64` bot-check blocks
+///   (callers fall back to `force_ipv4 = false` automatically on IPv6-only networks).
+/// - Detected local JS runtimes (`deno`/`node`/`bun`/`quickjs`) unlock full 4K/2K formats.
+/// - Optional `--cookies-from-browser <browser>` when explicitly enabled in Settings.
+pub(crate) fn yt_dlp_common_args(force_ipv4: bool) -> Vec<String> {
+    let mut args = Vec::new();
+    if force_ipv4 {
+        args.push("--force-ipv4".to_string());
+    }
+    args.extend(detect_js_runtime_args().iter().cloned());
+    if let Some(browser) = active_youtube_cookies_browser() {
+        args.push("--cookies-from-browser".to_string());
+        args.push(browser);
+    }
+    args
+}
+
+/// Read raw bytes from a child process pipe up to `max_bytes` and decode lossily as UTF-8.
+/// Prevents Windows CP1252 bytes (e.g., curly apostrophe `0x92` in `"you’re not a bot"`) from
+/// making `Read::read_to_string` fail with `InvalidData` and silently drop the entire stderr!
+pub(crate) fn read_pipe_lossy_to_string<R: Read>(stream: R, max_bytes: usize) -> String {
+    let mut buf = Vec::new();
+    let mut limited = stream.take(max_bytes as u64);
+    let _ = limited.read_to_end(&mut buf);
+    String::from_utf8_lossy(&buf).into_owned()
+}
+
+/// Stream lines from a child process pipe using raw byte splitting (`read_until(b'\n')`) +
+/// lossy UTF-8 conversion so non-UTF8 Windows CP1252 bytes never terminate line reading early.
+fn for_each_pipe_line_lossy<R: Read, F: FnMut(String)>(stream: R, mut on_line: F) {
+    let mut reader = BufReader::new(stream);
+    let mut buf = Vec::with_capacity(256);
+    loop {
+        buf.clear();
+        match reader.read_until(b'\n', &mut buf) {
+            Ok(0) => break,
+            Ok(_) => {
+                while matches!(buf.last(), Some(b'\n' | b'\r')) {
+                    buf.pop();
+                }
+                on_line(String::from_utf8_lossy(&buf).into_owned());
+            }
+            Err(_) => break,
+        }
+    }
+}
 const APP_USER_AGENT: &str = concat!("OurWallpaper/", env!("CARGO_PKG_VERSION"), " (Windows)");
 const MAX_ADVERTISED_BYTES: u64 = 100 * 1024 * 1024 * 1024; // 100 GB sanity ceiling
 
@@ -521,6 +588,17 @@ fn build_fallback_format_selectors(max_height: u32, max_fps: u32) -> Vec<String>
              bestvideo[height>={min_h}][height<={max_height}][ext=mp4][protocol=https]/\
              bestvideo[width>={min_w}][height<={max_height}][ext=mp4]"
         ));
+        // Clean hardware-playable resolution step-down (`1440p` VP9 -> `1080p` H.264/VP9 MP4)
+        // when strict 4K streams are missing or undecodable on the current PC.
+        fallbacks.push(
+            "bestvideo[height<=1440][vcodec^=vp9][protocol=https]/\
+             bestvideo[height<=1080][vcodec^=avc1][protocol=https]/\
+             bestvideo[height<=1080][vcodec^=vp9][protocol=https]/\
+             bestvideo[height<=1080][ext=mp4]/\
+             best[height<=1080][ext=mp4]/\
+             best[ext=mp4]/best"
+                .to_string(),
+        );
     }
     fallbacks.push(format!(
         "best[height<={max_height}][ext=mp4]/best[width<={max_height}][ext=mp4]/best[ext=mp4]/best"
@@ -530,13 +608,14 @@ fn build_fallback_format_selectors(max_height: u32, max_fps: u32) -> Vec<String>
 
 /// Silently detect installed local JavaScript runtimes (`deno`, `node`, `bun`, `quickjs`) so
 /// `yt-dlp` can solve YouTube web JS/n-challenges automatically whenever any runtime is available.
-fn detect_js_runtime_args() -> &'static [String] {
+pub(crate) fn detect_js_runtime_args() -> &'static [String] {
     DETECTED_JS_RUNTIME_ARGS.get_or_init(|| {
         let mut args = Vec::new();
         let mut found_names: Vec<&'static str> = Vec::new();
 
         let search_dirs: Vec<PathBuf> = {
             let mut dirs = Vec::new();
+            dirs.push(bin_dir());
             if let Some(p) = std::env::var_os("PATH") {
                 dirs.extend(std::env::split_paths(&p));
             }
@@ -547,7 +626,13 @@ fn detect_js_runtime_args() -> &'static [String] {
                 let home = PathBuf::from(up);
                 dirs.push(home.join(".deno").join("bin"));
                 dirs.push(home.join(".bun").join("bin"));
+                dirs.push(home.join("scoop").join("shims"));
             }
+            if let Some(la) = std::env::var_os("LOCALAPPDATA") {
+                let local = PathBuf::from(la);
+                dirs.push(local.join("Microsoft").join("WinGet").join("Links"));
+            }
+            dirs.push(PathBuf::from(r"C:\ProgramData\chocolatey\bin"));
             dirs
         };
 
@@ -618,7 +703,7 @@ pub fn build_download_args_with_options(
         "-o".to_string(),
         file_tpl,
     ];
-    args.extend(detect_js_runtime_args().iter().cloned());
+    args.extend(yt_dlp_common_args(true));
 
     if speed_limit_kbps > 0 {
         args.push("--limit-rate".to_string());
@@ -1662,32 +1747,117 @@ impl Drop for ChildKillGuard {
     }
 }
 
-/// Sanitize raw video-engine stderr lines so end users never see `yt-dlp`, CLI flags, paths, or stack dumps.
+/// Returns true when raw `yt-dlp` stderr indicates a YouTube bot-check / IP sign-in gate.
+pub(crate) fn is_bot_check_error(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    low.contains("sign in to confirm")
+        || low.contains("not a bot")
+        || low.contains("cookies-from-browser")
+        || low.contains("exporting-youtube-cookies")
+}
+
+/// Returns true when raw `yt-dlp` stderr looks like an IPv4-only network/DNS reachability failure
+/// (so we can automatically retry without `--force-ipv4` on IPv6-only networks).
+fn is_ipv4_connectivity_error(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    (low.contains("errno 11001")
+        || low.contains("getaddrinfo")
+        || low.contains("network is unreachable")
+        || low.contains("no route to host")
+        || low.contains("10051")
+        || low.contains("10065"))
+        && !is_bot_check_error(raw)
+}
+
+/// Returns true when raw `yt-dlp` stderr indicates an outdated extractor / player-response break.
+fn is_extractor_outdated_error(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    low.contains("nsig extraction failed")
+        || low.contains("signature extraction failed")
+        || low.contains("unable to extract")
+        || low.contains("failed to extract any player response")
+}
+
+/// Returns true when a user-facing error message is fatal regardless of video format selector
+/// (retrying different format strings will only waste time and hammer the host).
+pub(crate) fn is_fatal_non_format_error(msg: &str) -> bool {
+    let low = msg.to_ascii_lowercase();
+    low.contains("bot-check")
+        || low.contains("browser cookies")
+        || low.contains("sign-in")
+        || low.contains("signing in")
+        || low.contains("private")
+        || low.contains("unavailable")
+        || low.contains("has been removed")
+        || low.contains("not a supported video")
+        || low.contains("http 404")
+        || low.contains("max download size limit")
+        || low.contains("rate-limiting")
+}
+
+/// Sanitize raw video-engine stderr lines so end users see crisp, actionable reasons instead of
+/// raw CLI flags, paths, stack traces, or generic masked errors.
 fn friendly_video_engine_error(raw: &str, fallback: &str) -> String {
     let low = raw.to_ascii_lowercase();
-    if low.contains("private video") || low.contains("login required") || low.contains("sign in") {
-        return "This video is private or requires signing in.".to_string();
+    if (low.contains("could not copy") && low.contains("cookie"))
+        || low.contains("dpapi")
+        || low.contains("failed to decrypt")
+        || (low.contains("permission denied") && low.contains("cookie"))
+        || (low.contains("could not find") && low.contains("cookies"))
+    {
+        return "Browser cookies could not be read (browser database is locked or missing) — close that browser, try Firefox, or set Browser Cookies to Off in Settings."
+            .to_string();
     }
-    if low.contains("video unavailable") || low.contains("has been removed") || low.contains("not available") {
+    if is_bot_check_error(&low) {
+        if active_youtube_cookies_browser().is_some() {
+            return "YouTube still requires sign-in with the selected browser cookies — sign into YouTube in that browser or try Firefox in Settings → Downloads & Storage."
+                .to_string();
+        }
+        return "YouTube bot-check / sign-in required on this network — enable Browser Cookies in Settings → Downloads & Storage."
+            .to_string();
+    }
+    if low.contains("private video")
+        || low.contains("login required")
+        || low.contains("confirm your age")
+        || low.contains("members-only")
+        || low.contains("sign in")
+    {
+        return "This video is private, age-restricted, or requires signing in.".to_string();
+    }
+    if low.contains("video unavailable")
+        || low.contains("has been removed")
+        || low.contains("this video is not available")
+        || low.contains("account associated with this video has been terminated")
+    {
         return "This video is unavailable or has been removed.".to_string();
     }
     if low.contains("unsupported url") {
         return "This link is not a supported video or wallpaper page.".to_string();
     }
+    if is_extractor_outdated_error(&low) {
+        return "YouTube updated its stream extractor — video engine update required; please retry."
+            .to_string();
+    }
     if low.contains("http error 403") || low.contains("403 forbidden") {
-        return "This site blocked direct download access (HTTP 403).".to_string();
+        return "This video host blocked direct access (HTTP 403). Try another quality or enable Browser Cookies in Settings."
+            .to_string();
     }
     if low.contains("http error 404") || low.contains("404 not found") {
         return "The video link could not be found (HTTP 404).".to_string();
     }
     if low.contains("http error 429") || low.contains("too many requests") {
-        return "The video host is temporarily rate-limiting requests. Please retry in a moment."
+        return "The video host is temporarily rate-limiting requests (HTTP 429). Please wait a moment and retry."
             .to_string();
     }
     if low.contains("timed out") || low.contains("timeout") {
-        return "The video host timed out. Check your connection and try again.".to_string();
+        return "The video host timed out. Check your internet connection and try again.".to_string();
     }
-    if low.contains("getaddrinfo") || low.contains("failed to resolve") || low.contains("connection refused") || low.contains("network") {
+    if low.contains("getaddrinfo")
+        || low.contains("failed to resolve")
+        || low.contains("connection refused")
+        || low.contains("network is unreachable")
+        || low.contains("network")
+    {
         return "Could not reach the video host. Check your internet connection and try again."
             .to_string();
     }
@@ -1701,7 +1871,7 @@ fn friendly_video_engine_error(raw: &str, fallback: &str) -> String {
 /// Terminate a spawned Windows child process AND its entire child process tree (`/T /F`).
 /// Critical for `yt-dlp.exe` (PyInstaller OneFile bootloader spawns a child Python `yt-dlp.exe`
 /// that survives a plain `child.kill()`, holding stdout pipes open and finishing the download!).
-fn kill_process_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_process_tree(child: &mut std::process::Child) {
     let pid = child.id();
     let _ = Command::new("taskkill")
         .args(["/PID", &pid.to_string(), "/T", "/F"])
@@ -1830,18 +2000,20 @@ where
         "Checking available qualities...".to_string(),
     ));
 
-    let run_probe_once = |bin_path: &Path| -> Result<Result<String, String>> {
+    let run_probe_once = |bin_path: &Path, force_ipv4: bool| -> Result<Result<String, String>> {
         let mut cmd_args: Vec<String> = vec![
             "-J".to_string(),
             "--no-playlist".to_string(),
             "--no-warnings".to_string(),
         ];
-        cmd_args.extend(detect_js_runtime_args().iter().cloned());
+        cmd_args.extend(yt_dlp_common_args(force_ipv4));
         cmd_args.push(url.clone());
 
         let mut child_guard = ChildKillGuard::new(
             Command::new(bin_path)
                 .args(&cmd_args)
+                .env("PYTHONUTF8", "1")
+                .env("PYTHONIOENCODING", "utf-8:replace")
                 .stdin(Stdio::null())
                 .stdout(Stdio::piped())
                 .stderr(Stdio::piped())
@@ -1854,18 +2026,14 @@ where
         let stderr = child_guard.as_mut().and_then(|c| c.stderr.take());
 
         let stdout_handle = std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(mut out) = stdout {
-                let _ = out.read_to_string(&mut s);
-            }
-            s
+            stdout
+                .map(|out| read_pipe_lossy_to_string(out, 16 * 1024 * 1024))
+                .unwrap_or_default()
         });
         let stderr_handle = std::thread::spawn(move || {
-            let mut s = String::new();
-            if let Some(mut err) = stderr {
-                let _ = err.read_to_string(&mut s);
-            }
-            s
+            stderr
+                .map(|err| read_pipe_lossy_to_string(err, 512 * 1024))
+                .unwrap_or_default()
         });
 
         let start = Instant::now();
@@ -1905,20 +2073,35 @@ where
         }
     };
 
-    let json_text = match run_probe_once(&engine_path)? {
+    let first_probe = match run_probe_once(&engine_path, true)? {
+        Ok(text) => Ok(text),
+        Err(ref e) if e == "__CANCELLED__" => Err(e.clone()),
+        Err(err_text) if is_ipv4_connectivity_error(&err_text) && !cancel.load(Ordering::Relaxed) => {
+            log::info!("IPv4 probe connectivity failure for '{url}'; retrying with dual-stack/IPv6");
+            run_probe_once(&engine_path, false)?
+        }
+        Err(err_text) => Err(err_text),
+    };
+
+    let json_text = match first_probe {
         Ok(text) => text,
         Err(ref e) if e == "__CANCELLED__" => {
             on_update(ProbeUpdate::Cancelled);
             return Ok(());
         }
         Err(err_text) => {
-            // If YouTube broke an older managed yt-dlp build, silently refresh once & retry!
-            let updated = maybe_refresh_stale_managed_yt_dlp(&engine_path, true, &cancel);
+            // Only attempt a managed yt-dlp refresh when the failure looks like an extractor/format
+            // break — never waste time downloading yt-dlp on an IP bot-check or private video.
+            let should_refresh = !is_bot_check_error(&err_text)
+                && (is_extractor_outdated_error(&err_text)
+                    || !is_fatal_non_format_error(&friendly_video_engine_error(&err_text, "")));
+            let updated = should_refresh
+                && maybe_refresh_stale_managed_yt_dlp(&engine_path, true, &cancel);
             if updated && !cancel.load(Ordering::Relaxed) {
                 on_update(ProbeUpdate::Status(
                     "Refreshing video engine & retrying...".to_string(),
                 ));
-                match run_probe_once(&engine_path)? {
+                match run_probe_once(&engine_path, true)? {
                     Ok(text) => text,
                     Err(ref e) if e == "__CANCELLED__" => {
                         on_update(ProbeUpdate::Cancelled);
@@ -1968,6 +2151,7 @@ fn execute_single_download<F>(
     max_download_size_mb: Option<u64>,
     speed_limit_kbps: u64,
     clip_range: Option<ClipRange>,
+    force_ipv4: bool,
     cancel: &AtomicBool,
     on_update: &mut F,
 ) -> Result<SingleDownloadOutcome>
@@ -1983,6 +2167,9 @@ where
         speed_limit_kbps,
         clip_range,
     );
+    if !force_ipv4 {
+        args.retain(|a| a != "--force-ipv4");
+    }
     if let Some(mb) = max_download_size_mb.filter(|&m| m > 0)
         && clip_range.is_none()
     {
@@ -1993,6 +2180,8 @@ where
     let mut child_guard = ChildKillGuard::new(
         Command::new(engine_path)
             .args(&args)
+            .env("PYTHONUTF8", "1")
+            .env("PYTHONIOENCODING", "utf-8:replace")
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::piped())
@@ -2009,9 +2198,9 @@ where
     let tx_out = line_tx.clone();
     let out_handle = std::thread::spawn(move || {
         if let Some(stream) = stdout {
-            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            for_each_pipe_line_lossy(stream, |line| {
                 let _ = tx_out.send((false, line));
-            }
+            });
         }
     });
 
@@ -2019,12 +2208,12 @@ where
     let err_handle = std::thread::spawn(move || {
         let mut errs = Vec::new();
         if let Some(stream) = stderr {
-            for line in BufReader::new(stream).lines().map_while(Result::ok) {
+            for_each_pipe_line_lossy(stream, |line| {
                 if !line.trim().is_empty() {
                     errs.push(line.clone());
                     let _ = tx_err.send((true, line));
                 }
-            }
+            });
         }
         errs
     });
@@ -2116,6 +2305,22 @@ where
         cleanup_partial_downloads(out_dir, started_at);
         let full_err = stderr_lines.join("\n");
         log::warn!("Video download process exited non-zero: {full_err}");
+        if force_ipv4 && is_ipv4_connectivity_error(&full_err) && !cancel.load(Ordering::Relaxed) {
+            log::info!("IPv4 download connectivity failure for '{url}'; retrying dual-stack/IPv6");
+            return execute_single_download(
+                engine_path,
+                url,
+                out_dir,
+                format_sel,
+                suffix,
+                max_download_size_mb,
+                speed_limit_kbps,
+                clip_range,
+                false,
+                cancel,
+                on_update,
+            );
+        }
         if let Some(mb) = max_download_size_mb.filter(|&m| m > 0)
             && (full_err.to_ascii_lowercase().contains("max-filesize")
                 || full_err.to_ascii_lowercase().contains("larger than"))
@@ -2603,9 +2808,14 @@ where
                 message: msg,
             });
         } else {
+            let retry_msg = if tier.height() > 1080 && format_sel.contains("height<=1080") {
+                format!("{} stream unavailable, retrying 1080p...", tier.label())
+            } else {
+                "Fetching compatible hardware-playable stream...".to_string()
+            };
             on_update(DownloadUpdate::Progress {
                 fraction: 0.0,
-                message: "Fetching compatible hardware-playable stream...".to_string(),
+                message: retry_msg,
             });
         }
 
@@ -2618,6 +2828,7 @@ where
             max_download_size_mb,
             speed_limit_kbps,
             clip_range,
+            true,
             &cancel,
             &mut on_update,
         );
@@ -2630,12 +2841,42 @@ where
             Ok(SingleDownloadOutcome::Downloaded { path, title }) => (path, title),
             Err(err) => {
                 let msg = err.to_string();
-                if msg.contains("Max Download Size limit") {
+                if is_fatal_non_format_error(&msg) {
                     return Err(err);
                 }
-                log::warn!("Download attempt {} failed: {err}", attempt_idx + 1);
-                last_download_err = Some(msg);
-                continue;
+                if attempt_idx == 0
+                    && msg.to_ascii_lowercase().contains("video engine update required")
+                    && maybe_refresh_stale_managed_yt_dlp(&engine_path, true, &cancel)
+                    && !cancel.load(Ordering::Relaxed)
+                {
+                    on_update(DownloadUpdate::Status(
+                        "Updated video engine — retrying download...".to_string(),
+                    ));
+                    if let Ok(SingleDownloadOutcome::Downloaded { path, title }) =
+                        execute_single_download(
+                            &engine_path,
+                            &url,
+                            out_dir,
+                            format_sel,
+                            suffix.as_deref(),
+                            max_download_size_mb,
+                            speed_limit_kbps,
+                            clip_range,
+                            true,
+                            &cancel,
+                            &mut on_update,
+                        )
+                    {
+                        (path, title)
+                    } else {
+                        last_download_err = Some(msg);
+                        continue;
+                    }
+                } else {
+                    log::warn!("Download attempt {} failed: {err}", attempt_idx + 1);
+                    last_download_err = Some(msg);
+                    continue;
+                }
             }
         };
 
@@ -4591,17 +4832,32 @@ where
 
 fn is_partial_download_filename(name: &str) -> bool {
     let lower = name.to_ascii_lowercase();
-    lower.ends_with(".part")
+    if lower.ends_with(".part")
         || lower.ends_with(".ytdl")
         || lower.ends_with(".tmp")
         || lower.contains(".part-frag")
         || lower.contains(".part.")
+    {
+        return true;
+    }
+    // Catch intermediate yt-dlp format temp files like `clip.f315.webm` / `clip.f299.mp4`
+    for ext in [".mp4", ".webm", ".mkv", ".m4a"] {
+        if let Some(stem) = lower.strip_suffix(ext)
+            && let Some((_, tail)) = stem.rsplit_once(".f")
+            && !tail.is_empty()
+            && tail.bytes().all(|b| b.is_ascii_digit())
+        {
+            return true;
+        }
+    }
+    false
 }
 
 fn cleanup_partial_downloads(dir: &Path, since: SystemTime) {
     let cutoff = since
         .checked_sub(Duration::from_secs(2))
         .unwrap_or(since);
+    let mut targets = Vec::new();
     if let Ok(entries) = std::fs::read_dir(dir) {
         for entry in entries.flatten() {
             let path = entry.path();
@@ -4615,8 +4871,16 @@ fn cleanup_partial_downloads(dir: &Path, since: SystemTime) {
                 && let Ok(modified) = meta.modified()
                 && modified >= cutoff
             {
-                let _ = std::fs::remove_file(path);
+                targets.push(path);
             }
+        }
+    }
+    for path in targets {
+        for attempt in 0..4u32 {
+            if std::fs::remove_file(&path).is_ok() || !path.exists() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(40 * (attempt as u64 + 1)));
         }
     }
 }
@@ -5455,5 +5719,35 @@ mod tests {
         assert!(specs.width >= 3840, "expected 3840w 4K, got {}x{}", specs.width, specs.height);
         assert!(mb > 80.0, "expected high-bitrate 4K > 80 MB, got {mb:.1} MB");
         assert!(speed_mbs > 2.0, "expected fast accelerated speed > 2 MB/s (not 0.4 MB/s), got {speed_mbs:.2} MB/s");
+    }
+
+    #[test]
+    fn lossy_pipe_reader_preserves_cp1252_bot_check_errors_and_classifies_actionably() {
+        // Real Windows CP1252 byte `0x92` right-single-quote inside yt-dlp stderr
+        let cp1252_stderr: &[u8] = b"WARNING: [youtube] test\r\nERROR: [youtube] IcBF7rZ1yis: Sign in to confirm you\x92re not a bot. Use --cookies-from-browser\r\n";
+        let full = read_pipe_lossy_to_string(cp1252_stderr, 4096);
+        assert!(full.contains("Sign in to confirm"));
+        assert!(is_bot_check_error(&full));
+
+        let mut lines = Vec::new();
+        for_each_pipe_line_lossy(cp1252_stderr, |l| lines.push(l));
+        assert_eq!(lines.len(), 2);
+        assert!(lines[1].contains("IcBF7rZ1yis"));
+
+        let friendly = friendly_video_engine_error(&full, "fallback");
+        assert!(friendly.contains("Browser Cookies"));
+        assert!(is_fatal_non_format_error(&friendly));
+
+        let locked = friendly_video_engine_error(
+            "ERROR: Could not copy Chrome cookie database. Permission denied",
+            "fallback",
+        );
+        assert!(locked.contains("locked"));
+        assert!(is_fatal_non_format_error(&locked));
+
+        let args = yt_dlp_common_args(true);
+        assert!(args.iter().any(|a| a == "--force-ipv4"));
+        assert!(is_partial_download_filename("anime_4k.f315.webm"));
+        assert!(!is_partial_download_filename("anime_4k.webm"));
     }
 }

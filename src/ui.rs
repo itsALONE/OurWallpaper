@@ -36,7 +36,8 @@ use crate::engine::updater::{
 use crate::engine::youtube::{
     ClipRange, DownloadUpdate, DownloadedVideo, ProbeUpdate, QualityTier, VideoProbeInfo,
     download_direct_web_stream, download_youtube_wallpaper_with_options, format_duration_hms,
-    format_timestamp_input, probe_video_qualities, sanitize_video_title, validate_clip_range,
+    format_timestamp_input, probe_video_qualities, sanitize_video_title,
+    set_active_youtube_cookies_browser, validate_clip_range,
 };
 use crate::ipc::{
     DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, send_request,
@@ -1448,6 +1449,7 @@ impl ControlPanelApp {
             });
 
         let local_config = AppConfig::load();
+        set_active_youtube_cookies_browser(&local_config.youtube_cookies_browser);
         let known_monitors = enumerate_monitors();
         let start_with_windows = crate::platform::startup::is_start_with_windows_enabled();
 
@@ -1753,6 +1755,7 @@ impl ControlPanelApp {
         }
 
         if config_updated {
+            set_active_youtube_cookies_browser(&self.local_config.youtube_cookies_browser);
             let valid_ids: HashSet<&str> = BUILTIN_SHADERS
                 .iter()
                 .map(|s| s.id)
@@ -1800,6 +1803,7 @@ impl ControlPanelApp {
     fn poll_thumbnails(&mut self, ctx: &egui::Context) {
         while let Ok((id, maybe_rgba)) = self.thumb_rx.try_recv() {
             if let Some(rgba) = maybe_rgba {
+                self.video_thumb_in_flight.remove(&id);
                 let img = ColorImage::from_rgba_unmultiplied(
                     [THUMB_WIDTH as usize, THUMB_HEIGHT as usize],
                     &rgba,
@@ -2051,6 +2055,7 @@ impl ControlPanelApp {
             new_id
         };
 
+        self.thumbnails.remove(&id);
         self.video_thumb_in_flight.remove(&id);
 
         if make_active {
@@ -2314,7 +2319,7 @@ impl ControlPanelApp {
             self.discover_downloads.remove(&id);
         }
         if let Some(msg) = failed_msgs.into_iter().last() {
-            self.toasts.push(ToastKind::Error, msg.clone());
+            // Single clean dismissible alert banner (never duplicate with a simultaneous red toast)
             self.error_banner = Some(msg);
         }
 
@@ -3308,11 +3313,11 @@ impl ControlPanelApp {
                 self.local_config = *cfg;
                 config_updated = true;
             }
-            if let (Some(kind), Some(msg)) = (outcome.toast_kind, outcome.toast_msg) {
-                self.toasts.push(kind, msg);
-            }
             if let Some(err) = outcome.error {
+                // Single dismissible alert banner on error (avoid duplicate banner + toast)
                 self.error_banner = Some(err);
+            } else if let (Some(kind), Some(msg)) = (outcome.toast_kind, outcome.toast_msg) {
+                self.toasts.push(kind, msg);
             }
         }
 
@@ -3405,6 +3410,7 @@ impl ControlPanelApp {
         }
 
         if config_updated {
+            set_active_youtube_cookies_browser(&self.local_config.youtube_cookies_browser);
             let valid_ids: HashSet<&str> = BUILTIN_SHADERS
                 .iter()
                 .map(|s| s.id)
@@ -3807,14 +3813,19 @@ impl ControlPanelApp {
                     .color(TEXT_MUTED),
             );
 
-            // Integrated Engine Status & Pause/Resume Pill + `Ctrl+K` Command Palette button
-            ui.add_space(8.0);
+            // Integrated Engine Status & Pause/Resume Pill + `Ctrl+K` Command Palette button.
+            // Use `allocate_ui_with_layout` with exact `pill_h` inside `Layout::bottom_up` so a
+            // 2-line status pill (`40px`) never grows downward over the `DISPLAY MODE` label below.
+            ui.add_space(10.0);
             let pill_h = if pause_sub_line.is_some() { 40.0 } else { 28.0 };
-            ui.horizontal(|ui| {
-                ui.spacing_mut().item_spacing.x = 6.0;
-                let total_w = ui.available_width().max(150.0);
-                let cmd_w = 50.0;
-                let status_w = (total_w - cmd_w - 6.0).max(96.0);
+            let total_w = ui.available_width().max(150.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(total_w, pill_h),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    let cmd_w = 50.0;
+                    let status_w = (total_w - cmd_w - 6.0).max(96.0);
 
                 // Left: Engine Active / Paused toggle pill (surfaces live auto-pause reason when paused)
                 let (st_rect, st_resp) =
@@ -4239,6 +4250,7 @@ impl ControlPanelApp {
 
         egui::ScrollArea::vertical()
             .id_salt("studio_right_inspector")
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .auto_shrink([false, false])
             .show(ui, |ui| {
                 // Header
@@ -5366,6 +5378,9 @@ impl ControlPanelApp {
                 if live_changed || commit_immediate {
                     self.schedule_live_config_push(commit_immediate);
                 }
+                // Generous bottom scroll clearance so Visual Adjustments, Playback & Loop,
+                // and Global Auto-Pause never clip against the bottom window edge.
+                ui.add_space(22.0);
             });
 
         if let Some((del_id, del_path)) = inspector_delete_confirm {
@@ -9100,6 +9115,49 @@ impl ControlPanelApp {
                 if trigger_auto_probe {
                     self.start_bandwidth_probe(ui.ctx());
                 }
+
+                // Optional YouTube Browser Cookies (`Off` | `Edge` | `Chrome` | `Brave` | `Firefox`)
+                ui.add_space(12.0);
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    ui.label(
+                        RichText::new("YouTube Browser Cookies:")
+                            .color(TEXT_MUTED)
+                            .size(12.0),
+                    );
+                    for (val, lbl) in [
+                        ("", "Off"),
+                        ("edge", "Edge"),
+                        ("chrome", "Chrome"),
+                        ("brave", "Brave"),
+                        ("firefox", "Firefox"),
+                    ] {
+                        let is_sel = self.local_config.youtube_cookies_browser.eq_ignore_ascii_case(val);
+                        if animated_pill(
+                            ui,
+                            ("settings_yt_cookies", lbl),
+                            lbl,
+                            is_sel,
+                            true,
+                            ACCENT_INDIGO,
+                        )
+                        .clicked()
+                            && !is_sel
+                        {
+                            self.local_config.youtube_cookies_browser = val.to_string();
+                            set_active_youtube_cookies_browser(val);
+                            dirty = true;
+                        }
+                    }
+                });
+                ui.add_space(3.0);
+                ui.label(
+                    RichText::new(
+                        "Optional — uses signed-in browser cookies if YouTube triggers a bot-check on your IP or VPN.",
+                    )
+                    .font(FontId::proportional(11.0))
+                    .color(TEXT_MUTED),
+                );
             });
         if pending_jump == Some(SettingsSection::DownloadsStorage) {
             storage_frame.response.scroll_to_me(Some(Align::TOP));

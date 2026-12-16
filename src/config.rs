@@ -169,6 +169,19 @@ pub fn sanitize_fps_cap(fps: u32) -> u32 {
     }
 }
 
+/// Whitelist optional `--cookies-from-browser` profiles so untrusted `config.toml` values
+/// can never inject arbitrary CLI flags into `yt-dlp`.
+pub fn sanitize_cookies_browser(raw: &str) -> String {
+    match raw.trim().to_ascii_lowercase().as_str() {
+        "edge" => "edge".to_string(),
+        "chrome" => "chrome".to_string(),
+        "brave" => "brave".to_string(),
+        "firefox" => "firefox".to_string(),
+        "opera" => "opera".to_string(),
+        _ => String::new(),
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MonitorLayout {
@@ -576,6 +589,10 @@ pub struct AppConfig {
     /// Last measured steady-state line speed (in Mbps) reported by `Auto 80%`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub download_speed_measured_mbps: Option<u32>,
+    /// Optional browser profile for `--cookies-from-browser` on YouTube (`""` = Off, or
+    /// `"edge"`, `"chrome"`, `"brave"`, `"firefox"`, `"opera"`). Helps when YouTube flags an IP/VPN.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub youtube_cookies_browser: String,
     pub custom_wallpapers: Vec<CustomWallpaper>,
 }
 
@@ -606,6 +623,7 @@ impl Default for AppConfig {
             download_speed_limit_kbps: 0,
             download_speed_auto_80: false,
             download_speed_measured_mbps: None,
+            youtube_cookies_browser: String::new(),
             custom_wallpapers: Vec::new(),
         }
     }
@@ -809,6 +827,11 @@ impl AppConfig {
         }
         if self.download_speed_limit_kbps == 0 && self.download_speed_auto_80 {
             self.download_speed_auto_80 = false;
+            migrated = true;
+        }
+        let clean_browser = sanitize_cookies_browser(&self.youtube_cookies_browser);
+        if clean_browser != self.youtube_cookies_browser {
+            self.youtube_cookies_browser = clean_browser;
             migrated = true;
         }
 

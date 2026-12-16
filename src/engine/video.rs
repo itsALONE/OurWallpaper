@@ -1912,6 +1912,83 @@ pub fn verify_video_decodes(path: &str) -> Result<(u32, u32, String)> {
     Ok((specs.width, specs.height, specs.decoder_desc))
 }
 
+/// Sample Rec.709 luminance across an interior grid of a BGRA frame (ignoring potential
+/// letterbox/pillarbox black bars) and return `(average_luma, p90_luma)` in `0..=255`.
+fn sample_bgra_luma_stats(bgra: &[u8], width: u32, height: u32) -> (f32, u8) {
+    let w = width as usize;
+    let h = height as usize;
+    if w == 0 || h == 0 || bgra.len() < w.saturating_mul(h).saturating_mul(4) {
+        return (0.0, 0);
+    }
+    let cols = 24usize.min(w);
+    let rows = 14usize.min(h);
+    let x0 = (w as f32 * 0.08) as usize;
+    let x1 = ((w as f32 * 0.92) as usize).max(x0 + 1).min(w);
+    let y0 = (h as f32 * 0.08) as usize;
+    let y1 = ((h as f32 * 0.92) as usize).max(y0 + 1).min(h);
+
+    let mut samples = Vec::with_capacity(cols * rows);
+    let mut sum = 0.0f64;
+    for ry in 0..rows {
+        let y = y0 + ((y1 - y0 - 1) * ry) / rows.saturating_sub(1).max(1);
+        for rx in 0..cols {
+            let x = x0 + ((x1 - x0 - 1) * rx) / cols.saturating_sub(1).max(1);
+            let idx = (y * w + x) * 4;
+            let b = bgra[idx] as f32;
+            let g = bgra[idx + 1] as f32;
+            let r = bgra[idx + 2] as f32;
+            let luma = (0.2126 * r + 0.7152 * g + 0.0722 * b).clamp(0.0, 255.0);
+            sum += luma as f64;
+            samples.push(luma.round() as u8);
+        }
+    }
+    if samples.is_empty() {
+        return (0.0, 0);
+    }
+    samples.sort_unstable();
+    let p90_idx = ((samples.len() - 1) * 90) / 100;
+    let avg = (sum / samples.len() as f64) as f32;
+    (avg, samples[p90_idx])
+}
+
+/// Returns true when a video frame looks like a solid black / near-black fade-in frame.
+fn is_dark_fade_frame(avg_luma: f32, p90_luma: u8) -> bool {
+    avg_luma < 14.0 && p90_luma < 36
+}
+
+/// Build smart candidate seek timestamps (in 100ns Media Foundation ticks) that skip black
+/// fade-in intros while respecting short clips cleanly.
+fn build_thumbnail_seek_candidates(duration_100ns: i64) -> Vec<i64> {
+    if duration_100ns > 0 {
+        let primary = if duration_100ns < 45_000_000 {
+            // Short < 4.5s loop: start at 25% of duration
+            (duration_100ns as f64 * 0.25).round() as i64
+        } else {
+            // Normal video: max(1.8s, 12% of duration), capped at 40%
+            let pct12 = (duration_100ns as f64 * 0.12).round() as i64;
+            let cap40 = (duration_100ns as f64 * 0.40).round() as i64;
+            pct12.max(18_000_000).min(cap40)
+        };
+        let mut cands = vec![
+            primary.max(0),
+            (duration_100ns as f64 * 0.25).round() as i64,
+            (duration_100ns as f64 * 0.45).round() as i64,
+            (duration_100ns as f64 * 0.65).round() as i64,
+            0,
+        ];
+        // Deduplicate candidates within 0.3s of an earlier target so we don't seek twice to the same spot
+        let mut deduped: Vec<i64> = Vec::with_capacity(cands.len());
+        for t in cands.drain(..) {
+            if !deduped.iter().any(|&prev| (prev - t).abs() < 3_000_000) {
+                deduped.push(t);
+            }
+        }
+        deduped
+    } else {
+        vec![18_000_000, 0]
+    }
+}
+
 fn extract_frame_bgra_with_seek(
     path: &str,
     seek_past_intro: bool,
@@ -1927,38 +2004,35 @@ fn extract_frame_bgra_with_seek(
         .context("Video frame dimensions exceed safe 8K limit")?;
     let mut dst = vec![0u8; init_bytes];
 
-    let did_seek = if let Some(pct) = target_pct
+    let candidates: Vec<i64> = if let Some(pct) = target_pct
         && opened.duration_100ns > 0
     {
         let ticks = ((opened.duration_100ns as f64 * pct.clamp(0.0, 0.95) as f64).round() as i64)
             .max(0);
-        let pos = make_i64_propvariant(ticks);
-        unsafe {
-            let _ = opened.reader.SetCurrentPosition(&GUID::zeroed(), &pos);
-        }
-        true
+        vec![ticks, 0]
     } else if seek_past_intro {
-        let seek_1s = make_i64_propvariant(10_000_000);
-        unsafe {
-            let _ = opened.reader.SetCurrentPosition(&GUID::zeroed(), &seek_1s);
-        }
-        true
+        build_thumbnail_seek_candidates(opened.duration_100ns)
     } else {
-        false
+        vec![0]
     };
 
-    let attempts = if did_seek { 2 } else { 1 };
-    for attempt in 0..attempts {
-        if attempt == 1 {
-            let zero_pos = make_i64_propvariant(0);
+    let check_dark = seek_past_intro && target_pct.is_none();
+    let mut best_frame: Option<(f32, u32, u32, Vec<u8>)> = None;
+
+    for (cand_idx, &target_ticks) in candidates.iter().enumerate() {
+        if target_ticks > 0 || cand_idx > 0 {
+            let pos = make_i64_propvariant(target_ticks);
             unsafe {
-                let _ = opened
-                    .reader
-                    .SetCurrentPosition(&GUID::zeroed(), &zero_pos);
+                let _ = opened.reader.SetCurrentPosition(&GUID::zeroed(), &pos);
             }
         }
 
-        for _ in 0..12 {
+        // Media Foundation SetCurrentPosition snaps to the preceding keyframe (often 0.0s on
+        // 2-5s GOP YouTube/anime fade-in clips). Drain forward lightly (skipping BGRA conversion
+        // on intermediate frames) until `ts` reaches `target_ticks` so 60fps long-GOP clips
+        // never hand back black frame 0!
+        let max_reads = if target_ticks > 0 { 160 } else { 20 };
+        for read_idx in 0..max_reads {
             let mut flags: u32 = 0;
             let mut ts: i64 = 0;
             let mut sample_opt: Option<IMFSample> = None;
@@ -1979,8 +2053,15 @@ fn extract_frame_bgra_with_seek(
                 refresh_reader_metrics(&mut opened, stream_index);
                 dst.resize((opened.width as usize) * (opened.height as usize) * 4, 0);
             }
-            if let Some(sample) = sample_opt
-                && extract_sample_to_bgra(
+            if let Some(sample) = sample_opt {
+                let reached_target = target_ticks <= 0
+                    || ts >= target_ticks.saturating_sub(2_500_000)
+                    || read_idx + 1 == max_reads;
+                if !reached_target {
+                    // Fast-skip pre-seek GOP frames without paying CPU BGRA conversion
+                    continue;
+                }
+                if extract_sample_to_bgra(
                     &sample,
                     opened.width,
                     opened.height,
@@ -1990,10 +2071,31 @@ fn extract_frame_bgra_with_seek(
                     &mut dst,
                 )
                 .is_ok()
-            {
-                return Ok((opened.width, opened.height, dst));
+                {
+                    if !check_dark {
+                        return Ok((opened.width, opened.height, dst));
+                    }
+                    let (avg_luma, p90_luma) = sample_bgra_luma_stats(&dst, opened.width, opened.height);
+                    let score = avg_luma + (p90_luma as f32) * 0.5;
+                    if !is_dark_fade_frame(avg_luma, p90_luma) {
+                        return Ok((opened.width, opened.height, dst));
+                    }
+                    let replace = best_frame
+                        .as_ref()
+                        .is_none_or(|(prev_score, _, _, _)| score > *prev_score);
+                    if replace {
+                        best_frame = Some((score, opened.width, opened.height, dst.clone()));
+                    }
+                    if reached_target {
+                        break;
+                    }
+                }
             }
         }
+    }
+
+    if let Some((_, w, h, pixels)) = best_frame {
+        return Ok((w, h, pixels));
     }
 
     bail!("No decodable video frames found in '{path}'")
@@ -2002,6 +2104,35 @@ fn extract_frame_bgra_with_seek(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn bgra_luma_detector_rejects_black_fade_in_and_accepts_scene_frames() {
+        let w = 64u32;
+        let h = 36u32;
+        let black = vec![0u8; (w * h * 4) as usize];
+        let (avg_b, p90_b) = sample_bgra_luma_stats(&black, w, h);
+        assert!(is_dark_fade_frame(avg_b, p90_b));
+
+        // Subtle scene with visible midtones (~80 luma) must pass
+        let mut lit = vec![0u8; (w * h * 4) as usize];
+        for px in lit.as_chunks_mut::<4>().0 {
+            px[0] = 90;
+            px[1] = 80;
+            px[2] = 75;
+            px[3] = 255;
+        }
+        let (avg_l, p90_l) = sample_bgra_luma_stats(&lit, w, h);
+        assert!(!is_dark_fade_frame(avg_l, p90_l));
+
+        // Seek candidates for a 20s video start >= 1.8s and include deeper fallbacks
+        let cands = build_thumbnail_seek_candidates(200_000_000);
+        assert!(cands[0] >= 18_000_000);
+        assert!(cands.len() >= 3);
+
+        // Short 2s clip starts at ~0.5s (25%) rather than past EOS
+        let short_cands = build_thumbnail_seek_candidates(20_000_000);
+        assert_eq!(short_cands[0], 5_000_000);
+    }
 
     #[test]
     fn nv12_bt709_converts_white_black_and_pure_colors_accurately() {

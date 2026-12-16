@@ -3200,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "ourwallpaper"
-version = "1.0.12"
+version = "1.0.13"
 dependencies = [
  "anyhow",
  "bytemuck",

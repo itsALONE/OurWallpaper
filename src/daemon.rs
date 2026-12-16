@@ -763,7 +763,11 @@ pub fn run_daemon() -> Result<()> {
                         false,
                     );
                     let _ = renderer.resume_from_pause();
-                    if let Some(ref mon) = monitor {
+                    let effective_monitor = monitor.filter(|m| {
+                        config.monitor_layout != crate::config::MonitorLayout::SpanAll
+                            && renderer.surfaces.iter().any(|s| s.monitor_name == *m)
+                    });
+                    if let Some(ref mon) = effective_monitor {
                         config
                             .per_monitor_wallpapers
                             .insert(mon.clone(), wallpaper_id.clone());
@@ -771,7 +775,7 @@ pub fn run_daemon() -> Result<()> {
                         config.active_wallpaper = wallpaper_id.clone();
                         config.per_monitor_wallpapers.clear();
                     }
-                    match renderer.apply_wallpaper(monitor.as_deref(), &wallpaper_id, &config) {
+                    match renderer.apply_wallpaper(effective_monitor.as_deref(), &wallpaper_id, &config) {
                         Ok(()) => {
                             last_error = None;
                             pause_sm.clear_manual_pause();
@@ -803,7 +807,7 @@ pub fn run_daemon() -> Result<()> {
                             log::info!(
                                 "Applied wallpaper '{}' (target={:?})",
                                 wallpaper_id,
-                                monitor
+                                effective_monitor
                             );
                             IpcResponse::Ok
                         }
@@ -1053,6 +1057,7 @@ pub fn run_daemon() -> Result<()> {
                     config.download_speed_limit_kbps = new_cfg.download_speed_limit_kbps;
                     config.download_speed_auto_80 = new_cfg.download_speed_auto_80;
                     config.download_speed_measured_mbps = new_cfg.download_speed_measured_mbps;
+                    config.youtube_cookies_browser = new_cfg.youtube_cookies_browser;
                     config.sanitize_and_migrate();
                     if !prev_sync_static && config.sync_static_wallpaper {
                         trigger_static_sync_async(config.clone(), config.active_wallpaper.clone());
@@ -1232,7 +1237,11 @@ pub fn run_daemon() -> Result<()> {
                                 false,
                             );
                             let _ = renderer.resume_from_pause();
-                            if let Some(ref mon) = monitor {
+                            let effective_monitor = monitor.filter(|m| {
+                                config.monitor_layout != crate::config::MonitorLayout::SpanAll
+                                    && renderer.surfaces.iter().any(|s| s.monitor_name == *m)
+                            });
+                            if let Some(ref mon) = effective_monitor {
                                 config
                                     .per_monitor_wallpapers
                                     .insert(mon.clone(), id.clone());
@@ -1241,7 +1250,7 @@ pub fn run_daemon() -> Result<()> {
                                 config.per_monitor_wallpapers.clear();
                             }
                             if let Err(err) =
-                                renderer.apply_wallpaper(monitor.as_deref(), &id, &config)
+                                renderer.apply_wallpaper(effective_monitor.as_deref(), &id, &config)
                             {
                                 config.active_wallpaper = prev_active;
                                 config.per_monitor_wallpapers = prev_per_mon;
