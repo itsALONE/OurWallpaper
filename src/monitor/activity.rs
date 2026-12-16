@@ -185,7 +185,7 @@ impl PauseStateMachine {
         auto_can_release_vram: bool,
         auto_reason: &str,
     ) -> (bool, bool, String) {
-        if !auto_pause_all {
+        if !auto_pause_all || self.suppressed_auto_reason.as_deref() != Some(auto_reason) {
             self.suppressed_auto_reason = None;
         }
         if self.manual_paused {
@@ -308,6 +308,9 @@ pub enum AppRuleMatch {
 }
 
 fn matches_app_rule_entry(exe_lower: &str, title_lower: &str, rule: &str) -> bool {
+    if let Some(title) = rule.strip_prefix("title:") {
+        return title.chars().count() >= 3 && title_lower.contains(title);
+    }
     let r = rule.trim().to_ascii_lowercase();
     if r.is_empty() {
         return false;
@@ -351,7 +354,7 @@ pub fn evaluate_app_rule_match_with_title(
     never_pause_apps: &[String],
 ) -> AppRuleMatch {
     let exe_lower = exe_name.trim().to_ascii_lowercase();
-    let title_lower = window_title.trim().to_ascii_lowercase();
+    let title_lower = window_title.trim().to_lowercase();
     if exe_lower.is_empty() && title_lower.is_empty() {
         return AppRuleMatch::Normal;
     }
@@ -1238,6 +1241,55 @@ mod tests {
         assert_eq!(classify_scan_pause_decision(1, 1, 1), (true, true));
         // Dual-monitor with ONLY 1 maximized (non-fullscreen) window -> per-monitor pause only
         assert_eq!(classify_scan_pause_decision(1, 0, 2), (false, false));
+    }
+
+    #[test]
+    fn resume_override_expires_when_the_blocking_app_changes() {
+        let mut sm = PauseStateMachine::new();
+        sm.set_manual(false, true, "Game A");
+        assert!(!sm.evaluate(true, true, "Game A").0);
+        assert!(sm.evaluate(true, true, "Game B").0);
+        assert!(!sm.is_auto_suppressed());
+        assert!(sm.evaluate(true, true, "Game A").0);
+    }
+
+    #[test]
+    fn explicit_title_survives_config_and_matches_only_titles() {
+        let mut cfg = crate::config::AppConfig::default();
+        cfg.pause_apps.push("title:Résumé: Art/Design".into());
+        cfg.sanitize_and_migrate();
+        let text = toml::to_string(&cfg).unwrap();
+        let mut saved: crate::config::AppConfig = toml::from_str(&text).unwrap();
+        saved.sanitize_and_migrate();
+        assert_eq!(saved.pause_apps, ["title:résumé: art/design"]);
+        assert_eq!(
+            evaluate_app_rule_match_with_title(
+                "editor.exe",
+                "RÉSUMÉ: Art/Design - Editor",
+                &saved.pause_apps,
+                &[]
+            ),
+            AppRuleMatch::ForcePause
+        );
+        assert_eq!(
+            evaluate_app_rule_match_with_title(
+                "editor.exe",
+                "Résumé: Art/Design",
+                &[],
+                &saved.pause_apps
+            ),
+            AppRuleMatch::NeverPause
+        );
+        assert_eq!(
+            evaluate_app_rule_match_with_title(
+                "editor.exe",
+                "Other",
+                &["title:editor".into()],
+                &[]
+            ),
+            AppRuleMatch::Normal
+        );
+        assert!(crate::config::normalize_app_rule_name("title:xy").is_none());
     }
 
     #[test]

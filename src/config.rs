@@ -78,12 +78,21 @@ pub fn sanitize_trim_bounds(start_pct: f32, end_pct: f32) -> (f32, f32) {
     (s, e)
 }
 
+pub const MAX_APP_RULES: usize = 64;
+
 /// Normalize a user-supplied executable rule entry (e.g. `"C:\\Program Files\\Blender\\blender.exe"`,
 /// `"obs64"`, or `"Adobe Premiere Pro.exe"`) into a clean lowercase `.exe` filename.
 pub fn normalize_app_rule_name(raw: &str) -> Option<String> {
     let trimmed = raw.trim().trim_matches('"').trim_matches('\'');
     if trimmed.is_empty() {
         return None;
+    }
+    // A title may contain punctuation or path separators. Never treat it as a path.
+    if let Some(title) = raw.trim().strip_prefix("title:") {
+        let title = title.trim().to_lowercase();
+        return ((3..=120).contains(&title.chars().count())
+            && !title.chars().any(char::is_control))
+        .then(|| format!("title:{title}"));
     }
     let file_part = trimmed.rsplit(['\\', '/']).next().unwrap_or(trimmed).trim();
     if file_part.is_empty() || file_part.len() > 120 {
@@ -99,6 +108,9 @@ pub fn normalize_app_rule_name(raw: &str) -> Option<String> {
     if lower == ".exe" || lower.trim_matches('.').is_empty() {
         return None;
     }
+    if !lower.ends_with(".exe") && lower.len() + 4 > 120 {
+        return None;
+    }
     if lower.ends_with(".exe") {
         Some(lower)
     } else {
@@ -109,13 +121,13 @@ pub fn normalize_app_rule_name(raw: &str) -> Option<String> {
 /// Normalize and deduplicate a list of executable names case-insensitively (capped at 64 entries).
 pub fn sanitize_app_rule_list(items: &mut Vec<String>) -> bool {
     let mut seen = HashSet::new();
-    let mut cleaned = Vec::with_capacity(items.len().min(64));
+    let mut cleaned = Vec::with_capacity(items.len().min(MAX_APP_RULES));
     for raw in items.iter() {
         if let Some(norm) = normalize_app_rule_name(raw)
             && seen.insert(norm.clone())
         {
             cleaned.push(norm);
-            if cleaned.len() >= 64 {
+            if cleaned.len() >= MAX_APP_RULES {
                 break;
             }
         }
@@ -678,32 +690,27 @@ pub fn atomic_write_text(path: &Path, body: &str) -> Result<()> {
     let tmp_path =
         path.with_file_name(format!(".{file_name}.{}.{nanos:x}.{seq}.tmp", std::process::id()));
 
-    {
+    let result = (|| -> Result<()> {
         let mut f = std::fs::File::create(&tmp_path)
             .with_context(|| format!("creating temp file {}", tmp_path.display()))?;
         f.write_all(body.as_bytes())
             .with_context(|| format!("writing temp file {}", tmp_path.display()))?;
-        let _ = f.sync_all();
-    }
+        f.sync_all().context("flushing temporary file")?;
+        drop(f);
 
-    if let Err(rename_err) = std::fs::rename(&tmp_path, path) {
-        // On Windows, `rename` can fail if the target already exists and is momentarily read;
-        // remove + rename retry keeps writes atomic-best-effort without leaving temp files behind.
-        let mut replaced = false;
+        // A sharing violation must never cost us the previous valid file.
         for _ in 0..4 {
-            let _ = std::fs::remove_file(path);
             if std::fs::rename(&tmp_path, path).is_ok() {
-                replaced = true;
-                break;
+                return Ok(());
             }
             std::thread::sleep(std::time::Duration::from_millis(15));
         }
-        if !replaced {
-            let _ = std::fs::remove_file(&tmp_path);
-            return Err(rename_err).with_context(|| format!("replacing {}", path.display()));
-        }
+        std::fs::rename(&tmp_path, path).with_context(|| format!("replacing {}", path.display()))
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_path);
     }
-    Ok(())
+    result
 }
 
 impl AppConfig {
@@ -843,46 +850,39 @@ impl AppConfig {
     }
 
     pub fn load_from_path(path: &Path) -> Self {
-        if !path.exists() {
-            let cfg = Self::default();
-            let _ = cfg.save_to_path(path);
-            return cfg;
-        }
-        match std::fs::read_to_string(path) {
-            Ok(text) => match toml::from_str::<Self>(&text) {
-                Ok(mut cfg) => {
-                    // Notice: `#[serde(default)]` sets `config_version = 2` if missing in a legacy file;
-                    // check explicitly whether `config_version` existed in TOML text so v0/v1 files migrate cleanly.
-                    let has_version_key = text.lines().any(|l| {
-                        l.trim_start().starts_with("config_version")
-                    });
-                    if !has_version_key {
-                        cfg.config_version = 1;
-                    }
-                    if cfg.sanitize_and_migrate() {
-                        let _ = cfg.save_to_path(path);
-                    }
-                    cfg
-                }
-                Err(err) => {
-                    log::warn!(
-                        "Failed to parse {}: {err}; backing up corrupt config and using defaults",
-                        path.display()
-                    );
-                    backup_corrupt_config(path);
-                    let cfg = Self::default();
-                    let _ = cfg.save_to_path(path);
-                    cfg
-                }
-            },
-            Err(err) => {
-                log::warn!(
-                    "Failed to read {}: {err}; backing up corrupt config and using defaults",
-                    path.display()
-                );
-                backup_corrupt_config(path);
+        let bytes = match std::fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let cfg = Self::default();
                 let _ = cfg.save_to_path(path);
+                return cfg;
+            }
+            Err(err) => {
+                // A lock or transient I/O error is not evidence of corruption.
+                log::warn!("Failed to read {}: {err}; leaving it in place", path.display());
+                return Self::default();
+            }
+        };
+        let parsed = std::str::from_utf8(&bytes).map_err(anyhow::Error::from)
+            .and_then(|text| Ok((text, toml::from_str::<Self>(text)?)));
+        match parsed {
+            Ok((text, mut cfg)) => {
+                // Serde supplies a default version for legacy files, so check the text too.
+                if !text.lines().any(|l| l.trim_start().starts_with("config_version")) {
+                    cfg.config_version = 1;
+                }
+                if cfg.sanitize_and_migrate() {
+                    let _ = cfg.save_to_path(path);
+                }
+                cfg
+            }
+            Err(err) => {
+                log::warn!("Failed to parse {}: {err}; using defaults", path.display());
+                let cfg = Self::default();
+                // Preserve the exact bytes we parsed, including invalid UTF-8.
+                if std::fs::write(path.with_extension("toml.corrupt.bak"), &bytes).is_ok() {
+                    let _ = cfg.save_to_path(path);
+                }
                 cfg
             }
         }
@@ -1675,6 +1675,8 @@ pub fn available_disk_space_bytes(dir: &Path) -> Option<u64> {
         ) -> i32;
     }
 
+    // The user may be choosing quality before the first download creates this directory.
+    let dir = dir.ancestors().find(|ancestor| ancestor.is_dir())?;
     let wide: Vec<u16> = dir
         .as_os_str()
         .to_string_lossy()
@@ -1742,15 +1744,28 @@ fn friendly_io_error_hint(err: &std::io::Error) -> &'static str {
     }
 }
 
-/// Preserve a corrupted `config.toml` as `<name>.corrupt.bak` before falling back to defaults.
-fn backup_corrupt_config(path: &Path) {
-    let bak = path.with_extension("toml.corrupt.bak");
-    let _ = std::fs::copy(path, &bak);
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn read_and_replace_failures_leave_existing_settings_intact() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path =
+            std::env::temp_dir().join(format!("ourwallpaper-locked-{}.toml", std::process::id()));
+        std::fs::write(&path, "# original").unwrap();
+        let guard = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(&path)
+            .unwrap();
+        let _ = AppConfig::load_from_path(&path);
+        assert!(atomic_write_text(&path, "replacement").is_err());
+        drop(guard);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "# original");
+        std::fs::remove_file(&path).unwrap();
+        assert!(available_disk_space_bytes(&path.join("not-created")).is_some());
+    }
 
     #[test]
     fn config_toml_roundtrip_and_tuning_fields() {
@@ -1871,7 +1886,10 @@ mod tests {
         std::fs::write(&bad_path, [0xFFu8, 0xFE, 0x00, 0x80]).unwrap();
         let recovered = AppConfig::load_from_path(&bad_path);
         assert_eq!(recovered.active_wallpaper, DEFAULT_WALLPAPER_ID);
-        assert!(tmp.join("config.toml.corrupt.bak").is_file());
+        assert_eq!(
+            std::fs::read(tmp.join("config.toml.corrupt.bak")).unwrap(),
+            [0xFFu8, 0xFE, 0x00, 0x80]
+        );
         let _ = std::fs::remove_dir_all(&tmp);
     }
 

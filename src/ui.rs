@@ -1,5 +1,5 @@
 use crate::config::{
-    AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MAX_BLUR,
+    MAX_APP_RULES, AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MAX_BLUR,
     MAX_BRIGHTNESS, MAX_CONTRAST, MAX_FPS_CAP, MAX_PLAYBACK_SPEED, MAX_SATURATION, MAX_TRIM_END,
     MAX_TRIM_START, MIN_BLUR, MIN_BRIGHTNESS, MIN_CONTRAST, MIN_FPS_CAP, MIN_PLAYBACK_SPEED,
     MIN_SATURATION, MIN_TRIM_END, MIN_TRIM_START, MonitorLayout, PauseMode, PlaylistSource,
@@ -72,6 +72,22 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+/// Stage width at which `Updates` + `System & Startup` render side-by-side. At the default
+/// 1180x740 window the stage is ~630px, which is too narrow for two readable columns.
+const SETTINGS_BENTO_MIN_STAGE_W: f32 = 860.0;
+/// Minimum width reserved for a settings toggle's title/description column.
+const TOGGLE_TEXT_MIN_W: f32 = 120.0;
+/// Narrowest acceptable toggle text column in the UI stress test (anything smaller means
+/// descriptions are wrapping a few characters per line).
+const STRESS_MIN_TOGGLE_TEXT_W: f32 = 160.0;
+/// Tallest acceptable `Updates` / `System & Startup` card in the UI stress test.
+const STRESS_MAX_TOP_CARD_H: f32 = 420.0;
+
+thread_local! {
+    /// Narrowest toggle text column laid out this frame (reset every frame; read by the stress test).
+    static MIN_TOGGLE_TEXT_W: std::cell::Cell<f32> = const { std::cell::Cell::new(f32::INFINITY) };
+}
 
 pub const CONTROL_PANEL_TITLE: &str = "OurWallpaper Control Panel";
 
@@ -162,6 +178,19 @@ fn compact_pause_badge_line(reason: &str) -> String {
     }
     let short: String = trimmed.chars().take(24).collect();
     format!("{short} · 0% GPU")
+}
+
+fn card_delete_context(cw: &CustomWallpaper, active: bool) -> String {
+    if !active {
+        return format_delete_confirm_context(cw, None);
+    }
+    match cw.file_size_bytes.filter(|&b| b > 0) {
+        Some(bytes) => format!(
+            "Active · {} · Reverts to Starfield Nebula",
+            format_storage_bytes(bytes)
+        ),
+        None => "Active · Reverts to Starfield Nebula".to_string(),
+    }
 }
 
 /// Format file size + active-display fallback context for delete confirmations.
@@ -627,6 +656,12 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             }
                             Ok(_) => {}
                             Err(_) => {
+                                if crate::ipc::read_running_endpoint().is_some_and(|ep|
+                                    crate::platform::win32_desktop::is_process_alive(ep.pid))
+                                {
+                                    emit(UiIpcEvent::PollFinished);
+                                    continue;
+                                }
                                 let mut cfg = AppConfig::load();
                                 let mut dirty = false;
                                 if sync_folder && cfg.sync_wallpapers_folder() {
@@ -682,9 +717,8 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                     }
                     UiIpcCmd::UpdateConfig { seq, mut config } => {
                         config.sanitize_and_migrate();
-                        let _ = config.sync_wallpapers_folder();
-                        let _ = config.save();
-                        let fallback_stats = config.wallpapers_folder_stats();
+                        // Only the daemon has the current library and monitor assignments.
+                        // Never persist a potentially stale UI snapshot before the merge.
                         match send_or_autostart_daemon(IpcRequest::UpdateConfig {
                             config: config.clone(),
                         }) {
@@ -703,11 +737,25 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             Ok(IpcResponse::Error { message }) => {
                                 emit(UiIpcEvent::Error(message));
                             }
-                            Err(_) => {
+                            Err(err) => {
+                                if crate::ipc::read_running_endpoint().is_some_and(|ep|
+                                    crate::platform::win32_desktop::is_process_alive(ep.pid))
+                                {
+                                    emit(UiIpcEvent::Error(format!("Could not confirm settings with the engine: {err}")));
+                                    continue;
+                                }
+                                config.sync_wallpapers_folder();
+                                if let Err(err) = config.save() {
+                                    emit(UiIpcEvent::Error(format!(
+                                        "Failed to save settings: {err}"
+                                    )));
+                                    continue;
+                                }
+                                let folder_stats = config.wallpapers_folder_stats();
                                 emit(UiIpcEvent::OfflineConfig {
                                     seq,
                                     config,
-                                    folder_stats: fallback_stats,
+                                    folder_stats,
                                 });
                             }
                             _ => {}
@@ -1349,8 +1397,19 @@ struct ControlPanelApp {
     video_url_input: String,
     url_flow: VideoUrlFlowState,
     url_error: Option<String>,
-    cached_free_disk_bytes: Option<(Instant, u64)>,
+    cached_free_disk_bytes: Option<(std::path::PathBuf, Instant, Option<u64>)>,
     settings_jump_target: Option<SettingsSection>,
+    /// Kept separate from the one-shot scroll request.
+    settings_jump_highlight: SettingsSection,
+    /// Natural inner height of the tallest top Settings card (equalizes the 2-column row).
+    settings_bento_inner_h: f32,
+    /// `(card name, rect, intended outer width)` of every Settings card laid out last frame.
+    last_settings_card_rects: Vec<(&'static str, Rect, f32)>,
+    /// Narrowest settings toggle text column laid out last frame.
+    last_min_toggle_text_w: f32,
+    /// Draft entry for the Per-App Rules input in Settings.
+    app_rule_input: String,
+    app_rule_title: bool,
 
     // 1-Click Local Steam Workshop Library Scanner (`Add Wallpaper` card)
     steam_scan_loading: bool,
@@ -1448,7 +1507,11 @@ impl ControlPanelApp {
                 }
             });
 
-        let local_config = AppConfig::load();
+        let local_config = if test_mode == UiTestMode::Stress {
+            AppConfig::default()
+        } else {
+            AppConfig::load()
+        };
         set_active_youtube_cookies_browser(&local_config.youtube_cookies_browser);
         let known_monitors = enumerate_monitors();
         let start_with_windows = crate::platform::startup::is_start_with_windows_enabled();
@@ -1524,6 +1587,12 @@ impl ControlPanelApp {
             url_error: None,
             cached_free_disk_bytes: None,
             settings_jump_target: None,
+            settings_jump_highlight: SettingsSection::General,
+            settings_bento_inner_h: 0.0,
+            last_settings_card_rects: Vec::new(),
+            last_min_toggle_text_w: f32::INFINITY,
+            app_rule_input: String::new(),
+            app_rule_title: false,
             steam_scan_loading: false,
             steam_scan_done: false,
             steam_local_items: Vec::new(),
@@ -3527,7 +3596,7 @@ impl ControlPanelApp {
                     .inner_margin(Margin::symmetric(5, 1))
                     .show(ui, |ui| {
                         ui.label(
-                            RichText::new("STUDIO")
+                            RichText::new(format!("STUDIO  ·  v{CURRENT_VERSION}"))
                                 .font(font_semibold(8.5))
                                 .color(ACCENT_CYAN),
                         );
@@ -4048,9 +4117,12 @@ impl ControlPanelApp {
                     ))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
-                        ui.set_min_width(ui.available_width().max(150.0));
-                        ui.with_layout(Layout::top_down(Align::Min), |ui| {
-                            ui.spacing_mut().item_spacing.y = 5.0;
+                        // Bound the top-down content inside the bottom-up rail.
+                        ui.allocate_ui_with_layout(
+                            Vec2::new(ui.available_width(), 48.0),
+                            Layout::top_down(Align::Min),
+                            |ui| {
+                                ui.spacing_mut().item_spacing.y = 5.0;
                                 ui.horizontal(|ui| {
                                     let (ic_rect, _) =
                                         ui.allocate_exact_size(Vec2::splat(13.0), Sense::hover());
@@ -7414,17 +7486,15 @@ impl ControlPanelApp {
                             // Compact Duration + Estimated Size + Remaining Disk Space + Large-File Warning strip
                             let sel_size =
                                 info.size_for_selection(*selected_tier, *selected_fps, active_clip);
-                            let free_bytes = match self.cached_free_disk_bytes {
-                                Some((ts, b)) if ts.elapsed() < Duration::from_secs(10) => Some(b),
+                            let free_bytes = match &self.cached_free_disk_bytes {
+                                Some((dir, ts, b)) if dir == &save_dir && ts.elapsed() < Duration::from_secs(10) => *b,
                                 _ => {
                                     let fetched = crate::config::available_disk_space_bytes(&save_dir);
-                                    if let Some(b) = fetched {
-                                        self.cached_free_disk_bytes = Some((Instant::now(), b));
-                                    }
+                                    self.cached_free_disk_bytes = Some((save_dir.clone(), Instant::now(), fetched));
                                     fetched
                                 }
                             };
-                            if info.duration_secs.is_some() || sel_size.is_some() {
+                            if info.duration_secs.is_some() || sel_size.is_some() || free_bytes.is_some() {
                                 ui.add_space(8.0);
                                 let max_bytes = self.local_config.max_download_size_bytes();
                                 ui.horizontal_wrapped(|ui| {
@@ -7446,21 +7516,6 @@ impl ControlPanelApp {
                                                 .font(font_tabular(11.4))
                                                 .color(ACCENT_CYAN),
                                         );
-                                        if let Some(free) = free_bytes {
-                                            let low_disk = free < bytes.saturating_mul(2);
-                                            ui.label(
-                                                RichText::new(format!(
-                                                    "· {} free",
-                                                    format_storage_bytes(free)
-                                                ))
-                                                .font(font_tabular(11.2))
-                                                .color(if low_disk {
-                                                    STUDIO_AMBER
-                                                } else {
-                                                    TEXT_MUTED
-                                                }),
-                                            );
-                                        }
                                         let over_limit = max_bytes.is_some_and(|lim| bytes > lim);
                                         let very_large = bytes > 500 * 1024 * 1024;
                                         if over_limit {
@@ -7507,6 +7562,21 @@ impl ControlPanelApp {
                                                 });
                                         }
                                     }
+                                    if let Some(free) = free_bytes {
+                                            let low_disk = sel_size.is_some_and(|(bytes, _)| free < bytes.saturating_mul(2));
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "· {} free",
+                                                    format_storage_bytes(free)
+                                                ))
+                                                .font(font_tabular(11.2))
+                                                .color(if low_disk {
+                                                    STUDIO_AMBER
+                                                } else {
+                                                    TEXT_MUTED
+                                                }),
+                                            );
+                                        }
                                 });
                             }
                         }
@@ -8127,22 +8197,27 @@ impl ControlPanelApp {
         }
     }
 
+    /// Renders the `Updates` card at exactly `card_w` (outer) width and returns
+    /// `(card_rect, natural_inner_content_height)`.
+    #[allow(clippy::too_many_arguments)]
     fn render_settings_updates_card(
         &mut self,
         ui: &mut egui::Ui,
         card_w: f32,
+        min_inner_h: f32,
         dirty: &mut bool,
         trigger_update_check: &mut bool,
         trigger_update_install: &mut Option<ReleaseInfo>,
         trigger_apply_staged: &mut Option<StagedUpdate>,
-    ) {
-        Frame::new()
+    ) -> (Rect, f32) {
+        let frame_out = Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                let inner_w = (card_w - 32.0).max(210.0);
+                // 16px margin on each side + 1px stroke on each side.
+                let inner_w = (card_w - 34.0).max(0.0);
                 ui.set_width(inner_w);
                 ui.horizontal(|ui| {
                     ui.label(
@@ -8395,17 +8470,29 @@ impl ControlPanelApp {
                         );
                     }
                 }
+                let natural_h = ui.min_rect().height();
+                ui.expand_to_include_y(ui.min_rect().top() + min_inner_h);
+                natural_h
             });
+        (frame_out.response.rect, frame_out.inner)
     }
 
-    fn render_settings_system_card(&mut self, ui: &mut egui::Ui, card_w: f32, dirty: &mut bool) {
-        Frame::new()
+    /// Renders the `System & Startup` card at exactly `card_w` (outer) width and returns
+    /// `(card_rect, natural_inner_content_height)`.
+    fn render_settings_system_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        card_w: f32,
+        min_inner_h: f32,
+        dirty: &mut bool,
+    ) -> (Rect, f32) {
+        let frame_out = Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                let inner_w = (card_w - 32.0).max(210.0);
+                let inner_w = (card_w - 34.0).max(0.0);
                 ui.set_width(inner_w);
                 ui.label(
                     RichText::new("System & Startup")
@@ -8487,11 +8574,15 @@ impl ControlPanelApp {
                         self.trigger_static_sync_ipc(Some(active_id), active_name);
                     }
                 });
+                let natural_h = ui.min_rect().height();
+                ui.expand_to_include_y(ui.min_rect().top() + min_inner_h);
+                natural_h
             });
+        (frame_out.response.rect, frame_out.inner)
     }
 
-    fn render_settings_stage(&mut self, ui: &mut egui::Ui) {
-        let general_hdr = ui.label(
+    fn render_settings_header(&mut self, ui: &mut egui::Ui) {
+        ui.label(
             RichText::new("Settings")
                 .font(FontId::proportional(19.0))
                 .strong()
@@ -8515,60 +8606,103 @@ impl ControlPanelApp {
                 (SettingsSection::PauseRules, "Pause Rules"),
                 (SettingsSection::DownloadsStorage, "Downloads & Storage"),
             ] {
+                // Highlight persists on the last-clicked section (the one-shot scroll target
+                // below is consumed every frame, so it can't drive the highlight itself).
                 if compact_segment_pill(
                     ui,
                     ("settings_jump", lbl),
                     lbl,
-                    self.settings_jump_target == Some(sec),
+                    self.settings_jump_highlight == sec,
                 )
                 .clicked()
                 {
                     self.settings_jump_target = Some(sec);
+                    self.settings_jump_highlight = sec;
                 }
             }
         });
+        ui.add_space(10.0);
+    }
+
+    fn render_settings_stage(&mut self, ui: &mut egui::Ui) {
         let pending_jump = self.settings_jump_target.take();
         if pending_jump == Some(SettingsSection::General) {
-            general_hdr.scroll_to_me(Some(Align::TOP));
+            ui.scroll_to_cursor(Some(Align::TOP));
         }
-
-        ui.add_space(10.0);
 
         let mut dirty = false;
         let mut trigger_update_check = false;
         let mut trigger_update_install: Option<ReleaseInfo> = None;
         let mut trigger_apply_staged: Option<StagedUpdate> = None;
 
-        // Top Bento Row: 2 columns (`Updates` + `System & Startup`) on >=1180px windows (`avail >= 610px`),
-        // stacking cleanly into 1 column on narrow viewports with 0.0px overflow.
+        // Top row: `Updates` + `System & Startup` sit side-by-side ONLY on wide stages
+        // (>= SETTINGS_BENTO_MIN_STAGE_W, i.e. maximized) and stack vertically otherwise.
+        // Each card is placed inside its own explicit top-down column via
+        // `allocate_ui_with_layout`: rendering a card straight into `ui.horizontal_top` made
+        // its contents inherit the row's left-to-right layout, which squeezed `Auto-Update`
+        // to 1 character per line (600+ px tall card) and pushed `System & Startup` off the
+        // right edge at 1180x740.
         let stage_avail = ui.available_width();
-        if stage_avail >= 610.0 {
+        self.last_settings_card_rects.clear();
+        MIN_TOGGLE_TEXT_W.with(|c| c.set(f32::INFINITY));
+        if stage_avail >= SETTINGS_BENTO_MIN_STAGE_W {
             let gap = 12.0;
-            let col_w = ((stage_avail - gap - 4.0) * 0.5).floor().max(260.0);
+            let col_w = ((stage_avail - gap - 4.0) * 0.5).floor();
+            // Equalize both card heights using last frame's natural content heights.
+            let min_inner_h = self.settings_bento_inner_h;
+            let mut natural_max: f32 = 0.0;
             ui.horizontal_top(|ui| {
                 ui.spacing_mut().item_spacing.x = gap;
-                self.render_settings_updates_card(
-                    ui,
-                    col_w,
-                    &mut dirty,
-                    &mut trigger_update_check,
-                    &mut trigger_update_install,
-                    &mut trigger_apply_staged,
-                );
-                self.render_settings_system_card(ui, col_w, &mut dirty);
+                let (r_upd, n_upd) = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| {
+                            self.render_settings_updates_card(
+                                ui,
+                                col_w,
+                                min_inner_h,
+                                &mut dirty,
+                                &mut trigger_update_check,
+                                &mut trigger_update_install,
+                                &mut trigger_apply_staged,
+                            )
+                        },
+                    )
+                    .inner;
+                let (r_sys, n_sys) = ui
+                    .allocate_ui_with_layout(
+                        Vec2::new(col_w, 0.0),
+                        Layout::top_down(Align::Min),
+                        |ui| self.render_settings_system_card(ui, col_w, min_inner_h, &mut dirty),
+                    )
+                    .inner;
+                natural_max = n_upd.max(n_sys);
+                self.last_settings_card_rects.push(("Updates", r_upd, col_w));
+                self.last_settings_card_rects
+                    .push(("System & Startup", r_sys, col_w));
             });
+            if (natural_max - self.settings_bento_inner_h).abs() > 0.5 {
+                self.settings_bento_inner_h = natural_max;
+                ui.ctx().request_repaint();
+            }
         } else {
-            let full_w = (stage_avail - 4.0).max(260.0);
-            self.render_settings_updates_card(
+            self.settings_bento_inner_h = 0.0;
+            let full_w = (stage_avail - 4.0).max(0.0);
+            let (r_upd, _) = self.render_settings_updates_card(
                 ui,
                 full_w,
+                0.0,
                 &mut dirty,
                 &mut trigger_update_check,
                 &mut trigger_update_install,
                 &mut trigger_apply_staged,
             );
             ui.add_space(12.0);
-            self.render_settings_system_card(ui, full_w, &mut dirty);
+            let (r_sys, _) = self.render_settings_system_card(ui, full_w, 0.0, &mut dirty);
+            self.last_settings_card_rects.push(("Updates", r_upd, full_w));
+            self.last_settings_card_rects
+                .push(("System & Startup", r_sys, full_w));
         }
 
         if trigger_update_check {
@@ -8588,7 +8722,7 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 4.0).max(280.0));
+                ui.set_width((ui.available_width() - 4.0).max(0.0));
                 ui.label(
                     RichText::new("Performance & FPS Cap")
                         .font(font_semibold(15.0))
@@ -8694,6 +8828,8 @@ impl ControlPanelApp {
         if pending_jump == Some(SettingsSection::Performance) {
             perf_frame.response.scroll_to_me(Some(Align::TOP));
         }
+        self.last_settings_card_rects
+            .push(("Performance & FPS Cap", perf_frame.response.rect, stage_avail));
 
         ui.add_space(12.0);
 
@@ -8704,7 +8840,7 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 4.0).max(280.0));
+                ui.set_width((ui.available_width() - 4.0).max(0.0));
                 ui.label(
                     RichText::new("Smart Auto-Pause Rules")
                         .font(font_semibold(15.0))
@@ -8752,18 +8888,144 @@ impl ControlPanelApp {
                 ) {
                     dirty = true;
                 }
+
+                // Per-App Rules (`pause_apps` / `never_pause_apps`) — previously persisted in
+                // config.toml and honored by the daemon, but had no UI to manage them.
+                ui.add_space(14.0);
+                let (line_rect, _) =
+                    ui.allocate_exact_size(Vec2::new(ui.available_width(), 1.0), Sense::hover());
+                ui.painter()
+                    .rect_filled(line_rect, CornerRadius::ZERO, BORDER_SUBTLE);
+                ui.add_space(12.0);
+                ui.label(
+                    RichText::new("Per-App Rules")
+                        .font(font_semibold(13.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(2.0);
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(
+                            "Pause for a visible app, even in a window, or exclude it from automatic pausing. Window titles match any part of the title (at least 3 characters).",
+                        )
+                        .font(FontId::proportional(11.2))
+                        .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+                ui.add_space(8.0);
+                ui.horizontal(|ui| {
+                    ui.selectable_value(&mut self.app_rule_title, false, "Process name");
+                    ui.selectable_value(&mut self.app_rule_title, true, "Window title");
+                });
+                let mut add_rule_to_pause: Option<bool> = None;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    let input_w = (ui.available_width() - 248.0).clamp(150.0, 340.0);
+                    let resp = ui.add_sized([input_w, 28.0],
+                        egui::TextEdit::singleline(&mut self.app_rule_input)
+                            .id_salt("settings_app_rule_input")
+                            .hint_text(if self.app_rule_title { "e.g. Project: Night Sky" } else { "e.g. blender.exe" })
+                            .desired_width(input_w),
+                    ).on_hover_text("Press Enter to add to Always Pause");
+                    if resp.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                        && !self.app_rule_input.trim().is_empty()
+                    {
+                        add_rule_to_pause = Some(true);
+                    }
+                    let has_text = !self.app_rule_input.trim().is_empty();
+                    for (to_pause, lbl, tip) in [
+                        (true, "+ Always Pause", "Pause the wallpaper whenever this app is open"),
+                        (false, "+ Never Pause", "Keep the wallpaper running even when this app is fullscreen"),
+                    ] {
+                        let btn = egui::Button::new(
+                            RichText::new(lbl)
+                                .font(font_semibold(11.4))
+                                .color(if has_text { TEXT_PRIMARY } else { TEXT_MUTED }),
+                        )
+                        .fill(BG_CARD_HOVER)
+                        .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                        .corner_radius(CornerRadius::same(8))
+                        .min_size(Vec2::new(118.0, 28.0));
+                        if ui.add_enabled(has_text, btn).on_hover_text(tip).clicked() {
+                            add_rule_to_pause = Some(to_pause);
+                        }
+                    }
+                });
+                if let Some(to_pause) = add_rule_to_pause {
+                    let rule = if self.app_rule_title {
+                        format!("title:{}", self.app_rule_input.trim())
+                    } else {
+                        self.app_rule_input.clone()
+                    };
+                    match crate::config::normalize_app_rule_name(&rule) {
+                        Some(norm) => {
+                            let cfg = &mut self.local_config;
+                            let (target, other) = if to_pause {
+                                (&mut cfg.pause_apps, &mut cfg.never_pause_apps)
+                            } else {
+                                (&mut cfg.never_pause_apps, &mut cfg.pause_apps)
+                            };
+                            match move_app_rule(target, other, &norm) {
+                                Ok(changed) => {
+                                    dirty |= changed;
+                                    if !changed {
+                                        self.toasts.push(ToastKind::Info, "Rule already listed");
+                                    }
+                                    self.app_rule_input.clear();
+                                }
+                                Err(()) => self.toasts.push(
+                                    ToastKind::Error,
+                                    format!("Rule list is full ({MAX_APP_RULES} apps)"),
+                                ),
+                            }
+                        }
+                        None => {
+                            self.toasts.push(
+                                ToastKind::Error,
+                                if self.app_rule_title { "Enter 3 to 120 characters from the window title" } else { "Enter a valid process name such as blender.exe" },
+                            );
+                        }
+                    }
+                }
+                ui.add_space(8.0);
+                if let Some(idx) = app_rule_chip_row(
+                    ui,
+                    "pause_app_chip",
+                    "Always pause:",
+                    &self.local_config.pause_apps,
+                    ACCENT_ROSE,
+                ) && idx < self.local_config.pause_apps.len()
+                {
+                    self.local_config.pause_apps.remove(idx);
+                    dirty = true;
+                }
+                ui.add_space(4.0);
+                if let Some(idx) = app_rule_chip_row(
+                    ui,
+                    "never_pause_app_chip",
+                    "Never pause:",
+                    &self.local_config.never_pause_apps,
+                    ACCENT_EMERALD,
+                ) && idx < self.local_config.never_pause_apps.len()
+                {
+                    self.local_config.never_pause_apps.remove(idx);
+                    dirty = true;
+                }
             });
+        self.last_settings_card_rects
+            .push(("Smart Auto-Pause Rules", pause_frame.response.rect, stage_avail));
 
         ui.add_space(12.0);
 
         // Card 3: Auto-Cycle Playlist (rotates Favorites or My Wallpapers while respecting Auto-Pause)
-        Frame::new()
+        let playlist_frame = Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 4.0).max(280.0));
+                ui.set_width((ui.available_width() - 4.0).max(0.0));
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Auto-Cycle Playlist")
@@ -8850,6 +9112,8 @@ impl ControlPanelApp {
                     }
                 });
             });
+        self.last_settings_card_rects
+            .push(("Auto-Cycle Playlist", playlist_frame.response.rect, stage_avail));
         if pending_jump == Some(SettingsSection::PauseRules) {
             pause_frame.response.scroll_to_me(Some(Align::TOP));
         }
@@ -8863,7 +9127,7 @@ impl ControlPanelApp {
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
             .inner_margin(Margin::same(18))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 4.0).max(280.0));
+                ui.set_width((ui.available_width() - 4.0).max(0.0));
                 let (vid_count, vid_bytes) = self.folder_stats;
                 let stats_text = format!(
                     "{vid_count} {} · {} used",
@@ -9162,7 +9426,10 @@ impl ControlPanelApp {
         if pending_jump == Some(SettingsSection::DownloadsStorage) {
             storage_frame.response.scroll_to_me(Some(Align::TOP));
         }
+        self.last_settings_card_rects
+            .push(("Wallpaper Storage Folder", storage_frame.response.rect, stage_avail));
 
+        self.last_min_toggle_text_w = MIN_TOGGLE_TEXT_W.with(|c| c.get());
         if dirty {
             self.push_config_async();
         }
@@ -9801,6 +10068,24 @@ impl ControlPanelApp {
 
         if let Ok(mut st) = self.smoke_state.lock() {
             st.stress_checks.push(summary);
+            if target_view == ActiveView::Settings {
+                if self.last_min_toggle_text_w < STRESS_MIN_TOGGLE_TEXT_W {
+                    st.stress_failures.push(format!(
+                        "{size_lbl}: narrow toggle text ({:.1}px)",
+                        self.last_min_toggle_text_w
+                    ));
+                }
+                for (name, rect, width) in &self.last_settings_card_rects {
+                    let top_card = matches!(*name, "Updates" | "System & Startup");
+                    if rect.width() > width + 1.0
+                        || rect.right() > self.last_stage_viewport_right + 1.0
+                        || (top_card && rect.height() > STRESS_MAX_TOP_CARD_H)
+                    {
+                        st.stress_failures
+                            .push(format!("{size_lbl}/{name} outside bounds: {rect:?}"));
+                    }
+                }
+            }
             if !size_ok {
                 st.stress_failures.push(format!(
                     "{size_lbl}/{tab_lbl}: window size not applied (center stage {center_w:.0}px)"
@@ -9977,6 +10262,7 @@ impl eframe::App for ControlPanelApp {
                 &mut self.confirm_delete_id,
                 &mut self.discover_confirm_delete_id,
             );
+            self.inspector_confirm_delete_id = None;
             self.last_seen_view = self.view;
         }
 
@@ -10195,6 +10481,9 @@ impl eframe::App for ControlPanelApp {
                     self.error_banner = None;
                 }
 
+                if self.view == ActiveView::Settings {
+                    self.render_settings_header(ui);
+                }
                 let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(self.view)
                     .auto_shrink([false, false])
@@ -10203,7 +10492,17 @@ impl eframe::App for ControlPanelApp {
                             ActiveView::Library => self.render_library_stage(ui),
                             ActiveView::Discover => self.render_discover_stage(ui),
                             ActiveView::AddWallpaper => self.render_add_wallpaper_stage(ui),
-                            ActiveView::Settings => self.render_settings_stage(ui),
+                            ActiveView::Settings => {
+                                let width = ui.available_width();
+                                ui.allocate_ui_with_layout(
+                                    Vec2::new(width, 0.0),
+                                    Layout::top_down(Align::Min),
+                                    |ui| {
+                                        ui.set_width(width);
+                                        self.render_settings_stage(ui);
+                                    },
+                                );
+                            }
                         }
                         ui.min_rect().right()
                     });
@@ -11265,7 +11564,7 @@ fn animated_toggle_row(
     let id = ui.scope_id().with(id_salt);
     let anim = ui.ctx().animate_bool_with_time(id, *value, 0.15);
 
-    ui.horizontal(|ui| {
+    ui.horizontal_top(|ui| {
         let switch_size = Vec2::new(40.0, 22.0);
         let (rect, resp) = ui.allocate_exact_size(switch_size, Sense::click());
         if resp.hovered() {
@@ -11298,33 +11597,123 @@ fn animated_toggle_row(
         ui.painter()
             .circle_filled(pos2(knob_x, rect.center().y), radius, knob_col);
 
-        ui.add_space(6.0);
-        ui.vertical(|ui| {
-            let lbl_resp = ui.add(
-                egui::Label::new(
-                    RichText::new(title)
-                        .font(FontId::proportional(13.0))
-                        .strong()
-                        .color(TEXT_PRIMARY),
-                )
-                .sense(Sense::click()),
-            );
-            if lbl_resp.hovered() {
-                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-            }
-            if lbl_resp.clicked() {
-                *value = !*value;
-                changed = true;
-            }
-            ui.label(
-                RichText::new(subtitle)
-                    .font(FontId::proportional(11.2))
-                    .color(TEXT_MUTED),
-            );
-        });
+        ui.add_space(8.0);
+        // Explicit width-constrained text column. An unconstrained `ui.vertical` inside
+        // `ui.horizontal` gets whatever sliver of width is left on the row, which collapsed
+        // `Auto-Update` to 1 character per line. Reserve the full remaining row width instead
+        // so the title + description always wrap naturally across the card.
+        let avail_text_w = ui.available_width();
+        MIN_TOGGLE_TEXT_W.with(|c| c.set(c.get().min(avail_text_w)));
+        let text_w = avail_text_w.max(TOGGLE_TEXT_MIN_W);
+        ui.allocate_ui_with_layout(
+            Vec2::new(text_w, 0.0),
+            Layout::top_down(Align::Min),
+            |ui| {
+                ui.set_width(text_w);
+                ui.spacing_mut().item_spacing.y = 2.0;
+                let lbl_resp = ui.add(
+                    egui::Label::new(
+                        RichText::new(title)
+                            .font(FontId::proportional(13.0))
+                            .strong()
+                            .color(TEXT_PRIMARY),
+                    )
+                    .wrap()
+                    .sense(Sense::click()),
+                );
+                if lbl_resp.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if lbl_resp.clicked() {
+                    *value = !*value;
+                    changed = true;
+                }
+                ui.add(
+                    egui::Label::new(
+                        RichText::new(subtitle)
+                            .font(FontId::proportional(11.2))
+                            .color(TEXT_MUTED),
+                    )
+                    .wrap(),
+                );
+            },
+        );
     });
 
     changed
+}
+
+// Check capacity before removing the previous rule. A failed move must be a no-op.
+fn move_app_rule(
+    target: &mut Vec<String>,
+    other: &mut Vec<String>,
+    name: &str,
+) -> Result<bool, ()> {
+    let insert = !target.iter().any(|entry| entry == name);
+    if insert {
+        if target.len() >= MAX_APP_RULES {
+            return Err(());
+        }
+        target.push(name.to_owned());
+    }
+    let old_len = other.len();
+    other.retain(|entry| entry != name);
+    Ok(insert || other.len() != old_len)
+}
+
+fn app_rule_chip_row(
+    ui: &mut egui::Ui,
+    id_salt: &str,
+    label: &str,
+    items: &[String],
+    accent: Color32,
+) -> Option<usize> {
+    let mut remove = None;
+    let max_w = ui.available_width().min(270.0);
+    ui.horizontal_wrapped(|ui| {
+        ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+        ui.label(RichText::new(label).color(TEXT_MUTED).size(12.0));
+        if items.is_empty() {
+            ui.label(RichText::new("None").size(11.4).color(TEXT_MUTED));
+        }
+        for (i, name) in items.iter().enumerate() {
+            let display = name
+                .strip_prefix("title:")
+                .map_or_else(|| name.clone(), |t| format!("Title • {t}"));
+            let font = font_tabular(11.0);
+            let galley = ui.painter().layout_no_wrap(display, font, accent);
+            let size = Vec2::new((galley.size().x + 34.0).min(max_w), 24.0);
+            let (rect, _) = ui.allocate_exact_size(size, Sense::hover());
+            let resp = ui.interact(rect, ui.scope_id().with((id_salt, i)), Sense::click());
+            ui.painter().rect_filled(
+                rect,
+                10,
+                accent.gamma_multiply(if resp.hovered() { 0.21 } else { 0.1 }),
+            );
+            let mut clip = rect;
+            clip.max.x -= 24.0;
+            ui.painter().with_clip_rect(clip).galley(
+                pos2(rect.left() + 8.0, rect.center().y - galley.size().y * 0.5),
+                galley,
+                accent,
+            );
+            ui.painter().text(
+                pos2(rect.right() - 12.0, rect.center().y),
+                egui::Align2::CENTER_CENTER,
+                "×",
+                FontId::proportional(15.0),
+                accent,
+            );
+            if resp
+                .on_hover_cursor(CursorIcon::PointingHand)
+                .on_hover_text(format!("Remove {name}"))
+                .clicked()
+            {
+                remove = Some(i);
+            }
+        }
+    });
+    remove
 }
 
 fn responsive_grid_columns(avail_width: f32) -> usize {
@@ -11974,10 +12363,7 @@ fn draw_studio_video_card(
                     .font(font_semibold(if compact_ov { 11.2 } else { 12.2 }))
                     .color(TEXT_PRIMARY),
                 );
-                let del_meta = format_delete_confirm_context(
-                    cw,
-                    if is_active { Some("active display") } else { None },
-                );
+                let del_meta = card_delete_context(cw, is_active);
                 overlay_ui.add(
                     egui::Label::new(
                         RichText::new(del_meta)
@@ -12544,10 +12930,7 @@ fn draw_discover_card(
                         .color(TEXT_PRIMARY),
                 );
                 if let Some(cw) = installed {
-                    let del_meta = format_delete_confirm_context(
-                        cw,
-                        if is_active { Some("active display") } else { None },
-                    );
+                    let del_meta = card_delete_context(cw, is_active);
                     overlay_ui.add(
                         egui::Label::new(
                             RichText::new(del_meta)
@@ -13258,5 +13641,24 @@ mod tests {
         let idle_ctx = format_delete_confirm_context(&cw, None);
         assert!(idle_ctx.contains("541.9 MB"));
         assert!(idle_ctx.contains("Recycle Bin"));
+    }
+}
+
+#[cfg(test)]
+mod rule_editor_tests {
+    use super::*;
+
+    #[test]
+    fn rule_moves_are_atomic_and_idempotent() {
+        let name = "paint.exe";
+        let mut a = vec![name.to_owned()];
+        let mut b = vec![String::new(); MAX_APP_RULES];
+        assert!(move_app_rule(&mut b, &mut a, name).is_err());
+        assert_eq!(a, [name]);
+        b.clear();
+        assert_eq!(move_app_rule(&mut b, &mut a, name), Ok(true));
+        assert!(a.is_empty());
+        assert_eq!(move_app_rule(&mut b, &mut a, name), Ok(false));
+        assert_eq!(b, [name]);
     }
 }

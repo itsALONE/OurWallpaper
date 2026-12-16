@@ -1025,6 +1025,10 @@ pub fn run_daemon() -> Result<()> {
                 }
                 IpcRequest::UpdateConfig { config: new_cfg } => {
                     let new_cfg = *new_cfg;
+                    let rules_changed = config.pause_mode != new_cfg.pause_mode
+                        || config.pause_on_battery != new_cfg.pause_on_battery
+                        || config.pause_apps != new_cfg.pause_apps
+                        || config.never_pause_apps != new_cfg.never_pause_apps;
                     let prev_layout = config.monitor_layout;
                     let layout_changed = new_cfg.monitor_layout != config.monitor_layout;
                     let old_dir = config.resolved_wallpapers_dir();
@@ -1091,10 +1095,11 @@ pub fn run_daemon() -> Result<()> {
                             &pause_reason,
                         );
                     }
-                    activity.invalidate();
-                    if let Err(err) = config.save() {
-                        log::warn!("Failed to save config.toml: {err}");
+                    // Tuning and favorite changes must not reset the pause debounce timer.
+                    if rules_changed || layout_changed {
+                        activity.invalidate();
                     }
+                    let mut layout_error = None;
                     if layout_changed {
                         let candidate_host = discover_desktop_host().unwrap_or(host);
                         match Renderer::new(&candidate_host, &config) {
@@ -1102,30 +1107,38 @@ pub fn run_daemon() -> Result<()> {
                                 host = candidate_host;
                                 video_slots.clear();
                                 renderer = new_renderer;
-                                pause_sm.clear_manual_pause();
-                                effective_paused = false;
-                                effective_can_release_vram = false;
-                                pause_reason.clear();
-                                if let Some(ref t) = tray {
-                                    t.set_paused_label(false);
-                                    t.set_status_tooltip(
-                                        &active_wallpaper_display_name(&config),
-                                        false,
-                                        "",
-                                    );
+                                last_paused_monitors.clear();
+                                sync_video_decoders(
+                                    &renderer,
+                                    &mut video_slots,
+                                    &config,
+                                    effective_paused,
+                                );
+                                if effective_paused {
+                                    if effective_can_release_vram {
+                                        renderer.release_vram_for_pause();
+                                    } else {
+                                        let _ = renderer.render_frame(&config, &HashSet::new());
+                                        renderer.pause_visible_freeze();
+                                    }
                                 }
-                                sync_video_decoders(&renderer, &mut video_slots, &config, false);
                                 last_error = None;
-                                IpcResponse::Ok
                             }
                             Err(err) => {
                                 config.monitor_layout = prev_layout;
-                                let _ = config.save();
-                                let msg = format!("Failed to rebuild monitor layout: {err}");
-                                last_error = Some(msg.clone());
-                                IpcResponse::Error { message: msg }
+                                layout_error =
+                                    Some(format!("Failed to rebuild monitor layout: {err}"));
                             }
                         }
+                    }
+                    // Persist the final layout only once, after a successful rebuild or rollback.
+                    if let Err(err) = config.save() {
+                        let message = format!("Failed to save settings: {err:#}");
+                        log::warn!("{message}");
+                        IpcResponse::Error { message }
+                    } else if let Some(message) = layout_error {
+                        last_error = Some(message.clone());
+                        IpcResponse::Error { message }
                     } else {
                         IpcResponse::Ok
                     }
@@ -1667,12 +1680,22 @@ pub fn run_daemon() -> Result<()> {
                 fps_frames = 0;
                 fps_window_start = Instant::now();
             }
-        } else {
+        } else if pause_reason != next_reason {
             pause_reason = next_reason;
+            if let Some(ref t) = tray {
+                t.set_status_tooltip(
+                    &active_wallpaper_display_name(&config),
+                    effective_paused,
+                    &pause_reason,
+                );
+            }
         }
 
         // When user explicitly overrides auto-pause via manual Resume, clear per-monitor occlusion mask too.
-        let active_paused_mons: HashSet<String> = if pause_sm.is_auto_suppressed() {
+        let active_paused_mons: HashSet<String> = if pause_sm.is_auto_suppressed()
+            || (config.monitor_layout == crate::config::MonitorLayout::SpanAll
+                && !span_fully_covered(&renderer.monitors, &decision.paused_monitors))
+        {
             HashSet::new()
         } else {
             decision.paused_monitors.clone()
@@ -1975,6 +1998,15 @@ fn reupload_cached_video_frames(
     }
 }
 
+// A spanned desktop is one shared surface. Releasing it for one covered
+// display would also blank or freeze every visible part of the canvas.
+fn span_fully_covered(
+    monitors: &[crate::platform::win32_desktop::MonitorDesc],
+    covered: &HashSet<String>,
+) -> bool {
+    !monitors.is_empty() && monitors.iter().all(|m| covered.contains(&m.device_name))
+}
+
 fn sync_video_decoders(
     renderer: &Renderer,
     video_slots: &mut HashMap<String, VideoSlot>,
@@ -2138,6 +2170,26 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn spanned_surface_requires_all_current_displays_to_be_occluded() {
+        let monitors: Vec<_> = (0..2)
+            .map(|index| crate::platform::win32_desktop::MonitorDesc {
+                index,
+                device_name: format!("display{index}"),
+                is_primary: index == 0,
+                width: 1920,
+                height: 1080,
+                x: 1920 * index as i32,
+                y: 0,
+            })
+            .collect();
+        let mut covered = HashSet::from(["display0".to_owned(), "disconnected".to_owned()]);
+        assert!(!span_fully_covered(&monitors, &covered));
+        covered.insert("display1".into());
+        assert!(span_fully_covered(&monitors, &covered));
+        assert!(!span_fully_covered(&[], &covered));
     }
 
     #[test]

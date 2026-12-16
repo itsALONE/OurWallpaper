@@ -421,6 +421,11 @@ pub fn parse_content_range_total(header_val: &str) -> Option<u64> {
     total_str.parse::<u64>().ok().filter(|&n| n > 0)
 }
 
+fn range_matches(header: &str, start: u64, end: u64, total: u64) -> bool {
+    let Some((unit, range)) = header.trim().split_once(' ') else { return false };
+    unit.eq_ignore_ascii_case("bytes") && range.trim() == format!("{start}-{end}/{total}")
+}
+
 /// Probe remote URL for total byte size and HTTP `Range` support.
 /// Uses `HEAD` first, then a tiny 1-byte `GET Range: bytes=0-0` fallback so servers/CDNs
 /// (including YouTube `googlevideo.com`) that reject `HEAD` or omit `Accept-Ranges` are still accelerated.
@@ -565,7 +570,11 @@ where
         }
     }
 
-    download_single_stream(opts, total_bytes, limiter, cancel, on_update)
+    let result = download_single_stream(opts, total_bytes, limiter, cancel, on_update);
+    if result.is_err() {
+        let _ = std::fs::remove_file(opts.dest_part);
+    }
+    result
 }
 
 fn download_parallel_work_stealing<F>(
@@ -673,6 +682,14 @@ where
                             bail!("Server ignored Range header (HTTP {})", resp.status().as_u16());
                         }
 
+                        let valid_range = resp
+                            .headers()
+                            .get("content-range")
+                            .and_then(|value| value.to_str().ok())
+                            .is_some_and(|value| range_matches(value, range_start, range_end, total_bytes));
+                        if !valid_range {
+                            bail!("Mismatched Content-Range, retrying as a single stream");
+                        }
                         f.seek(SeekFrom::Start(range_start))?;
                         let mut reader = resp.body_mut().as_reader();
                         let mut written = 0u64;
@@ -825,13 +842,13 @@ where
             anyhow::anyhow!("{}", crate::engine::discover::friendly_network_error(&err))
         })?;
 
-    let stream_total = resp
+    let declared_length = resp
         .headers()
         .get("content-length")
         .and_then(|v| v.to_str().ok())
         .and_then(|s| s.parse::<u64>().ok())
-        .filter(|&n| n > 0)
-        .unwrap_or(fallback_total);
+        .filter(|&n| n > 0);
+    let stream_total = declared_length.unwrap_or(fallback_total);
 
     if let Some(limit_bytes) = opts.max_bytes
         && stream_total > limit_bytes
@@ -902,6 +919,11 @@ where
     out.flush()?;
     drop(out);
 
+    if let Some(expected) = declared_length
+        && downloaded != expected
+    {
+        bail!("Incomplete stream ({downloaded}/{expected} bytes)");
+    }
     if downloaded < 16 * 1024 {
         let _ = std::fs::remove_file(opts.dest_part);
         bail!("Downloaded file was too small ({downloaded} bytes)");
@@ -995,6 +1017,14 @@ mod tests {
             "Cancel took too long: {:?}",
             t1.elapsed()
         );
+    }
+
+    #[test]
+    fn ranges_must_match_requested_chunk_and_total() {
+        assert!(range_matches("bytes 1024-2047/4096", 1024, 2047, 4096));
+        assert!(!range_matches("bytes 0-1023/4096", 1024, 2047, 4096));
+        assert!(!range_matches("bytes 1024-2047/8192", 1024, 2047, 4096));
+        assert!(!range_matches("bytes */4096", 1024, 2047, 4096));
     }
 
     #[test]

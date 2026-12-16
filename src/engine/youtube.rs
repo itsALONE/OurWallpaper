@@ -2819,10 +2819,12 @@ where
             });
         }
 
+        // Limit fallback file discovery, cancellation and decode cleanup to this attempt.
+        let staging = new_download_folder(out_dir)?;
         let dl_res = execute_single_download(
             &engine_path,
             &url,
-            out_dir,
+            &staging.0,
             format_sel,
             suffix.as_deref(),
             max_download_size_mb,
@@ -2856,7 +2858,7 @@ where
                         execute_single_download(
                             &engine_path,
                             &url,
-                            out_dir,
+                            &staging.0,
                             format_sel,
                             suffix.as_deref(),
                             max_download_size_mb,
@@ -2906,7 +2908,7 @@ where
                 on_update(DownloadUpdate::Status("Applying wallpaper...".to_string()));
                 on_update(DownloadUpdate::Completed(DownloadedVideo {
                     title: final_name,
-                    path,
+                    path: publish_video(&path, out_dir)?,
                     quality_label: specs.formatted_badge(),
                     source_label: source_label.clone(),
                     kind: CustomWallpaperKind::YouTubeVideo,
@@ -2943,7 +2945,7 @@ where
                             on_update(DownloadUpdate::Status("Applying wallpaper...".to_string()));
                             on_update(DownloadUpdate::Completed(DownloadedVideo {
                                 title: final_name,
-                                path,
+                                path: publish_video(&path, out_dir)?,
                                 quality_label: specs.formatted_badge(),
                                 source_label: source_label.clone(),
                                 kind: CustomWallpaperKind::YouTubeVideo,
@@ -2977,6 +2979,50 @@ where
                 .to_string()
         })
     )
+}
+
+fn new_download_folder(parent: &Path) -> Result<TempDirGuard> {
+    loop {
+        let seq = BACKEND_PART_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = parent.join(format!(".ourwallpaper-{}-{seq}", std::process::id()));
+        match std::fs::create_dir(&path) {
+            Ok(()) => return Ok(TempDirGuard(path)),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err).context("creating download staging folder"),
+        }
+    }
+}
+
+// Reserve a destination before renaming so simultaneous imports of the same
+// video cannot overwrite one another. Both paths are on the library volume.
+fn publish_video(path: &Path, library: &Path) -> Result<PathBuf> {
+    let stem = path
+        .file_stem()
+        .context("missing video filename")?
+        .to_string_lossy();
+    let ext = path
+        .extension()
+        .context("missing video extension")?
+        .to_string_lossy();
+    for n in 0..10_000 {
+        let name = if n == 0 {
+            format!("{stem}.{ext}")
+        } else {
+            format!("{stem} ({n}).{ext}")
+        };
+        let dest = library.join(name);
+        match std::fs::File::create_new(&dest) {
+            Ok(file) => drop(file),
+            Err(err) if err.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err).context("reserving library filename"),
+        }
+        if let Err(err) = std::fs::rename(path, &dest) {
+            let _ = std::fs::remove_file(&dest);
+            return Err(err).context("moving verified video into library");
+        }
+        return Ok(dest);
+    }
+    bail!("No unused filename available for {stem}")
 }
 
 struct TempDirGuard(PathBuf);
@@ -5036,6 +5082,24 @@ mod tests {
                 .format_id,
             "401"
         );
+    }
+
+    #[test]
+    fn parallel_downloads_cannot_clean_or_replace_each_other() {
+        let library = new_download_folder(&std::env::temp_dir()).unwrap();
+        let first = new_download_folder(&library.0).unwrap();
+        let second = new_download_folder(&library.0).unwrap();
+        let pending = second.0.join("video.mp4.part");
+        std::fs::write(&pending, b"pending").unwrap();
+        cleanup_partial_downloads(&first.0, SystemTime::now());
+        assert!(pending.exists());
+        let original = library.0.join("video.mp4");
+        let incoming = first.0.join("video.mp4");
+        std::fs::write(&original, b"old").unwrap();
+        std::fs::write(&incoming, b"new").unwrap();
+        let saved = publish_video(&incoming, &library.0).unwrap();
+        assert_eq!(std::fs::read(original).unwrap(), b"old");
+        assert_eq!(std::fs::read(saved).unwrap(), b"new");
     }
 
     #[test]
