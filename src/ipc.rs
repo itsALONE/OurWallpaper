@@ -39,6 +39,9 @@ pub struct DaemonTelemetry {
     pub vram_mode: String,
     pub attach_mode: DesktopAttachMode,
     pub monitors: Vec<MonitorDesc>,
+    /// Per-monitor device names (e.g. `\\.\DISPLAY1`) currently occluded/paused by an app or game.
+    #[serde(default)]
+    pub paused_monitors: Vec<String>,
     #[serde(default)]
     pub video_frames_rendered: u64,
     #[serde(default)]
@@ -155,12 +158,42 @@ pub fn read_running_endpoint() -> Option<IpcEndpoint> {
 }
 
 fn generate_token() -> String {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+
+    let mut bytes = [0u8; 32];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        let mut hex = String::with_capacity(64);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut hex, "{b:02x}");
+        }
+        return hex;
+    }
+
+    // Defensive fallback if BCryptGenRandom ever fails on an unusual host.
     let nanos = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
     let pid = std::process::id();
-    format!("{:016x}-{:08x}", nanos, pid)
+    format!("{:032x}{:08x}", nanos, pid)
 }
 
 /// Start the daemon's local TCP IPC server on `127.0.0.1:0` and write discovery metadata to `%APPDATA%\OurWallpaper\ipc.json`.
@@ -205,11 +238,20 @@ impl IpcServer {
     }
 }
 
+struct ActiveConnGuard(Arc<AtomicUsize>);
+
+impl Drop for ActiveConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
+
 fn spawn_ipc_listener(
     listener: TcpListener,
     token: String,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(Receiver<InboundIpcCommand>, std::thread::JoinHandle<()>)> {
+    let _ = listener.set_nonblocking(true);
     let (tx, rx) = mpsc::channel::<InboundIpcCommand>();
     let token = Arc::new(token);
     let active = Arc::new(AtomicUsize::new(0));
@@ -219,35 +261,43 @@ fn spawn_ipc_listener(
         .spawn(move || {
             // Each connection is served on its own short-lived thread so a stalled, half-open,
             // or deliberately slow client can never head-of-line block the UI / tray / CLI.
-            for incoming in listener.incoming() {
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                let Ok(stream) = incoming else {
-                    if stop.load(Ordering::Acquire) {
-                        break;
+            // Non-blocking accept with short poll guarantees `IpcServer::drop` NEVER deadlocks!
+            while !stop.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_IPC_CONNECTIONS {
+                            active.fetch_sub(1, Ordering::AcqRel);
+                            let _ = std::thread::Builder::new()
+                                .name("ourwallpaper-ipc-busy".to_string())
+                                .spawn(move || reject_busy(stream));
+                            continue;
+                        }
+                        let tx_c = tx.clone();
+                        let token_c = Arc::clone(&token);
+                        let guard = ActiveConnGuard(Arc::clone(&active));
+                        let spawned = std::thread::Builder::new()
+                            .name("ourwallpaper-ipc-conn".to_string())
+                            .spawn(move || {
+                                let _conn_guard = guard;
+                                handle_ipc_connection(stream, &token_c, &tx_c);
+                            });
+                        if spawned.is_err() {
+                            // `_conn_guard` was not moved into a running thread, already dropped on Err.
+                        }
                     }
-                    continue;
-                };
-                if stop.load(Ordering::Acquire) {
-                    break;
-                }
-                if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_IPC_CONNECTIONS {
-                    active.fetch_sub(1, Ordering::AcqRel);
-                    reject_busy(stream);
-                    continue;
-                }
-                let tx_c = tx.clone();
-                let token_c = Arc::clone(&token);
-                let active_c = Arc::clone(&active);
-                let spawned = std::thread::Builder::new()
-                    .name("ourwallpaper-ipc-conn".to_string())
-                    .spawn(move || {
-                        handle_ipc_connection(stream, &token_c, &tx_c);
-                        active_c.fetch_sub(1, Ordering::AcqRel);
-                    });
-                if spawned.is_err() {
-                    active.fetch_sub(1, Ordering::AcqRel);
+                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(12));
+                    }
+                    Err(_) => {
+                        if stop.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(25));
+                    }
                 }
             }
         })
@@ -265,6 +315,7 @@ fn reject_busy(mut stream: TcpStream) {
     }) {
         let _ = stream.write_all(encoded.as_bytes());
         let _ = stream.write_all(b"\n");
+        let _ = stream.flush();
     }
 }
 
@@ -303,6 +354,12 @@ fn handle_ipc_connection(
         Ok(line) if line.trim().is_empty() => return,
         Ok(line) => match serde_json::from_str::<Envelope>(line) {
             Ok(env) if constant_time_eq(env.token.as_bytes(), token.as_bytes()) => {
+                let reply_timeout = match &env.request {
+                    IpcRequest::RemoveCustomWallpaper { .. } | IpcRequest::SyncStaticFrame { .. } => {
+                        Duration::from_secs(25)
+                    }
+                    _ => Duration::from_secs(8),
+                };
                 let (reply_tx, reply_rx) = mpsc::channel();
                 if tx
                     .send(InboundIpcCommand {
@@ -314,7 +371,7 @@ fn handle_ipc_connection(
                     return;
                 }
                 reply_rx
-                    .recv_timeout(Duration::from_secs(7))
+                    .recv_timeout(reply_timeout)
                     .unwrap_or_else(|_| IpcResponse::Error {
                         message: "Daemon timed out handling IPC request".to_string(),
                     })
@@ -363,8 +420,16 @@ impl Drop for IpcServer {
     }
 }
 
-/// Send a synchronous request from the `--ui` client (or second exe launch) to the running daemon.
+/// Send a synchronous request from a background client worker to the running daemon.
 pub fn send_request(request: IpcRequest) -> Result<IpcResponse> {
+    send_request_with_timeout(request, Duration::from_secs(8))
+}
+
+/// Send a synchronous IPC request with a custom read timeout (used for heavy Recycle Bin deletes).
+pub fn send_request_with_timeout(
+    request: IpcRequest,
+    read_timeout: Duration,
+) -> Result<IpcResponse> {
     let path = endpoint_file_path();
     let raw = std::fs::read_to_string(&path)
         .with_context(|| format!("OurWallpaper daemon is not reachable ({})", path.display()))?;
@@ -374,7 +439,7 @@ pub fn send_request(request: IpcRequest) -> Result<IpcResponse> {
     let addr: SocketAddr = format!("127.0.0.1:{}", endpoint.port).parse()?;
     let mut stream = TcpStream::connect_timeout(&addr, Duration::from_millis(800))
         .context("Failed to connect to OurWallpaper daemon IPC port")?;
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(8)));
+    let _ = stream.set_read_timeout(Some(read_timeout));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
     let env = Envelope {
@@ -466,5 +531,16 @@ mod tests {
         assert!(constant_time_eq(b"abc", b"abc"));
         assert!(!constant_time_eq(b"abc", b"abd"));
         assert!(!constant_time_eq(b"abc", b"abcd"));
+    }
+
+    #[test]
+    fn generate_token_uses_bcrypt_entropy_and_produces_unique_64_hex() {
+        let t1 = generate_token();
+        let t2 = generate_token();
+        assert_eq!(t1.len(), 64);
+        assert_eq!(t2.len(), 64);
+        assert!(t1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(t2.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(t1, t2, "Consecutive BCryptGenRandom tokens must differ");
     }
 }

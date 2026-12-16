@@ -1234,53 +1234,78 @@ pub fn paint_dnd_overlay(ctx: &egui::Context, hovered_count: usize) {
 // 8. HOVER PREVIEW PULSE BADGE, FUZZY COMMAND SCORING & SHORTCUT GUARDS
 // =============================================================================
 
-/// Subtle corner `PREVIEW` pulse pill painted while a live hover motion preview is loading/playing.
-/// `left_offset` shifts the pill smoothly right when an `ACTIVE` or `INSTALLED` badge occupies top-left.
-pub fn paint_preview_pulse_badge(
+/// Subtle 6px breathing cyan/emerald indicator dot rendered cleanly beside a card's title
+/// while a live hover motion preview is loading or playing (eliminates stacked top-left pills).
+pub fn paint_preview_breathing_dot(
     painter: &egui::Painter,
-    card_rect: Rect,
-    left_offset: f32,
+    center: Pos2,
     playing: bool,
     time_secs: f64,
 ) {
     let pulse = ((time_secs * 4.2).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
-    let label = if playing { "PREVIEW" } else { "LOADING" };
-    let pill_rect = Rect::from_min_size(
-        pos2(card_rect.left() + 8.0 + left_offset, card_rect.top() + 8.0),
-        Vec2::new(66.0, 19.0),
-    );
-    painter.rect_filled(
-        pill_rect,
-        CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(8, 14, 26, 224),
-    );
-    painter.rect_stroke(
-        pill_rect,
-        CornerRadius::same(5),
-        Stroke::new(
-            0.9,
-            Color32::from_rgba_unmultiplied(
-                STUDIO_CYAN.r(),
-                STUDIO_CYAN.g(),
-                STUDIO_CYAN.b(),
-                (110.0 + pulse * 115.0) as u8,
-            ),
-        ),
-        StrokeKind::Inside,
-    );
-    let dot_col = if playing { STUDIO_EMERALD } else { STUDIO_CYAN };
+    let base = if playing { STUDIO_CYAN } else { Color32::from_rgb(129, 140, 248) };
+    let halo_alpha = (38.0 + pulse * 58.0) as u8;
     painter.circle_filled(
-        pos2(pill_rect.left() + 8.5, pill_rect.center().y),
-        2.6 + pulse * 0.6,
-        dot_col,
+        center,
+        4.8 + pulse * 1.4,
+        Color32::from_rgba_unmultiplied(base.r(), base.g(), base.b(), halo_alpha),
     );
-    painter.text(
-        pos2(pill_rect.left() + 16.0, pill_rect.center().y),
-        Align2::LEFT_CENTER,
-        label,
-        font_semibold(8.4),
-        STUDIO_TEXT_PRIMARY,
+    painter.circle_filled(center, 3.0, base);
+}
+
+/// Draw a sleek dashed rounded border around a drop-zone rectangle (used in `Add Wallpaper` P2 footer).
+pub fn paint_dashed_rounded_rect(
+    painter: &egui::Painter,
+    rect: Rect,
+    radius: f32,
+    stroke: Stroke,
+    dash_len: f32,
+    gap_len: f32,
+) {
+    let r = radius.min(rect.width() * 0.5).min(rect.height() * 0.5);
+    let step = (dash_len + gap_len).max(2.0);
+    let draw_edge = |p0: Pos2, p1: Pos2| {
+        let delta = p1 - p0;
+        let len = delta.length();
+        if len < 1.0 {
+            return;
+        }
+        let dir = delta / len;
+        let mut t = 0.0f32;
+        while t < len {
+            let end = (t + dash_len).min(len);
+            painter.line_segment([p0 + dir * t, p0 + dir * end], stroke);
+            t += step;
+        }
+    };
+    draw_edge(
+        pos2(rect.left() + r, rect.top()),
+        pos2(rect.right() - r, rect.top()),
     );
+    draw_edge(
+        pos2(rect.left() + r, rect.bottom()),
+        pos2(rect.right() - r, rect.bottom()),
+    );
+    draw_edge(
+        pos2(rect.left(), rect.top() + r),
+        pos2(rect.left(), rect.bottom() - r),
+    );
+    draw_edge(
+        pos2(rect.right(), rect.top() + r),
+        pos2(rect.right(), rect.bottom() - r),
+    );
+    // Subtle corner ticks
+    for (cx, cy, a0, a1) in [
+        (rect.left() + r, rect.top() + r, std::f32::consts::PI, 1.5 * std::f32::consts::PI),
+        (rect.right() - r, rect.top() + r, 1.5 * std::f32::consts::PI, 2.0 * std::f32::consts::PI),
+        (rect.right() - r, rect.bottom() - r, 0.0, 0.5 * std::f32::consts::PI),
+        (rect.left() + r, rect.bottom() - r, 0.5 * std::f32::consts::PI, std::f32::consts::PI),
+    ] {
+        let mid_a = (a0 + a1) * 0.5;
+        let p_a = pos2(cx + (mid_a - 0.32).cos() * r, cy + (mid_a - 0.32).sin() * r);
+        let p_b = pos2(cx + (mid_a + 0.32).cos() * r, cy + (mid_a + 0.32).sin() * r);
+        painter.line_segment([p_a, p_b], stroke);
+    }
 }
 
 /// Unicode-safe fuzzy matcher for the `Ctrl+K` Command Palette.

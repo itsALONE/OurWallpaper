@@ -13,8 +13,10 @@ use crate::platform::win32_desktop::{
     cursor_position, enumerate_monitors, monitor_topology_signature, virtual_desktop_rect,
 };
 use anyhow::{Context, Result, bail};
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 use wgpu::util::DeviceExt;
 
@@ -39,16 +41,28 @@ struct ShaderSurfaceState {
     bind_group: wgpu::BindGroup,
 }
 
+struct SharedVideoTexEntry {
+    width: u32,
+    height: u32,
+    format: VideoPixelFormat,
+    primary_texture: Arc<wgpu::Texture>,
+    uv_texture: Arc<wgpu::Texture>,
+    generation: u64,
+}
+
 struct VideoSurfaceState {
     video_path: String,
     video_width: u32,
     video_height: u32,
     pixel_format: VideoPixelFormat,
-    primary_texture: Option<wgpu::Texture>,
-    uv_texture: Option<wgpu::Texture>,
+    primary_texture: Option<Arc<wgpu::Texture>>,
+    uv_texture: Option<Arc<wgpu::Texture>>,
+    tex_generation: u64,
     bind_group: Option<wgpu::BindGroup>,
     uniform_buffer: wgpu::Buffer,
     last_loop_fade: f32,
+    last_tuning_bits: [u32; 7],
+    dirty: bool,
     has_frame: bool,
 }
 
@@ -80,8 +94,13 @@ pub struct Renderer {
     video_bgl: wgpu::BindGroupLayout,
     video_pipeline: wgpu::RenderPipeline,
     video_sampler: wgpu::Sampler,
-    scene3d_pipelines: Scene3DPipelines,
-    parallax_pipelines: ParallaxPipelines,
+    /// Shared per-video-path GPU texture cache so multi-monitor setups showing the same video
+    /// allocate ONE set of textures and perform ONE `queue.write_texture` upload per frame.
+    shared_video_textures: HashMap<String, SharedVideoTexEntry>,
+    video_tex_gen_counter: u64,
+    /// Lazily initialized only when a `.glb`/`.gltf` or 2.5D parallax wallpaper is actually loaded.
+    scene3d_pipelines: Option<Scene3DPipelines>,
+    parallax_pipelines: Option<ParallaxPipelines>,
     host: DesktopHost,
     pub surfaces: Vec<RenderSurface>,
     pub monitors: Vec<MonitorDesc>,
@@ -93,6 +112,8 @@ pub struct Renderer {
     pub video_frames_rendered: u64,
     pub shader_frames_rendered: u64,
     vram_released: bool,
+    device_lost: Arc<AtomicBool>,
+    consecutive_surface_lost: u32,
 }
 
 impl Renderer {
@@ -157,6 +178,15 @@ impl Renderer {
         }))
         .context("Failed to create wgpu logical device")?;
 
+        let device_lost = Arc::new(AtomicBool::new(false));
+        let lost_flag = Arc::clone(&device_lost);
+        device.set_device_lost_callback(move |reason, msg| {
+            if reason != wgpu::DeviceLostReason::Destroyed {
+                log::warn!("GPU device lost ({reason:?}): {msg}");
+                lost_flag.store(true, Ordering::Release);
+            }
+        });
+
         let caps = raw_surfaces[0].2.get_capabilities(&adapter);
         // Prefer non-sRGB BGRA8/RGBA8 so Media Foundation video frames and built-in shaders
         // display with true native gamma without double-gamma washout.
@@ -173,7 +203,7 @@ impl Renderer {
             .or_else(|| caps.formats.first().copied())
             .context("GPU surface reported no supported texture formats")?;
 
-        let present_mode = pick_present_mode(&caps.present_modes, config.fps_cap);
+        let present_mode = pick_present_mode(&caps.present_modes, config.fps_cap, raw_surfaces.len());
         let alpha_mode = caps
             .alpha_modes
             .iter()
@@ -294,9 +324,6 @@ impl Renderer {
             ..Default::default()
         });
 
-        let scene3d_pipelines = Scene3DPipelines::new(&device, &queue, surface_format);
-        let parallax_pipelines = ParallaxPipelines::new(&device, surface_format);
-
         let monitor_sig = monitor_topology_signature(&monitors);
         let mut renderer = Self {
             _instance: instance,
@@ -308,8 +335,10 @@ impl Renderer {
             video_bgl,
             video_pipeline,
             video_sampler,
-            scene3d_pipelines,
-            parallax_pipelines,
+            shared_video_textures: HashMap::new(),
+            video_tex_gen_counter: 0,
+            scene3d_pipelines: None,
+            parallax_pipelines: None,
             host: *host,
             surfaces: Vec::new(),
             monitors,
@@ -321,6 +350,8 @@ impl Renderer {
             video_frames_rendered: 0,
             shader_frames_rendered: 0,
             vram_released: false,
+            device_lost,
+            consecutive_surface_lost: 0,
         };
 
         let max_tex_dim = renderer.device.limits().max_texture_dimension_2d.max(256);
@@ -374,6 +405,12 @@ impl Renderer {
 
     pub fn is_vram_released(&self) -> bool {
         self.vram_released
+    }
+
+    /// Returns `true` when the GPU device or DXGI swapchain entered a persistent lost state
+    /// (e.g., driver reset / TDR / `Win+Ctrl+Shift+B`) and the daemon should rebuild `Renderer`.
+    pub fn needs_device_rebuild(&self) -> bool {
+        self.device_lost.load(Ordering::Acquire)
     }
 
     pub fn vram_mode_label_for(&self, paused: bool) -> &'static str {
@@ -500,8 +537,234 @@ impl Renderer {
                 let _ = win.ensure_visible_behind_icons(&self.host);
             }
         }
+        self.prune_unused_shared_video_textures();
         self.vram_released = false;
         Ok(())
+    }
+
+    fn prune_unused_shared_video_textures(&mut self) {
+        let active_paths: HashSet<String> = self
+            .surfaces
+            .iter()
+            .filter_map(|s| match &s.content {
+                SurfaceContent::Video(v) => Some(crate::config::normalize_path_key(&v.video_path)),
+                _ => None,
+            })
+            .collect();
+        self.shared_video_textures
+            .retain(|k, _| active_paths.contains(k));
+    }
+
+    /// Release GPU textures on specifically occluded monitors during multi-monitor gaming pause
+    /// (e.g., game on Display 1 while Display 2 remains visibly frozen on its last frame).
+    pub fn release_occluded_monitor_vram(&mut self, paused_monitors: &HashSet<String>) {
+        if paused_monitors.is_empty() || self.vram_released {
+            return;
+        }
+        let mut released_any = false;
+        for surf in &mut self.surfaces {
+            let is_occluded = if surf.monitor_name == "SpanAll" {
+                !paused_monitors.is_empty()
+            } else {
+                paused_monitors.contains(&surf.monitor_name)
+            };
+            if !is_occluded {
+                continue;
+            }
+            match &mut surf.content {
+                SurfaceContent::Video(vs) => {
+                    if vs.bind_group.is_some() || vs.primary_texture.is_some() {
+                        vs.bind_group = None;
+                        vs.primary_texture = None;
+                        vs.uv_texture = None;
+                        vs.tex_generation = 0;
+                        vs.has_frame = false;
+                        vs.dirty = false;
+                        released_any = true;
+                    }
+                }
+                SurfaceContent::Scene3D(s3d) => {
+                    s3d.release_vram();
+                    released_any = true;
+                }
+                SurfaceContent::Parallax3D(par) => {
+                    par.release_vram();
+                    released_any = true;
+                }
+                SurfaceContent::Web3D(wv) => {
+                    wv.set_paused(true, true);
+                    released_any = true;
+                }
+                _ => {}
+            }
+        }
+        if released_any {
+            // Drop any shared textures no longer referenced by a visible (non-occluded) surface.
+            let live_paths: HashSet<String> = self
+                .surfaces
+                .iter()
+                .filter_map(|s| match &s.content {
+                    SurfaceContent::Video(v) if v.primary_texture.is_some() => {
+                        Some(crate::config::normalize_path_key(&v.video_path))
+                    }
+                    _ => None,
+                })
+                .collect();
+            self.shared_video_textures
+                .retain(|k, _| live_paths.contains(k));
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+        }
+    }
+
+    /// Upload a freshly decoded 256-byte row-aligned frame ONCE into shared GPU textures and bind
+    /// it across all non-paused surfaces displaying that video path (halving DX12 upload-heap RAM
+    /// and PCIe bandwidth on dual-monitor setups).
+    pub fn upload_shared_video_frame(
+        &mut self,
+        path_key: &str,
+        surface_indices: &[usize],
+        frame: &VideoFrameBuffer,
+        config: &AppConfig,
+        paused_monitors: &HashSet<String>,
+    ) {
+        let max_dim = self.device.limits().max_texture_dimension_2d.max(256);
+        if self.vram_released
+            || frame.width == 0
+            || frame.height == 0
+            || frame.width > max_dim
+            || frame.height > max_dim
+        {
+            return;
+        }
+
+        let target_indices: Vec<usize> = surface_indices
+            .iter()
+            .copied()
+            .filter(|&idx| {
+                self.surfaces.get(idx).is_some_and(|s| {
+                    let is_mon_paused = if s.monitor_name == "SpanAll" {
+                        !paused_monitors.is_empty()
+                    } else {
+                        paused_monitors.contains(&s.monitor_name)
+                    };
+                    !is_mon_paused && matches!(s.content, SurfaceContent::Video(_))
+                })
+            })
+            .collect();
+        if target_indices.is_empty() {
+            return;
+        }
+
+        let need_alloc = self.shared_video_textures.get(path_key).is_none_or(|e| {
+            e.width != frame.width || e.height != frame.height || e.format != frame.format
+        });
+        if need_alloc {
+            let (p_tex, uv_tex) = create_video_textures(&self.device, frame);
+            self.video_tex_gen_counter = self.video_tex_gen_counter.wrapping_add(1).max(1);
+            self.shared_video_textures.insert(
+                path_key.to_string(),
+                SharedVideoTexEntry {
+                    width: frame.width,
+                    height: frame.height,
+                    format: frame.format,
+                    primary_texture: Arc::new(p_tex),
+                    uv_texture: Arc::new(uv_tex),
+                    generation: self.video_tex_gen_counter,
+                },
+            );
+        }
+
+        let Some(entry) = self.shared_video_textures.get(path_key) else {
+            return;
+        };
+        let primary_tex = Arc::clone(&entry.primary_texture);
+        let uv_tex = Arc::clone(&entry.uv_texture);
+        let tex_gen = entry.generation;
+
+        // Single GPU upload per decoded frame regardless of how many monitors display it!
+        write_video_frame_to_textures(&self.queue, &primary_tex, &uv_tex, frame);
+
+        let loop_fade = if frame.loop_fade.is_finite() {
+            frame.loop_fade.clamp(0.05, 1.0)
+        } else {
+            1.0
+        };
+
+        for surf_idx in target_indices {
+            let Some(surf) = self.surfaces.get_mut(surf_idx) else {
+                continue;
+            };
+            let tuning = config.effective_tuning_for(&surf.wallpaper_id);
+            let SurfaceContent::Video(vs) = &mut surf.content else {
+                continue;
+            };
+            if vs.bind_group.is_none() || vs.tex_generation != tex_gen {
+                let y_view = primary_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
+                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                    label: Some("Video Frame BindGroup"),
+                    layout: &self.video_bgl,
+                    entries: &[
+                        wgpu::BindGroupEntry {
+                            binding: 0,
+                            resource: vs.uniform_buffer.as_entire_binding(),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 1,
+                            resource: wgpu::BindingResource::TextureView(&y_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 2,
+                            resource: wgpu::BindingResource::TextureView(&uv_view),
+                        },
+                        wgpu::BindGroupEntry {
+                            binding: 3,
+                            resource: wgpu::BindingResource::Sampler(&self.video_sampler),
+                        },
+                    ],
+                });
+                vs.primary_texture = Some(Arc::clone(&primary_tex));
+                vs.uv_texture = Some(Arc::clone(&uv_tex));
+                vs.tex_generation = tex_gen;
+                vs.bind_group = Some(bind_group);
+                vs.video_width = frame.width;
+                vs.video_height = frame.height;
+                vs.pixel_format = frame.format;
+            }
+            let (brightness, contrast, saturation, blur_radius) =
+                crate::engine::uniforms::clamp_visual_params(
+                    tuning.brightness,
+                    tuning.contrast,
+                    tuning.saturation,
+                    tuning.blur,
+                );
+            vs.last_loop_fade = loop_fade;
+            vs.last_tuning_bits = [
+                brightness.to_bits(),
+                contrast.to_bits(),
+                saturation.to_bits(),
+                blur_radius.to_bits(),
+                tuning.fit_mode.as_u32(),
+                surf.config.width,
+                surf.config.height,
+            ];
+            let vu = VideoUniforms {
+                screen_size: [surf.config.width as f32, surf.config.height as f32],
+                video_size: [frame.width as f32, frame.height as f32],
+                scaling_mode: tuning.fit_mode.as_u32(),
+                pixel_format: frame.format.uniform_code(),
+                brightness,
+                contrast,
+                saturation,
+                blur_radius,
+                loop_fade,
+                _pad: 0.0,
+            };
+            self.queue
+                .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
+            vs.has_frame = true;
+            vs.dirty = true;
+        }
     }
 
     /// Upload a freshly decoded 256-byte row-aligned video frame (`NV12` Y+UV planes or `BGRA`)
@@ -536,6 +799,8 @@ impl Renderer {
 
         if need_alloc {
             let (primary_tex, uv_tex) = create_video_textures(&self.device, frame);
+            let primary_tex = Arc::new(primary_tex);
+            let uv_tex = Arc::new(uv_tex);
             let y_view = primary_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
             let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
@@ -562,6 +827,7 @@ impl Renderer {
             });
             vs.primary_texture = Some(primary_tex);
             vs.uv_texture = Some(uv_tex);
+            vs.tex_generation = 0;
             vs.bind_group = Some(bind_group);
             vs.video_width = frame.width;
             vs.video_height = frame.height;
@@ -583,6 +849,15 @@ impl Renderer {
                 1.0
             };
             vs.last_loop_fade = loop_fade;
+            vs.last_tuning_bits = [
+                brightness.to_bits(),
+                contrast.to_bits(),
+                saturation.to_bits(),
+                blur_radius.to_bits(),
+                tuning.fit_mode.as_u32(),
+                surf.config.width,
+                surf.config.height,
+            ];
             let vu = VideoUniforms {
                 screen_size: [surf.config.width as f32, surf.config.height as f32],
                 video_size: [frame.width as f32, frame.height as f32],
@@ -598,6 +873,7 @@ impl Renderer {
             self.queue
                 .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
             vs.has_frame = true;
+            vs.dirty = true;
         }
     }
 
@@ -616,7 +892,9 @@ impl Renderer {
                     vs.bind_group = None;
                     vs.primary_texture = None;
                     vs.uv_texture = None;
+                    vs.tex_generation = 0;
                     vs.has_frame = false;
+                    vs.dirty = false;
                 }
                 SurfaceContent::Scene3D(s3d) => {
                     s3d.release_vram();
@@ -629,6 +907,7 @@ impl Renderer {
                 }
             }
         }
+        self.shared_video_textures.clear();
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         crate::platform::win32_desktop::trim_working_set();
         self.vram_released = true;
@@ -666,15 +945,23 @@ impl Renderer {
                 }
                 continue;
             }
+            let needs_scene3d = matches!(self.surfaces[idx].content, SurfaceContent::Scene3D(_));
+            let needs_parallax =
+                matches!(self.surfaces[idx].content, SurfaceContent::Parallax3D(_));
+            if needs_scene3d && self.scene3d_pipelines.is_none() {
+                self.scene3d_pipelines =
+                    Some(Scene3DPipelines::new(&self.device, &self.queue, self.surface_format));
+            }
+            if needs_parallax && self.parallax_pipelines.is_none() {
+                self.parallax_pipelines =
+                    Some(ParallaxPipelines::new(&self.device, self.surface_format));
+            }
             match &mut self.surfaces[idx].content {
                 SurfaceContent::Scene3D(s3d) => {
-                    if let Err(err) = s3d.reload_if_released(
-                        &self.device,
-                        &self.queue,
-                        &self.scene3d_pipelines,
-                        w,
-                        h,
-                    ) {
+                    if let Some(ref pipes) = self.scene3d_pipelines
+                        && let Err(err) =
+                            s3d.reload_if_released(&self.device, &self.queue, pipes, w, h)
+                    {
                         log::warn!("Failed to reload 3D scene on resume: {err}");
                         if first_err.is_none() {
                             first_err = Some(err);
@@ -682,8 +969,8 @@ impl Renderer {
                     }
                 }
                 SurfaceContent::Parallax3D(par) => {
-                    if let Err(err) =
-                        par.reload_if_released(&self.device, &self.queue, &self.parallax_pipelines)
+                    if let Some(ref pipes) = self.parallax_pipelines
+                        && let Err(err) = par.reload_if_released(&self.device, &self.queue, pipes)
                     {
                         log::warn!("Failed to reload 2.5D parallax scene on resume: {err}");
                         if first_err.is_none() {
@@ -718,6 +1005,9 @@ impl Renderer {
         if self.vram_released {
             return Ok(());
         }
+        if self.device_lost.load(Ordering::Acquire) {
+            bail!("GPU device lost; renderer rebuild required");
+        }
 
         let now = Instant::now();
         let dt = now
@@ -738,7 +1028,11 @@ impl Renderer {
         let mut drew_video = false;
 
         for surf in &mut self.surfaces {
-            let is_mon_paused = paused_monitors.contains(&surf.monitor_name);
+            let is_mon_paused = if surf.monitor_name == "SpanAll" {
+                !paused_monitors.is_empty()
+            } else {
+                paused_monitors.contains(&surf.monitor_name)
+            };
             let tuning = config.effective_tuning_for(&surf.wallpaper_id);
             let (brightness, contrast, saturation, blur_radius) =
                 crate::engine::uniforms::clamp_visual_params(
@@ -762,9 +1056,24 @@ impl Renderer {
             if is_mon_paused {
                 continue;
             }
-            // Never acquire or present an uninitialized swapchain frame when content has nothing to draw.
+            // Skip redundant video GPU blits/presents when neither a new decoded frame nor a
+            // visual tuning/size change occurred since the last presented frame (cuts 30 FPS video
+            // GPU usage by ~50% at 60 FPS cap).
+            let cur_tuning_bits = [
+                brightness.to_bits(),
+                contrast.to_bits(),
+                saturation.to_bits(),
+                blur_radius.to_bits(),
+                tuning.fit_mode.as_u32(),
+                surf.config.width,
+                surf.config.height,
+            ];
             let content_ready = match &surf.content {
-                SurfaceContent::Video(vs) => vs.has_frame && vs.bind_group.is_some(),
+                SurfaceContent::Video(vs) => {
+                    vs.has_frame
+                        && vs.bind_group.is_some()
+                        && (vs.dirty || vs.last_tuning_bits != cur_tuning_bits)
+                }
                 SurfaceContent::Shader(ss) => ss.pipeline.is_some(),
                 SurfaceContent::Scene3D(s3d) => s3d.has_meshes(),
                 SurfaceContent::Parallax3D(par) => par.has_layers(),
@@ -776,7 +1085,10 @@ impl Renderer {
             let max_tex_dim = self.device.limits().max_texture_dimension_2d.max(256);
             let frame = match surf.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(tex)
-                | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+                    self.consecutive_surface_lost = 0;
+                    tex
+                }
                 wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
                     let (cw, ch) = surf.window.current_client_size();
                     surf.config.width = cw.clamp(1, max_tex_dim);
@@ -786,7 +1098,25 @@ impl Renderer {
                     // never drops a visible frame or exposes background pixels.
                     match surf.surface.get_current_texture() {
                         wgpu::CurrentSurfaceTexture::Success(tex)
-                        | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => tex,
+                        | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
+                            self.consecutive_surface_lost = 0;
+                            tex
+                        }
+                        wgpu::CurrentSurfaceTexture::Lost
+                        | wgpu::CurrentSurfaceTexture::Validation => {
+                            self.consecutive_surface_lost =
+                                self.consecutive_surface_lost.saturating_add(1);
+                            if self.consecutive_surface_lost >= 3 {
+                                log::warn!(
+                                    "Surface '{}' remained Lost after reconfigure ({} consecutive frames); flagging GPU device rebuild",
+                                    surf.monitor_name,
+                                    self.consecutive_surface_lost
+                                );
+                                self.device_lost.store(true, Ordering::Release);
+                                bail!("GPU surface lost persistently on '{}'", surf.monitor_name);
+                            }
+                            continue;
+                        }
                         _ => continue,
                     }
                 }
@@ -917,6 +1247,8 @@ impl Renderer {
                         pass.set_bind_group(0, bg, &[]);
                         pass.draw(0..3, 0..1);
                         drew_video = true;
+                        vs.dirty = false;
+                        vs.last_tuning_bits = cur_tuning_bits;
                     }
                 }
                 SurfaceContent::Scene3D(s3d) => {
@@ -929,22 +1261,24 @@ impl Renderer {
                     } else {
                         (0.5, 0.5)
                     };
-                    s3d.render(
-                        &self.device,
-                        &self.queue,
-                        &self.scene3d_pipelines,
-                        &mut encoder,
-                        &view,
-                        w,
-                        h,
-                        elapsed,
-                        dt,
-                        nx,
-                        ny,
-                        brightness,
-                        visual_params,
-                    );
-                    drew_shader = true;
+                    if let Some(ref pipes) = self.scene3d_pipelines {
+                        s3d.render(
+                            &self.device,
+                            &self.queue,
+                            pipes,
+                            &mut encoder,
+                            &view,
+                            w,
+                            h,
+                            elapsed,
+                            dt,
+                            nx,
+                            ny,
+                            brightness,
+                            visual_params,
+                        );
+                        drew_shader = true;
+                    }
                 }
                 SurfaceContent::Parallax3D(par) => {
                     let w = surf.config.width.max(1);
@@ -956,21 +1290,23 @@ impl Renderer {
                     } else {
                         (0.5, 0.5)
                     };
-                    par.render(
-                        &self.queue,
-                        &self.parallax_pipelines,
-                        &mut encoder,
-                        &view,
-                        w,
-                        h,
-                        elapsed,
-                        dt,
-                        nx,
-                        ny,
-                        brightness,
-                        visual_params,
-                    );
-                    drew_shader = true;
+                    if let Some(ref pipes) = self.parallax_pipelines {
+                        par.render(
+                            &self.queue,
+                            pipes,
+                            &mut encoder,
+                            &view,
+                            w,
+                            h,
+                            elapsed,
+                            dt,
+                            nx,
+                            ny,
+                            brightness,
+                            visual_params,
+                        );
+                        drew_shader = true;
+                    }
                 }
                 SurfaceContent::Web3D(_) => {}
             }
@@ -990,7 +1326,7 @@ impl Renderer {
     }
 
     fn build_surface_content(
-        &self,
+        &mut self,
         resolved: &ResolvedWallpaper,
         window: &WallpaperWindow,
         monitor_name: &str,
@@ -1029,17 +1365,23 @@ impl Renderer {
                     pixel_format: VideoPixelFormat::Nv12,
                     primary_texture: None,
                     uv_texture: None,
+                    tex_generation: 0,
                     bind_group: None,
                     uniform_buffer,
                     last_loop_fade: 1.0,
+                    last_tuning_bits: [0; 7],
+                    dirty: false,
                     has_frame: false,
                 }))
             }
             WallpaperSource::Scene3D(src) => {
+                let pipes = self.scene3d_pipelines.get_or_insert_with(|| {
+                    Scene3DPipelines::new(&self.device, &self.queue, self.surface_format)
+                });
                 let state = GpuScene3DState::from_source(
                     &self.device,
                     &self.queue,
-                    &self.scene3d_pipelines,
+                    pipes,
                     src.clone(),
                     width,
                     height,
@@ -1047,12 +1389,11 @@ impl Renderer {
                 Ok(SurfaceContent::Scene3D(Box::new(state)))
             }
             WallpaperSource::Parallax3D { manifest_path } => {
-                let state = GpuParallaxSceneState::load(
-                    &self.device,
-                    &self.queue,
-                    &self.parallax_pipelines,
-                    manifest_path,
-                )?;
+                let pipes = self
+                    .parallax_pipelines
+                    .get_or_insert_with(|| ParallaxPipelines::new(&self.device, self.surface_format));
+                let state =
+                    GpuParallaxSceneState::load(&self.device, &self.queue, pipes, manifest_path)?;
                 Ok(SurfaceContent::Parallax3D(Box::new(state)))
             }
             WallpaperSource::Web3D { html_path } => {
@@ -1204,18 +1545,25 @@ fn init_instance_and_adapter(
     Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No compatible DX12 or Vulkan GPU adapter found")))
 }
 
-fn pick_present_mode(modes: &[wgpu::PresentMode], _fps_cap: u32) -> wgpu::PresentMode {
-    // Prefer non-blocking Mailbox (tear-free) or Immediate so multi-monitor rendering
-    // never stalls sequentially on two displays' VBlanks (which halves 60 FPS -> 30 FPS under Fifo).
-    // Exact FPS cap pacing is enforced by `HighResSleeper` in the daemon loop.
-    if modes.contains(&wgpu::PresentMode::Mailbox) {
-        return wgpu::PresentMode::Mailbox;
+fn pick_present_mode(
+    modes: &[wgpu::PresentMode],
+    fps_cap: u32,
+    surface_count: usize,
+) -> wgpu::PresentMode {
+    // Use 2-backbuffer VSync `Fifo` whenever uncapped (`fps_cap == 0`, preventing 100% GPU spin)
+    // or single-monitor, and 2-backbuffer `Immediate` on multi-monitor when capped (avoids
+    // Mailbox's 3rd full-resolution backbuffer ~66 MB VRAM/RAM overhead while preventing dual-VBlank halving).
+    if (fps_cap == 0 || surface_count <= 1) && modes.contains(&wgpu::PresentMode::Fifo) {
+        return wgpu::PresentMode::Fifo;
     }
     if modes.contains(&wgpu::PresentMode::Immediate) {
         return wgpu::PresentMode::Immediate;
     }
     if modes.contains(&wgpu::PresentMode::Fifo) {
-        wgpu::PresentMode::Fifo
+        return wgpu::PresentMode::Fifo;
+    }
+    if modes.contains(&wgpu::PresentMode::Mailbox) {
+        wgpu::PresentMode::Mailbox
     } else {
         modes.first().copied().unwrap_or(wgpu::PresentMode::Fifo)
     }

@@ -36,18 +36,17 @@ use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
-    CS_HREDRAW, CS_OWNDC, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow,
-    DispatchMessageW, EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GWL_EXSTYLE,
-    GWL_STYLE, GetClientRect, GetCursorPos, GetParent, GetSystemMetrics, GetWindow,
-    GetWindowLongPtrW, GetWindowRect, GetWindowTextW, HWND_BOTTOM, IsIconic, IsWindow,
-    IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE, PeekMessageW, RegisterClassExW,
-    RegisterWindowMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-    SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER, SPIF_SENDCHANGE,
-    SPIF_UPDATEINIFILE,
-    SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE,
-    SWP_NOSIZE, SWP_SHOWWINDOW, SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW,
-    SetForegroundWindow, SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos,
-    ShowWindow, SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
+    CS_HREDRAW, CS_VREDRAW, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW,
+    EnumWindows, FindWindowExW, FindWindowW, GW_HWNDNEXT, GWL_EXSTYLE, GWL_STYLE, GetClientRect,
+    GetCursorPos, GetParent, GetSystemMetrics, GetWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowTextW, HWND_BOTTOM, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA, MSG, PM_REMOVE,
+    PeekMessageW, RegisterClassExW, RegisterWindowMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+    SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
+    SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetForegroundWindow,
+    SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
+    SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
     WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
     WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
@@ -250,8 +249,10 @@ impl WallpaperWindow {
                 && (wr.right - wr.left) == self.width as i32
                 && (wr.bottom - wr.top) == self.height as i32;
 
-            let zorder_drifted = if host.mode == DesktopAttachMode::Win11RaisedDesktop24H2
-                && let Some(defview) = host.defview_hwnd
+            let zorder_drifted = if matches!(
+                host.mode,
+                DesktopAttachMode::Win11RaisedDesktop24H2 | DesktopAttachMode::ProgmanFallback
+            ) && let Some(defview) = host.defview_hwnd
             {
                 if host.parent_hwnd == host.progman_hwnd {
                     // `self.hwnd` must sit strictly behind `SHELLDLL_DefView` inside `Progman`.
@@ -929,6 +930,10 @@ impl Drop for ShellEventListener {
     }
 }
 
+const WM_POWERBROADCAST_MSG: u32 = 0x0218;
+const PBT_APMRESUMESUSPEND_CODE: usize = 0x0007;
+const PBT_APMRESUMEAUTOMATIC_CODE: usize = 0x0012;
+
 unsafe extern "system" fn shell_listener_wnd_proc(
     hwnd: HWND,
     msg: u32,
@@ -939,7 +944,13 @@ unsafe extern "system" fn shell_listener_wnd_proc(
     if tb_msg != 0 && msg == tb_msg {
         DESKTOP_REATTACH_SIGNAL.store(true, Ordering::Release);
     }
-    if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED) {
+    if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED)
+        || (msg == WM_POWERBROADCAST_MSG
+            && matches!(
+                wparam.0,
+                PBT_APMRESUMESUSPEND_CODE | PBT_APMRESUMEAUTOMATIC_CODE
+            ))
+    {
         DESKTOP_REATTACH_SIGNAL.store(true, Ordering::Release);
     }
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
@@ -1034,7 +1045,7 @@ fn ensure_window_class_registered(hinstance: HINSTANCE) {
     CLASS_REGISTERED.get_or_init(|| unsafe {
         let wc = WNDCLASSEXW {
             cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
-            style: CS_HREDRAW | CS_VREDRAW | CS_OWNDC,
+            style: CS_HREDRAW | CS_VREDRAW,
             lpfnWndProc: Some(wallpaper_wnd_proc),
             hInstance: hinstance,
             lpszClassName: WINDOW_CLASS_NAME,
@@ -1108,16 +1119,15 @@ pub fn create_wallpaper_window(
             );
         }
 
-        // Preserve layered check compatibility on Win11 24H2+ raised desktop if parent is layered.
+        // Match parent layered composition on Win11 24H2+ raised desktop when parent is layered.
         let mut final_ex = ex_style;
         if host.mode == DesktopAttachMode::Win11RaisedDesktop24H2 && host.parent_is_layered {
-            let current_ex = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if (current_ex & WS_EX_LAYERED.0) != 0 {
-                final_ex = WINDOW_EX_STYLE(final_ex.0 | WS_EX_LAYERED.0);
-                let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
-            }
+            final_ex = WINDOW_EX_STYLE(final_ex.0 | WS_EX_LAYERED.0);
         }
         let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, final_ex.0 as isize);
+        if (final_ex.0 & WS_EX_LAYERED.0) != 0 {
+            let _ = SetLayeredWindowAttributes(hwnd, COLORREF(0), 255, LWA_ALPHA);
+        }
 
         // Enforce strict Z-order behind desktop icons (SHELLDLL_DefView).
         let insert_after = if host.parent_hwnd == host.progman_hwnd {

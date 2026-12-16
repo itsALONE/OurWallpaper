@@ -38,7 +38,10 @@ use crate::engine::youtube::{
     download_direct_web_stream, download_youtube_wallpaper_with_options, format_duration_hms,
     format_timestamp_input, probe_video_qualities, sanitize_video_title, validate_clip_range,
 };
-use crate::ipc::{DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, send_request};
+use crate::ipc::{
+    DaemonTelemetry, EngineRunState, IpcRequest, IpcResponse, send_request,
+    send_request_with_timeout,
+};
 use crate::platform::win32_desktop::{
     MonitorDesc, apply_dark_titlebar_to_window, bring_window_to_foreground, enumerate_monitors,
     inspect_window_by_title, primary_monitor_bounds, virtual_desktop_rect,
@@ -47,9 +50,10 @@ use crate::tray::load_app_icon_rgba;
 use crate::ui_studio::{
     STUDIO_AMBER, StudioIcon, ToastKind, ToastQueue, classify_dropped_wallpaper_paths,
     compute_monitor_topology_rects, font_semibold, font_tabular, fuzzy_score_command,
-    load_windows_studio_fonts, paint_dnd_overlay, paint_preview_pulse_badge, paint_rounded_image,
-    paint_smooth_bottom_scrim, paint_studio_icon, paint_top_glass_highlight,
-    should_trigger_space_pause, studio_slider, vector_icon_button,
+    load_windows_studio_fonts, paint_dashed_rounded_rect, paint_dnd_overlay,
+    paint_preview_breathing_dot, paint_rounded_image, paint_smooth_bottom_scrim,
+    paint_studio_icon, paint_top_glass_highlight, should_trigger_space_pause, studio_slider,
+    vector_icon_button,
 };
 use anyhow::{Result, bail};
 use eframe::egui::{
@@ -99,6 +103,89 @@ enum ActiveView {
     Discover,
     AddWallpaper,
     Settings,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SettingsSection {
+    General,
+    Performance,
+    PauseRules,
+    DownloadsStorage,
+}
+
+/// Format a crisp, user-friendly auto-pause sub-line for the Left Sidebar engine status pill.
+fn compact_pause_badge_line(reason: &str) -> String {
+    let trimmed = reason.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.is_empty() || lower.contains("manual") {
+        return "Manual pause · 0% GPU".to_string();
+    }
+    if lower.contains("battery") {
+        return "On Battery · 0% GPU".to_string();
+    }
+    if lower.contains("power saver") {
+        return "Power Saver · 0% GPU".to_string();
+    }
+    if lower.contains("presentation") {
+        return "Presentation · 0% GPU".to_string();
+    }
+    if lower.contains("locked") || lower.contains("away") {
+        return "Screen locked · 0% GPU".to_string();
+    }
+    // Extract "(app.exe)" if present
+    let app = trimmed
+        .rsplit_once('(')
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && !s.eq_ignore_ascii_case("unknown") && !s.eq_ignore_ascii_case("app"));
+    if lower.contains("fullscreen") {
+        if let Some(name) = app {
+            let short: String = name.chars().take(16).collect();
+            return format!("Fullscreen · {short}");
+        }
+        return "Fullscreen game · 0% GPU".to_string();
+    }
+    if lower.contains("maximized") {
+        if let Some(name) = app {
+            let short: String = name.chars().take(16).collect();
+            return format!("Maximized · {short}");
+        }
+        return "Maximized app · 0% GPU".to_string();
+    }
+    if lower.contains("app pause") {
+        if let Some(name) = app {
+            let short: String = name.chars().take(16).collect();
+            return format!("Rule · {short}");
+        }
+        return "Paused app · 0% GPU".to_string();
+    }
+    let short: String = trimmed.chars().take(24).collect();
+    format!("{short} · 0% GPU")
+}
+
+/// Format file size + active-display fallback context for delete confirmations.
+fn format_delete_confirm_context(cw: &CustomWallpaper, active_display_note: Option<&str>) -> String {
+    let size_part = cw
+        .file_size_bytes
+        .filter(|&b| b > 0)
+        .map(format_storage_bytes);
+    match (active_display_note, size_part) {
+        (Some(disp), Some(sz)) => format!("Active on {disp} · {sz} — switches to Starfield Nebula"),
+        (Some(disp), None) => format!("Active on {disp} — switches to Starfield Nebula"),
+        (None, Some(sz)) => format!("{sz} · Moves safely to Windows Recycle Bin"),
+        (None, None) => "Moves safely to Windows Recycle Bin".to_string(),
+    }
+}
+
+/// Pick the recommended download tier for Step 2 URL import (`4K` if available, else `1080p`, else default).
+fn recommended_quality_tier(info: &VideoProbeInfo) -> QualityTier {
+    if info.tier_info(QualityTier::P2160).available {
+        QualityTier::P2160
+    } else if info.tier_info(QualityTier::P1080).available {
+        QualityTier::P1080
+    } else {
+        info.default_tier
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -462,12 +549,6 @@ enum UiIpcCmd {
         apply: bool,
         monitor: Option<String>,
     },
-    DeleteWallpaper {
-        seq: u64,
-        id: String,
-        name: String,
-        path: String,
-    },
     RenameWallpaper {
         seq: u64,
         id: String,
@@ -743,111 +824,6 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                                         emit(UiIpcEvent::Error(message));
                                     }
                                 }
-                            }
-                            _ => {}
-                        }
-                    }
-                    UiIpcCmd::DeleteWallpaper {
-                        seq,
-                        id,
-                        name,
-                        path,
-                    } => {
-                        match send_request(IpcRequest::RemoveCustomWallpaper {
-                            id: id.clone(),
-                            delete_file: true,
-                            use_recycle_bin: true,
-                        }) {
-                            Ok(IpcResponse::Ok) => {
-                                emit(UiIpcEvent::Toast {
-                                    kind: ToastKind::Info,
-                                    message: format!("Moved '{name}' to Recycle Bin"),
-                                });
-                                if let Ok(IpcResponse::Status { telemetry }) =
-                                    send_request(IpcRequest::GetStatus)
-                                {
-                                    let stats = telemetry.config.wallpapers_folder_stats();
-                                    emit(UiIpcEvent::Telemetry {
-                                        seq,
-                                        telemetry,
-                                        folder_stats: stats,
-                                    });
-                                }
-                            }
-                            Ok(IpcResponse::Error { message }) => {
-                                emit(UiIpcEvent::Toast {
-                                    kind: ToastKind::Error,
-                                    message: message.clone(),
-                                });
-                                emit(UiIpcEvent::Error(message));
-                                if let Ok(IpcResponse::Status { telemetry }) =
-                                    send_request(IpcRequest::GetStatus)
-                                {
-                                    let stats = telemetry.config.wallpapers_folder_stats();
-                                    emit(UiIpcEvent::Telemetry {
-                                        seq,
-                                        telemetry,
-                                        folder_stats: stats,
-                                    });
-                                }
-                            }
-                            Err(_) => {
-                                let mut cfg = AppConfig::load();
-                                let target_entry = cfg
-                                    .custom_wallpapers
-                                    .iter()
-                                    .find(|w| w.id == id)
-                                    .cloned();
-                                let p = Path::new(&path);
-                                let managed_dir = cfg.resolved_wallpapers_dir();
-                                let is_folder_bundle = target_entry.as_ref().is_some_and(|e| {
-                                    matches!(
-                                        e.kind,
-                                        CustomWallpaperKind::Web3D
-                                            | CustomWallpaperKind::Parallax3D
-                                            | CustomWallpaperKind::Scene3D
-                                    ) && p.parent().is_some_and(|par| {
-                                        par != managed_dir && par.starts_with(&managed_dir)
-                                    })
-                                });
-                                let mut recycled_ok = true;
-                                if is_folder_bundle && let Some(bundle_dir) = p.parent() {
-                                    if let Err(err) = crate::config::delete_path_for_user(
-                                        bundle_dir, true, true,
-                                    ) {
-                                        recycled_ok = false;
-                                        emit(UiIpcEvent::Error(format!(
-                                            "Could not delete scene folder: {err}"
-                                        )));
-                                    }
-                                } else if p.is_file()
-                                    && let Err(err) =
-                                        crate::config::delete_path_for_user(p, false, true)
-                                {
-                                    recycled_ok = false;
-                                    emit(UiIpcEvent::Error(format!(
-                                        "Could not delete wallpaper file: {err}"
-                                    )));
-                                }
-                                cfg.custom_wallpapers.retain(|w| w.id != id);
-                                cfg.per_monitor_wallpapers.retain(|_, v| v != &id);
-                                if cfg.active_wallpaper == id {
-                                    cfg.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
-                                }
-                                let _ = cfg.sync_wallpapers_folder();
-                                let _ = cfg.save();
-                                let stats = cfg.wallpapers_folder_stats();
-                                if recycled_ok {
-                                    emit(UiIpcEvent::Toast {
-                                        kind: ToastKind::Info,
-                                        message: format!("Moved '{name}' to Recycle Bin"),
-                                    });
-                                }
-                                emit(UiIpcEvent::OfflineConfig {
-                                    seq,
-                                    config: Box::new(cfg),
-                                    folder_stats: stats,
-                                });
                             }
                             _ => {}
                         }
@@ -1163,6 +1139,22 @@ type DiscoverPageResult = (u64, bool, Result<DiscoverPage, String>);
 type DiscoverThumbChannels = (Sender<(String, String)>, Receiver<(String, Option<Vec<u8>>)>);
 type CustomThumbJob = (String, String, CustomWallpaperKind);
 
+struct UiDeleteOutcome {
+    seq: u64,
+    id: String,
+    toast_kind: Option<ToastKind>,
+    toast_msg: Option<String>,
+    error: Option<String>,
+    telemetry: Option<Box<DaemonTelemetry>>,
+    offline_config: Option<Box<AppConfig>>,
+    folder_stats: Option<(usize, u64)>,
+}
+
+struct AsyncFolderSwitchOutcome {
+    config: Box<AppConfig>,
+    folder_stats: (usize, u64),
+}
+
 /// Bounded 3-thread background pool for extracting crisp 640×360 thumbnails of user videos,
 /// `.glb`/`.gltf` 3D models, Parallax scenes, and Web3D folders (prevents thread storms when
 /// dropping dozens of files into the Wallpapers folder at once).
@@ -1285,6 +1277,11 @@ struct ControlPanelApp {
     confirm_delete_id: Option<String>,
     inspector_confirm_delete_id: Option<String>,
     discover_confirm_delete_id: Option<String>,
+    deleting_wallpapers: HashSet<String>,
+    delete_outcome_tx: Sender<UiDeleteOutcome>,
+    delete_outcome_rx: Receiver<UiDeleteOutcome>,
+    pending_file_pick_rx: Option<Receiver<Option<std::path::PathBuf>>>,
+    pending_folder_pick_rx: Option<Receiver<Option<AsyncFolderSwitchOutcome>>>,
     renaming_wallpaper: Option<(String, String)>,
     rename_focus_requested: bool,
     toasts: ToastQueue,
@@ -1351,6 +1348,8 @@ struct ControlPanelApp {
     video_url_input: String,
     url_flow: VideoUrlFlowState,
     url_error: Option<String>,
+    cached_free_disk_bytes: Option<(Instant, u64)>,
+    settings_jump_target: Option<SettingsSection>,
 
     // 1-Click Local Steam Workshop Library Scanner (`Add Wallpaper` card)
     steam_scan_loading: bool,
@@ -1400,6 +1399,7 @@ impl ControlPanelApp {
         let init_t0 = Instant::now();
         let (thumb_tx, thumb_rx) = mpsc::channel();
         let (ipc_tx, ipc_rx) = spawn_ipc_worker(cc.egui_ctx.clone());
+        let (delete_outcome_tx, delete_outcome_rx) = mpsc::channel();
         let (discover_page_tx, discover_page_rx) = mpsc::channel();
         let (discover_thumb_job_tx, discover_thumb_rx) =
             spawn_discover_thumb_pool(cc.egui_ctx.clone());
@@ -1465,6 +1465,11 @@ impl ControlPanelApp {
             confirm_delete_id: None,
             inspector_confirm_delete_id: None,
             discover_confirm_delete_id: None,
+            deleting_wallpapers: HashSet::new(),
+            delete_outcome_tx,
+            delete_outcome_rx,
+            pending_file_pick_rx: None,
+            pending_folder_pick_rx: None,
             renaming_wallpaper: None,
             rename_focus_requested: false,
             toasts: ToastQueue::new(),
@@ -1515,6 +1520,8 @@ impl ControlPanelApp {
             video_url_input: String::new(),
             url_flow: VideoUrlFlowState::Idle,
             url_error: None,
+            cached_free_disk_bytes: None,
+            settings_jump_target: None,
             steam_scan_loading: false,
             steam_scan_done: false,
             steam_local_items: Vec::new(),
@@ -3121,10 +3128,13 @@ impl ControlPanelApp {
         });
     }
 
-    fn confirm_delete_wallpaper_async(&mut self, id: String, path: String) {
-        // Synchronously close any active hover preview worker so Windows never holds a sharing
-        // lock (OS Error 32) on the `.mp4` while moving it to the Recycle Bin!
-        self.hover_preview.stop_and_wait();
+    fn confirm_delete_wallpaper_async(&mut self, ctx: &egui::Context, id: String, path: String) {
+        if self.deleting_wallpapers.contains(&id) {
+            return;
+        }
+        // Cancel any active hover preview non-blockingly (<0.1ms) and hand off worker JoinHandles
+        // to the dedicated background delete thread so the UI thread NEVER freezes on a heavy `.mp4`.
+        let preview_handles = self.hover_preview.take_workers_for_background_join();
 
         let wp_name = self.wallpaper_display_name(&id);
         self.confirm_delete_id = None;
@@ -3138,25 +3148,278 @@ impl ControlPanelApp {
             self.renaming_wallpaper = None;
         }
         self.error_banner = None;
-        self.thumbnails.remove(&id);
-        self.video_thumb_in_flight.remove(&id);
-
-        self.local_config.custom_wallpapers.retain(|w| w.id != id);
-        self.local_config.prune_wallpaper_metadata(&id);
-        self.local_config
-            .per_monitor_wallpapers
-            .retain(|_, v| v != &id);
-        if self.local_config.active_wallpaper == id {
-            self.local_config.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
-        }
+        self.deleting_wallpapers.insert(id.clone());
 
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
-        let _ = self.ipc_tx.send(UiIpcCmd::DeleteWallpaper {
-            seq: self.mutation_seq,
-            id,
-            name: wp_name,
-            path,
-        });
+        let seq = self.mutation_seq;
+        let out_tx = self.delete_outcome_tx.clone();
+        let ctx_clone = ctx.clone();
+
+        let _ = std::thread::Builder::new()
+            .name("ourwallpaper-ui-delete".to_string())
+            .spawn(move || {
+                // Ensure any UI hover-preview reader finishes closing its file handle off-thread
+                // before asking the daemon (or offline fallback) to move the file to Recycle Bin.
+                for handle in preview_handles {
+                    let _ = handle.join();
+                }
+
+                let mut outcome = UiDeleteOutcome {
+                    seq,
+                    id: id.clone(),
+                    toast_kind: None,
+                    toast_msg: None,
+                    error: None,
+                    telemetry: None,
+                    offline_config: None,
+                    folder_stats: None,
+                };
+
+                match send_request_with_timeout(
+                    IpcRequest::RemoveCustomWallpaper {
+                        id: id.clone(),
+                        delete_file: true,
+                        use_recycle_bin: true,
+                    },
+                    Duration::from_secs(25),
+                ) {
+                    Ok(IpcResponse::Ok) => {
+                        outcome.toast_kind = Some(ToastKind::Info);
+                        outcome.toast_msg = Some(format!("Moved '{wp_name}' to Recycle Bin"));
+                        if let Ok(IpcResponse::Status { telemetry }) = send_request_with_timeout(
+                            IpcRequest::GetStatus,
+                            Duration::from_secs(5),
+                        ) {
+                            outcome.folder_stats = Some(telemetry.config.wallpapers_folder_stats());
+                            outcome.telemetry = Some(telemetry);
+                        }
+                    }
+                    Ok(IpcResponse::Error { message }) => {
+                        outcome.toast_kind = Some(ToastKind::Error);
+                        outcome.toast_msg = Some(message.clone());
+                        outcome.error = Some(message);
+                        if let Ok(IpcResponse::Status { telemetry }) = send_request_with_timeout(
+                            IpcRequest::GetStatus,
+                            Duration::from_secs(5),
+                        ) {
+                            outcome.folder_stats = Some(telemetry.config.wallpapers_folder_stats());
+                            outcome.telemetry = Some(telemetry);
+                        }
+                    }
+                    Err(_) => {
+                        // Daemon offline: run safe Recycle Bin move & config cleanup completely off-thread.
+                        let mut cfg = AppConfig::load();
+                        let target_entry = cfg
+                            .custom_wallpapers
+                            .iter()
+                            .find(|w| w.id == id)
+                            .cloned();
+                        let p = Path::new(&path);
+                        let managed_dir = cfg.resolved_wallpapers_dir();
+                        let is_folder_bundle = target_entry.as_ref().is_some_and(|e| {
+                            matches!(
+                                e.kind,
+                                CustomWallpaperKind::Web3D
+                                    | CustomWallpaperKind::Parallax3D
+                                    | CustomWallpaperKind::Scene3D
+                            ) && p.parent().is_some_and(|par| {
+                                par != managed_dir && par.starts_with(&managed_dir)
+                            })
+                        });
+                        let mut recycled_ok = true;
+                        if is_folder_bundle && let Some(bundle_dir) = p.parent() {
+                            if let Err(err) =
+                                crate::config::delete_path_for_user(bundle_dir, true, true)
+                            {
+                                recycled_ok = false;
+                                let msg = format!("Could not delete scene folder: {err}");
+                                outcome.toast_kind = Some(ToastKind::Error);
+                                outcome.toast_msg = Some(msg.clone());
+                                outcome.error = Some(msg);
+                            }
+                        } else if p.is_file()
+                            && let Err(err) = crate::config::delete_path_for_user(p, false, true)
+                        {
+                            recycled_ok = false;
+                            let msg = format!("Could not delete wallpaper file: {err}");
+                            outcome.toast_kind = Some(ToastKind::Error);
+                            outcome.toast_msg = Some(msg.clone());
+                            outcome.error = Some(msg);
+                        }
+                        if recycled_ok {
+                            cfg.custom_wallpapers.retain(|w| w.id != id);
+                            cfg.prune_wallpaper_metadata(&id);
+                            cfg.per_monitor_wallpapers.retain(|_, v| v != &id);
+                            if cfg.active_wallpaper == id {
+                                cfg.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
+                            }
+                            let _ = cfg.sync_wallpapers_folder();
+                            let _ = cfg.save();
+                            outcome.toast_kind = Some(ToastKind::Info);
+                            outcome.toast_msg =
+                                Some(format!("Moved '{wp_name}' to Recycle Bin"));
+                        }
+                        outcome.folder_stats = Some(cfg.wallpapers_folder_stats());
+                        outcome.offline_config = Some(Box::new(cfg));
+                    }
+                    _ => {}
+                }
+
+                let _ = out_tx.send(outcome);
+                ctx_clone.request_repaint();
+            });
+    }
+
+    fn poll_delete_and_dialog_events(&mut self) {
+        let mut config_updated = false;
+        while let Ok(outcome) = self.delete_outcome_rx.try_recv() {
+            self.deleting_wallpapers.remove(&outcome.id);
+            if outcome.error.is_none() {
+                self.thumbnails.remove(&outcome.id);
+                self.video_thumb_in_flight.remove(&outcome.id);
+                self.local_config
+                    .custom_wallpapers
+                    .retain(|w| w.id != outcome.id);
+                self.local_config.prune_wallpaper_metadata(&outcome.id);
+                self.local_config
+                    .per_monitor_wallpapers
+                    .retain(|_, v| v != &outcome.id);
+                if self.local_config.active_wallpaper == outcome.id {
+                    self.local_config.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
+                }
+            }
+            if let Some(stats) = outcome.folder_stats {
+                self.folder_stats = stats;
+            }
+            if let Some(telemetry) = outcome.telemetry {
+                if !telemetry.monitors.is_empty() {
+                    self.known_monitors = telemetry.monitors.clone();
+                    prune_stale_selected_monitor(&mut self.selected_monitor, &self.known_monitors);
+                }
+                if outcome.seq >= self.mutation_seq && !self.pending_config_push {
+                    self.local_config = telemetry.config.clone();
+                    config_updated = true;
+                }
+                self.telemetry = Some(*telemetry);
+            } else if let Some(cfg) = outcome.offline_config
+                && outcome.seq >= self.mutation_seq
+                && !self.pending_config_push
+            {
+                self.local_config = *cfg;
+                config_updated = true;
+            }
+            if let (Some(kind), Some(msg)) = (outcome.toast_kind, outcome.toast_msg) {
+                self.toasts.push(kind, msg);
+            }
+            if let Some(err) = outcome.error {
+                self.error_banner = Some(err);
+            }
+        }
+
+        if let Some(rx) = &self.pending_file_pick_rx {
+            match rx.try_recv() {
+                Ok(Some(path)) => {
+                    self.pending_file_pick_rx = None;
+                    let kind = infer_wallpaper_kind_from_path(&path, false);
+                    let default_name = match kind {
+                        CustomWallpaperKind::Web3D => path
+                            .parent()
+                            .and_then(|p| p.file_name())
+                            .and_then(|s| s.to_str())
+                            .filter(|s| !s.is_empty())
+                            .unwrap_or("3D Web Scene")
+                            .to_string(),
+                        _ => path
+                            .file_stem()
+                            .and_then(|s| s.to_str())
+                            .unwrap_or("Local Wallpaper")
+                            .to_string(),
+                    };
+                    let desc = match kind {
+                        CustomWallpaperKind::Scene3D => "Local 3D Model (.glb/.gltf)".to_string(),
+                        CustomWallpaperKind::Web3D => "Interactive 3D WebGL Scene".to_string(),
+                        CustomWallpaperKind::Parallax3D => "3D Parallax Scene".to_string(),
+                        _ => "Local hardware-accelerated video".to_string(),
+                    };
+                    let path_str = path.to_string_lossy().to_string();
+                    let target_monitor = self.selected_monitor.clone();
+                    self.insert_local_custom_wallpaper(
+                        default_name.clone(),
+                        path_str.clone(),
+                        kind.clone(),
+                        desc.clone(),
+                        true,
+                        target_monitor.as_deref(),
+                    );
+                    self.queue_missing_video_thumbnails();
+                    self.error_banner = None;
+                    self.library_filter = LibraryFilter::All;
+                    self.search_query.clear();
+                    self.view = ActiveView::Library;
+
+                    self.mutation_seq = self.mutation_seq.wrapping_add(1);
+                    let _ = self.ipc_tx.send(UiIpcCmd::ImportVideo {
+                        seq: self.mutation_seq,
+                        name: default_name,
+                        path: path_str,
+                        from_youtube: false,
+                        source_label: Some(desc),
+                        kind: Some(kind),
+                        apply: true,
+                        monitor: target_monitor,
+                    });
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_file_pick_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if let Some(rx) = &self.pending_folder_pick_rx {
+            match rx.try_recv() {
+                Ok(Some(res)) => {
+                    self.pending_folder_pick_rx = None;
+                    self.local_config = *res.config;
+                    self.folder_stats = res.folder_stats;
+                    config_updated = true;
+                    self.toasts.push(
+                        ToastKind::Success,
+                        format!(
+                            "Storage folder updated ({} {})",
+                            self.folder_stats.0,
+                            if self.folder_stats.0 == 1 {
+                                "wallpaper"
+                            } else {
+                                "wallpapers"
+                            }
+                        ),
+                    );
+                    self.schedule_live_config_push(true);
+                }
+                Ok(None) | Err(mpsc::TryRecvError::Disconnected) => {
+                    self.pending_folder_pick_rx = None;
+                }
+                Err(mpsc::TryRecvError::Empty) => {}
+            }
+        }
+
+        if config_updated {
+            let valid_ids: HashSet<&str> = BUILTIN_SHADERS
+                .iter()
+                .map(|s| s.id)
+                .chain(
+                    self.local_config
+                        .custom_wallpapers
+                        .iter()
+                        .map(|c| c.id.as_str()),
+                )
+                .collect();
+            self.thumbnails.retain(|k, _| valid_ids.contains(k.as_str()));
+            self.video_thumb_in_flight
+                .retain(|k| valid_ids.contains(k.as_str()));
+            self.queue_missing_video_thumbnails();
+        }
     }
 
     fn handle_dropped_files(&mut self, paths: Vec<std::path::PathBuf>) {
@@ -3453,18 +3716,55 @@ impl ControlPanelApp {
             .telemetry
             .as_ref()
             .is_some_and(|t| t.state == EngineRunState::Paused);
-        let pause_tip = self
+        let pause_reason_str = self
             .telemetry
             .as_ref()
-            .filter(|t| t.state == EngineRunState::Paused && !t.pause_reason.is_empty())
-            .map(|t| format!("Paused ({}) · Click or press Space to resume", t.pause_reason))
-            .unwrap_or_else(|| {
-                if engine_paused {
-                    "Click or press Space to resume live wallpaper".to_string()
+            .map(|t| t.pause_reason.as_str())
+            .unwrap_or("");
+        let occluded_mon_count = self
+            .telemetry
+            .as_ref()
+            .map(|t| t.paused_monitors.len())
+            .unwrap_or(0);
+        let pause_sub_line: Option<String> = if engine_paused {
+            Some(compact_pause_badge_line(pause_reason_str))
+        } else if occluded_mon_count > 0 {
+            Some(format!(
+                "{occluded_mon_count} {} paused · 0% GPU",
+                if occluded_mon_count == 1 {
+                    "display"
                 } else {
-                    "Click or press Space to pause live wallpaper".to_string()
+                    "displays"
                 }
-            });
+            ))
+        } else {
+            None
+        };
+        let pause_tip = if let Some(ref t) = self.telemetry {
+            let state_line = if t.state == EngineRunState::Paused {
+                if t.pause_reason.is_empty() {
+                    "State: Paused (Manual)".to_string()
+                } else {
+                    format!("State: Paused ({})", t.pause_reason)
+                }
+            } else if !t.paused_monitors.is_empty() {
+                format!(
+                    "State: Active ({} occluded display paused)",
+                    t.paused_monitors.len()
+                )
+            } else {
+                format!("State: Rendering · {:.0} FPS", t.fps)
+            };
+            format!(
+                "{state_line}\nRAM: {:.1} MB · VRAM: {}\nDisplays: {} · Click or press Space to {}",
+                t.ram_mb,
+                t.vram_mode,
+                t.monitors.len().max(1),
+                if engine_paused { "resume" } else { "pause" }
+            )
+        } else {
+            "Wallpaper daemon connecting · Click to start/toggle".to_string()
+        };
 
         ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let mut layout_changed = false;
@@ -3509,15 +3809,16 @@ impl ControlPanelApp {
 
             // Integrated Engine Status & Pause/Resume Pill + `Ctrl+K` Command Palette button
             ui.add_space(8.0);
+            let pill_h = if pause_sub_line.is_some() { 40.0 } else { 28.0 };
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 6.0;
                 let total_w = ui.available_width().max(150.0);
                 let cmd_w = 50.0;
                 let status_w = (total_w - cmd_w - 6.0).max(96.0);
 
-                // Left: Engine Active / Paused toggle pill
+                // Left: Engine Active / Paused toggle pill (surfaces live auto-pause reason when paused)
                 let (st_rect, st_resp) =
-                    ui.allocate_exact_size(Vec2::new(status_w, 28.0), Sense::click());
+                    ui.allocate_exact_size(Vec2::new(status_w, pill_h), Sense::click());
                 let st_hov = ui.ctx().animate_bool_with_time(
                     ui.scope_id().with("sidebar_eng_hov"),
                     st_resp.hovered(),
@@ -3540,13 +3841,21 @@ impl ControlPanelApp {
                     (ACCENT_EMERALD, "Engine Active", StudioIcon::Pause, TEXT_PRIMARY)
                 };
                 let st_bg = lerp_color(
-                    Color32::from_rgb(13, 19, 31),
+                    if engine_paused {
+                        Color32::from_rgb(24, 20, 14)
+                    } else {
+                        Color32::from_rgb(13, 19, 31)
+                    },
                     Color32::from_rgb(20, 29, 46),
                     st_hov,
                 );
                 let st_stroke = lerp_color(
-                    BORDER_PANEL,
-                    Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), 150),
+                    if engine_paused {
+                        STUDIO_AMBER.linear_multiply(0.45)
+                    } else {
+                        BORDER_PANEL
+                    },
+                    Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), 165),
                     st_hov.max(0.35),
                 );
                 ui.painter().rect_filled(st_rect, CornerRadius::same(8), st_bg);
@@ -3556,20 +3865,25 @@ impl ControlPanelApp {
                     Stroke::new(1.0, st_stroke),
                     StrokeKind::Inside,
                 );
+                let row1_y = if pause_sub_line.is_some() {
+                    st_rect.top() + 13.0
+                } else {
+                    st_rect.center().y
+                };
                 ui.painter().circle_filled(
-                    pos2(st_rect.left() + 11.0, st_rect.center().y),
+                    pos2(st_rect.left() + 11.0, row1_y),
                     3.2,
                     dot_col,
                 );
                 ui.painter().text(
-                    pos2(st_rect.left() + 20.0, st_rect.center().y),
+                    pos2(st_rect.left() + 20.0, row1_y),
                     Align2::LEFT_CENTER,
                     lbl_txt,
                     font_semibold(10.6),
                     lbl_col,
                 );
                 let ic_r = Rect::from_center_size(
-                    pos2(st_rect.right() - 12.0, st_rect.center().y),
+                    pos2(st_rect.right() - 12.0, row1_y),
                     Vec2::splat(10.5),
                 );
                 paint_studio_icon(
@@ -3578,13 +3892,37 @@ impl ControlPanelApp {
                     icon_kind,
                     lerp_color(TEXT_MUTED, dot_col, st_hov.max(0.45)),
                 );
+                if let Some(ref sub) = pause_sub_line {
+                    let sub_rect = Rect::from_min_max(
+                        pos2(st_rect.left() + 10.0, st_rect.top() + 22.0),
+                        pos2(st_rect.right() - 8.0, st_rect.bottom() - 3.0),
+                    );
+                    let mut sub_ui = ui.new_child(
+                        egui::UiBuilder::new()
+                            .max_rect(sub_rect)
+                            .layout(Layout::left_to_right(Align::Center)),
+                    );
+                    sub_ui.add(
+                        egui::Label::new(
+                            RichText::new(sub)
+                                .font(FontId::proportional(9.3))
+                                .color(if engine_paused {
+                                    STUDIO_AMBER.linear_multiply(0.82)
+                                } else {
+                                    TEXT_MUTED
+                                }),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                }
                 if st_resp.on_hover_text(&pause_tip).clicked() {
                     trigger_toggle_pause = true;
                 }
 
                 // Right: Sleek `Ctrl+K` quick-search button
                 let (ck_rect, ck_resp) =
-                    ui.allocate_exact_size(Vec2::new(cmd_w, 28.0), Sense::click());
+                    ui.allocate_exact_size(Vec2::new(cmd_w, pill_h), Sense::click());
                 let ck_hov = ui.ctx().animate_bool_with_time(
                     ui.scope_id().with("sidebar_ctrlk_hov"),
                     ck_resp.hovered(),
@@ -3882,6 +4220,9 @@ impl ControlPanelApp {
             };
 
         let mut inspector_delete_confirm: Option<(String, String)> = None;
+        let mut inspector_reveal_path: Option<String> = None;
+        let mut inspector_rename_req: Option<(String, String)> = None;
+        let mut inspector_sync_static: Option<(String, String)> = None;
 
         let target_label = if self.local_config.monitor_layout == MonitorLayout::SpanAll {
             "Span All".to_string()
@@ -3894,6 +4235,7 @@ impl ControlPanelApp {
         } else {
             "All Displays".to_string()
         };
+        let active_display_note_for_del = target_label.clone();
 
         egui::ScrollArea::vertical()
             .id_salt("studio_right_inspector")
@@ -4058,14 +4400,35 @@ impl ControlPanelApp {
                     );
                 }
 
-                // Quick Delete Wallpaper control (user/downloaded wallpapers only, with Recycle Bin confirmation)
+                // Compact Wallpaper Quick-Action Row (demotes destructive Delete out of hero slot;
+                // Folder, Rename, Boot Frame + subtle hover-rose Trash icon with size & fallback confirmation)
                 if let Some(ref cw) = active_custom {
-                    ui.add_space(8.0);
-                    let is_confirming = self
-                        .inspector_confirm_delete_id
-                        .as_deref()
-                        == Some(cw.id.as_str());
-                    if is_confirming {
+                    ui.add_space(7.0);
+                    let is_deleting = self.deleting_wallpapers.contains(&cw.id);
+                    let is_confirming = !is_deleting
+                        && self.inspector_confirm_delete_id.as_deref() == Some(cw.id.as_str());
+                    if is_deleting {
+                        Frame::new()
+                            .fill(Color32::from_rgb(20, 16, 26))
+                            .corner_radius(CornerRadius::same(8))
+                            .stroke(Stroke::new(1.0, ACCENT_ROSE.linear_multiply(0.55)))
+                            .inner_margin(Margin::symmetric(10, 6))
+                            .show(ui, |ui| {
+                                ui.set_min_width(ui.available_width().max(180.0));
+                                ui.horizontal(|ui| {
+                                    ui.spinner();
+                                    ui.label(
+                                        RichText::new("Moving to Recycle Bin...")
+                                            .font(font_semibold(11.5))
+                                            .color(TEXT_SECONDARY),
+                                    );
+                                });
+                            });
+                    } else if is_confirming {
+                        let del_ctx = format_delete_confirm_context(
+                            cw,
+                            Some(active_display_note_for_del.as_str()),
+                        );
                         Frame::new()
                             .fill(Color32::from_rgb(24, 14, 22))
                             .corner_radius(CornerRadius::same(8))
@@ -4074,9 +4437,17 @@ impl ControlPanelApp {
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width().max(200.0));
                                 ui.label(
-                                    RichText::new("Move this wallpaper to Recycle Bin?")
-                                        .font(font_semibold(11.5))
+                                    RichText::new("Move to Recycle Bin?")
+                                        .font(font_semibold(11.6))
                                         .color(TEXT_PRIMARY),
+                                );
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(del_ctx)
+                                            .font(FontId::proportional(10.3))
+                                            .color(TEXT_MUTED),
+                                    )
+                                    .wrap(),
                                 );
                                 ui.add_space(6.0);
                                 let half_w = ((ui.available_width() - 6.0) * 0.5).floor().max(84.0);
@@ -4107,63 +4478,77 @@ impl ControlPanelApp {
                                 });
                             });
                     } else {
-                        let del_w = ui.available_width().max(180.0);
-                        let (btn_rect, btn_resp) =
-                            ui.allocate_exact_size(Vec2::new(del_w, 26.0), Sense::click());
-                        let hov_t = ui.ctx().animate_bool_with_time(
-                            ui.scope_id().with("insp_del_btn"),
-                            btn_resp.hovered(),
-                            0.12,
-                        );
-                        if btn_resp.hovered() {
-                            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                        }
-                        let fill = lerp_color(
-                            Color32::from_rgba_unmultiplied(244, 63, 94, 16),
-                            Color32::from_rgba_unmultiplied(244, 63, 94, 42),
-                            hov_t,
-                        );
-                        let stroke_c = lerp_color(
-                            Color32::from_rgba_unmultiplied(244, 63, 94, 105),
-                            ACCENT_ROSE,
-                            hov_t,
-                        );
-                        ui.painter()
-                            .rect_filled(btn_rect, CornerRadius::same(8), fill);
-                        ui.painter().rect_stroke(
-                            btn_rect,
-                            CornerRadius::same(8),
-                            Stroke::new(1.0, stroke_c),
-                            StrokeKind::Inside,
-                        );
-                        let del_galley = ui.painter().layout_no_wrap(
-                            "Delete Wallpaper".to_string(),
-                            font_semibold(11.8),
-                            ACCENT_ROSE,
-                        );
-                        let icon_sz = 13.0;
-                        let gap = 6.0;
-                        let group_w = icon_sz + gap + del_galley.size().x;
-                        let start_x = btn_rect.center().x - group_w * 0.5;
-                        let icon_rect = Rect::from_center_size(
-                            pos2(start_x + icon_sz * 0.5, btn_rect.center().y),
-                            Vec2::splat(icon_sz),
-                        );
-                        paint_studio_icon(ui.painter(), icon_rect, StudioIcon::Trash, ACCENT_ROSE);
-                        ui.painter().galley(
-                            pos2(
-                                start_x + icon_sz + gap,
-                                btn_rect.center().y - del_galley.size().y * 0.5,
-                            ),
-                            del_galley,
-                            ACCENT_ROSE,
-                        );
-                        if btn_resp
-                            .on_hover_text("Move wallpaper safely to Windows Recycle Bin")
-                            .clicked()
-                        {
-                            self.inspector_confirm_delete_id = Some(cw.id.clone());
-                        }
+                        Frame::new()
+                            .fill(Color32::from_rgb(14, 19, 31))
+                            .corner_radius(CornerRadius::same(8))
+                            .stroke(Stroke::new(1.0, BORDER_PANEL))
+                            .inner_margin(Margin::symmetric(6, 4))
+                            .show(ui, |ui| {
+                                ui.set_min_width((ui.available_width() - 2.0).max(180.0));
+                                ui.horizontal(|ui| {
+                                    ui.spacing_mut().item_spacing.x = 4.0;
+                                    if vector_icon_button(
+                                        ui,
+                                        ("insp_act_folder", &cw.id),
+                                        StudioIcon::Folder,
+                                        24.0,
+                                        TEXT_SECONDARY,
+                                        ACCENT_CYAN,
+                                        Color32::from_rgba_unmultiplied(56, 189, 248, 24),
+                                        "Show in File Explorer",
+                                    )
+                                    .clicked()
+                                    {
+                                        inspector_reveal_path = Some(cw.path.clone());
+                                    }
+                                    if vector_icon_button(
+                                        ui,
+                                        ("insp_act_rename", &cw.id),
+                                        StudioIcon::Edit,
+                                        24.0,
+                                        TEXT_SECONDARY,
+                                        ACCENT_CYAN,
+                                        Color32::from_rgba_unmultiplied(56, 189, 248, 24),
+                                        "Rename wallpaper",
+                                    )
+                                    .clicked()
+                                    {
+                                        inspector_rename_req =
+                                            Some((cw.id.clone(), cw.name.clone()));
+                                    }
+                                    if vector_icon_button(
+                                        ui,
+                                        ("insp_act_boot", &cw.id),
+                                        StudioIcon::Monitor,
+                                        24.0,
+                                        TEXT_SECONDARY,
+                                        ACCENT_INDIGO,
+                                        Color32::from_rgba_unmultiplied(129, 140, 248, 26),
+                                        "Sync as Static Windows Boot Frame",
+                                    )
+                                    .clicked()
+                                    {
+                                        inspector_sync_static =
+                                            Some((cw.id.clone(), cw.name.clone()));
+                                    }
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if vector_icon_button(
+                                            ui,
+                                            ("insp_act_del", &cw.id),
+                                            StudioIcon::Trash,
+                                            24.0,
+                                            TEXT_MUTED,
+                                            ACCENT_ROSE,
+                                            Color32::from_rgba_unmultiplied(244, 63, 94, 30),
+                                            "Move wallpaper to Recycle Bin",
+                                        )
+                                        .clicked()
+                                        {
+                                            self.inspector_confirm_delete_id = Some(cw.id.clone());
+                                        }
+                                    });
+                                });
+                            });
                     }
                 }
 
@@ -4206,9 +4591,19 @@ impl ControlPanelApp {
                 let mut clicked_monitor_dev: Option<(String, bool)> = None;
 
                 let map_w = ui.available_width().max(220.0);
-                let map_h = 62.0;
+                let map_h = 78.0;
                 let (canvas_rect, _) =
                     ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::hover());
+
+                let global_paused = self
+                    .telemetry
+                    .as_ref()
+                    .is_some_and(|t| t.state == EngineRunState::Paused);
+                let occluded_monitors: HashSet<&str> = self
+                    .telemetry
+                    .as_ref()
+                    .map(|t| t.paused_monitors.iter().map(String::as_str).collect())
+                    .unwrap_or_default();
 
                 // Recessed obsidian topology canvas
                 ui.painter().rect_filled(
@@ -4371,23 +4766,41 @@ impl ControlPanelApp {
                     }
 
                     // Bottom resolution caption inside wide-enough bezels
-                    if screen_rect.width() >= 76.0 && screen_rect.height() >= 42.0 {
+                    if screen_rect.width() >= 68.0 && screen_rect.height() >= 38.0 {
                         ui.painter().text(
                             pos2(screen_rect.center().x, screen_rect.bottom() - 8.5),
                             Align2::CENTER_CENTER,
                             format!("{}×{}", m.width, m.height),
                             font_tabular(8.8),
-                            Color32::from_rgba_unmultiplied(238, 242, 251, 215),
+                            Color32::from_rgba_unmultiplied(238, 242, 251, 222),
                         );
                     }
 
+                    // Crisp amber PAUSED dot on top-right corner of occluded / paused monitors
+                    let mon_is_paused =
+                        global_paused || occluded_monitors.contains(m.device_name.as_str());
+                    if mon_is_paused {
+                        let dot_c = pos2(screen_rect.right() - 8.0, screen_rect.top() + 8.0);
+                        ui.painter().circle_filled(
+                            dot_c,
+                            5.2,
+                            Color32::from_rgba_unmultiplied(251, 191, 36, 72),
+                        );
+                        ui.painter().circle_filled(dot_c, 3.0, STUDIO_AMBER);
+                    }
+
                     let tip = format!(
-                        "Display {}{} · {}×{}\nActive: {}\nClick to target this display",
+                        "Display {}{} · {}×{}\nActive: {}{}\nClick to target this display",
                         m.index + 1,
                         if m.is_primary { " (Primary)" } else { "" },
                         m.width,
                         m.height,
-                        assigned_name
+                        assigned_name,
+                        if mon_is_paused {
+                            "\nStatus: Paused (0% GPU)"
+                        } else {
+                            ""
+                        }
                     );
                     resp.on_hover_text(tip);
                 }
@@ -4407,50 +4820,74 @@ impl ControlPanelApp {
                     self.push_config_async();
                 }
 
-                // Compact summary line under the Spatial Monitor Map
-                ui.add_space(4.0);
-                let map_caption = if is_span {
+                // Clear target-display pill under the Spatial Monitor Map
+                ui.add_space(5.0);
+                let (map_caption, map_accent) = if is_span {
                     let vd = virtual_desktop_rect();
-                    format!(
-                        "Spanning {} {} · {}×{}",
-                        monitors.len(),
-                        if monitors.len() == 1 {
-                            "display"
-                        } else {
-                            "displays"
-                        },
-                        vd.width,
-                        vd.height
+                    (
+                        format!(
+                            "Spanning {} {} · {}×{}",
+                            monitors.len(),
+                            if monitors.len() == 1 {
+                                "display"
+                            } else {
+                                "displays"
+                            },
+                            vd.width,
+                            vd.height
+                        ),
+                        ACCENT_INDIGO,
                     )
                 } else if let Some(ref dev) = self.selected_monitor {
-                    monitors
-                        .iter()
-                        .find(|m| &m.device_name == dev)
-                        .map(|m| {
-                            format!(
-                                "Targeting Display {} · {}×{}",
-                                m.index + 1,
-                                m.width,
-                                m.height
-                            )
-                        })
-                        .unwrap_or_else(|| "All Displays".to_string())
+                    (
+                        monitors
+                            .iter()
+                            .find(|m| &m.device_name == dev)
+                            .map(|m| {
+                                format!(
+                                    "Applying to: Display {} ({}×{})",
+                                    m.index + 1,
+                                    m.width,
+                                    m.height
+                                )
+                            })
+                            .unwrap_or_else(|| "Applying to: All Displays".to_string()),
+                        ACCENT_CYAN,
+                    )
                 } else {
-                    format!(
-                        "{} {} · Click a screen to target individually",
-                        monitors.len(),
-                        if monitors.len() == 1 {
-                            "display"
-                        } else {
-                            "displays"
-                        }
+                    (
+                        format!(
+                            "Applying to: All Displays ({})",
+                            monitors.len().max(1)
+                        ),
+                        TEXT_SECONDARY,
                     )
                 };
-                ui.label(
-                    RichText::new(map_caption)
-                        .font(FontId::proportional(10.8))
-                        .color(TEXT_MUTED),
-                );
+                Frame::new()
+                    .fill(Color32::from_rgba_unmultiplied(
+                        map_accent.r(),
+                        map_accent.g(),
+                        map_accent.b(),
+                        18,
+                    ))
+                    .corner_radius(CornerRadius::same(6))
+                    .stroke(Stroke::new(
+                        0.8,
+                        Color32::from_rgba_unmultiplied(
+                            map_accent.r(),
+                            map_accent.g(),
+                            map_accent.b(),
+                            70,
+                        ),
+                    ))
+                    .inner_margin(Margin::symmetric(8, 3))
+                    .show(ui, |ui| {
+                        ui.label(
+                            RichText::new(map_caption)
+                                .font(font_semibold(10.5))
+                                .color(map_accent),
+                        );
+                    });
 
                 ui.add_space(5.0);
                 inspector_divider(ui);
@@ -4932,7 +5369,13 @@ impl ControlPanelApp {
             });
 
         if let Some((del_id, del_path)) = inspector_delete_confirm {
-            self.confirm_delete_wallpaper_async(del_id, del_path);
+            self.confirm_delete_wallpaper_async(ui.ctx(), del_id, del_path);
+        } else if let Some(path) = inspector_reveal_path {
+            reveal_file_in_explorer(Path::new(&path));
+        } else if let Some((rid, rname)) = inspector_rename_req {
+            self.start_rename_wallpaper(rid, rname);
+        } else if let Some((sid, sname)) = inspector_sync_static {
+            self.trigger_static_sync_ipc(Some(sid), sname);
         }
     }
 
@@ -5137,8 +5580,9 @@ impl ControlPanelApp {
                     for cw in row {
                         let is_active = active_id == cw.id;
                         let is_fav = self.local_config.is_favorite(&cw.id);
-                        let is_confirming =
-                            self.confirm_delete_id.as_deref() == Some(cw.id.as_str());
+                        let is_deleting = self.deleting_wallpapers.contains(&cw.id);
+                        let is_confirming = !is_deleting
+                            && self.confirm_delete_id.as_deref() == Some(cw.id.as_str());
                         let preview_key = format!("lib:{}", cw.id);
                         let (hover_tex, hover_active) =
                             self.hover_preview.preview_for(&preview_key);
@@ -5151,6 +5595,7 @@ impl ControlPanelApp {
                             is_active,
                             is_fav,
                             is_confirming,
+                            is_deleting,
                             hover_active,
                             hover_tex.is_some(),
                             time_secs,
@@ -5410,7 +5855,7 @@ impl ControlPanelApp {
         } else if let Some((rid, rname)) = request_rename {
             self.start_rename_wallpaper(rid, rname);
         } else if let Some((del_id, del_path)) = confirmed_delete {
-            self.confirm_delete_wallpaper_async(del_id, del_path);
+            self.confirm_delete_wallpaper_async(ui.ctx(), del_id, del_path);
         } else if let Some((id, target_mon)) = clicked_apply {
             self.apply_wallpaper_to_target(&id, target_mon);
         }
@@ -5429,6 +5874,7 @@ impl ControlPanelApp {
         let mut switch_category: Option<DiscoverCategory> = None;
         let mut switch_resolution: Option<DiscoverResolution> = None;
         let mut clear_size_filter = false;
+        let mut reset_all_filters = false;
         let mut trigger_retry = false;
         let mut trigger_load_more: Option<String> = None;
 
@@ -5607,11 +6053,11 @@ impl ControlPanelApp {
             });
         }
 
-        ui.add_space(10.0);
+        ui.add_space(6.0);
 
-        // Row 2: Unified Category Pills + Redesigned `[ 4K ] [ 1080p ]  |  [ Best Quality ]` Quality Bar
+        // Row 2: Tightened Category Pills + Quality Bar + Sort/Size + Inline Active Filter Reset
         ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
             for cat in DiscoverCategory::ALL {
                 let is_sel =
                     self.discover_active_query.is_empty() && self.discover_category == cat;
@@ -5956,9 +6402,41 @@ impl ControlPanelApp {
                         );
                     }
                 });
+
+            // Inline active filter chips + single `Reset Filters` pill (appears only when filters are active)
+            let any_filter_active = !self.discover_active_query.is_empty()
+                || self.discover_sort_mode != DiscoverSortMode::Default
+                || self.discover_size_range.is_active()
+                || !self.discover_quality.resolution.is_4k()
+                || !self.discover_quality.best_quality;
+            if any_filter_active {
+                let reset_btn = ui.add(
+                    egui::Button::new(
+                        RichText::new("Reset Filters")
+                            .font(font_semibold(10.8))
+                            .color(ACCENT_ROSE),
+                    )
+                    .fill(Color32::from_rgba_unmultiplied(244, 63, 94, 18))
+                    .stroke(Stroke::new(
+                        0.9,
+                        Color32::from_rgba_unmultiplied(244, 63, 94, 95),
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(84.0, 28.0)),
+                );
+                if reset_btn.hovered() {
+                    ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                }
+                if reset_btn
+                    .on_hover_text("Reset search, resolution, sort, and size filters")
+                    .clicked()
+                {
+                    reset_all_filters = true;
+                }
+            }
         });
 
-        ui.add_space(12.0);
+        ui.add_space(7.0);
 
         // Error state with Retry
         if let Some(ref err_msg) = self.discover_error {
@@ -6114,9 +6592,13 @@ impl ControlPanelApp {
                         let is_fav = installed
                             .as_ref()
                             .is_some_and(|cw| self.local_config.is_favorite(&cw.id));
-                        let is_confirming_del = installed.as_ref().is_some_and(|cw| {
-                            self.discover_confirm_delete_id.as_deref() == Some(cw.id.as_str())
-                        });
+                        let is_deleting = installed
+                            .as_ref()
+                            .is_some_and(|cw| self.deleting_wallpapers.contains(&cw.id));
+                        let is_confirming_del = !is_deleting
+                            && installed.as_ref().is_some_and(|cw| {
+                                self.discover_confirm_delete_id.as_deref() == Some(cw.id.as_str())
+                            });
                         let preview_key = format!("disc:{}", item.id);
                         let (hover_tex, hover_active) =
                             self.hover_preview.preview_for(&preview_key);
@@ -6135,6 +6617,7 @@ impl ControlPanelApp {
                             is_active,
                             is_fav,
                             is_confirming_del,
+                            is_deleting,
                             hover_active,
                             hover_tex.is_some(),
                             self.discover_quality,
@@ -6258,6 +6741,22 @@ impl ControlPanelApp {
             self.discover_confirm_delete_id = Some(req_id);
         }
 
+        if reset_all_filters {
+            let need_reload = !self.discover_active_query.is_empty()
+                || !self.discover_quality.resolution.is_4k();
+            self.discover_confirm_delete_id = None;
+            self.discover_search_input.clear();
+            self.discover_active_query.clear();
+            self.discover_sort_mode = DiscoverSortMode::Default;
+            self.discover_size_min_input.clear();
+            self.discover_size_max_input.clear();
+            self.discover_size_range = DiscoverSizeRange::default();
+            self.discover_quality = DiscoverQuality::default();
+            if need_reload {
+                let url = self.discover_category.page_url_with_4k_filter(1, true);
+                self.request_discover_page(ui.ctx(), url, false);
+            }
+        }
         if clear_size_filter {
             self.discover_size_min_input.clear();
             self.discover_size_max_input.clear();
@@ -6273,7 +6772,7 @@ impl ControlPanelApp {
         } else if let Some((rid, rname)) = request_rename {
             self.start_rename_wallpaper(rid, rname);
         } else if let Some((del_id, del_path)) = confirmed_delete {
-            self.confirm_delete_wallpaper_async(del_id, del_path);
+            self.confirm_delete_wallpaper_async(ui.ctx(), del_id, del_path);
         } else if clear_search {
             self.discover_confirm_delete_id = None;
             self.discover_search_input.clear();
@@ -6695,7 +7194,8 @@ impl ControlPanelApp {
                                 );
                             });
                         } else {
-                            // Row 1 — Quality pills with live per-tier sizes (480p · 42 MB | 1080p · 180 MB | 4K · ~45 MB)
+                            // Row 1 — Quality pills with live per-tier sizes & `RECOMMENDED` micro-tag
+                            let rec_tier = recommended_quality_tier(info);
                             ui.horizontal_wrapped(|ui| {
                                 ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
                                 ui.label(
@@ -6706,12 +7206,13 @@ impl ControlPanelApp {
                                 );
                                 for t_info in info.tiers {
                                     let is_sel = *selected_tier == t_info.tier;
+                                    let is_rec = t_info.available && t_info.tier == rec_tier;
                                     let tier_fps = if *selected_fps > 30 && t_info.has_60fps {
                                         60
                                     } else {
                                         30
                                     };
-                                    let pill_text = if t_info.available
+                                    let base_txt = if t_info.available
                                         && let Some((bytes, is_est)) =
                                             info.size_for_selection(t_info.tier, tier_fps, active_clip)
                                     {
@@ -6723,6 +7224,11 @@ impl ControlPanelApp {
                                         }
                                     } else {
                                         t_info.tier.label().to_string()
+                                    };
+                                    let pill_text = if is_rec {
+                                        format!("{base_txt} · RECOMMENDED")
+                                    } else {
+                                        base_txt
                                     };
                                     let pill_resp = animated_pill(
                                         ui,
@@ -6890,9 +7396,19 @@ impl ControlPanelApp {
                                 }
                             }
 
-                            // Compact Duration + Estimated Size + Large-File Warning strip
+                            // Compact Duration + Estimated Size + Remaining Disk Space + Large-File Warning strip
                             let sel_size =
                                 info.size_for_selection(*selected_tier, *selected_fps, active_clip);
+                            let free_bytes = match self.cached_free_disk_bytes {
+                                Some((ts, b)) if ts.elapsed() < Duration::from_secs(10) => Some(b),
+                                _ => {
+                                    let fetched = crate::config::available_disk_space_bytes(&save_dir);
+                                    if let Some(b) = fetched {
+                                        self.cached_free_disk_bytes = Some((Instant::now(), b));
+                                    }
+                                    fetched
+                                }
+                            };
                             if info.duration_secs.is_some() || sel_size.is_some() {
                                 ui.add_space(8.0);
                                 let max_bytes = self.local_config.max_download_size_bytes();
@@ -6915,6 +7431,21 @@ impl ControlPanelApp {
                                                 .font(font_tabular(11.4))
                                                 .color(ACCENT_CYAN),
                                         );
+                                        if let Some(free) = free_bytes {
+                                            let low_disk = free < bytes.saturating_mul(2);
+                                            ui.label(
+                                                RichText::new(format!(
+                                                    "· {} free",
+                                                    format_storage_bytes(free)
+                                                ))
+                                                .font(font_tabular(11.2))
+                                                .color(if low_disk {
+                                                    STUDIO_AMBER
+                                                } else {
+                                                    TEXT_MUTED
+                                                }),
+                                            );
+                                        }
                                         let over_limit = max_bytes.is_some_and(|lim| bytes > lim);
                                         let very_large = bytes > 500 * 1024 * 1024;
                                         if over_limit {
@@ -7214,76 +7745,46 @@ impl ControlPanelApp {
                 );
                 ui.add_space(14.0);
 
+                let pick_busy = self.pending_file_pick_rx.is_some();
                 let pick_btn = egui::Button::new(
-                    RichText::new("Browse Video or 3D Scene...")
-                        .font(font_semibold(12.2))
-                        .color(TEXT_PRIMARY),
+                    RichText::new(if pick_busy {
+                        "Opening File Picker..."
+                    } else {
+                        "Browse Video or 3D Scene..."
+                    })
+                    .font(font_semibold(12.2))
+                    .color(if pick_busy { TEXT_MUTED } else { TEXT_PRIMARY }),
                 )
                 .fill(BG_CARD_HOVER)
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .min_size(Vec2::new(card2_w.min(250.0), 34.0))
                 .corner_radius(CornerRadius::same(8));
 
-                let pick_clicked = ui.horizontal(|ui| ui.add(pick_btn).clicked()).inner;
-                if pick_clicked
-                    && let Some(path) = rfd::FileDialog::new()
-                        .add_filter(
-                            "Videos & 3D Scenes",
-                            &["mp4", "mkv", "webm", "mov", "avi", "glb", "gltf", "html", "htm"],
-                        )
-                        .add_filter("Video Files", &["mp4", "mkv", "webm", "mov", "avi"])
-                        .add_filter("3D Models (.glb / .gltf)", &["glb", "gltf"])
-                        .add_filter("3D WebGL Scenes (.html)", &["html", "htm"])
-                        .pick_file()
-                {
-                    let kind = infer_wallpaper_kind_from_path(&path, false);
-                    let default_name = match kind {
-                        CustomWallpaperKind::Web3D => path
-                            .parent()
-                            .and_then(|p| p.file_name())
-                            .and_then(|s| s.to_str())
-                            .filter(|s| !s.is_empty())
-                            .unwrap_or("3D Web Scene")
-                            .to_string(),
-                        _ => path
-                            .file_stem()
-                            .and_then(|s| s.to_str())
-                            .unwrap_or("Local Wallpaper")
-                            .to_string(),
-                    };
-                    let desc = match kind {
-                        CustomWallpaperKind::Scene3D => "Local 3D Model (.glb/.gltf)".to_string(),
-                        CustomWallpaperKind::Web3D => "Interactive 3D WebGL Scene".to_string(),
-                        CustomWallpaperKind::Parallax3D => "3D Parallax Scene".to_string(),
-                        _ => "Local hardware-accelerated video".to_string(),
-                    };
-                    let path_str = path.to_string_lossy().to_string();
-                    let target_monitor = self.selected_monitor.clone();
-                    self.insert_local_custom_wallpaper(
-                        default_name.clone(),
-                        path_str.clone(),
-                        kind.clone(),
-                        desc.clone(),
-                        true,
-                        target_monitor.as_deref(),
-                    );
-                    self.queue_missing_video_thumbnails();
-                    self.error_banner = None;
-                    self.library_filter = LibraryFilter::All;
-                    self.search_query.clear();
-                    self.view = ActiveView::Library;
-
-                    self.mutation_seq = self.mutation_seq.wrapping_add(1);
-                    let _ = self.ipc_tx.send(UiIpcCmd::ImportVideo {
-                        seq: self.mutation_seq,
-                        name: default_name,
-                        path: path_str,
-                        from_youtube: false,
-                        source_label: Some(desc),
-                        kind: Some(kind),
-                        apply: true,
-                        monitor: target_monitor,
-                    });
+                let pick_clicked = ui
+                    .horizontal(|ui| ui.add_enabled(!pick_busy, pick_btn).clicked())
+                    .inner;
+                if pick_clicked {
+                    let (tx, rx) = mpsc::channel();
+                    let ctx_clone = ui.ctx().clone();
+                    self.pending_file_pick_rx = Some(rx);
+                    let _ = std::thread::Builder::new()
+                        .name("ourwallpaper-file-dialog".to_string())
+                        .spawn(move || {
+                            let picked = rfd::FileDialog::new()
+                                .add_filter(
+                                    "Videos & 3D Scenes",
+                                    &[
+                                        "mp4", "mkv", "webm", "mov", "avi", "glb", "gltf", "html",
+                                        "htm",
+                                    ],
+                                )
+                                .add_filter("Video Files", &["mp4", "mkv", "webm", "mov", "avi"])
+                                .add_filter("3D Models (.glb / .gltf)", &["glb", "gltf"])
+                                .add_filter("3D WebGL Scenes (.html)", &["html", "htm"])
+                                .pick_file();
+                            let _ = tx.send(picked);
+                            ctx_clone.request_repaint();
+                        });
                 }
             });
 
@@ -7529,6 +8030,79 @@ impl ControlPanelApp {
                 }
             });
 
+        // P2 Footer: Subtle dashed drag-and-drop / quick-browse zone
+        ui.add_space(14.0);
+        let drop_w = (ui.available_width() - 4.0).max(260.0);
+        let (drop_rect, drop_resp) =
+            ui.allocate_exact_size(Vec2::new(drop_w, 64.0), Sense::click());
+        let drop_hov = ui.ctx().animate_bool_with_time(
+            ui.scope_id().with("add_footer_drop_hov"),
+            drop_resp.hovered(),
+            0.14,
+        );
+        if drop_resp.hovered() {
+            ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+        }
+        ui.painter().rect_filled(
+            drop_rect,
+            CornerRadius::same(12),
+            lerp_color(
+                Color32::from_rgb(13, 18, 29),
+                Color32::from_rgba_unmultiplied(56, 189, 248, 16),
+                drop_hov,
+            ),
+        );
+        paint_dashed_rounded_rect(
+            ui.painter(),
+            drop_rect.shrink(1.0),
+            12.0,
+            Stroke::new(
+                1.2,
+                lerp_color(BORDER_SUBTLE, ACCENT_CYAN.linear_multiply(0.85), drop_hov),
+            ),
+            7.0,
+            5.0,
+        );
+        let mut drop_ui = ui.new_child(
+            egui::UiBuilder::new()
+                .max_rect(drop_rect.shrink(8.0))
+                .layout(Layout::top_down(Align::Center)),
+        );
+        drop_ui.add_space(6.0);
+        drop_ui.label(
+            RichText::new("Drop video, .glb 3D model, or .html scene here")
+                .font(font_semibold(12.2))
+                .color(lerp_color(TEXT_SECONDARY, ACCENT_CYAN, drop_hov)),
+        );
+        drop_ui.add_space(2.0);
+        drop_ui.label(
+            RichText::new("MP4 · WebM · MKV · GLB · GLTF · HTML — drag anywhere or click to browse")
+                .font(FontId::proportional(10.8))
+                .color(TEXT_MUTED),
+        );
+        if drop_resp.clicked() && self.pending_file_pick_rx.is_none() {
+            let (tx, rx) = mpsc::channel();
+            let ctx_clone = ui.ctx().clone();
+            self.pending_file_pick_rx = Some(rx);
+            let _ = std::thread::Builder::new()
+                .name("ourwallpaper-file-dialog".to_string())
+                .spawn(move || {
+                    let picked = rfd::FileDialog::new()
+                        .add_filter(
+                            "Videos & 3D Scenes",
+                            &[
+                                "mp4", "mkv", "webm", "mov", "avi", "glb", "gltf", "html", "htm",
+                            ],
+                        )
+                        .add_filter("Video Files", &["mp4", "mkv", "webm", "mov", "avi"])
+                        .add_filter("3D Models (.glb / .gltf)", &["glb", "gltf"])
+                        .add_filter("3D WebGL Scenes (.html)", &["html", "htm"])
+                        .pick_file();
+                    let _ = tx.send(picked);
+                    ctx_clone.request_repaint();
+                });
+        }
+
         if trigger_steam_scan {
             self.start_local_steam_scan(ui.ctx());
         } else if let Some(wp_id) = trigger_steam_apply_id {
@@ -7538,35 +8112,23 @@ impl ControlPanelApp {
         }
     }
 
-    fn render_settings_stage(&mut self, ui: &mut egui::Ui) {
-        ui.label(
-            RichText::new("Settings")
-                .font(FontId::proportional(19.0))
-                .strong()
-                .color(TEXT_PRIMARY),
-        );
-        ui.label(
-            RichText::new(
-                "Tune GPU performance, automatic game & battery pause rules, storage, and startup.",
-            )
-            .font(FontId::proportional(12.0))
-            .color(TEXT_MUTED),
-        );
-        ui.add_space(14.0);
-
-        let mut dirty = false;
-        let mut trigger_update_check = false;
-        let mut trigger_update_install: Option<ReleaseInfo> = None;
-        let mut trigger_apply_staged: Option<StagedUpdate> = None;
-
-        // Card 0 (VERY TOP): Built-In GitHub Releases Updater
+    fn render_settings_updates_card(
+        &mut self,
+        ui: &mut egui::Ui,
+        card_w: f32,
+        dirty: &mut bool,
+        trigger_update_check: &mut bool,
+        trigger_update_install: &mut Option<ReleaseInfo>,
+        trigger_apply_staged: &mut Option<StagedUpdate>,
+    ) {
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(Margin::same(18))
+            .inner_margin(Margin::same(16))
             .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 4.0).max(280.0));
+                let inner_w = (card_w - 32.0).max(210.0);
+                ui.set_width(inner_w);
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Updates")
@@ -7598,13 +8160,12 @@ impl ControlPanelApp {
                     "toggle_auto_update",
                     &mut self.local_config.auto_update,
                     "Auto-Update",
-                    "Automatically download new GitHub releases in the background and apply on restart",
+                    "Download new GitHub releases in the background and apply on restart",
                 ) {
-                    dirty = true;
+                    *dirty = true;
                 }
 
                 ui.add_space(12.0);
-                // Single Morphing Action Button (`Check for Updates` -> `Checking...` -> `Update to vX.Y.Z`)
                 match &self.updater_state {
                     UpdaterUiState::Idle { status, is_error } => {
                         ui.horizontal_wrapped(|ui| {
@@ -7616,18 +8177,18 @@ impl ControlPanelApp {
                             .fill(BG_CARD_HOVER)
                             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(152.0, 32.0));
+                            .min_size(Vec2::new(146.0, 32.0));
                             let resp = ui.add(btn);
                             if resp.hovered() {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             }
                             if resp.clicked() {
-                                trigger_update_check = true;
+                                *trigger_update_check = true;
                             }
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new(status)
-                                    .font(FontId::proportional(11.8))
+                                    .font(FontId::proportional(11.4))
                                     .color(if *is_error { ACCENT_ROSE } else { TEXT_MUTED }),
                             );
                         });
@@ -7642,13 +8203,13 @@ impl ControlPanelApp {
                             .fill(Color32::from_rgb(16, 22, 35))
                             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(152.0, 32.0));
+                            .min_size(Vec2::new(146.0, 32.0));
                             ui.add_enabled(false, btn);
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             ui.spinner();
                             ui.label(
                                 RichText::new("Checking GitHub Releases...")
-                                    .font(FontId::proportional(11.5))
+                                    .font(FontId::proportional(11.4))
                                     .color(TEXT_MUTED),
                             );
                         });
@@ -7666,7 +8227,7 @@ impl ControlPanelApp {
                         ui.horizontal_wrapped(|ui| {
                             let btn = egui::Button::new(
                                 RichText::new(format!("Update to v{}", release.version))
-                                    .font(font_semibold(12.2))
+                                    .font(font_semibold(12.0))
                                     .color(Color32::from_rgb(8, 12, 20)),
                             )
                             .fill(ACCENT_CYAN)
@@ -7678,13 +8239,13 @@ impl ControlPanelApp {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             }
                             if resp.clicked() {
-                                trigger_update_install = Some(release.clone());
+                                *trigger_update_install = Some(release.clone());
                             }
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             if let Some(err) = error {
                                 ui.label(
                                     RichText::new(err)
-                                        .font(FontId::proportional(11.5))
+                                        .font(FontId::proportional(11.4))
                                         .color(ACCENT_ROSE),
                                 );
                             } else {
@@ -7695,7 +8256,7 @@ impl ControlPanelApp {
                                 };
                                 ui.label(
                                     RichText::new(ready_txt)
-                                        .font(font_tabular(11.5))
+                                        .font(font_tabular(11.4))
                                         .color(ACCENT_EMERALD),
                                 );
                             }
@@ -7716,12 +8277,12 @@ impl ControlPanelApp {
                             .fill(Color32::from_rgb(16, 22, 35))
                             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(152.0, 32.0));
+                            .min_size(Vec2::new(146.0, 32.0));
                             ui.add_enabled(false, btn);
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new(status)
-                                    .font(font_tabular(11.5))
+                                    .font(font_tabular(11.4))
                                     .color(ACCENT_CYAN),
                             );
                         });
@@ -7737,34 +8298,34 @@ impl ControlPanelApp {
                         ui.horizontal_wrapped(|ui| {
                             let btn = egui::Button::new(
                                 RichText::new(format!("Restart Now (v{})", staged.version))
-                                    .font(font_semibold(12.2))
+                                    .font(font_semibold(12.0))
                                     .color(Color32::from_rgb(8, 12, 20)),
                             )
                             .fill(ACCENT_EMERALD)
                             .stroke(Stroke::new(1.0, Color32::from_rgb(110, 231, 183)))
                             .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(164.0, 32.0));
+                            .min_size(Vec2::new(158.0, 32.0));
                             let resp = ui.add(btn);
                             if resp.hovered() {
                                 ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
                             }
                             if resp.clicked() {
-                                trigger_apply_staged = Some(staged.clone());
+                                *trigger_apply_staged = Some(staged.clone());
                             }
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             if let Some(err) = error {
                                 ui.label(
                                     RichText::new(err)
-                                        .font(FontId::proportional(11.5))
+                                        .font(FontId::proportional(11.4))
                                         .color(ACCENT_ROSE),
                                 );
                             } else {
                                 ui.label(
                                     RichText::new(format!(
-                                        "Update v{} downloaded — applies automatically on exit",
+                                        "v{} staged — applies on exit",
                                         staged.version
                                     ))
-                                    .font(FontId::proportional(11.5))
+                                    .font(FontId::proportional(11.4))
                                     .color(ACCENT_EMERALD),
                                 );
                             }
@@ -7779,17 +8340,14 @@ impl ControlPanelApp {
                             )
                             .fill(ACCENT_EMERALD.linear_multiply(0.8))
                             .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(152.0, 32.0));
+                            .min_size(Vec2::new(146.0, 32.0));
                             ui.add_enabled(false, btn);
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             ui.spinner();
                             ui.label(
-                                RichText::new(format!(
-                                    "Applying update v{}...",
-                                    staged.version
-                                ))
-                                .font(FontId::proportional(11.5))
-                                .color(ACCENT_EMERALD),
+                                RichText::new(format!("Applying v{}...", staged.version))
+                                    .font(FontId::proportional(11.4))
+                                    .color(ACCENT_EMERALD),
                             );
                         });
                     }
@@ -7804,12 +8362,12 @@ impl ControlPanelApp {
                             )
                             .fill(ACCENT_CYAN.linear_multiply(0.8))
                             .corner_radius(CornerRadius::same(8))
-                            .min_size(Vec2::new(152.0, 32.0));
+                            .min_size(Vec2::new(146.0, 32.0));
                             ui.add_enabled(false, btn);
-                            ui.add_space(6.0);
+                            ui.add_space(4.0);
                             ui.label(
                                 RichText::new(status)
-                                    .font(font_tabular(11.5))
+                                    .font(font_tabular(11.4))
                                     .color(ACCENT_CYAN),
                             );
                         });
@@ -7823,6 +8381,180 @@ impl ControlPanelApp {
                     }
                 }
             });
+    }
+
+    fn render_settings_system_card(&mut self, ui: &mut egui::Ui, card_w: f32, dirty: &mut bool) {
+        Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(CornerRadius::same(12))
+            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                let inner_w = (card_w - 32.0).max(210.0);
+                ui.set_width(inner_w);
+                ui.label(
+                    RichText::new("System & Startup")
+                        .font(font_semibold(15.0))
+                        .color(TEXT_PRIMARY),
+                );
+                ui.add_space(10.0);
+
+                let mut startup_enabled = self.start_with_windows;
+                if animated_toggle_row(
+                    ui,
+                    "toggle_start_windows",
+                    &mut startup_enabled,
+                    "Start with Windows",
+                    "Launch quietly in the system tray on sign-in",
+                ) {
+                    self.start_with_windows = startup_enabled;
+                    self.mutation_seq = self.mutation_seq.wrapping_add(1);
+                    let _ = self.ipc_tx.send(UiIpcCmd::SetStartWithWindows {
+                        seq: self.mutation_seq,
+                        enabled: startup_enabled,
+                    });
+                }
+
+                ui.add_space(8.0);
+                if animated_toggle_row(
+                    ui,
+                    "toggle_mouse_reactive",
+                    &mut self.local_config.mouse_reactive,
+                    "Mouse Reactivity",
+                    "Cursor parallax on Starfield Nebula & 3D scenes",
+                ) {
+                    *dirty = true;
+                }
+
+                ui.add_space(8.0);
+                if animated_toggle_row(
+                    ui,
+                    "toggle_sync_static_wallpaper",
+                    &mut self.local_config.sync_static_wallpaper,
+                    "Sync Static Boot Frame",
+                    "Mirror active frame to Windows background for zero-flash unlock",
+                ) {
+                    *dirty = true;
+                }
+                ui.add_space(8.0);
+                let sync_busy = self.static_sync_in_flight;
+                let sync_lbl = if sync_busy {
+                    "Syncing Static Frame..."
+                } else {
+                    "Sync Static Frame Now"
+                };
+                ui.horizontal(|ui| {
+                    let sync_btn = egui::Button::new(
+                        RichText::new(sync_lbl)
+                            .font(font_semibold(11.8))
+                            .color(if sync_busy { TEXT_MUTED } else { TEXT_PRIMARY }),
+                    )
+                    .fill(BG_CARD_HOVER)
+                    .stroke(Stroke::new(
+                        1.0,
+                        if sync_busy {
+                            BORDER_PANEL
+                        } else {
+                            BORDER_SUBTLE
+                        },
+                    ))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(164.0, 30.0));
+                    let resp = ui
+                        .add_enabled(!sync_busy, sync_btn)
+                        .on_hover_text("Render current active wallpaper frame to static_sync.png and apply via Windows wallpaper API");
+                    if !sync_busy && resp.hovered() {
+                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+                    }
+                    if resp.clicked() {
+                        let active_id = self.current_active_wallpaper_id();
+                        let active_name = self.wallpaper_display_name(&active_id);
+                        self.trigger_static_sync_ipc(Some(active_id), active_name);
+                    }
+                });
+            });
+    }
+
+    fn render_settings_stage(&mut self, ui: &mut egui::Ui) {
+        let general_hdr = ui.label(
+            RichText::new("Settings")
+                .font(FontId::proportional(19.0))
+                .strong()
+                .color(TEXT_PRIMARY),
+        );
+        ui.label(
+            RichText::new(
+                "Tune GPU performance, automatic game & battery pause rules, storage, and startup.",
+            )
+            .font(FontId::proportional(12.0))
+            .color(TEXT_MUTED),
+        );
+        ui.add_space(8.0);
+
+        // Compact section jump pills (`General` · `Performance` · `Pause Rules` · `Downloads & Storage`)
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+            for (sec, lbl) in [
+                (SettingsSection::General, "General"),
+                (SettingsSection::Performance, "Performance"),
+                (SettingsSection::PauseRules, "Pause Rules"),
+                (SettingsSection::DownloadsStorage, "Downloads & Storage"),
+            ] {
+                if compact_segment_pill(
+                    ui,
+                    ("settings_jump", lbl),
+                    lbl,
+                    self.settings_jump_target == Some(sec),
+                )
+                .clicked()
+                {
+                    self.settings_jump_target = Some(sec);
+                }
+            }
+        });
+        let pending_jump = self.settings_jump_target.take();
+        if pending_jump == Some(SettingsSection::General) {
+            general_hdr.scroll_to_me(Some(Align::TOP));
+        }
+
+        ui.add_space(10.0);
+
+        let mut dirty = false;
+        let mut trigger_update_check = false;
+        let mut trigger_update_install: Option<ReleaseInfo> = None;
+        let mut trigger_apply_staged: Option<StagedUpdate> = None;
+
+        // Top Bento Row: 2 columns (`Updates` + `System & Startup`) on >=1180px windows (`avail >= 610px`),
+        // stacking cleanly into 1 column on narrow viewports with 0.0px overflow.
+        let stage_avail = ui.available_width();
+        if stage_avail >= 610.0 {
+            let gap = 12.0;
+            let col_w = ((stage_avail - gap - 4.0) * 0.5).floor().max(260.0);
+            ui.horizontal_top(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+                self.render_settings_updates_card(
+                    ui,
+                    col_w,
+                    &mut dirty,
+                    &mut trigger_update_check,
+                    &mut trigger_update_install,
+                    &mut trigger_apply_staged,
+                );
+                self.render_settings_system_card(ui, col_w, &mut dirty);
+            });
+        } else {
+            let full_w = (stage_avail - 4.0).max(260.0);
+            self.render_settings_updates_card(
+                ui,
+                full_w,
+                &mut dirty,
+                &mut trigger_update_check,
+                &mut trigger_update_install,
+                &mut trigger_apply_staged,
+            );
+            ui.add_space(12.0);
+            self.render_settings_system_card(ui, full_w, &mut dirty);
+        }
 
         if trigger_update_check {
             self.start_update_check(ui.ctx(), false);
@@ -7835,7 +8567,7 @@ impl ControlPanelApp {
         ui.add_space(12.0);
 
         // Card 1: Performance & FPS Cap
-        Frame::new()
+        let perf_frame = Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -7944,11 +8676,14 @@ impl ControlPanelApp {
                     }
                 });
             });
+        if pending_jump == Some(SettingsSection::Performance) {
+            perf_frame.response.scroll_to_me(Some(Align::TOP));
+        }
 
         ui.add_space(12.0);
 
         // Card 2: Smart Auto-Pause Rules (Fullscreen / Maximized / Battery / Always Run)
-        Frame::new()
+        let pause_frame = Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -8100,11 +8835,14 @@ impl ControlPanelApp {
                     }
                 });
             });
+        if pending_jump == Some(SettingsSection::PauseRules) {
+            pause_frame.response.scroll_to_me(Some(Align::TOP));
+        }
 
         ui.add_space(12.0);
 
         // Card 4: Wallpaper Storage Folder with live storage stats
-        Frame::new()
+        let storage_frame = Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
@@ -8170,48 +8908,45 @@ impl ControlPanelApp {
                 ui.add_space(10.0);
 
                 ui.horizontal(|ui| {
+                    let folder_busy = self.pending_folder_pick_rx.is_some();
                     let change_btn = egui::Button::new(
-                        RichText::new("Change Folder...")
-                            .font(font_semibold(11.8))
-                            .color(TEXT_PRIMARY),
+                        RichText::new(if folder_busy {
+                            "Choosing..."
+                        } else {
+                            "Change Folder..."
+                        })
+                        .font(font_semibold(11.8))
+                        .color(if folder_busy { TEXT_MUTED } else { TEXT_PRIMARY }),
                     )
                     .fill(BG_CARD_HOVER)
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .corner_radius(CornerRadius::same(8))
                     .min_size(Vec2::new(124.0, 30.0));
-                    if ui.add(change_btn).clicked()
-                        && let Some(folder) = rfd::FileDialog::new()
-                            .set_directory(&active_dir)
-                            .pick_folder()
-                    {
-                        self.local_config.wallpapers_dir =
-                            Some(folder.to_string_lossy().to_string());
-                        let _ = self.local_config.switch_wallpapers_dir(&active_dir, &folder);
-                        self.folder_stats = self.local_config.wallpapers_folder_stats();
-                        let valid_ids: HashSet<&str> = self
-                            .local_config
-                            .custom_wallpapers
-                            .iter()
-                            .map(|w| w.id.as_str())
-                            .chain(BUILTIN_SHADERS.iter().map(|s| s.id))
-                            .collect();
-                        self.thumbnails.retain(|id, _| valid_ids.contains(id.as_str()));
-                        self.video_thumb_in_flight
-                            .retain(|id| valid_ids.contains(id.as_str()));
-                        self.queue_missing_video_thumbnails();
-                        self.toasts.push(
-                            ToastKind::Success,
-                            format!(
-                                "Storage folder updated ({} {})",
-                                self.folder_stats.0,
-                                if self.folder_stats.0 == 1 {
-                                    "wallpaper"
-                                } else {
-                                    "wallpapers"
-                                }
-                            ),
-                        );
-                        dirty = true;
+                    if ui.add_enabled(!folder_busy, change_btn).clicked() {
+                        let (tx, rx) = mpsc::channel();
+                        let ctx_clone = ui.ctx().clone();
+                        let cur_dir = active_dir.clone();
+                        let mut cfg_clone = self.local_config.clone();
+                        self.pending_folder_pick_rx = Some(rx);
+                        let _ = std::thread::Builder::new()
+                            .name("ourwallpaper-folder-dialog".to_string())
+                            .spawn(move || {
+                                let res = rfd::FileDialog::new()
+                                    .set_directory(&cur_dir)
+                                    .pick_folder()
+                                    .map(|folder| {
+                                        cfg_clone.wallpapers_dir =
+                                            Some(folder.to_string_lossy().to_string());
+                                        let _ = cfg_clone.switch_wallpapers_dir(&cur_dir, &folder);
+                                        let stats = cfg_clone.wallpapers_folder_stats();
+                                        AsyncFolderSwitchOutcome {
+                                            config: Box::new(cfg_clone),
+                                            folder_stats: stats,
+                                        }
+                                    });
+                                let _ = tx.send(res);
+                                ctx_clone.request_repaint();
+                            });
                     }
 
                     let open_btn = egui::Button::new(
@@ -8366,98 +9101,9 @@ impl ControlPanelApp {
                     self.start_bandwidth_probe(ui.ctx());
                 }
             });
-
-        ui.add_space(12.0);
-
-        // Card 5: Controls & Startup (zero audio controls)
-        Frame::new()
-            .fill(BG_CARD)
-            .corner_radius(CornerRadius::same(12))
-            .stroke(Stroke::new(1.0, BORDER_SUBTLE))
-            .inner_margin(Margin::same(18))
-            .show(ui, |ui| {
-                ui.set_width((ui.available_width() - 4.0).max(280.0));
-                ui.label(
-                    RichText::new("Controls & Startup")
-                        .font(font_semibold(15.0))
-                        .color(TEXT_PRIMARY),
-                );
-                ui.add_space(10.0);
-
-                if animated_toggle_row(
-                    ui,
-                    "toggle_mouse_reactive",
-                    &mut self.local_config.mouse_reactive,
-                    "Enable Mouse Reactivity",
-                    "Smooth cursor parallax on Starfield Nebula and 3D / WebGL scenes",
-                ) {
-                    dirty = true;
-                }
-
-                ui.add_space(10.0);
-                if animated_toggle_row(
-                    ui,
-                    "toggle_sync_static_wallpaper",
-                    &mut self.local_config.sync_static_wallpaper,
-                    "Sync Static Desktop Frame",
-                    "Mirrors active wallpaper to the Windows static background on switch for zero-flash boot & unlock",
-                ) {
-                    dirty = true;
-                }
-                ui.add_space(8.0);
-                let sync_busy = self.static_sync_in_flight;
-                let sync_lbl = if sync_busy {
-                    "Syncing Static Frame..."
-                } else {
-                    "Sync Static Frame Now"
-                };
-                ui.horizontal(|ui| {
-                    let sync_btn = egui::Button::new(
-                        RichText::new(sync_lbl)
-                            .font(font_semibold(12.0))
-                            .color(if sync_busy { TEXT_MUTED } else { TEXT_PRIMARY }),
-                    )
-                    .fill(BG_CARD_HOVER)
-                    .stroke(Stroke::new(
-                        1.0,
-                        if sync_busy {
-                            BORDER_PANEL
-                        } else {
-                            BORDER_SUBTLE
-                        },
-                    ))
-                    .corner_radius(CornerRadius::same(8))
-                    .min_size(Vec2::new(172.0, 32.0));
-                    let resp = ui
-                        .add_enabled(!sync_busy, sync_btn)
-                        .on_hover_text("Render current active wallpaper frame to static_sync.png and apply via Windows wallpaper API");
-                    if !sync_busy && resp.hovered() {
-                        ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                    }
-                    if resp.clicked() {
-                        let active_id = self.current_active_wallpaper_id();
-                        let active_name = self.wallpaper_display_name(&active_id);
-                        self.trigger_static_sync_ipc(Some(active_id), active_name);
-                    }
-                });
-
-                ui.add_space(12.0);
-                let mut startup_enabled = self.start_with_windows;
-                if animated_toggle_row(
-                    ui,
-                    "toggle_start_windows",
-                    &mut startup_enabled,
-                    "Start OurWallpaper automatically with Windows",
-                    "Launches quietly in the system tray when you sign in",
-                ) {
-                    self.start_with_windows = startup_enabled;
-                    self.mutation_seq = self.mutation_seq.wrapping_add(1);
-                    let _ = self.ipc_tx.send(UiIpcCmd::SetStartWithWindows {
-                        seq: self.mutation_seq,
-                        enabled: startup_enabled,
-                    });
-                }
-            });
+        if pending_jump == Some(SettingsSection::DownloadsStorage) {
+            storage_frame.response.scroll_to_me(Some(Align::TOP));
+        }
 
         if dirty {
             self.push_config_async();
@@ -9131,7 +9777,8 @@ impl ControlPanelApp {
 
 impl Drop for ControlPanelApp {
     fn drop(&mut self) {
-        self.hover_preview.stop_and_wait();
+        self.hover_preview
+            .stop_with_timeout(Duration::from_millis(450));
         match &self.url_flow {
             VideoUrlFlowState::Probing { cancel, .. }
             | VideoUrlFlowState::Downloading { cancel, .. } => {
@@ -9276,6 +9923,7 @@ impl eframe::App for ControlPanelApp {
         }
 
         self.poll_ipc_events();
+        self.poll_delete_and_dialog_events();
         self.flush_pending_config_push();
         self.poll_thumbnails(ui.ctx());
         self.poll_video_url_flow();
@@ -9324,6 +9972,9 @@ impl eframe::App for ControlPanelApp {
             || self.discover_loading_more
             || discover_has_pending_thumbs
             || !self.discover_downloads.is_empty()
+            || !self.deleting_wallpapers.is_empty()
+            || self.pending_file_pick_rx.is_some()
+            || self.pending_folder_pick_rx.is_some()
             || !self.toasts.is_empty()
             || self.steam_scan_loading
             || self.steam_importing_id.is_some()
@@ -11025,6 +11676,7 @@ fn draw_studio_video_card(
     is_active: bool,
     is_favorite: bool,
     is_confirming_delete: bool,
+    is_deleting: bool,
     hover_preview_active: bool,
     hover_preview_playing: bool,
     time_secs: f64,
@@ -11041,8 +11693,15 @@ fn draw_studio_video_card(
         Vec2::new(card_w, card_h),
         Layout::top_down(Align::Min),
         |ui| {
-            let (card_rect, card_resp) =
-                ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::click());
+            let blocked = is_confirming_delete || is_deleting;
+            let (card_rect, card_resp) = ui.allocate_exact_size(
+                Vec2::new(card_w, card_h),
+                if blocked {
+                    Sense::hover()
+                } else {
+                    Sense::click()
+                },
+            );
 
             let del_size = 24.0;
             let del_rect = Rect::from_min_size(
@@ -11053,7 +11712,7 @@ fn draw_studio_video_card(
                 pos2(del_rect.left() - del_size - 6.0, card_rect.top() + 8.0),
                 Vec2::splat(del_size),
             );
-            let (del_resp, fav_resp) = if !is_confirming_delete {
+            let (del_resp, fav_resp) = if !blocked {
                 (
                     Some(ui.interact(
                         del_rect,
@@ -11072,8 +11731,7 @@ fn draw_studio_video_card(
 
             let del_hovered = del_resp.as_ref().is_some_and(|r| r.hovered());
             let fav_hovered = fav_resp.as_ref().is_some_and(|r| r.hovered());
-            let card_hovered =
-                !is_confirming_delete && card_resp.hovered() && !del_hovered && !fav_hovered;
+            let card_hovered = !blocked && card_resp.hovered() && !del_hovered && !fav_hovered;
             wants_preview = card_hovered;
 
             if let Some(ref r) = del_resp
@@ -11084,11 +11742,11 @@ fn draw_studio_video_card(
                 && r.clicked()
             {
                 action = VideoCardAction::ToggleFavorite;
-            } else if !is_confirming_delete && card_resp.clicked() {
+            } else if !blocked && card_resp.clicked() {
                 action = VideoCardAction::Apply;
             }
 
-            if !is_confirming_delete {
+            if !blocked {
                 card_resp.context_menu(|ui| {
                     ui.set_width(244.0);
                     if context_menu_item(ui, StudioIcon::Play, "Apply to All Displays", ACCENT_CYAN)
@@ -11167,7 +11825,7 @@ fn draw_studio_video_card(
                 .animate_bool_with_time(anim_id.with("fav"), fav_hovered, 0.12);
 
             let glow = (hov_t * 0.72).max(act_t);
-            if glow > 0.02 && !is_confirming_delete {
+            if glow > 0.02 && !blocked {
                 let glow_col = Color32::from_rgba_unmultiplied(
                     ACCENT_CYAN.r(),
                     ACCENT_CYAN.g(),
@@ -11199,7 +11857,34 @@ fn draw_studio_video_card(
                 rounding,
             );
 
-            if is_confirming_delete {
+            if is_deleting {
+                ui.painter().rect_filled(
+                    card_rect,
+                    rounding,
+                    Color32::from_rgba_unmultiplied(8, 11, 18, 228),
+                );
+                ui.painter().rect_stroke(
+                    card_rect,
+                    rounding,
+                    Stroke::new(1.3, ACCENT_ROSE.linear_multiply(0.65)),
+                    StrokeKind::Inside,
+                );
+                let overlay_rect = card_rect.shrink(12.0);
+                let mut ov = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(overlay_rect)
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                let top_pad = ((overlay_rect.height() - 44.0) * 0.5).max(4.0);
+                ov.add_space(top_pad);
+                ov.spinner();
+                ov.add_space(6.0);
+                ov.label(
+                    RichText::new("Moving to Recycle Bin...")
+                        .font(font_semibold(11.8))
+                        .color(TEXT_SECONDARY),
+                );
+            } else if is_confirming_delete {
                 ui.painter().rect_filled(
                     card_rect,
                     rounding,
@@ -11219,7 +11904,7 @@ fn draw_studio_video_card(
                         .max_rect(overlay_rect)
                         .layout(Layout::top_down(Align::Center)),
                 );
-                let top_pad = ((overlay_rect.height() - if compact_ov { 52.0 } else { 62.0 }) * 0.5)
+                let top_pad = ((overlay_rect.height() - if compact_ov { 64.0 } else { 78.0 }) * 0.5)
                     .max(4.0);
                 overlay_ui.add_space(top_pad);
                 overlay_ui.label(
@@ -11228,10 +11913,23 @@ fn draw_studio_video_card(
                     } else {
                         "Move video to Recycle Bin?"
                     })
-                    .font(font_semibold(if compact_ov { 11.5 } else { 12.5 }))
+                    .font(font_semibold(if compact_ov { 11.2 } else { 12.2 }))
                     .color(TEXT_PRIMARY),
                 );
-                overlay_ui.add_space(if compact_ov { 8.0 } else { 12.0 });
+                let del_meta = format_delete_confirm_context(
+                    cw,
+                    if is_active { Some("active display") } else { None },
+                );
+                overlay_ui.add(
+                    egui::Label::new(
+                        RichText::new(del_meta)
+                            .font(FontId::proportional(if compact_ov { 9.5 } else { 10.2 }))
+                            .color(TEXT_MUTED),
+                    )
+                    .truncate()
+                    .selectable(false),
+                );
+                overlay_ui.add_space(if compact_ov { 6.0 } else { 10.0 });
                 overlay_ui.horizontal(|ui| {
                     let avail = overlay_rect.width();
                     let spacing = 6.0;
@@ -11283,20 +11981,8 @@ fn draw_studio_video_card(
                     StrokeKind::Inside,
                 );
 
-                let preview_offset = if is_active {
+                if is_active {
                     paint_active_badge(ui.painter(), card_rect);
-                    62.0
-                } else {
-                    0.0
-                };
-                if hover_preview_active && card_rect.width() >= 8.0 + preview_offset + 136.0 {
-                    paint_preview_pulse_badge(
-                        ui.painter(),
-                        card_rect,
-                        preview_offset,
-                        hover_preview_playing,
-                        time_secs,
-                    );
                 }
 
                 let badge_lbl = cw
@@ -11377,31 +12063,45 @@ fn draw_studio_video_card(
                     });
                 }
 
-                // Crisp top-right vector close/delete button
-                let del_bg = lerp_color(
-                    Color32::from_rgba_unmultiplied(8, 11, 18, 200),
-                    Color32::from_rgba_unmultiplied(244, 63, 94, 240),
-                    del_hov_t,
-                );
-                let del_stroke = lerp_color(
-                    Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                    ACCENT_ROSE,
-                    del_hov_t,
-                );
-                ui.painter()
-                    .rect_filled(del_rect, CornerRadius::same(6), del_bg);
-                ui.painter().rect_stroke(
-                    del_rect,
-                    CornerRadius::same(6),
-                    Stroke::new(1.0, del_stroke),
-                    StrokeKind::Inside,
-                );
-                paint_studio_icon(
-                    ui.painter(),
-                    del_rect.shrink(6.0),
-                    StudioIcon::Close,
-                    lerp_color(TEXT_PRIMARY, Color32::WHITE, del_hov_t),
-                );
+                // Crisp top-right vector close/delete button (reveals smoothly on hover so artwork breathes)
+                let del_vis = hov_t.max(del_hov_t).max(fav_hov_t * 0.85);
+                if del_vis > 0.04 {
+                    let del_bg = lerp_color(
+                        Color32::from_rgba_unmultiplied(8, 11, 18, (del_vis * 205.0) as u8),
+                        Color32::from_rgba_unmultiplied(244, 63, 94, (del_vis * 240.0) as u8),
+                        del_hov_t,
+                    );
+                    let del_stroke = lerp_color(
+                        Color32::from_rgba_unmultiplied(255, 255, 255, (del_vis * 48.0) as u8),
+                        Color32::from_rgba_unmultiplied(
+                            ACCENT_ROSE.r(),
+                            ACCENT_ROSE.g(),
+                            ACCENT_ROSE.b(),
+                            (del_vis * 255.0) as u8,
+                        ),
+                        del_hov_t,
+                    );
+                    ui.painter()
+                        .rect_filled(del_rect, CornerRadius::same(6), del_bg);
+                    ui.painter().rect_stroke(
+                        del_rect,
+                        CornerRadius::same(6),
+                        Stroke::new(1.0, del_stroke),
+                        StrokeKind::Inside,
+                    );
+                    let ic_col = lerp_color(TEXT_PRIMARY, Color32::WHITE, del_hov_t);
+                    paint_studio_icon(
+                        ui.painter(),
+                        del_rect.shrink(6.0),
+                        StudioIcon::Close,
+                        Color32::from_rgba_unmultiplied(
+                            ic_col.r(),
+                            ic_col.g(),
+                            ic_col.b(),
+                            (del_vis * 255.0) as u8,
+                        ),
+                    );
+                }
                 if let Some(r) = del_resp {
                     r.on_hover_text(if cw.kind.is_3d() {
                         "Move 3D wallpaper to Recycle Bin"
@@ -11410,7 +12110,7 @@ fn draw_studio_video_card(
                     });
                 }
 
-                // Overlay title + verified specs over bottom-left scrim (leaving clear space for pill)
+                // Overlay title (+ subtle 6px breathing cyan preview dot) + verified specs over bottom-left scrim
                 let right_pad = (badge_lbl.chars().count() as f32 * 6.4 + 26.0).max(58.0);
                 let text_rect = Rect::from_min_max(
                     pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
@@ -11422,8 +12122,19 @@ fn draw_studio_video_card(
                         .layout(Layout::top_down(Align::Min)),
                 );
                 text_ui.spacing_mut().item_spacing.y = 1.0;
-                text_ui
-                    .add(
+                text_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if hover_preview_active {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        paint_preview_breathing_dot(
+                            ui.painter(),
+                            dot_rect.center(),
+                            hover_preview_playing,
+                            time_secs,
+                        );
+                    }
+                    ui.add(
                         egui::Label::new(
                             RichText::new(&cw.name)
                                 .font(font_semibold(13.2))
@@ -11433,6 +12144,7 @@ fn draw_studio_video_card(
                         .selectable(false),
                     )
                     .on_hover_text(&cw.name);
+                });
                 let verified_sub = cw
                     .verified_specs_badge()
                     .unwrap_or_else(|| cw.description.clone());
@@ -11535,6 +12247,7 @@ fn draw_discover_card(
     is_active: bool,
     is_favorite: bool,
     is_confirming_delete: bool,
+    is_deleting: bool,
     hover_preview_active: bool,
     hover_preview_playing: bool,
     selected_quality: DiscoverQuality,
@@ -11553,7 +12266,8 @@ fn draw_discover_card(
         Layout::top_down(Align::Min),
         |ui| {
             let is_downloading = downloading.is_some();
-            let sense = if is_downloading || is_confirming_delete {
+            let blocked = is_downloading || is_confirming_delete || is_deleting;
+            let sense = if blocked {
                 Sense::hover()
             } else {
                 Sense::click()
@@ -11570,7 +12284,7 @@ fn draw_discover_card(
                 pos2(del_rect.left() - del_size - 6.0, card_rect.top() + 8.0),
                 Vec2::splat(del_size),
             );
-            let (del_resp, fav_resp) = if is_installed && !is_downloading && !is_confirming_delete {
+            let (del_resp, fav_resp) = if is_installed && !blocked {
                 (
                     Some(ui.interact(
                         del_rect,
@@ -11589,11 +12303,7 @@ fn draw_discover_card(
 
             let del_hovered = del_resp.as_ref().is_some_and(|r| r.hovered());
             let fav_hovered = fav_resp.as_ref().is_some_and(|r| r.hovered());
-            let hovered = !is_downloading
-                && !is_confirming_delete
-                && card_resp.hovered()
-                && !del_hovered
-                && !fav_hovered;
+            let hovered = !blocked && card_resp.hovered() && !del_hovered && !fav_hovered;
             wants_preview = hovered;
 
             if del_hovered || fav_hovered || hovered {
@@ -11607,7 +12317,7 @@ fn draw_discover_card(
                 && r.clicked()
             {
                 action = DiscoverCardAction::ToggleFavoriteInstalled;
-            } else if !is_downloading && !is_confirming_delete && card_resp.clicked() {
+            } else if !blocked && card_resp.clicked() {
                 action = if is_installed {
                     DiscoverCardAction::ApplyInstalled
                 } else {
@@ -11615,7 +12325,7 @@ fn draw_discover_card(
                 };
             }
 
-            if is_installed && !is_downloading && !is_confirming_delete {
+            if is_installed && !blocked {
                 card_resp.context_menu(|ui| {
                     ui.set_width(244.0);
                     if context_menu_item(ui, StudioIcon::Play, "Apply to All Displays", ACCENT_CYAN)
@@ -11692,7 +12402,7 @@ fn draw_discover_card(
                 .animate_bool_with_time(anim_id.with("fav"), fav_hovered, 0.12);
 
             let glow = (hov_t * 0.72).max(act_t);
-            if glow > 0.02 && !is_downloading && !is_confirming_delete {
+            if glow > 0.02 && !blocked {
                 let glow_base = if is_installed && !is_active {
                     ACCENT_EMERALD
                 } else {
@@ -11720,7 +12430,34 @@ fn draw_discover_card(
                 paint_skeleton_placeholder(ui.painter(), card_rect, rounding, time_secs);
             }
 
-            if is_confirming_delete {
+            if is_deleting {
+                ui.painter().rect_filled(
+                    card_rect,
+                    rounding,
+                    Color32::from_rgba_unmultiplied(8, 11, 18, 228),
+                );
+                ui.painter().rect_stroke(
+                    card_rect,
+                    rounding,
+                    Stroke::new(1.3, ACCENT_ROSE.linear_multiply(0.65)),
+                    StrokeKind::Inside,
+                );
+                let overlay_rect = card_rect.shrink(12.0);
+                let mut ov = ui.new_child(
+                    egui::UiBuilder::new()
+                        .max_rect(overlay_rect)
+                        .layout(Layout::top_down(Align::Center)),
+                );
+                let top_pad = ((overlay_rect.height() - 44.0) * 0.5).max(4.0);
+                ov.add_space(top_pad);
+                ov.spinner();
+                ov.add_space(6.0);
+                ov.label(
+                    RichText::new("Moving to Recycle Bin...")
+                        .font(font_semibold(11.8))
+                        .color(TEXT_SECONDARY),
+                );
+            } else if is_confirming_delete {
                 ui.painter().rect_filled(
                     card_rect,
                     rounding,
@@ -11740,15 +12477,30 @@ fn draw_discover_card(
                         .max_rect(overlay_rect)
                         .layout(Layout::top_down(Align::Center)),
                 );
-                let top_pad = ((overlay_rect.height() - if compact_ov { 52.0 } else { 62.0 }) * 0.5)
+                let top_pad = ((overlay_rect.height() - if compact_ov { 64.0 } else { 78.0 }) * 0.5)
                     .max(4.0);
                 overlay_ui.add_space(top_pad);
                 overlay_ui.label(
                     RichText::new("Move wallpaper to Recycle Bin?")
-                        .font(font_semibold(if compact_ov { 11.5 } else { 12.5 }))
+                        .font(font_semibold(if compact_ov { 11.2 } else { 12.2 }))
                         .color(TEXT_PRIMARY),
                 );
-                overlay_ui.add_space(if compact_ov { 8.0 } else { 12.0 });
+                if let Some(cw) = installed {
+                    let del_meta = format_delete_confirm_context(
+                        cw,
+                        if is_active { Some("active display") } else { None },
+                    );
+                    overlay_ui.add(
+                        egui::Label::new(
+                            RichText::new(del_meta)
+                                .font(FontId::proportional(if compact_ov { 9.5 } else { 10.2 }))
+                                .color(TEXT_MUTED),
+                        )
+                        .truncate()
+                        .selectable(false),
+                    );
+                }
+                overlay_ui.add_space(if compact_ov { 6.0 } else { 10.0 });
                 overlay_ui.horizontal(|ui| {
                     let avail = overlay_rect.width();
                     let spacing = 6.0;
@@ -11868,25 +12620,11 @@ fn draw_discover_card(
                     StrokeKind::Inside,
                 );
 
-                let preview_offset = if is_active {
+                // Single top-left status pill only (`ACTIVE` or `INSTALLED`) — zero stacked pills!
+                if is_active {
                     paint_active_badge(ui.painter(), card_rect);
-                    62.0
                 } else if is_installed {
                     paint_installed_badge(ui.painter(), card_rect);
-                    78.0
-                } else {
-                    0.0
-                };
-                if hover_preview_active
-                    && card_rect.width() >= 8.0 + preview_offset + if is_installed { 136.0 } else { 76.0 }
-                {
-                    paint_preview_pulse_badge(
-                        ui.painter(),
-                        card_rect,
-                        preview_offset,
-                        hover_preview_playing,
-                        time_secs,
-                    );
                 }
 
                 // Crisp top-right Favorite Star button on installed Discover cards
@@ -11949,32 +12687,46 @@ fn draw_discover_card(
                     });
                 }
 
-                // Crisp top-right vector close/delete button on installed Discover cards
+                // Crisp top-right vector close/delete button on installed Discover cards (hover-only)
                 if let Some(r) = del_resp {
-                    let del_bg = lerp_color(
-                        Color32::from_rgba_unmultiplied(8, 11, 18, 205),
-                        Color32::from_rgba_unmultiplied(244, 63, 94, 240),
-                        del_hov_t,
-                    );
-                    let del_stroke = lerp_color(
-                        Color32::from_rgba_unmultiplied(255, 255, 255, 42),
-                        ACCENT_ROSE,
-                        del_hov_t,
-                    );
-                    ui.painter()
-                        .rect_filled(del_rect, CornerRadius::same(6), del_bg);
-                    ui.painter().rect_stroke(
-                        del_rect,
-                        CornerRadius::same(6),
-                        Stroke::new(1.0, del_stroke),
-                        StrokeKind::Inside,
-                    );
-                    paint_studio_icon(
-                        ui.painter(),
-                        del_rect.shrink(6.0),
-                        StudioIcon::Close,
-                        lerp_color(TEXT_PRIMARY, Color32::WHITE, del_hov_t),
-                    );
+                    let del_vis = hov_t.max(del_hov_t).max(fav_hov_t * 0.85);
+                    if del_vis > 0.04 {
+                        let del_bg = lerp_color(
+                            Color32::from_rgba_unmultiplied(8, 11, 18, (del_vis * 205.0) as u8),
+                            Color32::from_rgba_unmultiplied(244, 63, 94, (del_vis * 240.0) as u8),
+                            del_hov_t,
+                        );
+                        let del_stroke = lerp_color(
+                            Color32::from_rgba_unmultiplied(255, 255, 255, (del_vis * 48.0) as u8),
+                            Color32::from_rgba_unmultiplied(
+                                ACCENT_ROSE.r(),
+                                ACCENT_ROSE.g(),
+                                ACCENT_ROSE.b(),
+                                (del_vis * 255.0) as u8,
+                            ),
+                            del_hov_t,
+                        );
+                        ui.painter()
+                            .rect_filled(del_rect, CornerRadius::same(6), del_bg);
+                        ui.painter().rect_stroke(
+                            del_rect,
+                            CornerRadius::same(6),
+                            Stroke::new(1.0, del_stroke),
+                            StrokeKind::Inside,
+                        );
+                        let ic_col = lerp_color(TEXT_PRIMARY, Color32::WHITE, del_hov_t);
+                        paint_studio_icon(
+                            ui.painter(),
+                            del_rect.shrink(6.0),
+                            StudioIcon::Close,
+                            Color32::from_rgba_unmultiplied(
+                                ic_col.r(),
+                                ic_col.g(),
+                                ic_col.b(),
+                                (del_vis * 255.0) as u8,
+                            ),
+                        );
+                    }
                     r.on_hover_text("Move wallpaper to Recycle Bin");
                 }
 
@@ -12099,7 +12851,7 @@ fn draw_discover_card(
                     }
                 }
 
-                // Bottom-left title + honest specs / download target hint over scrim
+                // Bottom-left title (+ subtle 6px breathing cyan preview dot) + honest specs over scrim
                 let right_pad = (card_badge.chars().count() as f32 * 6.4 + 26.0).max(58.0);
                 let text_rect = Rect::from_min_max(
                     pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
@@ -12111,8 +12863,19 @@ fn draw_discover_card(
                         .layout(Layout::top_down(Align::Min)),
                 );
                 text_ui.spacing_mut().item_spacing.y = 1.0;
-                text_ui
-                    .add(
+                text_ui.horizontal(|ui| {
+                    ui.spacing_mut().item_spacing.x = 6.0;
+                    if hover_preview_active {
+                        let (dot_rect, _) =
+                            ui.allocate_exact_size(Vec2::splat(8.0), Sense::hover());
+                        paint_preview_breathing_dot(
+                            ui.painter(),
+                            dot_rect.center(),
+                            hover_preview_playing,
+                            time_secs,
+                        );
+                    }
+                    ui.add(
                         egui::Label::new(
                             RichText::new(&item.title)
                                 .font(font_semibold(13.2))
@@ -12122,6 +12885,7 @@ fn draw_discover_card(
                         .selectable(false),
                     )
                     .on_hover_text(&item.title);
+                });
                 let sub = if let Some(cw) = installed {
                     cw.verified_specs_badge()
                         .unwrap_or_else(|| "Saved in My Wallpapers · Click to apply".to_string())
@@ -12396,5 +13160,45 @@ mod tests {
         clear_stale_delete_confirmations(&mut lib, &mut disc);
         assert!(lib.is_none());
         assert!(disc.is_none());
+    }
+
+    #[test]
+    fn pause_badge_and_delete_context_helpers_format_cleanly() {
+        assert_eq!(
+            compact_pause_badge_line("Exclusive D3D fullscreen (VALORANT)"),
+            "Fullscreen · VALORANT"
+        );
+        assert_eq!(
+            compact_pause_badge_line("Running on Battery power"),
+            "On Battery · 0% GPU"
+        );
+        assert_eq!(
+            compact_pause_badge_line("Windows Power Saver active"),
+            "Power Saver · 0% GPU"
+        );
+        assert_eq!(
+            compact_pause_badge_line("App pause rule (blender.exe)"),
+            "Rule · blender.exe"
+        );
+
+        let cw = CustomWallpaper {
+            id: "file_alps".to_string(),
+            name: "Alps".to_string(),
+            kind: CustomWallpaperKind::YouTubeVideo,
+            path: "C:\\alps.mp4".to_string(),
+            description: String::new(),
+            video_width: Some(3840),
+            video_height: Some(2160),
+            video_fps: Some(60),
+            file_size_bytes: Some(568_224_972),
+        };
+        let active_ctx = format_delete_confirm_context(&cw, Some("Display 1"));
+        assert!(active_ctx.contains("Active on Display 1"));
+        assert!(active_ctx.contains("541.9 MB"));
+        assert!(active_ctx.contains("Starfield Nebula"));
+
+        let idle_ctx = format_delete_confirm_context(&cw, None);
+        assert!(idle_ctx.contains("541.9 MB"));
+        assert!(idle_ctx.contains("Recycle Bin"));
     }
 }

@@ -766,6 +766,130 @@ pub fn friendly_network_error(err: &ureq::Error) -> String {
     }
 }
 
+/// Returns `true` when a video title clearly belongs to non-wallpaper content such as
+/// PC builds, hardware reviews, benchmarks, tutorials, unboxings, podcasts, or commentary
+/// (e.g. `"Building a ₹50,000 PC for 4K Editing & Gaming"`).
+pub fn is_non_wallpaper_video_title(title: &str) -> bool {
+    let lower = title.to_lowercase();
+    let trimmed = lower.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    const REJECT_PHRASES: &[&str] = &[
+        "pc build",
+        "gaming pc",
+        "budget pc",
+        "editing pc",
+        "custom pc",
+        "build a pc",
+        "building a ",
+        "building my ",
+        "for 4k editing",
+        "video editing",
+        "unboxing",
+        "benchmark",
+        "fps test",
+        "stress test",
+        "speed test",
+        "camera test",
+        "microphone test",
+        "mic test",
+        "rtx 30",
+        "rtx 40",
+        "rtx 50",
+        "rx 6",
+        "rx 7",
+        "rx 9",
+        "ryzen ",
+        "intel core",
+        "geforce ",
+        "radeon ",
+        "motherboard",
+        "graphics card",
+        "power supply",
+        "ssd review",
+        "monitor review",
+        "laptop review",
+        "phone review",
+        "honest review",
+        "full review",
+        "in-depth review",
+        "hands-on",
+        "hands on",
+        "first impressions",
+        "buying guide",
+        "before you buy",
+        "should you buy",
+        "is it worth",
+        "worth buying",
+        "worth it?",
+        "tier list",
+        "how to ",
+        "tutorial",
+        "step by step",
+        "step-by-step",
+        "setup tour",
+        "desk tour",
+        "room tour",
+        "pc tour",
+        "vlog",
+        "podcast",
+        "interview",
+        "reacts to",
+        "reaction",
+        "ending explained",
+        "story explained",
+        "trailer breakdown",
+        "let's play",
+        "lets play",
+        "walkthrough",
+        "playthrough",
+        "full gameplay",
+        "boss guide",
+        "build guide",
+        "beginner guide",
+        "beginners guide",
+        "tips and tricks",
+        "patch notes",
+        "funny moments",
+        "memes",
+        "#shorts",
+        "top 10 ",
+        "top 5 ",
+        "best budget",
+        "under $",
+        "under ₹",
+        "under €",
+        "under £",
+    ];
+
+    if REJECT_PHRASES.iter().any(|p| trimmed.contains(p)) {
+        return true;
+    }
+
+    // Price-tagged hardware/tech videos (e.g. "$1,500 Gaming Setup", "₹50,000 PC", "500$ Laptop")
+    let has_price_tag = trimmed.contains('₹')
+        || trimmed.contains('€')
+        || trimmed.contains('£')
+        || trimmed
+            .as_bytes()
+            .windows(2)
+            .any(|w| (w[0] == b'$' && w[1].is_ascii_digit()) || (w[0].is_ascii_digit() && w[1] == b'$'));
+    if has_price_tag {
+        const TECH_WORDS: &[&str] = &[
+            "pc", "build", "laptop", "gpu", "cpu", "monitor", "editing", "gaming", "setup",
+            "budget", "camera", "phone", "iphone", "macbook", "ipad", "tablet", "keyboard",
+            "mouse", "headset", "hardware", "upgrade",
+        ];
+        if TECH_WORDS.iter().any(|w| trimmed.contains(w)) {
+            return true;
+        }
+    }
+
+    false
+}
+
 /// Parse a `catalog.json` document into `(schema_version, items)`.
 fn parse_catalog_document(json_str: &str) -> Result<(u32, Vec<DiscoverItem>)> {
     let doc: CatalogDocument =
@@ -774,6 +898,7 @@ fn parse_catalog_document(json_str: &str) -> Result<(u32, Vec<DiscoverItem>)> {
         .wallpapers
         .into_iter()
         .filter_map(DiscoverItem::from_catalog_entry)
+        .filter(|it| !is_non_wallpaper_video_title(&it.title))
         .collect();
     if items.is_empty() {
         bail!("Catalog JSON contained no valid wallpaper entries");
@@ -1949,5 +2074,41 @@ mod tests {
         );
         // Sub-0.1 MB inputs do not activate bogus 0-MB ranges
         assert_eq!(DiscoverSizeRange::from_inputs("0", "0.01"), DiscoverSizeRange::default());
+    }
+
+    #[test]
+    fn non_wallpaper_video_title_filter_blocks_pc_builds_and_keeps_curated_wallpapers() {
+        for bad in [
+            "Building a ₹50,000 PC for 4K Editing & Gaming",
+            "$1,500 Gaming PC Build 2026 - RTX 5070 Benchmark",
+            "Top 10 Best Budget Gaming Monitors Under $300",
+            "Cyberpunk 2077 Full Gameplay Walkthrough Part 1 (4K 60fps)",
+            "How to Make a 4K Live Wallpaper Tutorial",
+            "iPhone 17 Pro Max 4K 60fps Camera Test & Honest Review",
+            "My Minimalist Desk Tour & Setup Tour 2026",
+        ] {
+            assert!(
+                is_non_wallpaper_video_title(bad),
+                "Expected non-wallpaper video to be rejected: {bad}"
+            );
+        }
+
+        for good in [
+            "Alps & Dolomites 4K 60fps Aerial Drone Scenic Loop",
+            "Cyberpunk Neon Rainy Street 4K Live Wallpaper",
+            "Elden Ring Erdtree Golden Sky 4K Ambient Loop",
+            "Porsche 911 GT3 RS Night Rain Drift 4K 60fps",
+            "Interstellar Gargantua Black Hole Space 4K",
+            "Abstract Liquid Gold Fluid Motion 4K 60fps",
+        ] {
+            assert!(
+                !is_non_wallpaper_video_title(good),
+                "Expected genuine wallpaper to be allowed: {good}"
+            );
+        }
+
+        // Every single curated Public catalog wallpaper must pass with zero false positives.
+        let curated = embedded_catalog_items();
+        assert_eq!(curated.len(), 90, "No curated catalog item should be falsely filtered out");
     }
 }

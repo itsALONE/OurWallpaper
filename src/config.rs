@@ -1489,8 +1489,15 @@ fn normalize_shell_op_path(path: &Path) -> PathBuf {
     PathBuf::from(stripped)
 }
 
+/// Returns `true` when a `SHFileOperationW` error code indicates the file is actively locked
+/// (e.g. `ERROR_SHARING_VIOLATION` `0x20`, `ERROR_LOCK_VIOLATION` `0x21`, `DE_SHARINGVIOLATION` `0x78`).
+fn is_shell_op_sharing_lock(code: i32) -> bool {
+    matches!(code, 0x20 | 0x21 | 0x78 | 0x7E)
+}
+
 /// Move a file or directory safely to the Windows Recycle Bin via `SHFileOperationW`
-/// (`FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI`) with short retry backoff.
+/// (`FOF_ALLOWUNDO | FOF_NOCONFIRMATION | FOF_SILENT | FOF_NOERRORUI`) with bounded retry backoff
+/// so recently-closed Media Foundation handles finish releasing cleanly.
 pub fn move_to_recycle_bin_with_retry(path: &Path) -> std::io::Result<()> {
     use windows::Win32::Foundation::HWND;
     use windows::Win32::UI::Shell::{
@@ -1502,7 +1509,7 @@ pub fn move_to_recycle_bin_with_retry(path: &Path) -> std::io::Result<()> {
     let norm = normalize_shell_op_path(path);
     let mut last_code = 0i32;
 
-    for attempt in 0..10u64 {
+    for attempt in 0..14u64 {
         if !norm.exists() {
             return Ok(());
         }
@@ -1525,7 +1532,14 @@ pub fn move_to_recycle_bin_with_retry(path: &Path) -> std::io::Result<()> {
             return Ok(());
         }
         last_code = code;
-        std::thread::sleep(Duration::from_millis(45 + attempt * 15));
+        std::thread::sleep(Duration::from_millis(50 + attempt * 20));
+    }
+
+    if is_shell_op_sharing_lock(last_code) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "File is currently in use by another application. Close any app using it and try again.",
+        ));
     }
 
     Err(std::io::Error::other(format!(
@@ -1535,7 +1549,8 @@ pub fn move_to_recycle_bin_with_retry(path: &Path) -> std::io::Result<()> {
 
 /// Delete a user wallpaper file or bundle folder.
 /// - When `use_recycle_bin` is `true`, safely moves the target to the Windows Recycle Bin first,
-///   falling back to direct removal only if the Recycle Bin rejects the path.
+///   falling back to direct removal only if the Recycle Bin itself rejects the volume/path
+///   (never silently permanently deleting a file locked by another process).
 /// - When `use_recycle_bin` is `false` (automated tests / temp cleanup), permanently deletes
 ///   directly so tests never pollute the user's Windows Recycle Bin.
 ///
@@ -1551,6 +1566,9 @@ pub fn delete_path_for_user(
     if use_recycle_bin {
         match move_to_recycle_bin_with_retry(path) {
             Ok(()) => return Ok(true),
+            Err(err) if err.kind() == std::io::ErrorKind::PermissionDenied => {
+                return Err(err);
+            }
             Err(err) => {
                 log::warn!(
                     "Recycle Bin move failed for '{}' ({err}); falling back to direct delete",

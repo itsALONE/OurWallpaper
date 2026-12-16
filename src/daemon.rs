@@ -28,7 +28,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc;
+use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -226,6 +226,52 @@ pub fn validate_wallpaper_asset(
     }
 }
 
+fn should_attempt_gpu_rebuild(
+    device_lost: bool,
+    last_attempt: Option<Instant>,
+    now: Instant,
+) -> bool {
+    if !device_lost {
+        return false;
+    }
+    last_attempt.is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(2))
+}
+
+fn rebuild_renderer_after_device_lost(
+    host: &mut DesktopHost,
+    renderer: &mut Renderer,
+    config: &AppConfig,
+    video_slots: &mut HashMap<String, VideoSlot>,
+    paused: bool,
+    can_release_vram: bool,
+) -> Result<()> {
+    log::warn!(
+        "GPU device lost (driver reset / TDR / Win+Ctrl+Shift+B); rebuilding wgpu device & desktop surfaces..."
+    );
+    let new_host = discover_desktop_host().unwrap_or(*host);
+    let new_renderer = Renderer::new(&new_host, config)?;
+    *host = new_host;
+    video_slots.clear();
+    *renderer = new_renderer;
+    sync_video_decoders(renderer, video_slots, config, paused);
+    if paused {
+        if can_release_vram {
+            renderer.release_vram_for_pause();
+        } else {
+            let _ = renderer.render_frame(config, &HashSet::new());
+            renderer.pause_visible_freeze();
+        }
+    } else {
+        let _ = renderer.render_frame(config, &HashSet::new());
+    }
+    log::info!(
+        "GPU device-lost recovery succeeded [mode: {} | monitors: {}]",
+        renderer.attach_mode.label(),
+        renderer.monitors.len()
+    );
+    Ok(())
+}
+
 fn ensure_desktop_attached(
     host: &mut DesktopHost,
     renderer: &mut Renderer,
@@ -335,16 +381,27 @@ pub fn run_daemon() -> Result<()> {
     // synchronously on the render thread (eliminates 100-600ms frame freezes during folder sync).
     let (probe_req_tx, probe_req_rx) = mpsc::channel::<(String, String)>();
     let (probe_res_tx, probe_res_rx) = mpsc::channel::<(String, Option<VideoSpecs>)>();
-    let mut probed_ids_inflight: HashSet<String> = HashSet::new();
+    let probed_ids_inflight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
+    let probe_inflight_bg = Arc::clone(&probed_ids_inflight);
     let probe_worker = std::thread::Builder::new()
         .name("ourwallpaper-meta-probe".to_string())
         .spawn(move || {
             while let Ok((id, path)) = probe_req_rx.recv() {
+                if shutdown_requested() {
+                    if let Ok(mut set) = probe_inflight_bg.lock() {
+                        set.remove(&id);
+                    }
+                    break;
+                }
                 let specs = probe_video_specs(&path).ok();
+                if let Ok(mut set) = probe_inflight_bg.lock() {
+                    set.remove(&id);
+                }
                 let _ = probe_res_tx.send((id, specs));
             }
         })
         .ok();
+    let mut trimmed_after_first_video = false;
 
     if let Some(ref t) = tray {
         t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
@@ -373,6 +430,7 @@ pub fn run_daemon() -> Result<()> {
     let mut smoothed_fps = 0.0f32;
     let mut fps_frames = 0u32;
     let mut fps_window_start = Instant::now();
+    let mut last_gpu_rebuild_attempt: Option<Instant> = None;
 
     log::info!(
         "OurWallpaper daemon active [mode: {} | monitors: {} | wallpaper: {} | RAM: {:.1} MB]",
@@ -410,7 +468,9 @@ pub fn run_daemon() -> Result<()> {
         // Drain any completed background video spec probes non-blockingly (zero render-thread I/O stall).
         let mut specs_updated = false;
         while let Ok((wp_id, maybe_specs)) = probe_res_rx.try_recv() {
-            probed_ids_inflight.remove(&wp_id);
+            if let Ok(mut set) = probed_ids_inflight.lock() {
+                set.remove(&wp_id);
+            }
             if let Some(specs) = maybe_specs
                 && let Some(cw) = config
                     .custom_wallpapers
@@ -600,7 +660,9 @@ pub fn run_daemon() -> Result<()> {
                         for cw in &config.custom_wallpapers {
                             if cw.kind.is_video()
                                 && (cw.video_width.is_none() || cw.video_height.is_none())
-                                && probed_ids_inflight.insert(cw.id.clone())
+                                && probed_ids_inflight
+                                    .lock()
+                                    .is_ok_and(|mut set| set.insert(cw.id.clone()))
                             {
                                 let _ = probe_req_tx.send((cw.id.clone(), cw.path.clone()));
                             }
@@ -655,6 +717,12 @@ pub fn run_daemon() -> Result<()> {
                         effective_can_release_vram,
                         &last_auto_reason,
                     );
+                    let mut paused_mons_list: Vec<String> = if pause_sm.is_auto_suppressed() {
+                        Vec::new()
+                    } else {
+                        last_paused_monitors.iter().cloned().collect()
+                    };
+                    paused_mons_list.sort();
                     let telemetry = DaemonTelemetry {
                         ram_mb: current_process_ram_mb(),
                         fps: if reported_paused { 0.0 } else { smoothed_fps },
@@ -668,6 +736,7 @@ pub fn run_daemon() -> Result<()> {
                         vram_mode: renderer.vram_mode_label_for(reported_paused).to_string(),
                         attach_mode: renderer.attach_mode,
                         monitors: renderer.monitors.clone(),
+                        paused_monitors: paused_mons_list,
                         video_frames_rendered: renderer.video_frames_rendered,
                         shader_frames_rendered: renderer.shader_frames_rendered,
                         build_id: build_id.clone(),
@@ -1278,23 +1347,39 @@ pub fn run_daemon() -> Result<()> {
                     config.custom_wallpapers.retain(|w| w.id != id);
                     config.prune_wallpaper_metadata(&id);
 
-                    // Drop ANY active VideoDecoder / WebView2 / 3D surface holding this wallpaper
-                    // BEFORE deleting from disk (preserving unrelated per-monitor assignments!).
+                    // Detach ANY active VideoDecoder / WebView2 / 3D surface holding this wallpaper
+                    // immediately on the render loop, moving removed `VideoSlot`s off-thread so
+                    // joining Media Foundation + moving a 500 MB+ file to Recycle Bin NEVER freezes
+                    // the daemon render loop or other IPC commands!
                     let surfaces_using_id: Vec<String> = renderer
                         .surfaces
                         .iter()
                         .filter(|s| s.wallpaper_id == id)
                         .map(|s| s.monitor_name.clone())
                         .collect();
+                    let was_web3d_active = target_entry
+                        .as_ref()
+                        .is_some_and(|e| e.kind == CustomWallpaperKind::Web3D)
+                        && !surfaces_using_id.is_empty();
                     for mon in surfaces_using_id {
                         let fallback_wp = config.wallpaper_for_monitor(&mon).to_string();
                         let _ = renderer.apply_wallpaper(Some(&mon), &fallback_wp, &config);
                     }
-                    sync_video_decoders(&renderer, &mut video_slots, &config, effective_paused);
+                    let mut removed_slots: Vec<VideoSlot> = Vec::new();
                     if let Some(ref p) = target_path {
                         let key = normalize_path_key(p);
-                        video_slots.retain(|_, slot| normalize_path_key(&slot.decoder.path) != key);
+                        let keys_to_remove: Vec<String> = video_slots
+                            .iter()
+                            .filter(|(_, slot)| normalize_path_key(&slot.decoder.path) == key)
+                            .map(|(k, _)| k.clone())
+                            .collect();
+                        for k in keys_to_remove {
+                            if let Some(slot) = video_slots.remove(&k) {
+                                removed_slots.push(slot);
+                            }
+                        }
                     }
+                    sync_video_decoders(&renderer, &mut video_slots, &config, effective_paused);
                     if let Some(ref mut t) = tray {
                         t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
                         t.set_status_tooltip(
@@ -1303,11 +1388,14 @@ pub fn run_daemon() -> Result<()> {
                             &pause_reason,
                         );
                     }
+                    let _ = config.save();
 
-                    let mut delete_err: Option<String> = None;
-                    if delete_file && let Some(ref entry) = target_entry {
-                        let p = std::path::Path::new(&entry.path);
-                        let managed_key = normalize_dir_key(&config.resolved_wallpapers_dir().to_string_lossy());
+                    let delete_job = if delete_file
+                        && let Some(ref entry) = target_entry
+                    {
+                        let p = std::path::PathBuf::from(&entry.path);
+                        let managed_key =
+                            normalize_dir_key(&config.resolved_wallpapers_dir().to_string_lossy());
                         let managed_prefix = format!("{managed_key}\\");
                         let is_folder_bundle = matches!(
                             entry.kind,
@@ -1319,67 +1407,101 @@ pub fn run_daemon() -> Result<()> {
                             if par_key == managed_key || !par_key.starts_with(&managed_prefix) {
                                 return false;
                             }
-                            // Only delete the bundle folder when no other registered wallpaper shares it.
                             let bundle_prefix = format!("{par_key}\\");
                             !config.custom_wallpapers.iter().any(|other| {
                                 normalize_dir_key(&other.path).starts_with(&bundle_prefix)
                             })
                         });
-
-                        if is_folder_bundle && let Some(bundle_dir) = p.parent() {
-                            match crate::config::delete_path_for_user(
-                                bundle_dir,
-                                true,
-                                use_recycle_bin,
-                            ) {
-                                Ok(recycled) => {
-                                    log::info!(
-                                        "{} 3D scene folder '{}'",
-                                        if recycled {
-                                            "Moved to Recycle Bin"
-                                        } else {
-                                            "Deleted"
-                                        },
-                                        bundle_dir.display()
-                                    );
-                                }
-                                Err(err) => {
-                                    log::warn!(
-                                        "Failed to delete folder '{}': {err}",
-                                        bundle_dir.display()
-                                    );
-                                    delete_err =
-                                        Some(format!("Could not delete scene folder: {err}"));
-                                }
-                            }
-                        } else if p.is_file() {
-                            match crate::config::delete_path_for_user(p, false, use_recycle_bin) {
-                                Ok(recycled) => {
-                                    log::info!(
-                                        "{} wallpaper file '{}'",
-                                        if recycled {
-                                            "Moved to Recycle Bin"
-                                        } else {
-                                            "Deleted"
-                                        },
-                                        p.display()
-                                    );
-                                }
-                                Err(err) => {
-                                    log::warn!("Failed to delete '{}': {err}", p.display());
-                                    delete_err =
-                                        Some(format!("Could not delete wallpaper file: {err}"));
-                                }
-                            }
+                        if is_folder_bundle
+                            && let Some(bundle_dir) = p.parent().map(|d| d.to_path_buf())
+                        {
+                            Some((bundle_dir, true))
+                        } else {
+                            Some((p, false))
                         }
-                    }
-
-                    let _ = config.save();
-                    if let Some(msg) = delete_err {
-                        IpcResponse::Error { message: msg }
                     } else {
-                        IpcResponse::Ok
-                    }
+                        None
+                    };
+
+                    let reply_tx = cmd.reply_tx;
+                    let probe_inflight = Arc::clone(&probed_ids_inflight);
+                    let target_id = id.clone();
+                    let _ = std::thread::Builder::new()
+                        .name("ourwallpaper-delete".to_string())
+                        .spawn(move || {
+                            // Drop detached `VideoDecoder`s right here off-thread so every daemon
+                            // `IMFSourceReader` & OS file handle is 100% closed before Recycle Bin!
+                            drop(removed_slots);
+
+                            // Wait briefly if `probe_worker` is currently probing this wallpaper ID.
+                            let probe_deadline = Instant::now() + Duration::from_millis(1500);
+                            while probe_inflight
+                                .lock()
+                                .is_ok_and(|set| set.contains(&target_id))
+                                && Instant::now() < probe_deadline
+                            {
+                                std::thread::sleep(Duration::from_millis(25));
+                            }
+                            if was_web3d_active {
+                                // Allow out-of-process msedgewebview2.exe a short beat to release folder locks.
+                                std::thread::sleep(Duration::from_millis(220));
+                            }
+
+                            let resp = if let Some((del_path, is_dir)) = delete_job {
+                                let should_delete = if is_dir {
+                                    del_path.exists()
+                                } else {
+                                    del_path.is_file()
+                                };
+                                if should_delete {
+                                    match crate::config::delete_path_for_user(
+                                        &del_path,
+                                        is_dir,
+                                        use_recycle_bin,
+                                    ) {
+                                        Ok(recycled) => {
+                                            log::info!(
+                                                "{} {} '{}'",
+                                                if recycled {
+                                                    "Moved to Recycle Bin"
+                                                } else {
+                                                    "Deleted"
+                                                },
+                                                if is_dir {
+                                                    "3D scene folder"
+                                                } else {
+                                                    "wallpaper file"
+                                                },
+                                                del_path.display()
+                                            );
+                                            IpcResponse::Ok
+                                        }
+                                        Err(err) => {
+                                            log::warn!(
+                                                "Failed to delete '{}': {err}",
+                                                del_path.display()
+                                            );
+                                            IpcResponse::Error {
+                                                message: format!(
+                                                    "Could not delete {}: {err}",
+                                                    if is_dir {
+                                                        "scene folder"
+                                                    } else {
+                                                        "wallpaper file"
+                                                    }
+                                                ),
+                                            }
+                                        }
+                                    }
+                                } else {
+                                    IpcResponse::Ok
+                                }
+                            } else {
+                                IpcResponse::Ok
+                            };
+                            let _ = reply_tx.send(resp);
+                        });
+                    continue;
                 }
                 IpcRequest::SyncStaticFrame { wallpaper_id } => {
                     let target_id = wallpaper_id
@@ -1479,20 +1601,32 @@ pub fn run_daemon() -> Result<()> {
                         decision.diagnostic
                     );
                 }
-                for slot in video_slots.values() {
+                for slot in video_slots.values_mut() {
                     slot.decoder.set_paused(true);
+                    slot.frame_buf.clear_and_shrink();
+                }
+                // Wait briefly for Media Foundation readers & DXVA pools to finish dropping
+                // before trimming working set so RAM drops immediately upon entering a game!
+                for slot in video_slots.values() {
+                    let _ = slot.decoder.wait_until_unloaded(Duration::from_millis(80));
                 }
                 if effective_can_release_vram {
                     renderer.release_vram_for_pause();
                 } else {
                     // If transitioning from occluded VRAM release to visible freeze (e.g., exiting
-                    // fullscreen game onto Battery), restore pipelines & re-upload last frame first!
+                    // fullscreen game onto Battery), restore pipelines first!
                     if renderer.is_vram_released() {
                         let _ = renderer.resume_from_pause();
                         reupload_cached_video_frames(&mut renderer, &video_slots, &config);
                         let _ = renderer.render_frame(&config, &HashSet::new());
                     }
+                    // Free GPU textures on occluded gaming monitors while leaving visible secondary
+                    // displays cleanly frozen on their last presented swapchain frame.
+                    if !decision.paused_monitors.is_empty() {
+                        renderer.release_occluded_monitor_vram(&decision.paused_monitors);
+                    }
                     renderer.pause_visible_freeze();
+                    trim_working_set();
                 }
                 smoothed_fps = 0.0;
                 fps_frames = 0;
@@ -1528,10 +1662,17 @@ pub fn run_daemon() -> Result<()> {
             pause_reason = next_reason;
         }
 
-        // Log per-monitor Auto-Pause transitions & pause decoders whose surfaces are all occluded.
+        // When user explicitly overrides auto-pause via manual Resume, clear per-monitor occlusion mask too.
+        let active_paused_mons: HashSet<String> = if pause_sm.is_auto_suppressed() {
+            HashSet::new()
+        } else {
+            decision.paused_monitors.clone()
+        };
+
+        // Log per-monitor Auto-Pause transitions & pause/unload decoders whose surfaces are all occluded.
         if !effective_paused {
-            if decision.paused_monitors != last_paused_monitors {
-                if decision.paused_monitors.is_empty() {
+            if active_paused_mons != last_paused_monitors {
+                if active_paused_mons.is_empty() {
                     log::info!("Per-monitor Auto-Pause disengaged (all monitors visible)");
                 } else {
                     log::info!(
@@ -1539,31 +1680,40 @@ pub fn run_daemon() -> Result<()> {
                         decision.reason,
                         decision.diagnostic
                     );
+                    renderer.release_occluded_monitor_vram(&active_paused_mons);
                 }
-                last_paused_monitors = decision.paused_monitors.clone();
+                last_paused_monitors = active_paused_mons.clone();
             }
-            for slot in video_slots.values() {
+            for slot in video_slots.values_mut() {
                 let all_occluded = !slot.surface_indices.is_empty()
                     && slot.surface_indices.iter().all(|&idx| {
-                        renderer
-                            .surfaces
-                            .get(idx)
-                            .is_some_and(|s| decision.paused_monitors.contains(&s.monitor_name))
+                        renderer.surfaces.get(idx).is_some_and(|s| {
+                            if s.monitor_name == "SpanAll" {
+                                !active_paused_mons.is_empty()
+                            } else {
+                                active_paused_mons.contains(&s.monitor_name)
+                            }
+                        })
                     });
                 slot.decoder.set_paused(all_occluded);
+                if all_occluded {
+                    slot.frame_buf.clear_and_shrink();
+                }
             }
         } else if !last_paused_monitors.is_empty() {
             last_paused_monitors.clear();
         }
 
-        // 6. True 0% GPU idle sleep when globally paused.
+        // 6. True 0% GPU / 0% CPU / 0 MB/s Disk idle sleep when globally paused.
         if effective_paused {
-            std::thread::sleep(Duration::from_millis(45));
+            std::thread::sleep(Duration::from_millis(120));
             continue;
         }
 
-        // 6B. Auto-Cycle Playlist rotation (strictly skipped while paused for games/battery).
-        if let Some(due_id) = playlist_cycler.next_due_at(&config, effective_paused, Instant::now())
+        // 6B. Auto-Cycle Playlist rotation (strictly skipped while paused or any monitor occluded).
+        if active_paused_mons.is_empty()
+            && let Some(due_id) =
+                playlist_cycler.next_due_at(&config, effective_paused, Instant::now())
             && let Some(valid_next) = pick_valid_playlist_candidate(&config, &due_id)
         {
             let prev_active = config.active_wallpaper.clone();
@@ -1590,25 +1740,26 @@ pub fn run_daemon() -> Result<()> {
             }
         }
 
-        // 7. Upload freshly decoded 256-byte-aligned NV12/BGRA video frames into wgpu textures
-        // (sharing 1 decoder per unique video path across multi-monitor setups for 50% lower RAM & exact sync).
+        // 7. Upload freshly decoded 256-byte-aligned NV12/BGRA video frames ONCE per unique video path
+        // into shared wgpu textures (skipping occluded/paused monitors to avoid wasted DX12 upload heaps).
         let mut fallback_indices = Vec::new();
         let mut failed_keys = Vec::new();
         for (key, slot) in &mut video_slots {
             if slot.decoder.take_if_newer(&mut slot.last_seq, &mut slot.frame_buf) {
-                for &surf_idx in &slot.surface_indices {
-                    let tuning = renderer
-                        .surfaces
-                        .get(surf_idx)
-                        .map(|s| config.effective_tuning_for(&s.wallpaper_id))
-                        .unwrap_or_default();
-                    renderer.upload_video_frame(surf_idx, &slot.frame_buf, &tuning);
+                renderer.upload_shared_video_frame(
+                    key,
+                    &slot.surface_indices,
+                    &slot.frame_buf,
+                    &config,
+                    &active_paused_mons,
+                );
+                if !trimmed_after_first_video {
+                    trimmed_after_first_video = true;
+                    trim_working_set();
                 }
-            } else if slot.last_seq == 0
-                && let Some(err) = slot.decoder.last_error()
-            {
+            } else if let Some(err) = slot.decoder.last_error() {
                 log::warn!(
-                    "Video decoder '{}' failed initial decode ({err}); falling back to {DEFAULT_WALLPAPER_ID}",
+                    "Video decoder '{}' failed ({err}); falling back to {DEFAULT_WALLPAPER_ID}",
                     slot.decoder.path
                 );
                 failed_keys.push(key.clone());
@@ -1651,9 +1802,33 @@ pub fn run_daemon() -> Result<()> {
         }
 
         // 8. Render one GPU frame across all visible (non-covered) desktop surfaces.
-        let paused_mons: &HashSet<String> = &decision.paused_monitors;
-        if let Err(err) = renderer.render_frame(&config, paused_mons) {
+        if let Err(err) = renderer.render_frame(&config, &active_paused_mons) {
             log::warn!("Render frame warning: {err}");
+        }
+        // Self-heal cleanly after GPU driver resets (`Win+Ctrl+Shift+B` / TDR / `DXGI_ERROR_DEVICE_REMOVED`)
+        // with a 2s cooldown so persistent hardware removal never spins 100% CPU.
+        if should_attempt_gpu_rebuild(
+            renderer.needs_device_rebuild(),
+            last_gpu_rebuild_attempt,
+            Instant::now(),
+        ) {
+            last_gpu_rebuild_attempt = Some(Instant::now());
+            match rebuild_renderer_after_device_lost(
+                &mut host,
+                &mut renderer,
+                &config,
+                &mut video_slots,
+                effective_paused,
+                effective_can_release_vram,
+            ) {
+                Ok(()) => {
+                    last_error = None;
+                    trim_working_set();
+                }
+                Err(err) => {
+                    log::warn!("GPU device-lost auto-rebuild failed (will retry in 2s): {err}");
+                }
+            }
         }
 
         // 9. Rolling FPS calculation and smooth FPS-cap pacing.
@@ -1830,16 +2005,14 @@ fn sync_video_decoders(
                 slot.decoder.set_paused(true);
             }
         } else {
-            let decoder = VideoDecoder::start_with_options(
+            let decoder = VideoDecoder::start_with_options_paused(
                 path,
                 tuning.playback_speed,
                 tuning.trim_start_pct,
                 tuning.trim_end_pct,
                 tuning.smooth_loop,
+                initially_paused,
             );
-            if initially_paused {
-                decoder.set_paused(true);
-            }
             video_slots.insert(
                 key,
                 VideoSlot {
@@ -1956,5 +2129,22 @@ mod tests {
         );
 
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn gpu_device_lost_rebuild_respects_flag_and_cooldown() {
+        let t0 = Instant::now();
+        assert!(!should_attempt_gpu_rebuild(false, None, t0));
+        assert!(should_attempt_gpu_rebuild(true, None, t0));
+        assert!(!should_attempt_gpu_rebuild(
+            true,
+            Some(t0),
+            t0 + Duration::from_millis(500)
+        ));
+        assert!(should_attempt_gpu_rebuild(
+            true,
+            Some(t0),
+            t0 + Duration::from_secs(2)
+        ));
     }
 }

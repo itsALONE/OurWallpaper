@@ -165,8 +165,53 @@ impl HoverPreviewController {
         }
     }
 
+    /// Cancel AND return all active/reaping preview worker handles immediately (`< 0.1 ms`)
+    /// without blocking the UI thread, so a background delete worker can `.join()` them off-thread
+    /// before moving a heavy `.mp4` to the Windows Recycle Bin (eliminates `Not Responding` freezes!).
+    pub fn take_workers_for_background_join(&mut self) -> Vec<JoinHandle<()>> {
+        self.candidate = None;
+        self.active_texture = None;
+        self.active_playing = false;
+        let mut handles = Vec::new();
+        if let Some(mut sess) = self.active.take() {
+            sess.cancel_now();
+            if let Some(h) = sess.worker.take() {
+                handles.push(h);
+            }
+        }
+        handles.append(&mut self.reaping);
+        handles
+    }
+
+    /// Cancel all preview workers and wait up to `max_wait` (used on UI window exit so closing
+    /// the Control Panel never hangs if Media Foundation is slow tearing down a large container).
+    pub fn stop_with_timeout(&mut self, max_wait: Duration) {
+        let handles = self.take_workers_for_background_join();
+        if handles.is_empty() {
+            return;
+        }
+        let deadline = Instant::now() + max_wait;
+        let mut remaining = handles;
+        while !remaining.is_empty() && Instant::now() < deadline {
+            let mut next = Vec::new();
+            for h in remaining {
+                if h.is_finished() {
+                    let _ = h.join();
+                } else {
+                    next.push(h);
+                }
+            }
+            remaining = next;
+            if !remaining.is_empty() {
+                std::thread::sleep(Duration::from_millis(12));
+            }
+        }
+        // Any stubborn worker still finishing inside Media Foundation will detach cleanly as the UI exits.
+        drop(remaining);
+    }
+
     /// Cancel AND synchronously join all preview worker threads so every Media Foundation
-    /// `IMFSourceReader` & `.mp4` file handle is 100% closed before deleting a file or exiting.
+    /// `IMFSourceReader` & `.mp4` file handle is 100% closed (used in headless tests / background threads).
     pub fn stop_and_wait(&mut self) {
         self.candidate = None;
         self.active_texture = None;
