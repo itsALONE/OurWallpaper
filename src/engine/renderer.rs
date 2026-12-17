@@ -51,6 +51,7 @@ struct SharedVideoTexEntry {
 }
 
 struct VideoSurfaceState {
+    color: [[f32; 4]; 2],
     video_path: String,
     still: bool,
     video_width: u32,
@@ -67,29 +68,87 @@ struct VideoSurfaceState {
     has_frame: bool,
 }
 
+// A fresh channel is the generation token. Dropping the receiver on pause,
+// switch or renderer replacement also drops a completed full-size frame.
+struct StillJob {
+    path: String,
+    cancel: Arc<AtomicBool>,
+    result: std::sync::mpsc::Receiver<Result<VideoFrameBuffer>>,
+}
+
+impl Drop for StillJob {
+    fn drop(&mut self) {
+        self.cancel.store(true, Ordering::Release);
+    }
+}
+
+impl StillJob {
+    fn decode(path: &str, limit: u32, cancel: &AtomicBool) -> Result<VideoFrameBuffer> {
+        anyhow::ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+        let image = crate::engine::thumbnail::load_still(std::path::Path::new(path))?;
+        let (width, height) = image.dimensions();
+        anyhow::ensure!(width.max(height) <= limit, "Image exceeds this GPU's texture size limit");
+        let mut primary = image.into_raw();
+        for block in primary.chunks_mut(64 * 1024) {
+            anyhow::ensure!(!cancel.load(Ordering::Acquire), "Cancelled");
+            for pixel in block.as_chunks_mut::<4>().0 {
+                pixel.swap(0, 2);
+            }
+        }
+        Ok(VideoFrameBuffer {
+            width, height, primary, primary_stride: width * 4,
+            format: VideoPixelFormat::Bgra,
+            ..Default::default()
+        })
+    }
+
+    fn poll(job: &mut Option<Self>, path: &str, limit: u32) -> Option<Result<VideoFrameBuffer>> {
+        if let Some(current) = job {
+            if current.path != path { return None; }
+            let value = match current.result.try_recv() {
+                Ok(value) => value,
+                Err(std::sync::mpsc::TryRecvError::Empty) => return None,
+                Err(_) => Err(anyhow::anyhow!("Image worker stopped")),
+            };
+            *job = None;
+            return Some(value);
+        }
+        // Bound even overlapping renderer generations to one decoder. Never wait
+        // for a blocked filesystem or codec on the IPC/render thread.
+        static BUSY: AtomicBool = AtomicBool::new(false);
+        if BUSY.swap(true, Ordering::AcqRel) { return None; }
+        struct Permit;
+        impl Drop for Permit {
+            fn drop(&mut self) { BUSY.store(false, Ordering::Release); }
+        }
+        let permit = Permit;
+        let (tx, result) = std::sync::mpsc::sync_channel(1);
+        let cancel = Arc::new(AtomicBool::new(false));
+        let flag = cancel.clone();
+        let source = path.to_owned();
+        let worker = std::thread::Builder::new().name("still-restore".into()).spawn(move || {
+            let _permit = permit;
+            let frame = Self::decode(&source, limit, &flag);
+            if !flag.load(Ordering::Acquire) {
+                let _ = tx.send(frame);
+            }
+        });
+        if let Err(err) = worker { return Some(Err(err.into())); }
+        *job = Some(Self { path: path.into(), cancel, result });
+        None
+    }
+}
+
 fn upload_still(
-    device: &wgpu::Device, queue: &wgpu::Queue, path: &str, generation: u64,
-) -> Result<SharedVideoTexEntry> {
-    let image = crate::engine::thumbnail::load_still(std::path::Path::new(path))?;
-    let (width, height) = image.dimensions();
-    if width.max(height) > device.limits().max_texture_dimension_2d {
-        bail!("Image exceeds this GPU's texture size limit");
-    }
-    let mut primary = image.into_raw();
-    for pixel in primary.as_chunks_mut::<4>().0 {
-        pixel.swap(0, 2);
-    }
-    let frame = VideoFrameBuffer {
-        width, height, primary, primary_stride: width * 4,
-        format: VideoPixelFormat::Bgra,
-        ..Default::default()
-    };
+    device: &wgpu::Device, queue: &wgpu::Queue, frame: VideoFrameBuffer, generation: u64,
+) -> SharedVideoTexEntry {
+    let (width, height) = (frame.width, frame.height);
     let (color, uv) = create_video_textures(device, &frame);
     write_video_frame_to_textures(queue, &color, &uv, &frame);
-    Ok(SharedVideoTexEntry {
+    SharedVideoTexEntry {
         width, height, format: frame.format, generation,
         primary_texture: Arc::new(color), uv_texture: Arc::new(uv),
-    })
+    }
 }
 
 impl VideoSurfaceState {
@@ -270,6 +329,8 @@ pub struct Renderer {
     video_sampler: wgpu::Sampler,
     /// Shared per-video-path GPU texture cache so multi-monitor setups showing the same video
     /// allocate ONE set of textures and perform ONE `queue.write_texture` upload per frame.
+    still_job: Option<StillJob>,
+    freeze_pending: bool,
     shared_video_textures: HashMap<String, SharedVideoTexEntry>,
     video_tex_gen_counter: u64,
     /// Lazily initialized only when a `.glb`/`.gltf` or 2.5D parallax wallpaper is actually loaded.
@@ -418,7 +479,7 @@ impl Renderer {
             .or_else(|| caps.formats.first().copied())
             .context("GPU surface reported no supported texture formats")?;
 
-        let present_mode = pick_present_mode(&caps.present_modes, config.fps_cap, raw_surfaces.len());
+        let surface_count = raw_surfaces.len();
         let alpha_mode = caps
             .alpha_modes
             .iter()
@@ -555,6 +616,8 @@ impl Renderer {
             night: None,
             widgets_hidden: false,
             video_sampler,
+            still_job: None,
+            freeze_pending: false,
             shared_video_textures: HashMap::new(),
             video_tex_gen_counter: 0,
             scene3d_pipelines: None,
@@ -583,7 +646,7 @@ impl Renderer {
                 color_space: wgpu::SurfaceColorSpace::Auto,
                 width,
                 height,
-                present_mode,
+                present_mode: pick_present_mode(&surface.get_capabilities(&renderer.adapter).present_modes, config.fps_cap, surface_count),
                 desired_maximum_frame_latency: 1,
                 alpha_mode,
                 view_formats: vec![],
@@ -632,6 +695,22 @@ impl Renderer {
         Ok(renderer)
     }
 
+    pub fn sync_present_mode(&mut self, fps_cap: u32) {
+        let count = self.surfaces.len();
+        for surface in &mut self.surfaces {
+            let caps = surface.surface.get_capabilities(&self.adapter);
+            if caps.present_modes.is_empty() { continue; }
+            let mode = pick_present_mode(&caps.present_modes, fps_cap, count);
+            if mode != surface.config.present_mode {
+                surface.config.present_mode = mode;
+                surface.surface.configure(&self.device, &surface.config);
+                if let SurfaceContent::Video(v) = &mut surface.content {
+                    v.dirty = true;
+                }
+            }
+        }
+    }
+
     pub fn is_vram_released(&self) -> bool {
         self.vram_released
     }
@@ -657,6 +736,7 @@ impl Renderer {
     /// (`0% GPU`) while keeping every desktop HWND and last rendered frame cleanly visible so
     /// the static native Windows wallpaper NEVER flashes through.
     pub fn pause_visible_freeze(&mut self) {
+        self.freeze_pending = self.still_job.is_some();
         self.sampler.stop();
         let mut released = false;
         for surf in &mut self.surfaces {
@@ -675,8 +755,25 @@ impl Renderer {
         }
     }
 
+    // A newly attached window has no previous swapchain frame to freeze.
+    // Finish only its pending stills, without animating the other displays.
+    pub fn finish_frozen_stills(&mut self, config: &AppConfig, hidden: &HashSet<String>) {
+        if !self.freeze_pending { return; }
+        let mut skip = hidden.clone();
+        for s in &self.surfaces {
+            if s.presented || s.restore_failures > 0 || !matches!(&s.content, SurfaceContent::Video(v) if v.still) {
+                skip.insert(s.monitor_name.clone());
+            }
+        }
+        let _ = self.render_frame(config, &skip);
+        if self.still_job.is_none() {
+            self.pause_visible_freeze();
+        }
+    }
+
     /// Resume smoothly from a visible frozen pause without rebuilding VRAM pipelines or flashing.
     pub fn resume_from_visible_freeze(&mut self) {
+        self.freeze_pending = false;
         for surf in &mut self.surfaces {
             if let SurfaceContent::Web3D(wv) = &mut surf.content {
                 wv.set_paused(false, false);
@@ -850,7 +947,17 @@ impl Renderer {
         Ok(())
     }
 
+    fn cancel_unused_still(&mut self, hidden: &HashSet<String>) {
+        if let Some(job) = &self.still_job && !self.surfaces.iter().any(|s| {
+            !hidden.contains(&s.monitor_name) && (s.monitor_name != "SpanAll" || hidden.is_empty())
+                && matches!(&s.content, SurfaceContent::Video(v) if v.still && !v.has_frame && v.video_path == job.path)
+        }) {
+            self.still_job = None;
+        }
+    }
+
     fn prune_unused_shared_video_textures(&mut self) {
+        self.cancel_unused_still(&HashSet::new());
         let active_paths: HashSet<String> = self
             .surfaces
             .iter()
@@ -866,6 +973,7 @@ impl Renderer {
     /// Release GPU textures on specifically occluded monitors during multi-monitor gaming pause
     /// (e.g., game on Display 1 while Display 2 remains visibly frozen on its last frame).
     pub fn release_occluded_monitor_vram(&mut self, paused_monitors: &HashSet<String>) {
+        self.cancel_unused_still(paused_monitors);
         if paused_monitors.is_empty() || self.vram_released {
             return;
         }
@@ -1019,7 +1127,9 @@ impl Renderer {
                 surf.config.width,
                 surf.config.height,
             ];
+            vs.color = frame.color.0;
             let vu = VideoUniforms {
+                color: vs.color,
                 screen_size: [surf.config.width as f32, surf.config.height as f32],
                 video_size: [frame.width as f32, frame.height as f32],
                 scaling_mode: tuning.fit_mode.as_u32(),
@@ -1133,7 +1243,9 @@ impl Renderer {
                 surf.config.width,
                 surf.config.height,
             ];
+            vs.color = frame.color.0;
             let vu = VideoUniforms {
+                color: vs.color,
                 screen_size: [surf.config.width as f32, surf.config.height as f32],
                 video_size: [frame.width as f32, frame.height as f32],
                 scaling_mode: tuning.fit_mode.as_u32(),
@@ -1156,6 +1268,8 @@ impl Renderer {
     /// Release heavy video textures and compiled shader pipelines when entering paused state,
     /// draining the GPU queue so VRAM is genuinely freed while fullscreen apps/games run.
     pub fn release_vram_for_pause(&mut self) {
+        self.freeze_pending = false;
+        self.still_job = None;
         self.sampler.stop();
         if self.vram_released {
             return;
@@ -1310,6 +1424,7 @@ impl Renderer {
         let reading = self.sampler.update(config.stats, visible, now);
         let mut drew_shader = false;
         let mut drew_video = false;
+        self.cancel_unused_still(paused_monitors);
 
         for surf in &mut self.surfaces {
             let is_mon_paused = if surf.monitor_name == "SpanAll" {
@@ -1374,10 +1489,13 @@ impl Renderer {
                 let entry = match self.shared_video_textures.entry(key) {
                     std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
                     std::collections::hash_map::Entry::Vacant(slot) => {
-                        self.video_tex_gen_counter = self.video_tex_gen_counter.wrapping_add(1).max(1);
-                        match upload_still(&self.device, &self.queue, &vs.video_path, self.video_tex_gen_counter) {
-                            Ok(texture) => slot.insert(texture),
-                            Err(err) => {
+                        match StillJob::poll(&mut self.still_job, &vs.video_path, self.device.limits().max_texture_dimension_2d) {
+                            None => continue,
+                            Some(Ok(frame)) => {
+                                self.video_tex_gen_counter = self.video_tex_gen_counter.wrapping_add(1).max(1);
+                                slot.insert(upload_still(&self.device, &self.queue, frame, self.video_tex_gen_counter))
+                            }
+                            Some(Err(err)) => {
                                 surf.record_restore_error();
                                 log::warn!("Cannot restore image on {}: {err}", surf.monitor_name);
                                 continue;
@@ -1552,6 +1670,7 @@ impl Renderer {
                 }
                 SurfaceContent::Video(vs) => {
                     let vu = VideoUniforms {
+                        color: vs.color,
                         screen_size: [surf.config.width as f32, surf.config.height as f32],
                         video_size: [
                             vs.video_width.max(1) as f32,
@@ -1705,6 +1824,7 @@ impl Renderer {
             }
             WallpaperSource::Video { path, still } => {
                 let vu = VideoUniforms {
+                    color: crate::engine::video::VideoColor::default().0,
                     screen_size: [width as f32, height as f32],
                     video_size: [1920.0, 1080.0],
                     scaling_mode: 0,
@@ -1725,6 +1845,7 @@ impl Renderer {
                             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
                         });
                 Ok(SurfaceContent::Video(VideoSurfaceState {
+                    color: crate::engine::video::VideoColor::default().0,
                     video_path: path.clone(),
                     still: *still,
                     video_width: 0,
@@ -2213,6 +2334,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn dual_monitor_cap_transitions_respect_each_surface() {
+        use wgpu::PresentMode::{Fifo, Immediate};
+        for (fps, expected) in [(60, Immediate), (0, Fifo), (30, Immediate), (144, Immediate), (0, Fifo)] {
+            assert_eq!(pick_present_mode(&[Fifo, Immediate], fps, 2), expected);
+            assert_eq!(pick_present_mode(&[Fifo], fps, 2), Fifo);
+            assert_eq!(pick_present_mode(&[Fifo, Immediate], fps, 1), Fifo);
+        }
+    }
+
+    #[test]
+    fn cancelled_still_generation_cannot_deliver_to_a_replacement() {
+        let (tx, result) = std::sync::mpsc::channel();
+        let cancel = Arc::new(AtomicBool::new(false));
+        let mut job = Some(StillJob { path: "old".into(), cancel: cancel.clone(), result });
+        assert!(StillJob::poll(&mut job, "new", 4096).is_none());
+        drop(job);
+        assert!(cancel.load(Ordering::Acquire));
+        assert!(tx.send(Ok(VideoFrameBuffer::default())).is_err());
+    }
+
+    fn await_images(r: &mut Renderer, cfg: &AppConfig, visible: &HashSet<String>, failures: u8) -> Result<()> {
+        let start = Instant::now();
+        loop {
+            crate::platform::win32_desktop::pump_win32_messages();
+            r.render_frame(cfg, visible)?;
+            if r.surfaces.iter().all(|s| {
+                if failures != 0 { s.restore_failures >= failures }
+                else { matches!(&s.content, SurfaceContent::Video(v) if v.has_frame) }
+            }) { return Ok(()); }
+            anyhow::ensure!(start.elapsed().as_secs() < 5, "Image restore stalled");
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+    }
+
+    #[test]
     #[ignore = "requires an interactive Windows desktop and creates temporary wallpaper surfaces"]
     fn desktop_clock_pause_resume_on_real_displays() -> Result<()> {
         use crate::platform::win32_desktop::{discover_desktop_host, pump_win32_messages};
@@ -2268,7 +2424,7 @@ mod tests {
             }
             assert_eq!(scheduled.apply(&mut renderer, &mut config, &visible, true, true), Ok(true));
             assert!(renderer.surfaces.iter().all(|s| s.fade.current().is_some()));
-            renderer.render_frame(&config, &visible)?;
+            await_images(&mut renderer, &config, &visible, 0)?;
             assert!(renderer.transitioning());
             let begin = Instant::now();
             while renderer.transitioning() && begin.elapsed().as_secs() < 2 {
@@ -2368,6 +2524,18 @@ mod tests {
                         r.upload_shared_video_frame(&crate::config::normalize_path_key(&clip),
                             &indices, &frame, &cfg, &visible);
                         r.render_frame(&cfg, &visible)?;
+                        let key = crate::config::normalize_path_key(&clip);
+                        let original = r.shared_video_textures[&key].primary_texture.clone();
+                        for cap in [60, 0, 30, 144, 0] {
+                            r.sync_present_mode(cap);
+                            for s in &r.surfaces {
+                                let caps = s.surface.get_capabilities(&r.adapter);
+                                assert_eq!(s.config.present_mode, pick_present_mode(&caps.present_modes, cap, r.surfaces.len()));
+                            }
+                            assert!(Arc::ptr_eq(&initial_device, &r.device_lost));
+                            assert!(Arc::ptr_eq(&original, &r.shared_video_textures[&key].primary_texture));
+                            r.render_frame(&cfg, &visible)?;
+                        }
                         decoder.set_paused(true);
                         assert!(decoder.wait_until_unloaded(std::time::Duration::from_secs(3)));
                     }
@@ -2376,16 +2544,41 @@ mod tests {
                     assert!(start.elapsed().as_secs() < 3);
                 }
                 r.render_frame(&cfg, &visible)?;
+                if id == "still" { await_images(&mut r, &cfg, &visible, 0)?; }
                 assert!(!r.needs_device_rebuild());
                 assert!(r.surfaces.iter().all(|s| s.presented && s.wallpaper_id == id));
             }
+            if round == 0 {
+                r.apply_wallpaper(None, "still", &cfg)?;
+                r.render_frame(&cfg, &visible)?;
+                let flag = r.still_job.as_ref().unwrap().cancel.clone();
+                r.release_vram_for_pause();
+                assert!(flag.load(Ordering::Acquire) && r.still_job.is_none());
+                r.resume_from_pause()?;
+                let start = Instant::now();
+                while r.still_job.is_none() {
+                    r.render_frame(&cfg, &visible)?;
+                    anyhow::ensure!(start.elapsed().as_secs() < 5, "restore not queued");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                r.pause_visible_freeze();
+                assert!(r.freeze_pending);
+                let frames = r.video_frames_rendered;
+                while r.freeze_pending {
+                    r.finish_frozen_stills(&cfg, &visible);
+                    anyhow::ensure!(start.elapsed().as_secs() < 5, "visible freeze stalled");
+                    std::thread::sleep(std::time::Duration::from_millis(5));
+                }
+                assert!(r.video_frames_rendered > frames && r.shared_video_textures.is_empty());
+                r.resume_from_visible_freeze();
+            }
             r.apply_wallpaper(None, "missing", &cfg)?;
-            r.render_frame(&cfg, &visible)?;
+            await_images(&mut r, &cfg, &visible, 1)?;
             for s in &mut r.surfaces {
                 assert!(!s.restore_failed());
                 s.last_scene_failure = Instant::now().checked_sub(std::time::Duration::from_secs(6));
             }
-            r.render_frame(&cfg, &visible)?;
+            await_images(&mut r, &cfg, &visible, 2)?;
             assert!(r.surfaces.iter().all(RenderSurface::restore_failed));
             r.apply_wallpaper(None, crate::config::DEFAULT_WALLPAPER_ID, &cfg)?;
             r.render_frame(&cfg, &visible)?;
@@ -2514,6 +2707,7 @@ mod tests {
             let (y, uv) = create_video_textures(device, &frame);
             let (y, uv) = (Arc::new(y), Arc::new(uv));
             let mut state = VideoSurfaceState {
+                color: crate::engine::video::VideoColor::default().0,
                 video_path: String::new(), still: false, video_width: 64, video_height: 64,
                 pixel_format: VideoPixelFormat::Nv12,
                 primary_texture: Some(y.clone()), uv_texture: Some(uv.clone()),

@@ -1,5 +1,5 @@
 // OurWallpaper Hardware Video Presentation Shader
-// Supports native GPU NV12 (Y R8Unorm + UV Rg8Unorm -> BT.709 RGB) and BGRA fallback,
+// Supports native GPU NV12 (Y R8Unorm + UV Rg8Unorm -> RGB) and BGRA fallback,
 // Fill/Crop (0), Fit/Letterbox (1), Stretch (2), GPU Visual Adjustments (Brightness,
 // Contrast, Luma-Preserving Saturation, 13-Tap Kawase/Gaussian Blur), and Smooth Loop fade.
 
@@ -7,7 +7,7 @@ struct VideoParams {
     screen_size: vec2<f32>,
     video_size: vec2<f32>,
     scaling_mode: u32,
-    pixel_format: u32, // 0 = BGRA, 1 = NV12 (BT.709 limited-range)
+    pixel_format: u32, // 0 = BGRA, 1 = NV12
     brightness: f32,   // 0.30..=1.00 (<= 0.001 defaults to 1.0)
     contrast: f32,     // 0.50..=1.50 (<= 0.001 defaults to 1.0)
     saturation: f32,   // 0.00..=2.00
@@ -15,6 +15,8 @@ struct VideoParams {
     loop_fade: f32,    // 0.0..=1.0 (<= 0.001 defaults to 1.0)
     _pad0: f32,
     framing: vec4<f32>, // source X, Y, zoom, reserved
+    luma: vec4<f32>,
+    chroma: vec4<f32>,
 };
 
 @group(0) @binding(0)
@@ -68,18 +70,15 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
 fn sample_video_rgb(uv: vec2<f32>) -> vec3<f32> {
     let c = clamp(uv, vec2<f32>(0.0), vec2<f32>(1.0));
     if (vp.pixel_format == 1u) {
-        // Native NV12 -> BT.709 studio-range RGB on GPU (62.5% less PCIe upload bandwidth for 4K)
+        // Native NV12 -> negotiated RGB on GPU (62.5% less PCIe upload bandwidth for 4K)
         let y_raw = textureSampleLevel(y_or_bgra_tex, video_sampler, c, 0.0).r;
         let uv_raw = textureSampleLevel(uv_tex, video_sampler, c, 0.0).rg;
-        let y = (y_raw - (16.0 / 255.0)) * (255.0 / 219.0);
-        let u = (uv_raw.x - (128.0 / 255.0)) * (255.0 / 224.0);
-        let v = (uv_raw.y - (128.0 / 255.0)) * (255.0 / 224.0);
+        let y = (y_raw - vp.luma.x / 255.0) * vp.luma.y;
+        let cbcr = uv_raw - vec2<f32>(128.0 / 255.0);
         return clamp(
-            vec3<f32>(
-                y + 1.5748 * v,
-                y - 0.187324 * u - 0.468124 * v,
-                y + 1.8556 * u
-            ),
+            vec3<f32>(y + vp.chroma.x * cbcr.y,
+                      y + dot(vp.chroma.yz, cbcr),
+                      y + vp.chroma.w * cbcr.x),
             vec3<f32>(0.0),
             vec3<f32>(1.0)
         );

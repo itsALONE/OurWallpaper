@@ -5,53 +5,58 @@ on:
     tags:
       - 'v*'
   workflow_dispatch:
-    inputs:
-      tag:
-        description: 'Release tag to build & publish (defaults to current ref)'
-        required: false
-        type: string
 
 permissions:
-  contents: write
-  id-token: write
-  attestations: write
+  contents: read
 
 env:
   CARGO_TERM_COLOR: always
 
 jobs:
-  build-and-release:
-    name: Build, Attest & Publish Windows x64 Release
+  build:
+    if: github.ref_type == 'tag'
+    name: Build and package Windows x64
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          components: clippy
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default 1.100.1
+
+      - name: Verify release tag against Cargo.toml
+        shell: pwsh
+        run: |
+          $manifest = cargo metadata --locked --no-deps --format-version 1 | ConvertFrom-Json
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          $version = $manifest.packages[0].version
+          if (!$version -or $env:GITHUB_REF_NAME -cne "v$version") {
+            throw "Expected release tag v$version"
+          }
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run Clippy (all targets, deny warnings)
-        run: cargo clippy --all-targets -- -W clippy::all -D warnings
+        run: cargo clippy --locked --all-targets -- -W clippy::all -D warnings
 
       - name: Run unit tests
-        run: cargo test
+        run: cargo test --locked
 
       - name: Build optimized release binary
-        run: cargo build --release
+        run: cargo build --locked --release
 
       - name: Package portable binary, ZIP archive & SHA256SUMS
         id: pkg
         shell: pwsh
         run: |
-          $tag = "${{ inputs.tag }}"
-          if ([string]::IsNullOrWhiteSpace($tag)) {
-            $tag = "${{ github.ref_name }}"
-          }
+          $tag = $env:GITHUB_REF_NAME
           $exeSrc = "target\release\ourwallpaper.exe"
           $sizeMb = [math]::Round((Get-Item $exeSrc).Length / 1000000, 2)
           Write-Host "Built ourwallpaper.exe ($sizeMb MB)"
@@ -80,13 +85,6 @@ jobs:
           "sha_exe=$hExe" >> $env:GITHUB_OUTPUT
           "sha_zip=$hZip" >> $env:GITHUB_OUTPUT
           "size_mb=$sizeMb" >> $env:GITHUB_OUTPUT
-
-      - name: Generate cryptographic Build Provenance Attestation
-        uses: actions/attest-build-provenance@v2
-        with:
-          subject-path: |
-            dist/ourwallpaper.exe
-            dist/OurWallpaper-*.zip
 
       - name: Write release notes with checksums & provenance verification
         shell: pwsh
@@ -119,11 +117,48 @@ jobs:
           $body = $tpl.Replace('__TAG__', $tag).Replace('__ZIP__', $zip).Replace('__SHA_EXE__', $shaExe).Replace('__SHA_ZIP__', $shaZip).Replace('__SIZE__', $sizeMb)
           [System.IO.File]::WriteAllText((Join-Path (Get-Location) "dist\RELEASE_NOTES.md"), $body, [System.Text.Encoding]::UTF8)
 
-      - name: Publish GitHub Release
-        uses: softprops/action-gh-release@v2
+      - name: Store release bundle
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
         with:
-          tag_name: ${{ steps.pkg.outputs.tag }}
-          name: OurWallpaper ${{ steps.pkg.outputs.tag }}
+          name: release-bundle
+          path: dist/
+          if-no-files-found: error
+
+  publish:
+    needs: build
+    runs-on: windows-latest
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+        with:
+          name: release-bundle
+          path: dist
+      - name: Verify release checksums
+        shell: pwsh
+        run: |
+          $files = @("ourwallpaper.exe", "OurWallpaper-$env:GITHUB_REF_NAME-win-x64.zip")
+          $expected = foreach ($file in $files) {
+            "$((Get-FileHash -Algorithm SHA256 -LiteralPath "dist/$file").Hash.ToLower())  $file"
+          }
+          if ((Get-Content dist/SHA256SUMS.txt -Raw).TrimEnd() -cne ($expected -join "`n")) {
+            throw "Release bundle failed SHA-256 verification"
+          }
+      - name: Attest SLSA build provenance
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          create-storage-record: false
+          subject-path: |
+            dist/ourwallpaper.exe
+            dist/OurWallpaper-*.zip
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2
+        with:
+          tag_name: ${{ github.ref_name }}
+          name: OurWallpaper ${{ github.ref_name }}
           body_path: dist/RELEASE_NOTES.md
           generate_release_notes: true
           files: |

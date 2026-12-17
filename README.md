@@ -4,10 +4,10 @@
 
 <p align="center">
   <a href="https://itsalone.github.io/OurWallpaper/"><img src="https://img.shields.io/badge/Official%20Website-3B82F6?style=flat-square" alt="Official website" /></a>
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.3"><img src="https://img.shields.io/badge/release-v1.2.3-2842E2?style=flat-square" alt="Release v1.2.3" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.4"><img src="https://img.shields.io/badge/release-v1.2.4-2842E2?style=flat-square" alt="Release v1.2.4" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
-  <img src="https://img.shields.io/badge/size-~17.77%20MB%20Portable-10B981?style=flat-square" alt="~17.77 MB Portable" />
+  <img src="https://img.shields.io/badge/size-~17.89%20MB%20Portable-10B981?style=flat-square" alt="~17.89 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -18,31 +18,30 @@
 
 ---
 
-## New in v1.2.3
+## New in v1.2.4
 
-This stability release includes **13 runtime fixes** for everyday playback and desktop changes.
+**Library & Playback Efficiency Release**
 
-- **Display recovery.** Layout and desktop rebuilds reuse a healthy DX12 device. Across eight alternating Per-Monitor and Span All rounds, handle counts returned to the same values for each layout. GPU memory errors and device loss now trigger controlled recovery.
-- **Playback after sleep.** Video timing catches up after wake and resets on extreme timestamp jumps. Broken media gets limited retries, and missing files fall back on the affected display.
-- **Reliable controls.** Rapid hotkeys run in order. Studio waits briefly for pending settings on exit and clears stale HUD status when the daemon disconnects. Idle frames no longer inflate FPS.
-- **Wallpaper changes.** Day/Night checks follow display availability and phase boundaries. Changing an Auto-Cycle playlist starts a fresh interval. Static boot frames publish in order so older work cannot overwrite a newer selection.
+- **Library previews.** Studio loads visible cards first, prefetches nearby rows and keeps up to 64 thumbnail textures in a least-recently-used cache. Failed previews offer **Retry** and reload automatically when the file changes.
+- **Background work.** Folder scans and still-image restoration run off the render thread. Stale results are discarded, and gaming pause cancels pending image restores.
+- **Multi-monitor playback.** Switching between a frame cap and Unlimited updates presentation modes on affected displays while keeping the device, decoders and shared textures.
+- **Video color.** Playback and CPU previews use the color matrix and nominal range negotiated by Media Foundation, with BT.709 limited range as the fallback.
+- **Config and release protection.** A 4 MiB limit protects `config.toml`, and recovery defaults cannot overwrite unreadable or oversized files. Public CI and release workflows pin Actions by SHA, use locked Cargo dependencies and check the tag against `Cargo.toml` before packaging.
 
-Regression tests cover concurrent saves on Unicode paths and truncated video, image and 3D files.
-
-The local Windows x64 build is **17,771,008 bytes**. Verification passed **228 unit tests** and **2 interactive GPU tests** on two displays.
+The local Windows x64 executable is **17,888,768 bytes**. Verification passed **236 unit tests** and **2 interactive GPU tests** on two displays.
 
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.3-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.4-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ### Verify the download
 
-The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.3/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
+The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.4/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
 
 ```powershell
 Get-FileHash .\ourwallpaper.exe -Algorithm SHA256
-gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.3
+gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.4
 ```
 
 ## Key Features
@@ -89,14 +88,14 @@ Native web requests use direct connections. If your network requires a proxy or 
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.2.3** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.2.4** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | **~16–33 MB** working set | ~60–180 MB | ~150–400+ MB |
 | **Daemon RAM (Paused)** | **< 1 MB** working set *(VRAM freed)* | ~40–90 MB | ~120–250 MB |
 | **GPU Usage When Gaming** | **0.0%** *(per-monitor auto-pause)* | ~0% | ~0–2% |
 | **Resume Latency** | **~3–4 ms** | ~50–200 ms | ~100–500 ms |
-| **Package Size** | **Single portable ~17.77 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
+| **Package Size** | **Single portable ~17.89 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
 | **Win11 24H2+ Raised Desktop** | Native auto-detection | Supported | Supported |
 | **License** | **MIT (Open Source)** | Proprietary | GPL-3.0 |
 
@@ -133,7 +132,7 @@ The app code uses the MIT license. The unmodified [Orbitron](assets/fonts/Orbitr
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run 228 unit tests and check all targets
+# Run 236 unit tests and check all targets
 cargo clippy --all-targets -- -D warnings
 cargo test
 

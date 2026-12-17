@@ -697,6 +697,8 @@ pub fn run_daemon() -> Result<()> {
     let mut last_error: Option<String> = None;
     let mut last_zorder_check = Instant::now();
     let mut last_folder_sync = Instant::now();
+    // At most one scan and one result, even when many clients poll status.
+    let mut folder_job: Option<std::sync::mpsc::Receiver<crate::config::FolderScan>> = None;
     let mut removals = Vec::<PendingRemoval>::new();
 
     // Dedicated background metadata probe worker so `GetStatus` NEVER runs Media Foundation
@@ -985,6 +987,64 @@ pub fn run_daemon() -> Result<()> {
             }
         }
 
+        if let Some(rx) = &folder_job {
+            match rx.try_recv() {
+                Ok(scan) if removals.is_empty() => {
+                    folder_job = None;
+                    let prev_active = config.active_wallpaper.clone();
+                    let prev_per_mon = config.per_monitor_wallpapers.clone();
+                    let synced = scan.merge(&mut config);
+                    queue_missing_specs(&config.custom_wallpapers, &probed_ids_inflight, &probe_req_tx, 16);
+                    if synced {
+                        let _ = config.save();
+                        if config.active_wallpaper != prev_active
+                            || config.per_monitor_wallpapers != prev_per_mon
+                        {
+                            let mons: Vec<String> = renderer
+                                .surfaces
+                                .iter()
+                                .map(|s| s.monitor_name.clone())
+                                .collect();
+                            for mon in mons {
+                                let want = config.wallpaper_for_monitor(&mon).to_string();
+                                let cur = renderer
+                                    .surfaces
+                                    .iter()
+                                    .find(|s| s.monitor_name == mon)
+                                    .map(|s| s.wallpaper_id.as_str());
+                                if cur != Some(want.as_str()) {
+                                    let _ = renderer.apply_wallpaper(
+                                        Some(&mon),
+                                        &want,
+                                        &config,
+                                    );
+                                }
+                            }
+                        }
+                        sync_video_decoders(
+                            &renderer,
+                            &mut video_slots,
+                            &config,
+                            effective_paused,
+                        );
+                        if let Some(ref mut t) = tray {
+                            t.sync_wallpapers(
+                                &config.custom_wallpapers,
+                                &config.active_wallpaper,
+                            );
+                            t.set_status_tooltip(
+                                &active_wallpaper_display_name(&config),
+                                effective_paused,
+                                &pause_reason,
+                            );
+                        }
+                    }
+                }
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+                _ => folder_job = None,
+            }
+        }
+
         removals.retain(|job| {
             let Some(mut response) = job.finish(&mut config) else { return true };
             if let Some(t) = tray.as_mut() {
@@ -1017,55 +1077,16 @@ pub fn run_daemon() -> Result<()> {
                     }
                 },
                 request @ (IpcRequest::GetStatus | IpcRequest::GetHudStatus) => {
-                    if matches!(request, IpcRequest::GetStatus) && removals.is_empty() && last_folder_sync.elapsed() >= Duration::from_secs(4) {
+                    if matches!(request, IpcRequest::GetStatus) && removals.is_empty()
+                        && folder_job.is_none() && last_folder_sync.elapsed() >= Duration::from_secs(4)
+                    {
                         last_folder_sync = Instant::now();
-                        let prev_active = config.active_wallpaper.clone();
-                        let prev_per_mon = config.per_monitor_wallpapers.clone();
-                        let synced = config.sync_wallpapers_folder();
-                        queue_missing_specs(&config.custom_wallpapers, &probed_ids_inflight, &probe_req_tx, 16);
-                        if synced {
-                            let _ = config.save();
-                            if config.active_wallpaper != prev_active
-                                || config.per_monitor_wallpapers != prev_per_mon
-                            {
-                                let mons: Vec<String> = renderer
-                                    .surfaces
-                                    .iter()
-                                    .map(|s| s.monitor_name.clone())
-                                    .collect();
-                                for mon in mons {
-                                    let want = config.wallpaper_for_monitor(&mon).to_string();
-                                    let cur = renderer
-                                        .surfaces
-                                        .iter()
-                                        .find(|s| s.monitor_name == mon)
-                                        .map(|s| s.wallpaper_id.as_str());
-                                    if cur != Some(want.as_str()) {
-                                        let _ = renderer.apply_wallpaper(
-                                            Some(&mon),
-                                            &want,
-                                            &config,
-                                        );
-                                    }
-                                }
-                            }
-                            sync_video_decoders(
-                                &renderer,
-                                &mut video_slots,
-                                &config,
-                                effective_paused,
-                            );
-                            if let Some(ref mut t) = tray {
-                                t.sync_wallpapers(
-                                    &config.custom_wallpapers,
-                                    &config.active_wallpaper,
-                                );
-                                t.set_status_tooltip(
-                                    &active_wallpaper_display_name(&config),
-                                    effective_paused,
-                                    &pause_reason,
-                                );
-                            }
+                        let snapshot = config.clone();
+                        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                        if std::thread::Builder::new().name("folder-scan".into()).spawn(move || {
+                            let _ = tx.send(crate::config::FolderScan::run(snapshot));
+                        }).is_ok() {
+                            folder_job = Some(rx);
                         }
                     }
                     let (reported_paused, _, reported_reason) = pause_sm.evaluate(
@@ -1403,6 +1424,7 @@ pub fn run_daemon() -> Result<()> {
                         || config.pause_apps != new_cfg.pause_apps
                         || config.never_pause_apps != new_cfg.never_pause_apps;
                     let prev_layout = config.monitor_layout;
+                    let cap_changed = (config.fps_cap == 0) != (new_cfg.fps_cap == 0);
                     let layout_changed = new_cfg.monitor_layout != config.monitor_layout;
                     let old_dir = config.resolved_wallpapers_dir();
                     let new_dir = new_cfg.resolved_wallpapers_dir();
@@ -1498,6 +1520,9 @@ pub fn run_daemon() -> Result<()> {
                                     Some(format!("Failed to rebuild monitor layout: {err}"));
                             }
                         }
+                    }
+                    if cap_changed && (!layout_changed || layout_error.is_some()) {
+                        renderer.sync_present_mode(config.fps_cap);
                     }
                     // Persist the final layout only once, after a successful rebuild or rollback.
                     if let Err(err) = config.save() {
@@ -2153,8 +2178,10 @@ pub fn run_daemon() -> Result<()> {
         // 6. True 0% GPU / 0% CPU / 0 MB/s Disk idle sleep when globally paused.
         if effective_paused {
             // An IPC change can build fresh resources without a pause-state transition.
-            if effective_can_release_vram && !renderer.is_vram_released() {
-                renderer.release_vram_for_pause();
+            if effective_can_release_vram {
+                if !renderer.is_vram_released() { renderer.release_vram_for_pause(); }
+            } else {
+                renderer.finish_frozen_stills(&config, active_paused_mons);
             }
             std::thread::sleep(Duration::from_millis(120));
             continue;

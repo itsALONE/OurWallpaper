@@ -15,7 +15,7 @@ use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use windows::Win32::Media::MediaFoundation::{
     IMFAttributes, IMFDXGIDeviceManager, IMFMediaBuffer, IMFMediaType, IMFSample, IMFSourceReader,
     MF_LOW_LATENCY, MF_MT_DEFAULT_STRIDE, MF_MT_FRAME_RATE, MF_MT_FRAME_SIZE, MF_MT_MAJOR_TYPE,
-    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_PD_DURATION,
+    MF_MT_MINIMUM_DISPLAY_APERTURE, MF_MT_SUBTYPE, MF_MT_VIDEO_NOMINAL_RANGE, MF_MT_YUV_MATRIX, MF_PD_DURATION,
     MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, MF_SOURCE_READER_ALL_STREAMS,
     MF_SOURCE_READER_D3D_MANAGER, MF_SOURCE_READER_ENABLE_ADVANCED_VIDEO_PROCESSING,
     MF_SOURCE_READER_FIRST_VIDEO_STREAM, MF_SOURCE_READER_MEDIASOURCE,
@@ -124,14 +124,61 @@ impl VideoPixelFormat {
     pub fn label(self) -> &'static str {
         match self {
             Self::Bgra => "RGB32/BGRA",
-            Self::Nv12 => "NV12 (GPU BT.709)",
+            Self::Nv12 => "NV12 (GPU)",
         }
+    }
+}
+
+/// MFVideoTransferMatrix and MFNominalRange describe the negotiated NV12 bytes.
+/// Store luma offset (code values), gain and four signed chroma gains once.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct VideoColor(pub [[f32; 4]; 2]);
+
+impl Default for VideoColor {
+    fn default() -> Self { Self::from_mf(0, 0) }
+}
+
+impl VideoColor {
+    fn negotiated(media: &IMFMediaType) -> Self {
+        unsafe {
+            Self::from_mf(media.GetUINT32(&MF_MT_YUV_MATRIX).unwrap_or_default(),
+                          media.GetUINT32(&MF_MT_VIDEO_NOMINAL_RANGE).unwrap_or_default())
+        }
+    }
+
+    fn from_mf(matrix: u32, range: u32) -> Self {
+        let (kr, kb) = match matrix {
+            2 => (0.299, 0.114),     // BT.601
+            3 => (0.212, 0.087),     // SMPTE 240M
+            4 | 5 => (0.2627, 0.0593), // BT.2020
+            _ => (0.2126, 0.0722),   // BT.709 or unknown
+        };
+        let (black, y_span, c_span) = match range {
+            1 => (0., 255., 255.),
+            3 => (48., 160., 160.),
+            4 => (64., 63., 63.),
+            _ => (16., 219., 224.),
+        };
+        let kg = 1. - kr - kb;
+        let rv = 2. * (1. - kr) * 255. / c_span;
+        let bu = 2. * (1. - kb) * 255. / c_span;
+        Self([[black, 255. / y_span, 0., 0.], [rv, -bu * kb / kg, -rv * kr / kg, bu]])
+    }
+
+    #[inline]
+    pub fn rgb(self, y: i32, u: i32, v: i32) -> [u8; 3] {
+        let [[black, gain, ..], [rv, gu, gv, bu]] = self.0;
+        let y = (y as f32 - black) * gain;
+        let (u, v) = ((u - 128) as f32, (v - 128) as f32);
+        // Rust float-to-u8 casts saturate at both ends.
+        [y + rv * v, y + gu * u + gv * v, y + bu * u].map(|n| (n + 0.5) as u8)
     }
 }
 
 /// Pre-allocated, 256-byte row-aligned frame plane container swapped directly between the
 /// Media Foundation worker thread and the GPU upload thread with zero per-frame heap allocations.
 pub struct VideoFrameBuffer {
+    pub color: VideoColor,
     pub width: u32,
     pub height: u32,
     pub format: VideoPixelFormat,
@@ -154,6 +201,7 @@ pub struct VideoFrameBuffer {
 impl Default for VideoFrameBuffer {
     fn default() -> Self {
         Self {
+            color: VideoColor::default(),
             width: 0,
             height: 0,
             format: VideoPixelFormat::Bgra,
@@ -737,6 +785,7 @@ fn create_d3d11_video_context() -> Option<D3D11VideoContext> {
 }
 
 struct OpenedReader {
+    color: VideoColor,
     reader: IMFSourceReader,
     /// Kept alive strictly for the lifetime of `reader` so DXVA surfaces stay valid and are freed
     /// the instant `OpenedReader` is dropped during gaming/battery pause!
@@ -1274,6 +1323,7 @@ fn try_open_mf_reader(
         let frame_duration = Duration::from_secs_f64(1.0 / fps);
         let duration_100ns = read_reader_duration_100ns(&reader);
         Ok(OpenedReader {
+            color: VideoColor::negotiated(&current_type),
             reader,
             _dxgi_ctx: dxgi_ctx,
             width,
@@ -1371,6 +1421,7 @@ fn extract_sample_to_aligned_planes(
             .context("ConvertToContiguousBuffer failed")?;
         let lock = MediaBufferLockGuard::lock(&buffer)?;
         let src = lock.as_slice()?;
+        dst.color = opened.color;
         match opened.pixel_format {
             VideoPixelFormat::Nv12 => copy_nv12_to_aligned_planes(
                 src,
@@ -1558,28 +1609,20 @@ fn copy_rgb32_to_aligned_bgra(
 
 fn extract_sample_to_bgra(
     sample: &IMFSample,
-    width: u32,
-    height: u32,
-    surface_height: u32,
-    stride: i32,
-    pixel_format: VideoPixelFormat,
+    opened: &OpenedReader,
     dst_bgra: &mut [u8],
 ) -> Result<()> {
+    let (width, height, stride) = (opened.width, opened.height, opened.stride);
     unsafe {
         let buffer: IMFMediaBuffer = sample
             .ConvertToContiguousBuffer()
             .context("ConvertToContiguousBuffer failed")?;
         let lock = MediaBufferLockGuard::lock(&buffer)?;
         let src = lock.as_slice()?;
-        match pixel_format {
+        match opened.pixel_format {
             VideoPixelFormat::Bgra => copy_rgb32_to_bgra(src, width, height, stride, dst_bgra),
-            VideoPixelFormat::Nv12 => convert_nv12_to_bgra_bt709_with_surface(
-                src,
-                width,
-                height,
-                surface_height,
-                stride,
-                dst_bgra,
+            VideoPixelFormat::Nv12 => convert_nv12_to_bgra(
+                src, width, height, opened.surface_height, stride, dst_bgra, opened.color,
             ),
         }
     }
@@ -1632,8 +1675,6 @@ fn copy_rgb32_to_bgra(
     Ok(())
 }
 
-/// Fixed-point BT.709 limited-range NV12 (`Y` + interleaved `UV`) -> BGRA conversion.
-/// Used strictly for single-frame thumbnail extraction (live playback runs NV12->RGB on GPU).
 #[cfg(test)]
 pub fn convert_nv12_to_bgra_bt709(
     src: &[u8],
@@ -1642,16 +1683,17 @@ pub fn convert_nv12_to_bgra_bt709(
     stride: i32,
     dst: &mut [u8],
 ) -> Result<()> {
-    convert_nv12_to_bgra_bt709_with_surface(src, width, height, height, stride, dst)
+    convert_nv12_to_bgra(src, width, height, height, stride, dst, VideoColor::default())
 }
 
-pub fn convert_nv12_to_bgra_bt709_with_surface(
+fn convert_nv12_to_bgra(
     src: &[u8],
     width: u32,
     height: u32,
     surface_height: u32,
     stride: i32,
     dst: &mut [u8],
+    color: VideoColor,
 ) -> Result<()> {
     if width == 0 || height == 0 {
         bail!("Invalid NV12 dimensions {width}x{height}");
@@ -1715,49 +1757,15 @@ pub fn convert_nv12_to_bgra_bt709_with_surface(
         let uv_row = &uv_plane[uv_row_idx..uv_row_idx + src_stride];
         let dst_row = &mut dst[y * w * 4..(y + 1) * w * 4];
 
-        let mut x = 0usize;
-        while x + 1 < w {
-            let uv_idx = x & !1;
-            let (d, e) = if uv_idx + 1 < uv_row.len() {
-                (uv_row[uv_idx] as i32 - 128, uv_row[uv_idx + 1] as i32 - 128)
+        for (x, pixel) in dst_row.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let uv = (x & !1).min(uv_row.len().saturating_sub(2));
+            let (u, v) = if uv + 1 < uv_row.len() {
+                (uv_row[uv], uv_row[uv + 1])
             } else {
-                (0, 0)
+                (128, 128)
             };
-
-            let r_uv = 1836 * e + 512;
-            let g_uv = -218 * d - 546 * e + 512;
-            let b_uv = 2163 * d + 512;
-
-            let c0 = 1192 * (y_row[x] as i32 - 16);
-            let di0 = x * 4;
-            dst_row[di0] = ((c0 + b_uv) >> 10).clamp(0, 255) as u8;
-            dst_row[di0 + 1] = ((c0 + g_uv) >> 10).clamp(0, 255) as u8;
-            dst_row[di0 + 2] = ((c0 + r_uv) >> 10).clamp(0, 255) as u8;
-            dst_row[di0 + 3] = 255;
-
-            let c1 = 1192 * (y_row[x + 1] as i32 - 16);
-            let di1 = di0 + 4;
-            dst_row[di1] = ((c1 + b_uv) >> 10).clamp(0, 255) as u8;
-            dst_row[di1 + 1] = ((c1 + g_uv) >> 10).clamp(0, 255) as u8;
-            dst_row[di1 + 2] = ((c1 + r_uv) >> 10).clamp(0, 255) as u8;
-            dst_row[di1 + 3] = 255;
-
-            x += 2;
-        }
-
-        if x < w {
-            let uv_idx = (x & !1).min(uv_row.len().saturating_sub(2));
-            let (d, e) = if uv_idx + 1 < uv_row.len() {
-                (uv_row[uv_idx] as i32 - 128, uv_row[uv_idx + 1] as i32 - 128)
-            } else {
-                (0, 0)
-            };
-            let c0 = 1192 * (y_row[x] as i32 - 16);
-            let di0 = x * 4;
-            dst_row[di0] = ((c0 + 2163 * d + 512) >> 10).clamp(0, 255) as u8;
-            dst_row[di0 + 1] = ((c0 - 218 * d - 546 * e + 512) >> 10).clamp(0, 255) as u8;
-            dst_row[di0 + 2] = ((c0 + 1836 * e + 512) >> 10).clamp(0, 255) as u8;
-            dst_row[di0 + 3] = 255;
+            let [r, g, b] = color.rgb(y_row[x].into(), u.into(), v.into());
+            pixel.copy_from_slice(&[b, g, r, 255]);
         }
     }
 
@@ -1804,6 +1812,7 @@ pub fn extract_frame_at_pct_bgra(path: &str, pct: f32) -> Result<(u32, u32, Vec<
 fn refresh_reader_metrics(opened: &mut OpenedReader, stream_index: u32) {
     unsafe {
         if let Ok(current_type) = opened.reader.GetCurrentMediaType(stream_index) {
+            opened.color = VideoColor::negotiated(&current_type);
             if let Ok(frame_size) = current_type.GetUINT64(&MF_MT_FRAME_SIZE) {
                 let sw = (frame_size >> 32) as u32;
                 let sh = (frame_size & 0xFFFF_FFFF) as u32;
@@ -2113,15 +2122,7 @@ fn extract_frame_bgra_with_seek(
                     // Fast-skip pre-seek GOP frames without paying CPU BGRA conversion
                     continue;
                 }
-                if extract_sample_to_bgra(
-                    &sample,
-                    opened.width,
-                    opened.height,
-                    opened.surface_height,
-                    opened.stride,
-                    opened.pixel_format,
-                    &mut dst,
-                )
+                if extract_sample_to_bgra(&sample, &opened, &mut dst)
                 .is_ok()
                 {
                     if !check_dark {
@@ -2184,6 +2185,23 @@ mod tests {
         // Short 2s clip starts at ~0.5s (25%) rather than past EOS
         let short_cands = build_thumbnail_seek_candidates(20_000_000);
         assert_eq!(short_cands[0], 5_000_000);
+    }
+
+    #[test]
+    fn negotiated_matrix_and_range_are_independent_and_match_cpu_pixels() {
+        let fallback = VideoColor::from_mf(1, 2);
+        assert_eq!(VideoColor::default(), fallback);
+        assert_eq!(VideoColor::from_mf(99, 99), fallback);
+        assert_eq!(fallback.rgb(16, 128, 128), [0; 3]);
+        assert_eq!(fallback.rgb(235, 128, 128), [255; 3]);
+        assert_eq!(VideoColor::from_mf(0, 1).rgb(16, 128, 128), [16; 3]);
+        let sd = VideoColor::from_mf(2, 0);
+        assert_eq!(sd.rgb(81, 90, 240), [254, 0, 0]);
+        assert_ne!(sd, fallback);
+        assert_eq!(VideoColor::from_mf(4, 1), VideoColor::from_mf(5, 1));
+        let mut pixels = [0; 16];
+        convert_nv12_to_bgra(&[81, 81, 81, 81, 90, 240], 2, 2, 2, 2, &mut pixels, sd).unwrap();
+        assert_eq!(&pixels[..4], &[0, 0, 254, 255]);
     }
 
     #[test]
@@ -2383,7 +2401,7 @@ mod tests {
             *b = 128;
         }
         let mut dst_odd = vec![0u8; 7 * 5 * 4];
-        convert_nv12_to_bgra_bt709_with_surface(&src_odd, 7, 5, surf_h as u32, stride as i32, &mut dst_odd)
+        convert_nv12_to_bgra(&src_odd, 7, 5, surf_h as u32, stride as i32, &mut dst_odd, VideoColor::default())
             .expect("odd padded NV12 must decode cleanly");
         for px in dst_odd.as_chunks::<4>().0 {
             assert!(px[0] >= 253 && px[1] >= 253 && px[2] >= 253 && px[3] == 255);

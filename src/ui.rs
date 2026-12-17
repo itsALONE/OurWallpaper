@@ -1309,7 +1309,127 @@ impl UpdaterUiState {
 
 type DiscoverPageResult = (u64, bool, Result<DiscoverPage, String>);
 type DiscoverThumbChannels = (Sender<(String, String)>, Receiver<(String, Option<Vec<u8>>)>);
-type CustomThumbJob = (String, String, CustomWallpaperKind);
+const THUMB_LIMIT: usize = 64;
+const THUMB_UPLOADS: usize = 3;
+const THUMB_JOBS: usize = 8;
+type Stamp = Option<(u64, Option<std::time::SystemTime>)>;
+type CustomThumbJob = (String, String, CustomWallpaperKind, u64, Option<Stamp>);
+type ThumbResult = (String, Option<Vec<u8>>, Option<(u64, Stamp)>);
+
+fn thumb_stamp(path: &str) -> Stamp {
+    std::fs::metadata(path).ok().map(|m| (m.len(), m.modified().ok()))
+}
+
+#[derive(Default)]
+struct PosterCache {
+    video_thumb_in_flight: HashMap<String, u64>,
+    failed: HashMap<String, (Stamp, Instant)>,
+    touched: HashMap<String, u64>,
+    hovered: Option<String>,
+    sequence: u64,
+}
+
+impl PosterCache {
+    fn touch(&mut self, id: &str) {
+        self.sequence = self.sequence.wrapping_add(1);
+        if let Some(age) = self.touched.get_mut(id) {
+            *age = self.sequence;
+        } else {
+            self.touched.insert(id.to_owned(), self.sequence);
+        }
+    }
+
+    fn forget(&mut self, id: &str) {
+        self.video_thumb_in_flight.remove(id);
+        self.failed.remove(id);
+        self.touched.remove(id);
+    }
+
+    fn request(&mut self, cw: &CustomWallpaper, textures: &HashMap<String, TextureHandle>,
+               sender: &Sender<CustomThumbJob>) {
+        if textures.contains_key(&cw.id) {
+            self.touch(&cw.id);
+            return;
+        }
+        if self.video_thumb_in_flight.len() >= THUMB_JOBS || self.video_thumb_in_flight.contains_key(&cw.id) {
+            return;
+        }
+        let previous = self.failed.get(&cw.id);
+        if previous.is_some_and(|(_, time)| time.elapsed() < Duration::from_secs(2)) {
+            return;
+        }
+        self.sequence = self.sequence.wrapping_add(1);
+        let job = (cw.id.clone(), cw.path.clone(), cw.kind.clone(), self.sequence, previous.map(|v| v.0));
+        if sender.send(job).is_ok() {
+            self.video_thumb_in_flight.insert(cw.id.clone(), self.sequence);
+        } else {
+            self.failed.insert(cw.id.clone(), (None, Instant::now()));
+        }
+    }
+
+    fn complete(&mut self, id: &str, generation: u64, stamp: Stamp, ok: bool) -> bool {
+        if self.video_thumb_in_flight.get(id) != Some(&generation) { return false; }
+        self.video_thumb_in_flight.remove(id);
+        if ok {
+            self.failed.remove(id);
+        } else {
+            self.failed.insert(id.to_owned(), (stamp, Instant::now()));
+        }
+        ok
+    }
+
+    fn insert(&mut self, id: String, texture: TextureHandle, textures: &mut HashMap<String, TextureHandle>, config: &AppConfig) {
+        self.touch(&id);
+        textures.insert(id, texture);
+        if textures.len() > THUMB_LIMIT {
+            // Built-in shader previews stream once and cannot be requested again.
+            let victim = textures.keys().filter(|id| find_builtin(id).is_none()
+                && self.hovered.as_ref() != Some(id) && **id != config.active_wallpaper
+                && !config.per_monitor_wallpapers.values().any(|active| active == *id))
+                .min_by_key(|id| self.touched.get(*id).copied().unwrap_or(0))
+                .or_else(|| textures.keys().find(|id| find_builtin(id).is_none())).cloned();
+            if let Some(id) = victim {
+                textures.remove(&id);
+                self.touched.remove(&id);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct Gallery {
+    key: Option<(LibraryFilter, String)>,
+    ids: Vec<String>,
+    indices: HashMap<String, usize>,
+}
+
+impl Gallery {
+    fn refresh(&mut self, config: &AppConfig) {
+        self.key = None;
+        self.indices.clear();
+        self.indices.extend(config.custom_wallpapers.iter().enumerate().map(|(i, w)| (w.id.clone(), i)));
+    }
+
+    fn filter(&mut self, config: &AppConfig, filter: LibraryFilter, query: &str) {
+        if self.key.as_ref().is_some_and(|(f, q)| *f == filter && q == query) { return; }
+        self.key = Some((filter, query.to_owned()));
+        self.ids.clear();
+        self.ids.extend(config.custom_wallpapers.iter().filter(|cw| match filter {
+            LibraryFilter::All => true,
+            LibraryFilter::Favorites => config.is_favorite(&cw.id),
+            LibraryFilter::MyVideos => cw.kind.is_video(),
+            LibraryFilter::Scenes3D => cw.kind.is_3d(),
+            LibraryFilter::Shaders => false,
+        }).filter(|cw| matches_library_query(query, &cw.name, &cw.description)).map(|cw| cw.id.clone()));
+    }
+}
+
+fn visible_rows(clip: Rect, top: f32, stride: f32, rows: usize) -> std::ops::Range<usize> {
+    let start = (((clip.top() - top) / stride).floor() as usize).min(rows);
+    let end = (((clip.bottom() - top) / stride).ceil() as usize).min(rows);
+    start..end.max(start)
+}
+
 
 struct UiDeleteOutcome {
     seq: u64,
@@ -1333,7 +1453,7 @@ struct AsyncFolderSwitchOutcome {
 fn spawn_custom_thumb_pool(
     egui_ctx: egui::Context,
     shared_wgpu: Option<(wgpu::Device, wgpu::Queue)>,
-    res_tx: Sender<(String, Option<Vec<u8>>)>,
+    res_tx: Sender<ThumbResult>,
 ) -> Sender<CustomThumbJob> {
     let (job_tx, job_rx) = mpsc::channel::<CustomThumbJob>();
     let shared_rx = Arc::new(Mutex::new(job_rx));
@@ -1354,10 +1474,13 @@ fn spawn_custom_thumb_pool(
                         };
                         guard.recv().ok()
                     };
-                    let Some((id, path, kind)) = job else {
+                    let Some((id, path, kind, generation, previous)) = job else {
                         break;
                     };
+                    // Recheck failed sources on workers. An unchanged file never re-enters the decoder.
+                    let stamp = thumb_stamp(&path);
                     let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                        if previous == Some(stamp) { return None; }
                         match kind {
                             CustomWallpaperKind::Image => {
                                 crate::engine::thumbnail::load_still(Path::new(&path)).ok().map(|img| {
@@ -1392,7 +1515,7 @@ fn spawn_custom_thumb_pool(
                     }))
                     .ok()
                     .flatten();
-                    if tx_clone.send((id, pixels)).is_err() {
+                    if tx_clone.send((id, pixels, Some((generation, stamp)))).is_err() {
                         break;
                     }
                     ctx_clone.request_repaint();
@@ -1496,8 +1619,9 @@ struct ControlPanelApp {
 
     // Crisp 640x360 GPU shader, 3D model & first-frame video thumbnails loaded asynchronously
     thumbnails: HashMap<String, TextureHandle>,
-    video_thumb_in_flight: HashSet<String>,
-    thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
+    gallery: Gallery,
+    posters: PosterCache,
+    thumb_rx: Receiver<ThumbResult>,
     custom_thumb_job_tx: Sender<CustomThumbJob>,
 
     // Built-In Online 4K Wallpaper Browser (`Discover` tab)
@@ -1615,13 +1739,13 @@ impl ControlPanelApp {
                 let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                     if let Some((device, queue)) = shared_wgpu_bg {
                         render_builtin_shader_thumbnails_streaming(&device, &queue, |id, rgba| {
-                            let _ = bg_tx.send((id, Some(rgba)));
+                            let _ = bg_tx.send((id, Some(rgba), None));
                             bg_ctx.request_repaint();
                         })
                     } else {
                         let map = render_builtin_shader_thumbnails_headless()?;
                         for (id, rgba) in map {
-                            let _ = bg_tx.send((id, Some(rgba)));
+                            let _ = bg_tx.send((id, Some(rgba), None));
                             bg_ctx.request_repaint();
                         }
                         Ok(())
@@ -1694,7 +1818,8 @@ impl ControlPanelApp {
             chrome: chrome::Chrome::default(),
             ambient: ambient::Ambient::default(),
             thumbnails: HashMap::new(),
-            video_thumb_in_flight: HashSet::new(),
+            gallery: Gallery::default(),
+            posters: PosterCache::default(),
             thumb_rx,
             custom_thumb_job_tx,
             discover_category: DiscoverCategory::All,
@@ -1875,8 +2000,8 @@ impl ControlPanelApp {
             };
         } else {
             app.request_async_poll(true);
-            app.queue_missing_video_thumbnails();
         }
+        app.refresh_gallery();
         app.init_ms = init_t0.elapsed().as_secs_f64() * 1000.0;
         app
     }
@@ -1982,8 +2107,9 @@ impl ControlPanelApp {
                 )
                 .collect();
             self.thumbnails.retain(|k, _| valid_ids.contains(k.as_str()));
-            self.video_thumb_in_flight
-                .retain(|k| valid_ids.contains(k.as_str()));
+            self.posters.video_thumb_in_flight.retain(|k, _| valid_ids.contains(k.as_str()));
+            self.posters.failed.retain(|k, _| valid_ids.contains(k.as_str()));
+            self.posters.touched.retain(|k, _| valid_ids.contains(k.as_str()));
             if let Some(ref cid) = self.confirm_delete_id
                 && !valid_ids.contains(cid.as_str())
             {
@@ -1999,35 +2125,39 @@ impl ControlPanelApp {
             {
                 self.discover_confirm_delete_id = None;
             }
-            self.queue_missing_video_thumbnails();
+            self.refresh_gallery();
         }
     }
 
-    fn queue_missing_video_thumbnails(&mut self) {
-        for cw in &self.local_config.custom_wallpapers {
-            if self.thumbnails.contains_key(&cw.id) || self.video_thumb_in_flight.contains(&cw.id) {
-                continue;
+    fn refresh_gallery(&mut self) {
+        self.gallery.refresh(&self.local_config);
+        if self.test_mode == UiTestMode::Stress { return; }
+        for id in std::iter::once(&self.local_config.active_wallpaper)
+            .chain(self.local_config.per_monitor_wallpapers.values()) {
+            if let Some(&i) = self.gallery.indices.get(id) {
+                self.posters.request(&self.local_config.custom_wallpapers[i], &self.thumbnails, &self.custom_thumb_job_tx);
             }
-            self.video_thumb_in_flight.insert(cw.id.clone());
-            let _ = self
-                .custom_thumb_job_tx
-                .send((cw.id.clone(), cw.path.clone(), cw.kind.clone()));
         }
     }
 
     fn poll_thumbnails(&mut self, ctx: &egui::Context) {
-        while let Ok((id, maybe_rgba)) = self.thumb_rx.try_recv() {
-            if let Some(rgba) = maybe_rgba {
-                self.video_thumb_in_flight.remove(&id);
+        for _ in 0..THUMB_UPLOADS {
+            let Ok((id, pixels, source)) = self.thumb_rx.try_recv() else { return };
+            let pixels = pixels.filter(|p| p.len() == (THUMB_WIDTH * THUMB_HEIGHT * 4) as usize);
+            if let Some((generation, stamp)) = source
+                && !self.posters.complete(&id, generation, stamp, pixels.is_some()) {
+                continue;
+            }
+            if let Some(rgba) = pixels {
                 let img = ColorImage::from_rgba_unmultiplied(
-                    [THUMB_WIDTH as usize, THUMB_HEIGHT as usize],
-                    &rgba,
+                    [THUMB_WIDTH as usize, THUMB_HEIGHT as usize], &rgba,
                 );
                 let handle = ctx.load_texture(format!("thumb_{id}"), img, TextureOptions::LINEAR);
                 self.ambient.record(&handle, &rgba, &self.thumbnails, &self.discover_thumbs);
-                self.thumbnails.insert(id, handle);
+                self.posters.insert(id, handle, &mut self.thumbnails, &self.local_config);
             }
         }
+        ctx.request_repaint();
     }
 
     fn is_url_busy(&self) -> bool {
@@ -2199,7 +2329,7 @@ impl ControlPanelApp {
                 true,
                 target_monitor.as_deref(),
             );
-            self.queue_missing_video_thumbnails();
+            self.refresh_gallery();
             reset_url_flow_after_download(
                 &mut self.video_url_input,
                 &mut self.url_flow,
@@ -2272,7 +2402,8 @@ impl ControlPanelApp {
         };
 
         self.thumbnails.remove(&id);
-        self.video_thumb_in_flight.remove(&id);
+        self.posters.forget(&id);
+        self.refresh_gallery();
 
         if make_active {
             if let Some(mon) = target_monitor {
@@ -2556,9 +2687,9 @@ impl ControlPanelApp {
             );
             // Instantly seed the Right Inspector preview with the cached Discover thumbnail
             if let Some(tex) = self.discover_thumbs.get(&discover_id).cloned() {
-                self.thumbnails.insert(wp_id, tex);
+                self.posters.insert(wp_id, tex, &mut self.thumbnails, &self.local_config);
             } else {
-                self.queue_missing_video_thumbnails();
+                self.refresh_gallery();
             }
             self.error_banner = None;
 
@@ -2681,7 +2812,7 @@ impl ControlPanelApp {
                         true,
                         target_monitor.as_deref(),
                     );
-                    self.queue_missing_video_thumbnails();
+                    self.refresh_gallery();
                     self.steam_notice = None;
                     self.error_banner = None;
 
@@ -3032,6 +3163,7 @@ impl ControlPanelApp {
 
     fn toggle_favorite_async(&mut self, id: &str) {
         let wp_name = self.wallpaper_display_name(id);
+        self.gallery.key = None;
         let now_fav = self.local_config.toggle_favorite(id);
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         let _ = self.ipc_tx.send(UiIpcCmd::ToggleFavorite {
@@ -3513,7 +3645,8 @@ impl ControlPanelApp {
             self.deleting_wallpapers.remove(&outcome.id);
             if outcome.error.is_none() {
                 self.thumbnails.remove(&outcome.id);
-                self.video_thumb_in_flight.remove(&outcome.id);
+                self.posters.forget(&outcome.id);
+                config_updated = true;
                 self.local_config
                     .custom_wallpapers
                     .retain(|w| w.id != outcome.id);
@@ -3590,7 +3723,7 @@ impl ControlPanelApp {
                         true,
                         target_monitor.as_deref(),
                     );
-                    self.queue_missing_video_thumbnails();
+                    self.refresh_gallery();
                     self.error_banner = None;
                     self.library_filter = LibraryFilter::All;
                     self.search_query.clear();
@@ -3656,9 +3789,10 @@ impl ControlPanelApp {
                 )
                 .collect();
             self.thumbnails.retain(|k, _| valid_ids.contains(k.as_str()));
-            self.video_thumb_in_flight
-                .retain(|k| valid_ids.contains(k.as_str()));
-            self.queue_missing_video_thumbnails();
+            self.posters.video_thumb_in_flight.retain(|k, _| valid_ids.contains(k.as_str()));
+            self.posters.failed.retain(|k, _| valid_ids.contains(k.as_str()));
+            self.posters.touched.retain(|k, _| valid_ids.contains(k.as_str()));
+            self.refresh_gallery();
         }
     }
 
@@ -5531,20 +5665,8 @@ impl ControlPanelApp {
             LibraryFilter::All | LibraryFilter::Shaders | LibraryFilter::Favorites
         );
 
-        let filtered_custom: Vec<CustomWallpaper> = self
-            .local_config
-            .custom_wallpapers
-            .iter()
-            .filter(|cw| match self.library_filter {
-                LibraryFilter::All => true,
-                LibraryFilter::Favorites => self.local_config.is_favorite(&cw.id),
-                LibraryFilter::MyVideos => cw.kind.is_video(),
-                LibraryFilter::Scenes3D => cw.kind.is_3d(),
-                LibraryFilter::Shaders => false,
-            })
-            .filter(|cw| matches_library_query(&query, &cw.name, &cw.description))
-            .cloned()
-            .collect();
+        self.gallery.filter(&self.local_config, self.library_filter, &query);
+        let filtered_custom = &self.gallery.ids;
 
         let filtered_shaders: Vec<&BuiltinShader> = if show_shaders {
             BUILTIN_SHADERS
@@ -5717,10 +5839,32 @@ impl ControlPanelApp {
             });
             ui.add_space(8.0);
 
-            for row in filtered_custom.chunks(cols) {
-                ui.horizontal(|ui| {
+            // The outer scroll area owns scrolling. Reserve skipped rows at exactly
+            // the same stride as horizontal() plus the explicit gallery spacing.
+            let height = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+            let stride = height + spacing + ui.spacing().item_spacing.y;
+            let rows = filtered_custom.len().div_ceil(cols);
+            let visible = visible_rows(ui.clip_rect(), ui.cursor().min.y, stride, rows);
+            let around = visible.start.saturating_sub(1)..(visible.end + 1).min(rows);
+            if self.test_mode != UiTestMode::Stress {
+                for row in visible.clone().chain(around.clone().filter(|i| !visible.contains(i))) {
+                    let start = row * cols;
+                    for id in &filtered_custom[start..(start + cols).min(filtered_custom.len())] {
+                        if let Some(&i) = self.gallery.indices.get(id) {
+                            self.posters.request(&self.local_config.custom_wallpapers[i],
+                                                 &self.thumbnails, &self.custom_thumb_job_tx);
+                        }
+                    }
+                }
+            }
+            ui.add_space(around.start as f32 * stride);
+            for row in around.clone() {
+                let start = row * cols;
+                ui.push_id(("gallery-row", row), |ui| ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
-                    for cw in row {
+                    for id in &filtered_custom[start..(start + cols).min(filtered_custom.len())] {
+                        let Some(&i) = self.gallery.indices.get(id) else { continue };
+                        let cw = &self.local_config.custom_wallpapers[i];
                         let is_active = active_id == cw.id;
                         let is_fav = self.local_config.is_favorite(&cw.id);
                         let is_deleting = self.deleting_wallpapers.contains(&cw.id);
@@ -5734,6 +5878,7 @@ impl ControlPanelApp {
                             ui,
                             cw,
                             thumb,
+                            self.posters.failed.contains_key(&cw.id),
                             card_w,
                             is_active,
                             is_fav,
@@ -5746,7 +5891,10 @@ impl ControlPanelApp {
                             time_secs,
                             &monitors_snapshot,
                         );
-                        if wants_preview && cw.kind.is_video() {
+                        if wants_preview {
+                            self.posters.hovered = Some(cw.id.clone());
+                        }
+                        if wants_preview && cw.kind.is_video() && !self.posters.failed.contains_key(&cw.id) {
                             self.frame_hovered_preview = Some(HoverPreviewTarget::LocalVideo {
                                 key: preview_key,
                                 path: cw.path.clone(),
@@ -5781,12 +5929,17 @@ impl ControlPanelApp {
                             VideoCardAction::CancelDelete => {
                                 cancel_confirm = true;
                             }
+                            VideoCardAction::Retry => {
+                                self.posters.failed.remove(&cw.id);
+                                self.posters.request(cw, &self.thumbnails, &self.custom_thumb_job_tx);
+                            }
                             VideoCardAction::None => {}
                         }
                     }
-                });
+                }));
                 ui.add_space(spacing);
             }
+            ui.add_space((rows - around.end) as f32 * stride);
             ui.add_space(6.0);
         } else if self.library_filter == LibraryFilter::Favorites
             && filtered_shaders.is_empty()
@@ -5931,8 +6084,15 @@ impl ControlPanelApp {
             });
             ui.add_space(8.0);
 
-            for row in filtered_shaders.chunks(cols) {
-                ui.horizontal(|ui| {
+            let rows = filtered_shaders.len().div_ceil(cols);
+            let height = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
+            let stride = height + spacing + ui.spacing().item_spacing.y;
+            let visible = visible_rows(ui.clip_rect(), ui.cursor().min.y, stride, rows);
+            ui.add_space(visible.start as f32 * stride);
+            for index in visible.clone() {
+                let start = index * cols;
+                let row = &filtered_shaders[start..(start + cols).min(filtered_shaders.len())];
+                ui.push_id(("shader-row", index), |ui| ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for shader in row {
                         let is_active = active_id == shader.id;
@@ -5964,9 +6124,10 @@ impl ControlPanelApp {
                             ShaderCardAction::None => {}
                         }
                     }
-                });
+                }));
                 ui.add_space(spacing);
             }
+            ui.add_space((rows - visible.end) as f32 * stride);
         }
 
         // Empty search state
@@ -10394,6 +10555,7 @@ impl eframe::App for ControlPanelApp {
         self.poll_delete_and_dialog_events();
         self.flush_pending_config_push(ui.input(|i| i.pointer.primary_down()));
         self.poll_thumbnails(ui.ctx());
+        self.posters.hovered = None;
         self.poll_video_url_flow();
         self.poll_discover_events(ui.ctx());
         self.poll_local_steam_events();
@@ -12196,6 +12358,7 @@ fn draw_studio_shader_card(
 }
 
 enum VideoCardAction {
+    Retry,
     None,
     Apply,
     ApplyToMonitor(Option<String>),
@@ -12216,6 +12379,7 @@ fn draw_studio_video_card(
     ui: &mut egui::Ui,
     cw: &CustomWallpaper,
     thumb: Option<&TextureHandle>,
+    failed: bool,
     card_w: f32,
     is_active: bool,
     is_favorite: bool,
@@ -12400,7 +12564,7 @@ fn draw_studio_video_card(
                 thumb,
                 g1,
                 g2,
-                loading_hint,
+                if failed { "" } else { loading_hint },
                 rounding,
             );
 
@@ -12680,6 +12844,17 @@ fn draw_studio_video_card(
                     details.push(cw.description.clone());
                 }
                 poster_meta(&mut text_ui, &badge_lbl, &details.join(" · "), kind_col);
+                if failed && thumb.is_none() {
+                    let center = card_rect.center() - Vec2::new(0., 7.);
+                    ui.painter().text(center - Vec2::new(23., 0.), Align2::CENTER_CENTER,
+                        "Preview unavailable", FontId::proportional(11.), TEXT_MUTED);
+                    let retry = Rect::from_center_size(center + Vec2::new(56., 0.), Vec2::new(44., 20.));
+                    let response = ui.interact(retry, ui.make_persistent_id(("retry", &cw.id)), Sense::click())
+                        .on_hover_cursor(CursorIcon::PointingHand);
+                    ui.painter().rect_filled(retry, 5., if response.hovered() { BG_CARD_HOVER } else { BG_CARD });
+                    ui.painter().text(retry.center(), Align2::CENTER_CENTER, "Retry", font_semibold(11.), ACCENT_CYAN);
+                    if response.clicked() { action = VideoCardAction::Retry; }
+                }
             }
         },
     );
@@ -13537,6 +13712,128 @@ mod tests {
             steam_workshop: None,
             direct_streams: HashMap::new(),
             yt_streams: HashMap::new(),
+        }
+    }
+
+    #[test]
+    fn failed_poster_retries_only_after_change_or_explicit_request() {
+        let path = std::env::temp_dir().join(format!("ow_poster_{}.png", std::process::id()));
+        std::fs::write(&path, b"bad").unwrap();
+        let cw: CustomWallpaper = serde_json::from_value(serde_json::json!({
+            "id":"file", "kind":"image", "name":"file", "path":path,
+        })).unwrap();
+        let (tx, rx) = mpsc::channel();
+        let sender = spawn_custom_thumb_pool(egui::Context::default(), None, tx);
+        let mut posters = PosterCache::default();
+        let request = |p: &mut PosterCache| {
+            p.request(&cw, &HashMap::new(), &sender);
+            let (id, pixels, source) = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            let (token, stamp) = source.unwrap();
+            let success = p.complete(&id, token, stamp, pixels.is_some());
+            assert!(p.video_thumb_in_flight.is_empty());
+            success
+        };
+        assert!(!request(&mut posters));
+        assert!(posters.failed.contains_key("file"));
+        posters.forget("file");
+        assert!(!request(&mut posters));
+        let (stamp, last) = posters.failed.get_mut("file").unwrap();
+        let old = *stamp;
+        *last -= Duration::from_secs(3);
+        image::RgbaImage::new(32, 16).save(&path).unwrap();
+        assert_ne!(old, thumb_stamp(&cw.path));
+        assert!(request(&mut posters));
+        assert!(posters.failed.is_empty());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn gallery_virtualizes_large_libraries_and_pins_active_and_hovered() {
+        let ctx = egui::Context::default();
+        let mut cache = PosterCache { hovered: Some("1".into()), ..Default::default() };
+        let config = AppConfig { active_wallpaper: "0".into(), ..Default::default() };
+        let mut textures = HashMap::new();
+        let (tx, _rx) = mpsc::channel();
+        for i in 0..1000 {
+            let id = i.to_string();
+            let handle = ctx.load_texture(&id, ColorImage::filled([1, 1], Color32::WHITE), TextureOptions::LINEAR);
+            if i == 64 { cache.touch("2"); }
+            cache.insert(id, handle, &mut textures, &config);
+            if i == 64 { assert!(!textures.contains_key("3")); }
+            assert!(textures.len() <= 64);
+            let cw: CustomWallpaper = serde_json::from_value(serde_json::json!({
+                "id":format!("pending{i}"), "kind":"image", "name":"file", "path":"fake",
+            })).unwrap();
+            cache.request(&cw, &textures, &tx);
+        }
+        assert_eq!(cache.video_thumb_in_flight.len(), THUMB_JOBS);
+        assert!(textures.contains_key("0") && textures.contains_key("1"));
+        let clip = Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(1180., 740.));
+        for count in [100, 500, 1000] {
+            let rows = count / 2;
+            assert_eq!(visible_rows(clip, -1500., 150., rows), 10..15);
+            assert_eq!(visible_rows(clip, 800., 150., rows), 0..0);
+            assert_eq!(visible_rows(clip, -150000., 150., rows), rows..rows);
+        }
+    }
+
+    // Run alone with --ignored --nocapture for process-private memory and UI timing.
+    #[test]
+    #[ignore = "isolated gallery timing, no GPU painter"]
+    fn studio_gallery_budget() {
+        use crate::platform::win32_desktop::process_resource_snapshot;
+        let ctx = egui::Context::default();
+        apply_studio_theme(&ctx);
+        let mut app = ControlPanelApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            UiTestMode::Stress, new_smoke_state(), Arc::new(AtomicBool::new(true)),
+        );
+        let template = app.local_config.custom_wallpapers[0].clone();
+        let (tx, rx) = mpsc::channel();
+        app.thumb_rx = rx;
+        for count in [100, 500, 1000] {
+            app.local_config.custom_wallpapers = (0..count).map(|i| CustomWallpaper {
+                id: format!("bench-{i}"), name: format!("Gallery {i} 🌙"),
+                ..template.clone()
+            }).collect();
+            app.refresh_gallery();
+            let mut times = Vec::new();
+            let mut extent = 0.0_f32;
+            let mut peak = 0.0_f64;
+            for tick in 0..150 {
+                if tick < 24 {
+                    for n in 0..THUMB_UPLOADS {
+                        let id = format!("bench-{}", tick * THUMB_UPLOADS + n);
+                        tx.send((id, Some(vec![128; (THUMB_WIDTH * THUMB_HEIGHT * 4) as usize]), None)).unwrap();
+                    }
+                }
+                let input = egui::RawInput {
+                    screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(620., 680.))),
+                    ..Default::default()
+                };
+                let start = Instant::now();
+                let mut out = ctx.run_ui(input, |ui| {
+                    app.poll_thumbnails(&ctx);
+                    let offset = extent * ((tick % 60) as f32 / 60.);
+                    let area = egui::ScrollArea::vertical().vertical_scroll_offset(offset)
+                        .show(ui, |ui| app.render_library_stage(ui));
+                    if tick > 4 {
+                        assert!((extent - area.content_size.y).abs() < 3., "unstable scroll height {extent} -> {}", area.content_size.y);
+                    }
+                    extent = area.content_size.y;
+                });
+                if tick > 29 { times.push(start.elapsed().as_secs_f64() * 1000.); }
+                if tick == 0 && count == 100 {
+                    assert_eq!(app.thumbnails.len(), THUMB_UPLOADS);
+                }
+                out.textures_delta.clear();
+                peak = peak.max(process_resource_snapshot(std::process::id()).unwrap().private_mb);
+                assert!(app.thumbnails.len() <= THUMB_LIMIT);
+            }
+            assert_eq!(app.gallery.ids.len(), count);
+            assert_eq!(app.thumbnails.len(), THUMB_LIMIT);
+            times.sort_by(f64::total_cmp);
+            println!("gallery {count}: median {:.3} ms p95 {:.3} ms peak private {:.1} MiB textures {}", times[60], times[114], peak, app.thumbnails.len());
         }
     }
 

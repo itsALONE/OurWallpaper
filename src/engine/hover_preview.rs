@@ -468,7 +468,7 @@ fn run_hover_preview_worker(
     drop(decoder);
 }
 
-/// Fast zero-allocation direct-sampled downscaler from `VideoFrameBuffer` (`NV12` BT.709 or `BGRA`)
+/// Fast zero-allocation direct-sampled downscaler from `VideoFrameBuffer` (`NV12` or `BGRA`)
 /// straight to a `dst_w × dst_h` RGBA preview texture (< 0.4 ms even from 4K `3840×2160` NV12!).
 pub fn scale_video_frame_to_preview_rgba(
     src: &VideoFrameBuffer,
@@ -540,14 +540,7 @@ pub fn scale_video_frame_to_preview_rgba(
                     let u_raw = src.uv[uv_idx] as i32;
                     let v_raw = src.uv[uv_idx + 1] as i32;
 
-                    // BT.709 limited-range integer approximation (matches GPU `video_blit.wgsl`)
-                    let c = (y_raw - 16).max(0);
-                    let d = u_raw - 128;
-                    let e = v_raw - 128;
-                    let r = ((298 * c + 459 * e + 128) >> 8).clamp(0, 255) as u8;
-                    let g = ((298 * c - 55 * d - 136 * e + 128) >> 8).clamp(0, 255) as u8;
-                    let b = ((298 * c + 541 * d + 128) >> 8).clamp(0, 255) as u8;
-
+                    let [r, g, b] = src.color.rgb(y_raw, u_raw, v_raw);
                     let di = d_row + dx * 4;
                     dst_rgba[di] = r;
                     dst_rgba[di + 1] = g;
@@ -605,6 +598,7 @@ mod tests {
     fn direct_nv12_and_bgra_preview_scaler_handles_colors_and_odd_dims() {
         // Odd-dimension NV12 white (Y=235, U=128, V=128) with 256-byte row stride padding
         let nv12 = VideoFrameBuffer {
+            color: Default::default(),
             width: 19,
             height: 11,
             format: VideoPixelFormat::Nv12,
@@ -631,6 +625,7 @@ mod tests {
             }
         }
         let bgra = VideoFrameBuffer {
+            color: Default::default(),
             width: 4,
             height: 4,
             format: VideoPixelFormat::Bgra,
@@ -664,6 +659,7 @@ mod tests {
             }
         }
         let portrait_fb = VideoFrameBuffer {
+            color: Default::default(),
             width: sw as u32,
             height: sh as u32,
             format: VideoPixelFormat::Bgra,

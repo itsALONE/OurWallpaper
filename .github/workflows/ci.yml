@@ -18,18 +18,22 @@ jobs:
     runs-on: windows-latest
     steps:
       - name: Checkout repository
-        uses: actions/checkout@v4
-
-      - name: Install Rust stable toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
-          components: clippy
+          persist-credentials: false
+
+      - name: Install Rust 1.100.1
+        shell: pwsh
+        run: |
+          rustup toolchain install 1.100.1 --profile minimal --component clippy --no-self-update
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          rustup default 1.100.1
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run Clippy (all targets, deny warnings)
-        run: cargo clippy --all-targets -- -W clippy::all -D warnings
+        run: cargo clippy --locked --all-targets -- -W clippy::all -D warnings
 
       - name: Run unit tests
-        run: cargo test --verbose
+        run: cargo test --locked --verbose

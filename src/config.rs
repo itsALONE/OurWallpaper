@@ -593,6 +593,11 @@ impl CustomWallpaper {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    // A recovery session may run, but must never persist its fallback defaults.
+    // Carry this guard across telemetry for offline Studio saves. Normal
+    // configs never serialize it and recovery snapshots cannot be saved.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) recovery_only: bool,
     #[serde(default)]
     pub clock: crate::engine::clock::ClockConfig,
     #[serde(default)]
@@ -662,6 +667,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            recovery_only: false,
             clock: Default::default(),
             transition: Default::default(),
             schedule: Default::default(),
@@ -787,6 +793,54 @@ fn preserve_corrupt_config(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
         }
     }
     Err(std::io::Error::other("No free config backup name"))
+}
+
+/// 4 MiB of UTF-8 TOML, including the library. Apply the same limit on write
+/// so this version cannot create a file it would refuse to reload.
+const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
+
+fn read_config(path: &Path) -> std::io::Result<Vec<u8>> {
+    use std::io::{Error, ErrorKind, Read};
+    let mut bytes = Vec::new();
+    std::fs::File::open(path)?.take(MAX_CONFIG_BYTES + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > MAX_CONFIG_BYTES {
+        return Err(Error::new(ErrorKind::InvalidData, "config exceeds 4 MiB"));
+    }
+    Ok(bytes)
+}
+
+/// Only library membership participates in this generation. A probe, favorite
+/// or framing change during a slow scan must survive a successful merge.
+pub(crate) struct FolderScan {
+    dir: Option<String>,
+    generation: Vec<(String, String)>,
+    removed: HashSet<String>,
+    added: Vec<CustomWallpaper>,
+}
+
+impl FolderScan {
+    pub fn run(mut snapshot: AppConfig) -> Self {
+        let generation: Vec<_> = snapshot.custom_wallpapers.iter()
+            .map(|w| (w.id.clone(), w.path.clone())).collect();
+        snapshot.sync_wallpapers_folder();
+        let mut removed: HashSet<_> = generation.iter().map(|(id, _)| id.clone()).collect();
+        let added = snapshot.custom_wallpapers.into_iter().filter(|w| !removed.remove(&w.id)).collect();
+        Self { dir: snapshot.wallpapers_dir, generation, removed, added }
+    }
+
+    pub fn merge(mut self, live: &mut AppConfig) -> bool {
+        if (self.removed.is_empty() && self.added.is_empty())
+            || self.dir != live.wallpapers_dir
+            || !self.generation.iter().map(|(id, path)| (id, path))
+                .eq(live.custom_wallpapers.iter().map(|w| (&w.id, &w.path))) {
+            return false;
+        }
+        live.custom_wallpapers.retain(|w| !self.removed.contains(&w.id));
+        live.prune_removed(&self.removed);
+        self.added.append(&mut live.custom_wallpapers);
+        live.custom_wallpapers = self.added;
+        true
+    }
 }
 
 impl AppConfig {
@@ -932,7 +986,7 @@ impl AppConfig {
     }
 
     pub fn load_from_path(path: &Path) -> Self {
-        let bytes = match std::fs::read(path) {
+        let bytes = match read_config(path) {
             Ok(bytes) => bytes,
             Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
                 let cfg = Self::default();
@@ -942,7 +996,7 @@ impl AppConfig {
             Err(err) => {
                 // A lock or transient I/O error is not evidence of corruption.
                 log::warn!("Failed to read {}: {err}; leaving it in place", path.display());
-                return Self::default();
+                return Self { recovery_only: true, ..Self::default() };
             }
         };
         let parsed = std::str::from_utf8(&bytes).map_err(anyhow::Error::from)
@@ -960,14 +1014,8 @@ impl AppConfig {
             }
             Err(err) => {
                 log::warn!("Failed to parse {}: {err}; using defaults", path.display());
-                let cfg = Self::default();
-                // Preserve the exact bytes we parsed, including invalid UTF-8.
-                if preserve_corrupt_config(path, &bytes).is_ok()
-                    && std::fs::read(path).is_ok_and(|current| current == bytes)
-                {
-                    let _ = cfg.save_to_path(path);
-                }
-                cfg
+                let _ = preserve_corrupt_config(path, &bytes);
+                Self { recovery_only: true, ..Self::default() }
             }
         }
     }
@@ -977,7 +1025,14 @@ impl AppConfig {
     }
 
     pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        anyhow::ensure!(!self.recovery_only, "Config unreadable on load. Restore it and restart before saving.");
+        match std::fs::File::open(path) {
+            Ok(file) => anyhow::ensure!(file.metadata()?.len() <= MAX_CONFIG_BYTES, "Existing config exceeds 4 MiB"),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e.into()),
+        }
         let body = toml::to_string_pretty(self).context("serializing config.toml")?;
+        anyhow::ensure!(body.len() as u64 <= MAX_CONFIG_BYTES, "Config exceeds 4 MiB");
         atomic_write_text(path, &body)
     }
 
@@ -1233,6 +1288,19 @@ impl AppConfig {
         changed
     }
 
+    fn prune_removed(&mut self, removed_ids: &HashSet<String>) {
+        if !removed_ids.is_empty() {
+            self.per_monitor_wallpapers
+                .retain(|_, v| !removed_ids.contains(v));
+            self.wallpaper_overrides
+                .retain(|k, _| !removed_ids.contains(k));
+            self.favorites.retain(|id| !removed_ids.contains(id));
+            if removed_ids.contains(&self.active_wallpaper) {
+                self.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
+            }
+        }
+    }
+
     pub fn sync_wallpapers_folder_in(&mut self, dir: &Path) -> bool {
         let mut changed = false;
 
@@ -1248,16 +1316,7 @@ impl AppConfig {
             !deleted
         });
 
-        if !removed_ids.is_empty() {
-            self.per_monitor_wallpapers
-                .retain(|_, v| !removed_ids.contains(v));
-            self.wallpaper_overrides
-                .retain(|k, _| !removed_ids.contains(k));
-            self.favorites.retain(|id| !removed_ids.contains(id));
-            if removed_ids.contains(&self.active_wallpaper) {
-                self.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
-            }
-        }
+        self.prune_removed(&removed_ids);
 
         // 2. Scan `dir` for any untracked video files (.mp4/.webm/.mkv/.mov/.avi),
         // 3D models (.glb/.gltf), or 3D Web / Parallax scene subdirectories.
@@ -2046,12 +2105,76 @@ mod tests {
         let bad_path = tmp.join("config.toml");
         std::fs::write(&bad_path, [0xFFu8, 0xFE, 0x00, 0x80]).unwrap();
         let recovered = AppConfig::load_from_path(&bad_path);
+        assert!(recovered.save_to_path(&bad_path).is_err());
+        assert_eq!(std::fs::read(&bad_path).unwrap(), [0xFFu8, 0xFE, 0x00, 0x80]);
         assert_eq!(recovered.active_wallpaper, DEFAULT_WALLPAPER_ID);
         assert_eq!(
             std::fs::read(tmp.join("config.toml.corrupt.bak")).unwrap(),
             [0xFFu8, 0xFE, 0x00, 0x80]
         );
         let _ = std::fs::remove_dir_all(&tmp);
+    }
+
+    #[test]
+    fn blocked_loads_cannot_replace_the_original_even_after_unlock() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let path = std::env::temp_dir().join(format!("ow_budget_{}.toml", std::process::id()));
+        std::fs::write(&path, "fps_cap = 144").unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(0).open(&path).unwrap();
+        let fallback = AppConfig::load_from_path(&path);
+        drop(lock);
+        assert!(fallback.save_to_path(&path).is_err());
+        let via_ipc: AppConfig = serde_json::from_slice(&serde_json::to_vec(&fallback).unwrap()).unwrap();
+        assert!(via_ipc.save_to_path(&path).is_err());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "fps_cap = 144");
+        let bytes = vec![b' '; MAX_CONFIG_BYTES as usize + 1];
+        std::fs::write(&path, &bytes).unwrap();
+        assert!(AppConfig::load_from_path(&path).save_to_path(&path).is_err());
+        assert!(AppConfig::default().save_to_path(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn folder_results_reject_stale_paths_and_preserve_new_tuning() {
+        let dir = std::env::temp_dir().join(format!("ow_scan_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let mut cfg = AppConfig { wallpapers_dir: Some(dir.to_string_lossy().into()), ..Default::default() };
+        std::fs::write(dir.join("clip.mp4"), [0; 2048]).unwrap();
+        let scan = FolderScan::run(cfg.clone());
+        cfg.wallpapers_dir = None;
+        assert!(!scan.merge(&mut cfg));
+        cfg.wallpapers_dir = Some(dir.to_string_lossy().into());
+        let stale = FolderScan::run(cfg.clone());
+        let scan = FolderScan::run(cfg.clone());
+        cfg.fps_cap = 144;
+        assert!(scan.merge(&mut cfg));
+        assert!(!stale.merge(&mut cfg));
+        assert_eq!(cfg.fps_cap, 144);
+        assert_eq!(cfg.custom_wallpapers.len(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn workflows_pin_actions_lock_cargo_and_isolate_publication() {
+        let release = include_str!("../.github/workflows/release.yml");
+        for workflow in [release, include_str!("../.github/workflows/ci.yml"), include_str!("../.github/workflows/pages.yml")] {
+            for line in workflow.lines() {
+                if let Some((_, action)) = line.split_once("uses: ") {
+                    let sha = action.split_once('@').unwrap().1.split_whitespace().next().unwrap();
+                    assert_eq!(sha.len(), 40);
+                    assert!(sha.bytes().all(|c| c.is_ascii_hexdigit()));
+                }
+                if line.contains("cargo ") {
+                    assert!(line.contains("--locked"));
+                }
+            }
+        }
+        let (build, publish) = release.split_once("  publish:").unwrap();
+        assert!(!build.contains(": write"));
+        assert!(build.contains("github.ref_type == 'tag'"));
+        assert!(build.contains(r#"$env:GITHUB_REF_NAME -cne "v$version""#));
+        assert!(publish.contains("needs: build") && publish.contains("attestations: write"));
     }
 
     #[test]
