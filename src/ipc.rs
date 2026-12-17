@@ -319,6 +319,20 @@ fn reject_busy(mut stream: TcpStream) {
     }
 }
 
+// A peer can disconnect after writing valid JSON but before completing the frame.
+fn read_ipc_frame(input: impl Read) -> Result<Vec<u8>> {
+    let mut raw = Vec::new();
+    let mut reader = BufReader::new(input.take(MAX_IPC_LINE_BYTES));
+    reader.read_until(b'\n', &mut raw)?;
+    if !raw.ends_with(b"\n") {
+        if raw.len() as u64 == MAX_IPC_LINE_BYTES {
+            bail!("IPC message exceeded safety size limit");
+        }
+        bail!("IPC connection closed before completing the message");
+    }
+    Ok(raw)
+}
+
 fn handle_ipc_connection(
     mut stream: TcpStream,
     token: &str,
@@ -327,25 +341,14 @@ fn handle_ipc_connection(
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-    let mut raw = Vec::new();
-    let read_ok = {
-        let limited = (&stream).take(MAX_IPC_LINE_BYTES);
-        let mut reader = BufReader::new(limited);
-        reader.read_until(b'\n', &mut raw).is_ok()
-    };
-    if !read_ok || raw.is_empty() {
-        return;
-    }
-    if raw.len() as u64 >= MAX_IPC_LINE_BYTES && !raw.ends_with(b"\n") {
-        if let Ok(encoded) = serde_json::to_string(&IpcResponse::Error {
-            message: "IPC request exceeded safety size limit".to_string(),
-        }) {
-            let _ = stream.write_all(encoded.as_bytes());
-            let _ = stream.write_all(b"\n");
-            let _ = stream.flush();
+    let raw = match read_ipc_frame(&stream) {
+        Ok(raw) => raw,
+        Err(err) => {
+            let response = IpcResponse::Error { message: err.to_string() };
+            let _ = writeln!(stream, "{}", serde_json::to_string(&response).unwrap_or_default());
+            return;
         }
-        return;
-    }
+    };
 
     let response = match std::str::from_utf8(&raw) {
         Err(_) => IpcResponse::Error {
@@ -451,16 +454,7 @@ pub fn send_request_with_timeout(
     stream.write_all(b"\n")?;
     stream.flush()?;
 
-    let mut raw_reply = Vec::new();
-    let limited = (&stream).take(MAX_IPC_LINE_BYTES);
-    let mut reader = BufReader::new(limited);
-    let bytes = reader.read_until(b'\n', &mut raw_reply)?;
-    if bytes == 0 {
-        bail!("Daemon closed IPC connection without a response");
-    }
-    if bytes as u64 >= MAX_IPC_LINE_BYTES && !raw_reply.ends_with(b"\n") {
-        bail!("Daemon IPC response exceeded safety size limit");
-    }
+    let raw_reply = read_ipc_frame(&stream).context("Reading daemon IPC response")?;
     let reply_line =
         std::str::from_utf8(&raw_reply).context("Daemon IPC response is not valid UTF-8")?;
 
@@ -480,6 +474,16 @@ mod tests {
         let mut line = String::new();
         BufReader::new(&s).read_line(&mut line).ok()?;
         Some(line)
+    }
+
+    #[test]
+    fn disconnected_frames_need_the_terminating_newline() {
+        assert!(read_ipc_frame(br#"{"type":"ok"}"#.as_slice()).is_err());
+        assert!(read_ipc_frame(&b""[..]).is_err());
+        let mut line = vec![b' '; MAX_IPC_LINE_BYTES as usize];
+        assert!(read_ipc_frame(line.as_slice()).is_err());
+        *line.last_mut().unwrap() = b'\n';
+        assert_eq!(read_ipc_frame(line.as_slice()).unwrap(), line);
     }
 
     #[test]

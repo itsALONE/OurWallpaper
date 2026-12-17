@@ -399,6 +399,27 @@ impl PtsPacer {
     }
 }
 
+// Publish both fixed-point fractions in one atomic word. Reading two
+// separate bounds and then a generation could permanently miss a new seek.
+fn pack_trim(start: f32, end: f32) -> u32 {
+    let (start, end) = crate::config::sanitize_trim_bounds(start, end);
+    let quantize = |fraction: f32| (fraction * 10_000.).round() as u32;
+    (quantize(start) << 16) | quantize(end)
+}
+
+fn unpack_trim(bounds: u32) -> (f32, f32) {
+    ((bounds >> 16) as f32 / 10_000., (bounds & 0xffff) as f32 / 10_000.)
+}
+
+fn reached_trim_end(timestamp: i64, end: i64, duration: i64) -> bool {
+    // Unknown durations and full-length clips loop on the decoder's EOS flag.
+    end > 0 && end < duration && timestamp >= end
+}
+
+fn skip_seek_preroll(timestamp: i64, target: i64, frame_ticks: i64) -> bool {
+    target > 0 && timestamp.saturating_add(frame_ticks) < target
+}
+
 struct SharedVideoState {
     latest_frame: Mutex<VideoFrameBuffer>,
     last_error: Mutex<Option<String>>,
@@ -407,11 +428,8 @@ struct SharedVideoState {
     /// Fixed-point live playback speed (`speed * 1000`, e.g. `1000` = `1.00x`, range `250..=2000`).
     speed_x1000: AtomicU32,
     speed_gen: AtomicU32,
-    /// Fixed-point normalized trim bounds (`pct * 10000`, e.g. `0..=9000` and `1000..=10000`).
-    trim_start_x10000: AtomicU32,
-    trim_end_x10000: AtomicU32,
+    trim_bounds: AtomicU32,
     smooth_loop: AtomicBool,
-    trim_gen: AtomicU32,
     paused: AtomicBool,
     /// Set to `true` once the worker has completely dropped its Media Foundation `IMFSourceReader`,
     /// D3D11 DXGI device manager, OS file handle, and CPU frame buffers while paused.
@@ -472,9 +490,6 @@ impl VideoDecoder {
             1.0
         };
         let clamped_x1000 = ((safe_speed * 1000.0).round() as u32).clamp(250, 2000);
-        let (ts, te) = crate::config::sanitize_trim_bounds(trim_start_pct, trim_end_pct);
-        let ts_x10000 = ((ts * 10_000.0).round() as u32).clamp(0, 9000);
-        let te_x10000 = ((te * 10_000.0).round() as u32).clamp(1000, 10_000);
         let shared = Arc::new(SharedVideoState {
             latest_frame: Mutex::new(VideoFrameBuffer::default()),
             last_error: Mutex::new(None),
@@ -482,10 +497,8 @@ impl VideoDecoder {
             dropped_frames: AtomicU64::new(0),
             speed_x1000: AtomicU32::new(clamped_x1000),
             speed_gen: AtomicU32::new(0),
-            trim_start_x10000: AtomicU32::new(ts_x10000),
-            trim_end_x10000: AtomicU32::new(te_x10000),
+            trim_bounds: AtomicU32::new(pack_trim(trim_start_pct, trim_end_pct)),
             smooth_loop: AtomicBool::new(smooth_loop),
-            trim_gen: AtomicU32::new(0),
             paused: AtomicBool::new(initially_paused),
             reader_unloaded: AtomicBool::new(initially_paused),
             stop: AtomicBool::new(false),
@@ -511,23 +524,8 @@ impl VideoDecoder {
     }
 
     pub fn set_trim_and_loop(&self, trim_start_pct: f32, trim_end_pct: f32, smooth_loop: bool) {
-        let (ts, te) = crate::config::sanitize_trim_bounds(trim_start_pct, trim_end_pct);
-        let ts_x10000 = ((ts * 10_000.0).round() as u32).clamp(0, 9000);
-        let te_x10000 = ((te * 10_000.0).round() as u32).clamp(1000, 10_000);
-        self.shared.smooth_loop.store(smooth_loop, Ordering::SeqCst);
-        let prev_s = self
-            .shared
-            .trim_start_x10000
-            .swap(ts_x10000, Ordering::SeqCst);
-        let prev_e = self
-            .shared
-            .trim_end_x10000
-            .swap(te_x10000, Ordering::SeqCst);
-        if prev_s != ts_x10000 || prev_e != te_x10000 {
-            self.shared.trim_gen.fetch_add(1, Ordering::SeqCst);
-            let _g = self.shared.wake_mutex.lock();
-            self.shared.wake_cvar.notify_all();
-        }
+        self.shared.smooth_loop.store(smooth_loop, Ordering::Relaxed);
+        self.shared.trim_bounds.store(pack_trim(trim_start_pct, trim_end_pct), Ordering::Release);
     }
 
     pub fn set_playback_speed(&self, speed: f32) {
@@ -743,13 +741,13 @@ fn sleep_until_or_interrupt(
     target: Instant,
     shared: &SharedVideoState,
     speed_gen_snapshot: u32,
-    trim_gen_snapshot: u32,
+    trim_snapshot: u32,
 ) {
     loop {
         if shared.stop.load(Ordering::Relaxed)
             || shared.paused.load(Ordering::Relaxed)
             || shared.speed_gen.load(Ordering::Relaxed) != speed_gen_snapshot
-            || shared.trim_gen.load(Ordering::Relaxed) != trim_gen_snapshot
+            || shared.trim_bounds.load(Ordering::Acquire) != trim_snapshot
         {
             return;
         }
@@ -776,7 +774,8 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
     let mut consecutive_trim_wraps = 0u32;
     let mut consecutive_read_errors = 0u32;
     let mut conversion_failures = 0u8;
-    let mut seen_trim_gen = shared.trim_gen.load(Ordering::Relaxed);
+    let mut seen_trim = shared.trim_bounds.load(Ordering::Acquire);
+    let mut preroll_target = 0;
 
     while !shared.stop.load(Ordering::Relaxed) {
         // 1. Deep pause: immediately drop `IMFSourceReader`, DXVA surfaces, OS file handle,
@@ -865,8 +864,8 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
 
             // Seek to saved resume position (clamped to current trim window) so resuming after a
             // game feels seamless instead of snapping back to 0:00.
-            let ts_pct = shared.trim_start_x10000.load(Ordering::Relaxed) as f32 / 10_000.0;
-            let te_pct = shared.trim_end_x10000.load(Ordering::Relaxed) as f32 / 10_000.0;
+            seen_trim = shared.trim_bounds.load(Ordering::Acquire);
+            let (ts_pct, te_pct) = unpack_trim(seen_trim);
             let (ts_100ns, te_100ns) =
                 compute_trim_window_100ns(reopened.duration_100ns, ts_pct, te_pct);
             let target_seek = if resume_pts_100ns > ts_100ns
@@ -876,13 +875,15 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
             } else {
                 ts_100ns
             };
+            // MF can seek to an earlier keyframe. Decode its pre-roll silently
+            // so resuming a long GOP does not replay several seconds visibly.
+            preroll_target = ts_100ns;
             if target_seek > 0 {
                 let pos = make_i64_propvariant(target_seek);
-                unsafe {
-                    let _ = reopened.reader.SetCurrentPosition(&GUID::zeroed(), &pos);
+                if unsafe { reopened.reader.SetCurrentPosition(&GUID::zeroed(), &pos) }.is_ok() {
+                    preroll_target = target_seek;
                 }
             }
-            seen_trim_gen = shared.trim_gen.load(Ordering::Relaxed);
             consecutive_eos = 0;
             consecutive_trim_wraps = 0;
             consecutive_read_errors = 0;
@@ -893,15 +894,15 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
             continue;
         };
 
-        let trim_start_pct = shared.trim_start_x10000.load(Ordering::Relaxed) as f32 / 10_000.0;
-        let trim_end_pct = shared.trim_end_x10000.load(Ordering::Relaxed) as f32 / 10_000.0;
+        let cur_trim = shared.trim_bounds.load(Ordering::Acquire);
+        let (trim_start_pct, trim_end_pct) = unpack_trim(cur_trim);
         let smooth_loop = shared.smooth_loop.load(Ordering::Relaxed);
         let (trim_start_100ns, trim_end_100ns) =
             compute_trim_window_100ns(opened.duration_100ns, trim_start_pct, trim_end_pct);
 
-        let cur_trim_gen = shared.trim_gen.load(Ordering::Relaxed);
-        if cur_trim_gen != seen_trim_gen {
-            seen_trim_gen = cur_trim_gen;
+        if cur_trim != seen_trim {
+            seen_trim = cur_trim;
+            preroll_target = trim_start_100ns;
             resume_pts_100ns = trim_start_100ns;
             let seek_pos = make_i64_propvariant(trim_start_100ns);
             unsafe {
@@ -938,6 +939,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                 // while keeping the last valid GPU texture frozen cleanly on screen.
                 drop(opened_opt.take());
                 if let Ok(reopened) = open_mf_reader(path) {
+                    preroll_target = trim_start_100ns;
                     if trim_start_100ns > 0 {
                         let seek_pos = make_i64_propvariant(trim_start_100ns);
                         unsafe {
@@ -965,9 +967,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
             pacer.set_frame_duration(opened.frame_duration);
         }
 
-        let hit_trim_end = trim_end_100ns > trim_start_100ns
-            && trim_end_pct < 0.998
-            && timestamp_100ns >= trim_end_100ns;
+        let hit_trim_end = reached_trim_end(timestamp_100ns, trim_end_100ns, opened.duration_100ns);
 
         if (flags & (MF_SOURCE_READERF_ENDOFSTREAM.0 as u32)) != 0 || hit_trim_end {
             if hit_trim_end {
@@ -976,6 +976,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                 consecutive_eos = consecutive_eos.saturating_add(1);
             }
             resume_pts_100ns = trim_start_100ns;
+            preroll_target = trim_start_100ns;
             let loop_pos = make_i64_propvariant(trim_start_100ns);
             let seek_ok = unsafe {
                 opened
@@ -1017,15 +1018,14 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
         if let Some(sample) = sample_opt {
             // Skip pre-roll keyframe samples decoded slightly before the user's trimmed start boundary.
             let frame_100ns = (opened.frame_duration.as_nanos() / 100).min(i64::MAX as u128) as i64;
-            if trim_start_100ns > 0 && timestamp_100ns.saturating_add(frame_100ns) < trim_start_100ns
-            {
+            if skip_seek_preroll(timestamp_100ns, preroll_target, frame_100ns) {
                 continue;
             }
+            preroll_target = trim_start_100ns;
             consecutive_eos = 0;
             consecutive_trim_wraps = 0;
             resume_pts_100ns = timestamp_100ns.max(0);
             let gen_before_sleep = shared.speed_gen.load(Ordering::Relaxed);
-            let trim_gen_before_sleep = seen_trim_gen;
             match pacer.evaluate(timestamp_100ns, Instant::now(), seq > 0) {
                 PacerAction::DropStale { .. } => {
                     shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
@@ -1049,11 +1049,11 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                             target_instant,
                             shared,
                             gen_before_sleep,
-                            trim_gen_before_sleep,
+                            seen_trim,
                         );
                         if shared.stop.load(Ordering::Relaxed)
                             || shared.paused.load(Ordering::Relaxed)
-                            || shared.trim_gen.load(Ordering::Relaxed) != trim_gen_before_sleep
+                            || shared.trim_bounds.load(Ordering::Acquire) != seen_trim
                         {
                             continue;
                         }
@@ -2437,6 +2437,39 @@ mod tests {
         let mut ok_dst = vec![0u8; 64];
         assert!(copy_rgb32_to_bgra(&src, 4, 4, 16, &mut ok_dst).is_ok());
         assert_eq!(ok_dst[0], 0xAA);
+    }
+
+    #[test]
+    fn live_trim_edits_publish_complete_seek_windows_while_paused() {
+        let decoder = VideoDecoder::start_with_options_paused(
+            String::new(), 1., 0., 1., false, true,
+        );
+        for (start, end) in [(0.8, 0.99), (0., 0.2), (0.1, 0.9999)] {
+            decoder.set_trim_and_loop(start, end, false);
+            let snapshot = decoder.shared.trim_bounds.load(Ordering::Acquire);
+            assert_eq!(unpack_trim(snapshot), (start, end));
+            assert!(decoder.is_reader_unloaded());
+        }
+    }
+
+    #[test]
+    fn near_full_length_trim_ends_before_eos() {
+        let duration = 36_000_000_000;
+        let (_, end) = compute_trim_window_100ns(duration, 0., 0.999);
+        assert!(!reached_trim_end(end - 1, end, duration));
+        assert!(reached_trim_end(end, end, duration));
+        assert!(!reached_trim_end(duration, duration, duration));
+        assert!(!reached_trim_end(0, 0, 0));
+    }
+
+    #[test]
+    fn long_gop_resume_discards_frames_before_saved_position() {
+        let resume = 90_000_000;
+        let frame = 333_333;
+        assert!(skip_seek_preroll(70_000_000, resume, frame));
+        assert!(!skip_seek_preroll(resume - frame, resume, frame));
+        assert!(!skip_seek_preroll(resume, resume, frame));
+        assert!(!skip_seek_preroll(0, 0, frame));
     }
 
     #[test]

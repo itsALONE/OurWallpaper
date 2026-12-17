@@ -291,8 +291,9 @@ impl CpuScene3D {
             (max_p[1] as f64 - min_p[1] as f64).abs(),
             (max_p[2] as f64 - min_p[2] as f64).abs(),
         ];
-        let max_dim = ext[0].max(ext[1]).max(ext[2]).max(1e-5);
-        let scale = (target_diameter as f64) / max_dim;
+        // Finite f32 coordinates, including microscopic models, fit comfortably in f64.
+        let max_dim = ext[0].max(ext[1]).max(ext[2]);
+        let scale = if max_dim > 0.0 { f64::from(target_diameter) / max_dim } else { 1.0 };
 
         for prim in &mut self.primitives {
             for v in &mut prim.vertices {
@@ -852,13 +853,28 @@ fn visit_gltf_node(
 
             // Synthesize smooth vertex normals when the .glb/.gltf omits NORMAL attributes.
             if raw_normals.is_none() {
+                // Scale all edges by the same extent before the cross product. This
+                // preserves relative triangle areas without overflowing or underflowing f32.
+                let mut min = [f32::INFINITY; 3];
+                let mut max = [f32::NEG_INFINITY; 3];
+                for vertex in &vertices {
+                    for j in 0..3 {
+                        min[j] = min[j].min(vertex.position[j]);
+                        max[j] = max[j].max(vertex.position[j]);
+                    }
+                }
+                let span = (0..3).map(|j| f64::from(max[j]) - f64::from(min[j]))
+                    .fold(f64::MIN_POSITIVE, f64::max);
+                let edge = |a: [f32; 3], b: [f32; 3]| -> [f32; 3] {
+                    std::array::from_fn(|j| ((f64::from(a[j]) - f64::from(b[j])) / span) as f32)
+                };
                 for tri in indices.as_chunks::<3>().0 {
                     let (i0, i1, i2) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
                     if i0 < vertices.len() && i1 < vertices.len() && i2 < vertices.len() {
                         let p0 = vertices[i0].position;
                         let p1 = vertices[i1].position;
                         let p2 = vertices[i2].position;
-                        let fnrm = vec3_cross(vec3_sub(p1, p0), vec3_sub(p2, p0));
+                        let fnrm = vec3_cross(edge(p1, p0), edge(p2, p0));
                         for idx in [i0, i1, i2] {
                             vertices[idx].normal = vec3_add(vertices[idx].normal, fnrm);
                         }
@@ -2019,6 +2035,21 @@ pub(super) mod tests {
 
         validate_wgsl(SCENE3D_WGSL).expect("scene3d.wgsl must validate via naga");
         validate_wgsl(PARALLAX_SCENE_WGSL).expect("parallax_scene.wgsl must validate via naga");
+    }
+
+    #[test]
+    fn tiny_and_large_glb_triangles_keep_framing_and_lighting() {
+        let path = std::env::temp_dir().join(format!("ow_triangle_{}.glb", std::process::id()));
+        for scale in [1e-25, 1e25] {
+            std::fs::write(&path, build_minimal_valid_glb([0.0; 3], scale)).unwrap();
+            let scene = load_gltf_scene(&path).unwrap();
+            let (min, max) = scene.bounding_box();
+            assert!((max[0] - min[0] - 1.75).abs() < 1e-4);
+            for v in &scene.primitives[0].vertices {
+                assert_eq!(v.normal, [0., 0., 1.]);
+            }
+        }
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

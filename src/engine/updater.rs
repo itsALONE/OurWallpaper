@@ -131,6 +131,8 @@ pub struct GitHubAsset {
     pub browser_download_url: String,
     #[serde(default)]
     pub size: u64,
+    #[serde(default)]
+    pub digest: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -141,6 +143,7 @@ pub struct ReleaseInfo {
     pub asset_name: String,
     pub download_url: String,
     pub asset_size: u64,
+    pub digest: Option<String>,
     pub is_zip: bool,
     pub html_url: String,
 }
@@ -276,6 +279,7 @@ pub fn evaluate_github_release_json(json_str: &str, current_version: &str) -> Re
         asset_name,
         download_url,
         asset_size: asset.size,
+        digest: asset.digest,
         is_zip,
         html_url: release.html_url,
     }))
@@ -546,7 +550,7 @@ pub fn cleanup_staged_temp_artifacts_in(dir: &Path) {
 
 /// Directory where hands-free background updates are staged before applying on restart/exit.
 pub fn staged_updates_dir() -> PathBuf {
-    crate::config::app_data_dir().join("updates")
+    crate::config::app_data_dir().join("updates").join("public")
 }
 
 fn staged_paths_in(dir: &Path) -> (PathBuf, PathBuf) {
@@ -568,13 +572,27 @@ pub fn staged_version_satisfies_release(staged_version: &str, target_release_ver
     }
 }
 
-/// Inspect `dir` for a valid, PE-verified staged executable newer than `current_version`.
+// The daemon and panel may inspect, publish or apply the same pair of files.
+// Hold the edition lock only during local file operations, never during a download.
+fn lock_staging(dir: &Path) -> Result<std::fs::File> {
+    let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
+        .open(dir.join("staging.lock"))?;
+    lock.try_lock().context("Another updater is accessing the staged build")?;
+    Ok(lock)
+}
+
+/// Inspect the staged executable and its version and digest.
 /// Cleans up stale, orphaned, or corrupt staged artifacts automatically.
 pub fn find_pending_staged_update_in(
     dir: &Path,
     current_version: &str,
     min_bytes: u64,
 ) -> Option<StagedUpdate> {
+    let _lock = lock_staging(dir).ok()?;
+    inspect_staged_pair(dir, current_version, min_bytes)
+}
+
+fn inspect_staged_pair(dir: &Path, current_version: &str, min_bytes: u64) -> Option<StagedUpdate> {
     let (exe_path, ver_path) = staged_paths_in(dir);
     let Ok(raw_ver) = std::fs::read_to_string(&ver_path) else {
         if exe_path.is_file() {
@@ -582,7 +600,7 @@ pub fn find_pending_staged_update_in(
         }
         return None;
     };
-    let version = raw_ver.trim().to_string();
+    let version = raw_ver.lines().next()?.trim().to_string();
     if !is_newer_version(current_version, &version) {
         let _ = std::fs::remove_file(&exe_path);
         let _ = std::fs::remove_file(&ver_path);
@@ -591,6 +609,9 @@ pub fn find_pending_staged_update_in(
     if validate_windows_pe_binary(&exe_path, min_bytes).is_err() {
         let _ = std::fs::remove_file(&exe_path);
         let _ = std::fs::remove_file(&ver_path);
+        return None;
+    }
+    if raw_ver != format!("{version}\n{}", file_digest(&exe_path).ok()?) {
         return None;
     }
     Some(StagedUpdate {
@@ -604,7 +625,7 @@ pub fn find_pending_staged_update() -> Option<StagedUpdate> {
     find_pending_staged_update_in(&staged_updates_dir(), CURRENT_VERSION, MIN_RELEASE_EXE_BYTES)
 }
 
-/// Download and PE-verify `release` into `%APPDATA%\OurWallpaper\updates\ourwallpaper-staged.exe`
+/// Download and PE-verify `release` into `%APPDATA%\OurWallpaper\updates\<edition>\ourwallpaper-staged.exe`
 /// without disrupting the running app. Returns immediately if an equal or newer version is already staged.
 pub fn download_and_stage_update<F>(release: &ReleaseInfo, mut on_event: F) -> Result<StagedUpdate>
 where
@@ -714,6 +735,7 @@ where
         }
     }
     file.flush()?;
+    check_package(&part_path, done, total_bytes, release.asset_size, release.digest.as_deref())?;
     drop(file);
 
     if release.is_zip {
@@ -726,18 +748,19 @@ where
 
     validate_windows_pe_binary(&tmp_exe, MIN_RELEASE_EXE_BYTES)?;
 
-    // Atomically promote verified temp binary -> `ourwallpaper-staged.exe` only after full PE check
-    // so an interrupted download or concurrent daemon/UI check never corrupts an already-staged update.
-    if std::fs::rename(&tmp_exe, &staged_exe).is_err() {
-        let _ = std::fs::remove_file(&staged_exe);
-        if std::fs::rename(&tmp_exe, &staged_exe).is_err() {
-            std::fs::copy(&tmp_exe, &staged_exe)
-                .context("Failed to finalize downloaded update executable")?;
-            let _ = std::fs::remove_file(&tmp_exe);
-        }
+    // Hash the verified executable before promotion, including ZIP installs.
+    let digest = file_digest(&tmp_exe)?;
+    let lock = lock_staging(&dir)?;
+    if let Some(existing) = inspect_staged_pair(&dir, CURRENT_VERSION, MIN_RELEASE_EXE_BYTES)
+        && staged_version_satisfies_release(&existing.version, &release.version)
+    {
+        drop(lock);
+        on_event(UpdateInstallEvent::Staged(existing.clone()));
+        return Ok(existing);
     }
-
-    crate::config::atomic_write_text(&ver_path, &release.version)?;
+    std::fs::rename(&tmp_exe, &staged_exe).context("Failed to promote staged update")?;
+    crate::config::atomic_write_text(&ver_path, &format!("{}\n{digest}", release.version))?;
+    drop(lock);
     let staged = StagedUpdate {
         version: release.version.clone(),
         staged_exe,
@@ -749,6 +772,37 @@ where
     );
     on_event(UpdateInstallEvent::Staged(staged.clone()));
     Ok(staged)
+}
+
+// Validate both GitHub's asset metadata and the transfer length before extraction.
+fn check_package(path: &Path, received: u64, announced: u64, expected: u64, digest: Option<&str>) -> Result<()> {
+    if received == 0 || [announced, expected].into_iter().any(|n| n != 0 && n != received) {
+        bail!("Incomplete update or unexpected package size ({received} bytes)");
+    }
+    if let Some(expected) = digest
+        && !file_digest(path)?.eq_ignore_ascii_case(expected)
+    {
+        bail!("Downloaded update does not match the published SHA-256 digest");
+    }
+    Ok(())
+}
+
+fn file_digest(path: &Path) -> Result<String> {
+    use sha2::{Digest, Sha256};
+    let mut reader = std::fs::File::open(path)?;
+    let mut hash = Sha256::new();
+    let mut block = [0; 32768];
+    loop {
+        let n = reader.read(&mut block)?;
+        if n == 0 { break; }
+        hash.update(&block[..n]);
+    }
+    use std::fmt::Write as _;
+    let mut hex = String::from("sha256:");
+    for byte in hash.finalize() {
+        write!(&mut hex, "{byte:02x}")?;
+    }
+    Ok(hex)
 }
 
 // Only the first launch can roll back. A successful daemon may already own the new image.
@@ -788,6 +842,16 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
     if !staged.staged_exe.is_file() {
         bail!("Staged update binary is no longer present");
     }
+    // Another process may have staged a newer build since this panel opened.
+    let dir = staged_updates_dir();
+    let lock = lock_staging(&dir)?;
+    let (exe, metadata) = staged_paths_in(&dir);
+    let manifest = std::fs::read_to_string(metadata)?;
+    if staged.staged_exe != exe || !is_newer_version(CURRENT_VERSION, &staged.version)
+        || manifest != format!("{}\n{}", staged.version, file_digest(&exe)?)
+    {
+        bail!("Staged update changed. Please check for updates again.");
+    }
     validate_windows_pe_binary(&staged.staged_exe, MIN_RELEASE_EXE_BYTES)?;
 
     let exe_dir = current_exe
@@ -803,9 +867,8 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
     let _ = std::fs::remove_file(&probe);
 
     swap_executable_files(&current_exe, &staged.staged_exe)?;
-    if let Some(dir) = staged.staged_exe.parent() {
-        let _ = std::fs::remove_file(dir.join("staged_version.txt"));
-    }
+    let _ = std::fs::remove_file(dir.join("staged_version.txt"));
+    drop(lock);
 
     if relaunch {
         let old_daemon_pid = read_running_endpoint().map(|ep| ep.pid);
@@ -879,10 +942,10 @@ where
     }
     let _ = std::fs::remove_file(&probe);
 
-    let part_path = exe_dir.join("ourwallpaper.update.part");
-    let staged_exe = exe_dir.join("ourwallpaper.update.exe");
-    let _ = std::fs::remove_file(&part_path);
-    let _ = std::fs::remove_file(&staged_exe);
+    let seq = STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
+    let base = format!("ourwallpaper.update.{}.{seq}", std::process::id());
+    let part_path = exe_dir.join(format!("{base}.part"));
+    let staged_exe = exe_dir.join(format!("{base}.exe"));
 
     struct InstallTempCleanup(PathBuf, PathBuf);
     impl Drop for InstallTempCleanup {
@@ -965,6 +1028,7 @@ where
         }
     }
     file.flush()?;
+    check_package(&part_path, done, total_bytes, release.asset_size, release.digest.as_deref())?;
     drop(file);
 
     on_event(UpdateInstallEvent::Installing);
@@ -1017,6 +1081,20 @@ where
 mod tests {
     use super::*;
 
+    #[test]
+    fn staging_is_edition_local_and_rejects_bad_lengths_and_digests() {
+        assert!(staged_updates_dir().ends_with("updates/public"));
+        let path = std::env::temp_dir().join(format!("ow-digest-{}-public", std::process::id()));
+        std::fs::write(&path, b"abc").unwrap();
+        let expected = Some("sha256:ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad");
+        assert!(check_package(&path, 3, 3, 3, expected).is_ok());
+        assert!(check_package(&path, 3, 4, 3, None).is_err());
+        assert!(check_package(&path, 3, 3, 4, None).is_err());
+        std::fs::write(&path, b"abd").unwrap();
+        assert!(check_package(&path, 3, 3, 3, expected).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
+
     fn minimal_valid_pe_bytes(total_len: usize) -> Vec<u8> {
         let mut buf = vec![0u8; total_len.max(128)];
         buf[0] = b'M';
@@ -1065,25 +1143,25 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.1.0");
+        assert_eq!(CURRENT_VERSION, "1.1.1");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{
-            "tag_name": "v1.1.0",
-            "name": "OurWallpaper v1.1.0",
+            "tag_name": "v1.1.1",
+            "name": "OurWallpaper v1.1.1",
             "body": "- Added Discover quality bar\n- Added built-in updater",
-            "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v1.1.0",
+            "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v1.1.1",
             "draft": false,
             "prerelease": false,
             "assets": [
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.0/SHA256SUMS.txt", "size": 512},
-                {"name": "OurWallpaper-v1.1.0-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.0/OurWallpaper-v1.1.0-win-x64.zip", "size": 14000000},
-                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.0/ourwallpaper.exe", "size": 15950000}
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.1/SHA256SUMS.txt", "size": 512},
+                {"name": "OurWallpaper-v1.1.1-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.1/OurWallpaper-v1.1.1-win-x64.zip", "size": 14000000},
+                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.1/ourwallpaper.exe", "size": 15950000}
             ]
         }"#;
         match evaluate_github_release_json(json_exe, "1.0.0").unwrap() {
             UpdateCheckResult::UpdateAvailable(info) => {
-                assert_eq!(info.version, "1.1.0");
+                assert_eq!(info.version, "1.1.1");
                 assert_eq!(info.asset_name, "ourwallpaper.exe");
                 assert!(!info.is_zip);
                 assert_eq!(info.asset_size, 15_950_000);
@@ -1093,7 +1171,7 @@ mod tests {
 
         // Same version -> UpToDate
         assert!(matches!(
-            evaluate_github_release_json(json_exe, "1.1.0").unwrap(),
+            evaluate_github_release_json(json_exe, "1.1.1").unwrap(),
             UpdateCheckResult::UpToDate { .. }
         ));
 
@@ -1183,7 +1261,18 @@ mod tests {
         let mut staged_pe = minimal_valid_pe_bytes(256);
         staged_pe[120] = 3;
         std::fs::write(stage_dir.join("ourwallpaper-staged.exe"), &staged_pe).unwrap();
-        std::fs::write(stage_dir.join("staged_version.txt"), "9.9.9").unwrap();
+        let exe = stage_dir.join("ourwallpaper-staged.exe");
+        let version = stage_dir.join("staged_version.txt");
+        std::fs::write(&version, "9.9.9").unwrap();
+        assert!(find_pending_staged_update_in(&stage_dir, "1.0.5", 128).is_none());
+        let digest = file_digest(&exe).unwrap();
+        std::fs::write(&version, format!("9.9.9\n{digest}")).unwrap();
+        let held = lock_staging(&stage_dir).unwrap();
+        assert!(lock_staging(&stage_dir).is_err());
+        drop(held);
+        std::fs::write(&exe, &old_pe).unwrap();
+        assert!(find_pending_staged_update_in(&stage_dir, "1.0.5", 128).is_none());
+        std::fs::write(&exe, &staged_pe).unwrap();
 
         let pending = find_pending_staged_update_in(&stage_dir, "1.0.5", 128)
             .expect("newer valid PE staged update must be discovered");
@@ -1209,7 +1298,7 @@ mod tests {
 
         // Version guard prevents re-downloading or looping when staged >= release
         assert!(staged_version_satisfies_release("1.0.7", "1.0.7"));
-        assert!(staged_version_satisfies_release("1.1.0", "1.0.7"));
+        assert!(staged_version_satisfies_release("1.1.1", "1.0.7"));
         assert!(!staged_version_satisfies_release("1.0.6", "1.0.7"));
 
         // Atomic swap & .bak/.old cleanup work in Windows paths containing spaces & non-ASCII Unicode

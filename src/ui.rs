@@ -2880,13 +2880,14 @@ impl ControlPanelApp {
     }
 
     fn commit_rename_wallpaper_async(&mut self, id: String, new_name: String) -> bool {
-        let clean_name = new_name.trim().to_string();
-        if clean_name.is_empty() {
-            self.toasts
-                .push(ToastKind::Error, "Wallpaper name cannot be empty.");
-            return false;
-        }
-        let _ = self.local_config.rename_custom_wallpaper(&id, &clean_name);
+        let clean_name = match self.local_config.rename_custom_wallpaper(&id, &new_name) {
+            Ok(name) => name,
+            Err(reason) => {
+                self.toasts.push(ToastKind::Error, reason);
+                self.rename_focus_requested = true;
+                return false;
+            }
+        };
         self.renaming_wallpaper = None;
         self.rename_focus_requested = false;
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
@@ -3575,6 +3576,12 @@ impl ControlPanelApp {
     // =========================================================================
     fn render_left_sidebar(&mut self, ui: &mut egui::Ui) {
         let prev_view = self.view;
+        // Keep the bottom-up playback and download controls clear of Collections.
+        let downloading = self.is_url_busy() || !self.discover_downloads.is_empty();
+        let compact = ui.available_height() < if downloading { 715.0 } else { 600.0 };
+        if compact {
+            ui.spacing_mut().item_spacing.y = 1.0;
+        }
 
         // 1. Brand Header with unified flagship OurWallpaper emblem (identical across .exe, taskbar, tray & sidebar)
         if self.brand_icon_tex.is_none() {
@@ -3622,7 +3629,7 @@ impl ControlPanelApp {
             });
         });
 
-        ui.add_space(13.0);
+        ui.add_space(if compact { 5.0 } else { 13.0 });
 
         // 2. Primary Studio Navigation with vector icons
         ui.label(
@@ -3634,6 +3641,7 @@ impl ControlPanelApp {
 
         if sidebar_nav_item(
             ui,
+            compact,
             "nav_library",
             "Library",
             NavIconKind::LibraryGrid,
@@ -3644,6 +3652,7 @@ impl ControlPanelApp {
         ui.add_space(2.0);
         if sidebar_nav_item(
             ui,
+            compact,
             "nav_discover",
             "Discover",
             NavIconKind::DiscoverCompass,
@@ -3654,6 +3663,7 @@ impl ControlPanelApp {
         ui.add_space(2.0);
         if sidebar_nav_item(
             ui,
+            compact,
             "nav_add",
             "Add Wallpaper",
             NavIconKind::AddCloud,
@@ -3664,6 +3674,7 @@ impl ControlPanelApp {
         ui.add_space(2.0);
         if sidebar_nav_item(
             ui,
+            compact,
             "nav_clock",
             "Clock",
             NavIconKind::Clock,
@@ -3674,6 +3685,7 @@ impl ControlPanelApp {
         ui.add_space(2.0);
         if sidebar_nav_item(
             ui,
+            compact,
             "nav_settings",
             "Settings",
             NavIconKind::Sliders,
@@ -3682,7 +3694,7 @@ impl ControlPanelApp {
             self.view = ActiveView::Settings;
         }
 
-        ui.add_space(14.0);
+        ui.add_space(if compact { 5.0 } else { 14.0 });
 
         // 3. Quick Library Filters with live counts (+ Favorites & optional Playlist badge)
         let video_count = self
@@ -3752,6 +3764,7 @@ impl ControlPanelApp {
 
         if sidebar_filter_row(
             ui,
+            compact,
             "flt_all",
             "All Wallpapers",
             total_count,
@@ -3764,6 +3777,7 @@ impl ControlPanelApp {
         ui.add_space(2.0);
         if sidebar_filter_row(
             ui,
+            compact,
             "flt_favorites",
             "Favorites",
             fav_count,
@@ -3776,6 +3790,7 @@ impl ControlPanelApp {
         ui.add_space(2.0);
         if sidebar_filter_row(
             ui,
+            compact,
             "flt_videos",
             "My Videos",
             video_count,
@@ -3788,6 +3803,7 @@ impl ControlPanelApp {
         ui.add_space(2.0);
         if sidebar_filter_row(
             ui,
+            compact,
             "flt_3d",
             "3D Scenes",
             scenes_3d_count,
@@ -3800,6 +3816,7 @@ impl ControlPanelApp {
         ui.add_space(2.0);
         if sidebar_filter_row(
             ui,
+            compact,
             "flt_shaders",
             "Built-In Shaders",
             shader_count,
@@ -3869,7 +3886,9 @@ impl ControlPanelApp {
             "Wallpaper daemon connecting · Click to start/toggle".to_string()
         };
 
-        ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
+        #[cfg(test)]
+        let collections_end = ui.cursor().top() - ui.spacing().item_spacing.y;
+        let _footer = ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let mut layout_changed = false;
             Frame::new()
                 .fill(Color32::from_rgb(13, 18, 29))
@@ -3879,7 +3898,7 @@ impl ControlPanelApp {
                 .show(ui, |ui| {
                     let avail = ui.available_width();
                     let btn_w = ((avail - 4.0) * 0.5).max(74.0);
-                    ui.horizontal(|ui| {
+                    ui.allocate_ui_with_layout(Vec2::new(avail, 26.), Layout::left_to_right(Align::Center), |ui| {
                         ui.spacing_mut().item_spacing.x = 4.0;
                         let per_sel =
                             self.local_config.monitor_layout == MonitorLayout::PerMonitor;
@@ -4135,7 +4154,7 @@ impl ControlPanelApp {
                 cancel_tip,
             }) = active_dl_summary
             {
-                ui.add_space(10.0);
+                ui.add_space(if compact { 5.0 } else { 10.0 });
                 Frame::new()
                     .fill(Color32::from_rgb(14, 21, 35))
                     .corner_radius(CornerRadius::same(10))
@@ -4145,9 +4164,9 @@ impl ControlPanelApp {
                     ))
                     .inner_margin(Margin::symmetric(10, 8))
                     .show(ui, |ui| {
-                        // Bound the top-down content inside the bottom-up rail.
+                        // Include the title row, progress bar, two gaps and metric line.
                         ui.allocate_ui_with_layout(
-                            Vec2::new(ui.available_width(), 48.0),
+                            Vec2::new(ui.available_width(), 56.0),
                             Layout::top_down(Align::Min),
                             |ui| {
                                 ui.spacing_mut().item_spacing.y = 5.0;
@@ -4234,6 +4253,9 @@ impl ControlPanelApp {
                     });
             }
         });
+
+        #[cfg(test)]
+        assert!(collections_end <= _footer.response.rect.top() + 1., "sidebar overlap {collections_end} {:?}", _footer.response.rect);
 
         if trigger_toggle_pause {
             self.toggle_pause_async();
@@ -6016,11 +6038,7 @@ impl ControlPanelApp {
                         .font(font_semibold(18.5))
                         .color(TEXT_PRIMARY),
                 );
-                ui.label(
-                    RichText::new(format!("· {subtitle}"))
-                        .font(FontId::proportional(12.0))
-                        .color(TEXT_MUTED),
-                );
+                discover_subtitle(ui, &subtitle, narrow_disc, "");
             });
             ui.add_space(6.0);
             ui.horizontal(|ui| {
@@ -6097,11 +6115,7 @@ impl ControlPanelApp {
                         .font(font_semibold(18.5))
                         .color(TEXT_PRIMARY),
                 );
-                ui.label(
-                    RichText::new(format!("· {subtitle}"))
-                        .font(FontId::proportional(12.0))
-                        .color(TEXT_MUTED),
-                );
+                discover_subtitle(ui, &subtitle, narrow_disc, "");
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     let search_btn = egui::Button::new(
                         RichText::new("Search")
@@ -9693,29 +9707,6 @@ impl ControlPanelApp {
             exec: PaletteExec::ResetToDefault,
         });
 
-        let mut ranked: Vec<(i32, usize, PaletteEntry)> = all_entries
-            .into_iter()
-            .enumerate()
-            .filter_map(|(idx, e)| {
-                let score = fuzzy_score_command(
-                    &self.command_palette_query,
-                    &e.title,
-                    &e.subtitle,
-                    &e.keywords,
-                )?;
-                Some((score, idx, e))
-            })
-            .collect();
-        if !self.command_palette_query.trim().is_empty() {
-            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
-        }
-        let result_count = ranked.len();
-        if result_count == 0 {
-            self.command_palette_selected = 0;
-        } else if self.command_palette_selected >= result_count {
-            self.command_palette_selected = result_count - 1;
-        }
-
         let (move_down, move_up, exec_enter) = ctx.input(|i| {
             (
                 i.key_pressed(egui::Key::ArrowDown),
@@ -9723,15 +9714,6 @@ impl ControlPanelApp {
                 i.key_pressed(egui::Key::Enter),
             )
         });
-        if result_count > 0 {
-            if move_down {
-                self.command_palette_selected = (self.command_palette_selected + 1) % result_count;
-            } else if move_up {
-                self.command_palette_selected =
-                    (self.command_palette_selected + result_count - 1) % result_count;
-            }
-        }
-
         let mut close_palette = false;
         let mut chosen_exec: Option<PaletteExec> = None;
 
@@ -9770,6 +9752,8 @@ impl ControlPanelApp {
                     ))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
+                        let reset_scroll = self.command_palette_focus_requested;
+                        let mut query_changed = false;
                         let inner_w = modal_w - 24.0;
                         ui.set_width(inner_w);
 
@@ -9793,6 +9777,7 @@ impl ControlPanelApp {
                                             .desired_width(edit_w),
                                     );
                                     if edit_resp.changed() {
+                                        query_changed = true;
                                         self.command_palette_selected = 0;
                                     }
                                     if self.command_palette_focus_requested {
@@ -9817,6 +9802,43 @@ impl ControlPanelApp {
 
                         ui.add_space(8.0);
 
+                        // TextEdit consumes paste and text events in this pass. Rank afterwards
+                        // so Enter cannot launch an action from the previous query.
+                        let mut ranked: Vec<(i32, usize, PaletteEntry)> = all_entries
+                            .into_iter()
+                            .enumerate()
+                            .filter_map(|(idx, e)| {
+                                let score = fuzzy_score_command(
+                                    &self.command_palette_query,
+                                    &e.title,
+                                    &e.subtitle,
+                                    &e.keywords,
+                                )?;
+                                Some((score, idx, e))
+                            })
+                            .collect();
+                        if !self.command_palette_query.trim().is_empty() {
+                            ranked.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+                        }
+                        let result_count = ranked.len();
+                        if result_count == 0 {
+                            self.command_palette_selected = 0;
+                        } else if self.command_palette_selected >= result_count {
+                            self.command_palette_selected = result_count - 1;
+                        }
+
+                        if result_count > 0 {
+                            if move_down {
+                                self.command_palette_selected = (self.command_palette_selected + 1) % result_count;
+                            } else if move_up {
+                                self.command_palette_selected =
+                                    (self.command_palette_selected + result_count - 1) % result_count;
+                            }
+                        }
+
+                        if exec_enter && result_count > 0 {
+                            chosen_exec = Some(ranked[self.command_palette_selected].2.exec.clone());
+                        }
                         if ranked.is_empty() {
                             ui.add_space(16.0);
                             ui.vertical_centered(|ui| {
@@ -9840,12 +9862,12 @@ impl ControlPanelApp {
                                             Vec2::new(inner_w - 4.0, 40.0),
                                             Sense::click(),
                                         );
-                                        if is_sel && (move_down || move_up) {
+                                        if is_sel && (move_down || move_up || query_changed || reset_scroll) {
                                             row_resp.scroll_to_me(None);
                                         }
                                         if row_resp.hovered() {
                                             ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
-                                            if pointer_moved && !move_down && !move_up {
+                                            if pointer_moved && !move_down && !move_up && !query_changed {
                                                 self.command_palette_selected = row_idx;
                                             }
                                         }
@@ -9961,10 +9983,6 @@ impl ControlPanelApp {
                         });
                     });
             });
-
-        if chosen_exec.is_none() && exec_enter && result_count > 0 {
-            chosen_exec = Some(ranked[self.command_palette_selected].2.exec.clone());
-        }
 
         if let Some(exec) = chosen_exec {
             self.command_palette_open = false;
@@ -10628,7 +10646,7 @@ impl eframe::App for ControlPanelApp {
                                 edit_resp.request_focus();
                                 self.rename_focus_requested = false;
                             }
-                            if !self.command_palette_open
+                            if !self.command_palette_open && edit_resp.lost_focus()
                                 && ui.input(|i| i.key_pressed(egui::Key::Enter))
                             {
                                 commit_rename = true;
@@ -10659,7 +10677,7 @@ impl eframe::App for ControlPanelApp {
                         });
                 });
 
-            if commit_rename {
+            if commit_rename && keep_open {
                 if !self.commit_rename_wallpaper_async(ren_id.clone(), draft_name.clone()) {
                     self.renaming_wallpaper = Some((ren_id, draft_name));
                 }
@@ -10889,13 +10907,15 @@ fn paint_search_icon(painter: &egui::Painter, rect: Rect, color: Color32) {
 
 fn sidebar_nav_item(
     ui: &mut egui::Ui,
+    compact: bool,
     id_salt: &str,
     label: &str,
     icon: NavIconKind,
     selected: bool,
 ) -> bool {
     let w = ui.available_width().max(150.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 36.0), Sense::click());
+    let h = if compact { 26.0 } else { 36.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let id = ui.scope_id().with(id_salt);
     let sel_t = ui.ctx().animate_bool_with_time(id, selected, 0.14);
     let hov_t = ui
@@ -10959,6 +10979,7 @@ fn sidebar_nav_item(
 
 fn sidebar_filter_row(
     ui: &mut egui::Ui,
+    compact: bool,
     id_salt: &str,
     label: &str,
     count: usize,
@@ -10966,7 +10987,8 @@ fn sidebar_filter_row(
     accent: Color32,
 ) -> bool {
     let w = ui.available_width().max(150.0);
-    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, 27.0), Sense::click());
+    let h = if compact { 21.0 } else { 27.0 };
+    let (rect, resp) = ui.allocate_exact_size(Vec2::new(w, h), Sense::click());
     let id = ui.scope_id().with(id_salt);
     let sel_t = ui.ctx().animate_bool_with_time(id, selected, 0.14);
     let hov_t = ui
@@ -11771,6 +11793,26 @@ fn app_rule_chip_row(
         }
     });
     remove
+}
+
+fn discover_subtitle(ui: &mut egui::Ui, subtitle: &str, narrow: bool, sources: &str) {
+    // Reserve the search controls before laying out an arbitrarily long query.
+    let reserve = if narrow { 0.0 } else { 340.0 };
+    let width = (ui.available_width() - reserve).max(1.0);
+    let resp = ui.allocate_ui_with_layout(
+        Vec2::new(width, 18.0),
+        Layout::left_to_right(Align::Center),
+        |ui| ui.add(
+            egui::Label::new(
+                RichText::new(format!("· {subtitle}"))
+                    .font(FontId::proportional(12.0))
+                    .color(TEXT_MUTED),
+            ).truncate(),
+        ),
+    ).inner;
+    if !sources.is_empty() {
+        resp.on_hover_text(sources);
+    }
 }
 
 fn responsive_grid_columns(avail_width: f32) -> usize {
@@ -13624,6 +13666,93 @@ mod tests {
         assert_ne!(panel_title(UiTestMode::Smoke), CONTROL_PANEL_TITLE);
         assert_ne!(panel_title(UiTestMode::Stress), CONTROL_PANEL_TITLE);
         assert_ne!(panel_title(UiTestMode::Smoke), panel_title(UiTestMode::Stress));
+    }
+
+    #[test]
+    fn palette_uses_paste_before_enter_in_the_same_frame() {
+        let ctx = egui::Context::default();
+        let mut app = ControlPanelApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            UiTestMode::Stress,
+            new_smoke_state(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (tx, rx) = mpsc::channel();
+        app.ipc_tx = tx;
+        app.open_command_palette();
+        for i in 0..4 {
+            let mut input = egui::RawInput::default();
+            if i == 3 {
+                input.events.push(egui::Event::Paste("Clock".into()));
+                input.events.push(egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed: true,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+            let mut output = ctx.run_ui(input, |_| app.render_command_palette(&ctx));
+            output.textures_delta.clear();
+        }
+        assert_eq!(app.view, ActiveView::Clock);
+        assert!(!app.command_palette_open);
+        assert!(rx.try_recv().is_err(), "a stale wallpaper action reached IPC");
+    }
+
+    #[test]
+    fn rejected_renames_keep_the_draft_and_do_not_send_ipc() {
+        let mut app = ControlPanelApp::new(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()),
+            UiTestMode::Stress,
+            new_smoke_state(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (tx, rx) = mpsc::channel();
+        app.ipc_tx = tx;
+        for name in ["\u{7}", "missing 🌌"] {
+            app.renaming_wallpaper = Some(("gone".into(), name.into()));
+            assert!(!app.commit_rename_wallpaper_async("gone".into(), name.into()));
+            assert!(app.renaming_wallpaper.is_some());
+            assert!(app.rename_focus_requested);
+        }
+        assert!(rx.try_recv().is_err());
+    }
+
+    #[test]
+    fn short_sidebar_download_and_long_discover_query_fit() {
+        let ctx = egui::Context::default();
+        apply_studio_theme(&ctx);
+        let mut app = ControlPanelApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            UiTestMode::Stress,
+            new_smoke_state(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (_tx, rx) = mpsc::channel();
+        app.url_flow = VideoUrlFlowState::Probing {
+            cancel: Arc::new(AtomicBool::new(false)), rx, status: "Inspecting".into(), progress: None,
+        };
+        app.discover_loaded_once = true;
+        use eframe::App;
+        let mut frame = eframe::Frame::_new_kittest();
+        app.focused_once = true;
+        app.view = ActiveView::Discover;
+        app.discover_active_query = "خلفية 🌌 壁紙 ".repeat(60);
+        app.discover_search_input = app.discover_active_query.clone();
+        for (width, height) in [(960., 580.), (960., 640.), (1180., 740.), (2560., 1440.)] {
+            let input = egui::RawInput {
+                screen_rect: Some(Rect::from_min_size(egui::Pos2::ZERO, Vec2::new(width, height))),
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(input, |ui| {
+                app.ui(ui, &mut frame);
+                assert!(app.last_left_rect.bottom() <= height + 1., "{height} {:?}", app.last_left_rect);
+                assert!(app.last_stage_content_right <= app.last_stage_viewport_right + 6.,
+                    "Discover overflow at {width}x{height}");
+            });
+            output.textures_delta.clear();
+        }
     }
 
     #[test]

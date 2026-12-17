@@ -2549,37 +2549,8 @@ where
         );
     }
 
-    let safe_stem = crate::config::sanitize_windows_filename(title, "Imported_Video", 56);
-    let ext = if stream.extension.is_empty() {
-        "mp4"
-    } else {
-        stream.extension.as_str()
-    };
-    let mut final_path = out_dir.join(format!("{safe_stem}.{ext}"));
-    if final_path.exists() {
-        for n in 2..1000u32 {
-            let cand = out_dir.join(format!("{safe_stem} ({n}).{ext}"));
-            if !cand.exists() {
-                final_path = cand;
-                break;
-            }
-        }
-    }
-    let seq = BACKEND_PART_SEQ.fetch_add(1, Ordering::Relaxed);
-    let part_path = out_dir.join(format!(
-        "{safe_stem}.{}.{seq}.part",
-        std::process::id()
-    ));
-
-    struct PartCleanup(PathBuf);
-    impl Drop for PartCleanup {
-        fn drop(&mut self) {
-            if self.0.exists() {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-    }
-    let _part_guard = PartCleanup(part_path.clone());
+    let staging = new_download_folder(out_dir)?;
+    let (part_path, final_path) = staging.stream_paths(title, &stream.extension);
 
     let opts = AccelDownloadOptions {
         url: &stream.url,
@@ -2663,7 +2634,7 @@ where
     on_update(DownloadUpdate::Status("Applying wallpaper...".to_string()));
     on_update(DownloadUpdate::Completed(DownloadedVideo {
         title: title.to_string(),
-        path,
+        path: publish_video(&path, out_dir)?,
         quality_label: specs.formatted_badge(),
         source_label: source_label.to_string(),
         kind: CustomWallpaperKind::YouTubeVideo,
@@ -3026,6 +2997,16 @@ fn publish_video(path: &Path, library: &Path) -> Result<PathBuf> {
 }
 
 struct TempDirGuard(PathBuf);
+
+impl TempDirGuard {
+    // Keep both download and decoder repair outputs private until verification succeeds.
+    fn stream_paths(&self, title: &str, extension: &str) -> (PathBuf, PathBuf) {
+        let stem = crate::config::sanitize_windows_filename(title, "Imported_Video", 56);
+        let ext = if extension.is_empty() { "mp4" } else { extension };
+        (self.0.join("stream.part"), self.0.join(format!("{stem}.{ext}")))
+    }
+}
+
 impl Drop for TempDirGuard {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -4749,41 +4730,8 @@ where
         .filter(|s| !s.is_empty())
         .map(sanitize_video_title)
         .unwrap_or_else(|| "Imported Video".to_string());
-    let safe_stem = crate::config::sanitize_windows_filename(&title, "Imported_Video", 56);
-    let ext = if stream.extension.is_empty() {
-        "mp4"
-    } else {
-        stream.extension.as_str()
-    };
-
-    let mut final_path = out_dir.join(format!("{safe_stem}.{}", ext));
-    if final_path.exists() {
-        for n in 2..1000u32 {
-            let cand = out_dir.join(format!("{safe_stem} ({n}).{ext}"));
-            if !cand.exists() {
-                final_path = cand;
-                break;
-            }
-        }
-    }
-    let part_path = out_dir.join(format!(
-        "{safe_stem}.{}.{}.part",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(SystemTime::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0)
-    ));
-
-    struct PartGuard(PathBuf);
-    impl Drop for PartGuard {
-        fn drop(&mut self) {
-            if self.0.exists() {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
-    }
-    let _part_guard = PartGuard(part_path.clone());
+    let staging = new_download_folder(out_dir)?;
+    let (part_path, final_path) = staging.stream_paths(&title, &stream.extension);
 
     on_update(DownloadUpdate::Progress {
         fraction: 0.0,
@@ -4868,7 +4816,7 @@ where
     on_update(DownloadUpdate::Status("Applying wallpaper...".to_string()));
     on_update(DownloadUpdate::Completed(DownloadedVideo {
         title,
-        path,
+        path: publish_video(&path, out_dir)?,
         quality_label: specs.formatted_badge(),
         source_label: "Imported from Video URL".to_string(),
         kind: CustomWallpaperKind::YouTubeVideo,
@@ -5082,6 +5030,25 @@ mod tests {
                 .format_id,
             "401"
         );
+    }
+
+    #[test]
+    fn simultaneous_direct_streams_publish_distinct_verified_files() {
+        let library = new_download_folder(&std::env::temp_dir()).unwrap();
+        let workers: Vec<_> = (1..=4u8).map(|id| {
+            let root = library.0.clone();
+            std::thread::spawn(move || {
+                let staging = new_download_folder(&root).unwrap();
+                let (part, file) = staging.stream_paths("نجم 🌌", "");
+                std::fs::write(&part, [id]).unwrap();
+                std::fs::rename(part, &file).unwrap();
+                publish_video(&file, &root).unwrap()
+            })
+        }).collect();
+        let paths: Vec<_> = workers.into_iter().map(|t| t.join().unwrap()).collect();
+        for (id, path) in (1..=4u8).zip(paths) {
+            assert_eq!(std::fs::read(path).unwrap(), [id]);
+        }
     }
 
     #[test]

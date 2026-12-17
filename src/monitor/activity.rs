@@ -423,8 +423,13 @@ pub fn rect_covers_monitor_fullscreen(
         || work.right != mon.right
         || work.bottom != mon.bottom;
     if monitor_has_taskbar {
-        // Covering over the taskbar area is a definitive fullscreen / borderless-game signal.
-        return true;
+        // A maximized window on a 4K desktop can fill over 98% without covering
+        // the taskbar. Check the reserved edges separately, allowing for resize borders.
+        let reaches = |inset: i64, gap: i64| inset <= 0 || gap <= 8.min(inset / 2);
+        return reaches(i64::from(work.left) - i64::from(mon.left), i64::from(rc.left) - i64::from(mon.left))
+            && reaches(i64::from(work.top) - i64::from(mon.top), i64::from(rc.top) - i64::from(mon.top))
+            && reaches(i64::from(mon.right) - i64::from(work.right), i64::from(mon.right) - i64::from(rc.right))
+            && reaches(i64::from(mon.bottom) - i64::from(work.bottom), i64::from(mon.bottom) - i64::from(rc.bottom));
     }
 
     // No taskbar on this monitor (`work == mon`):
@@ -1196,6 +1201,21 @@ mod tests {
             evaluate_app_rule_match("chrome.exe", &pause, &never),
             AppRuleMatch::Normal
         );
+    }
+
+    #[test]
+    fn maximized_4k_windows_leave_the_taskbar_visible() {
+        let mon = RECT { left: -3840, top: 0, right: 0, bottom: 2160 };
+        for work in [
+            RECT { bottom: 2120, ..mon },
+            RECT { top: 40, ..mon },
+            RECT { left: -3800, ..mon },
+            RECT { right: -40, ..mon },
+        ] {
+            assert!(!rect_covers_monitor_fullscreen(work, mon, work, true, true));
+            assert!(rect_covers_monitor_fullscreen(mon, mon, work, false, false));
+            assert!(rect_covers_work_area(work, work));
+        }
     }
 
     #[test]

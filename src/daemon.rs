@@ -109,6 +109,18 @@ pub fn spawn_ui_process(existing: &mut Option<Child>) -> Result<()> {
     Ok(())
 }
 
+// The renderer already changed. Tell the panel when the selection is only temporary.
+fn persist_applied_wallpaper(config: &AppConfig, path: &std::path::Path) -> IpcResponse {
+    match config.save_to_path(path) {
+        Ok(()) => IpcResponse::Ok,
+        Err(err) => {
+            let message = format!("Applied wallpaper but could not save the selection: {err:#}");
+            log::warn!("{message}");
+            IpcResponse::Error { message }
+        }
+    }
+}
+
 // Publish a library edit to the renderer and tray only after the config is durable.
 fn save_library_edit<T>(
     config: &mut AppConfig,
@@ -913,7 +925,7 @@ pub fn run_daemon() -> Result<()> {
                                     "",
                                 );
                             }
-                            let _ = config.save();
+                            let result = persist_applied_wallpaper(&config, &crate::config::config_file_path());
                             if config.sync_static_wallpaper {
                                 trigger_static_sync_async(config.clone(), wallpaper_id.clone());
                             }
@@ -922,7 +934,7 @@ pub fn run_daemon() -> Result<()> {
                                 wallpaper_id,
                                 effective_monitor
                             );
-                            IpcResponse::Ok
+                            result
                         }
                         Err(err) => {
                             // Roll back config so a failed switch never corrupts saved/active selection.
@@ -982,14 +994,14 @@ pub fn run_daemon() -> Result<()> {
                                         "",
                                     );
                                 }
-                                let _ = config.save();
+                                let result = persist_applied_wallpaper(&config, &crate::config::config_file_path());
                                 if config.sync_static_wallpaper {
                                     trigger_static_sync_async(
                                         config.clone(),
                                         config.active_wallpaper.clone(),
                                     );
                                 }
-                                IpcResponse::Ok
+                                result
                             }
                             Err(err) => {
                                 config.active_wallpaper = prev_active;
@@ -1050,14 +1062,14 @@ pub fn run_daemon() -> Result<()> {
                                         "",
                                     );
                                 }
-                                let _ = config.save();
+                                let result = persist_applied_wallpaper(&config, &crate::config::config_file_path());
                                 if config.sync_static_wallpaper {
                                     trigger_static_sync_async(
                                         config.clone(),
                                         config.active_wallpaper.clone(),
                                     );
                                 }
-                                IpcResponse::Ok
+                                result
                             }
                             Err(err) => {
                                 config.active_wallpaper = prev_active;
@@ -2200,6 +2212,18 @@ mod tests {
             assert_eq!(cfg.wallpaper_overrides.contains_key("clip"), !success);
             assert_eq!(cfg.custom_wallpapers.is_empty(), success);
         }
+    }
+
+    #[test]
+    fn applied_selection_reports_persistence_errors_to_the_panel() {
+        let mut cfg = AppConfig::default();
+        let path = std::env::temp_dir().join(format!("ow_apply_{}.toml", std::process::id()));
+        cfg.active_wallpaper.push_str("_changed");
+        assert!(matches!(persist_applied_wallpaper(&cfg, &path), IpcResponse::Ok));
+        assert_eq!(AppConfig::load_from_path(&path).active_wallpaper, cfg.active_wallpaper);
+        assert!(matches!(persist_applied_wallpaper(&cfg, &path.join("config.toml")),
+            IpcResponse::Error { message } if message.contains("could not save")));
+        std::fs::remove_file(path).unwrap();
     }
 
     #[test]

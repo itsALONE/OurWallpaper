@@ -716,6 +716,26 @@ pub fn atomic_write_text(path: &Path, body: &str) -> Result<()> {
     result
 }
 
+// Never truncate a previous recovery copy if corruption recurs.
+fn preserve_corrupt_config(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
+    for n in 0..1000 {
+        let backup = if n == 0 {
+            path.with_extension("toml.corrupt.bak")
+        } else {
+            path.with_extension(format!("toml.corrupt.{n}.bak"))
+        };
+        match std::fs::File::create_new(backup) {
+            Ok(mut file) => {
+                file.write_all(bytes)?;
+                return file.sync_all();
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(std::io::Error::other("No free config backup name"))
+}
+
 impl AppConfig {
     /// Clamp numeric tuning knobs to safe bounds and migrate legacy v0/v1 configs cleanly.
     pub fn sanitize_and_migrate(&mut self) -> bool {
@@ -883,7 +903,9 @@ impl AppConfig {
                 log::warn!("Failed to parse {}: {err}; using defaults", path.display());
                 let cfg = Self::default();
                 // Preserve the exact bytes we parsed, including invalid UTF-8.
-                if std::fs::write(path.with_extension("toml.corrupt.bak"), &bytes).is_ok() {
+                if preserve_corrupt_config(path, &bytes).is_ok()
+                    && std::fs::read(path).is_ok_and(|current| current == bytes)
+                {
                     let _ = cfg.save_to_path(path);
                 }
                 cfg
@@ -1617,7 +1639,7 @@ fn delete_with_recycler(
     recycle: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
     if !path.try_exists()? {
-        if use_recycle_bin && !path.parent().is_some_and(Path::is_dir) {
+        if !path.parent().is_some_and(Path::is_dir) {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Wallpaper folder unavailable"));
         }
         return Ok(use_recycle_bin);
@@ -1920,6 +1942,21 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_config_recoveries_keep_both_originals() {
+        let path = std::env::temp_dir().join(format!("ow_recover_{}.toml", std::process::id()));
+        for byte in [0xff_u8, 0xfe] {
+            std::fs::write(&path, [byte]).unwrap();
+            AppConfig::load_from_path(&path);
+        }
+        for (suffix, byte) in [("toml.corrupt.bak", 0xff), ("toml.corrupt.1.bak", 0xfe)] {
+            let copy = path.with_extension(suffix);
+            assert_eq!(std::fs::read(&copy).unwrap(), [byte]);
+            std::fs::remove_file(copy).unwrap();
+        }
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
     fn offline_folder_preserves_library_ids_favorites_and_tuning() {
         let dir = std::env::temp_dir().join(format!("ow_offline_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -1932,6 +1969,9 @@ mod tests {
         cfg.wallpaper_overrides.insert(id.clone(), Default::default());
         std::fs::remove_file(&clip).unwrap();
         std::fs::remove_dir(&dir).unwrap();
+        for recycle in [true, false] {
+            assert!(delete_path_for_user(&clip, false, recycle).is_err());
+        }
         assert!(!cfg.sync_wallpapers_folder_in(&dir));
         assert_eq!(cfg.custom_wallpapers[0].id, id);
         assert!(cfg.favorites.contains(&id));

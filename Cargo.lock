@@ -3200,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "ourwallpaper"
-version = "1.1.0"
+version = "1.1.1"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -3215,6 +3215,7 @@ dependencies = [
  "rfd",
  "serde",
  "serde_json",
+ "sha2",
  "toml",
  "tray-icon",
  "ureq",

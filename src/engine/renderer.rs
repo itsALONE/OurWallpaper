@@ -96,7 +96,28 @@ impl SurfaceContent {
     }
 }
 
+// Count unsuccessful acquisitions per swap chain. A healthy monitor must
+// never clear another monitor's streak of failed reconfigurations.
+#[derive(Default)]
+struct SurfaceFailures(u8);
+
+impl SurfaceFailures {
+    fn acquired(&mut self) {
+        self.0 = 0;
+    }
+
+    fn needs_rebuild(&mut self) -> bool {
+        self.0 = self.0.saturating_add(1);
+        self.0 >= 3
+    }
+}
+
+fn surface_extent(width: u32, height: u32, limit: u32) -> (u32, u32) {
+    (width.clamp(1, limit), height.clamp(1, limit))
+}
+
 pub struct RenderSurface {
+    failures: SurfaceFailures,
     pub window: Arc<WallpaperWindow>,
     pub monitor_name: String,
     pub wallpaper_id: String,
@@ -163,7 +184,6 @@ pub struct Renderer {
     pub shader_frames_rendered: u64,
     vram_released: bool,
     device_lost: Arc<AtomicBool>,
-    consecutive_surface_lost: u32,
 }
 
 impl Renderer {
@@ -401,17 +421,17 @@ impl Renderer {
             shader_frames_rendered: 0,
             vram_released: false,
             device_lost,
-            consecutive_surface_lost: 0,
         };
 
         let max_tex_dim = renderer.device.limits().max_texture_dimension_2d.max(256);
         for (win, name, surface) in raw_surfaces {
+            let (width, height) = surface_extent(win.width, win.height, max_tex_dim);
             let surf_config = wgpu::SurfaceConfiguration {
                 usage: wgpu::TextureUsages::RENDER_ATTACHMENT,
                 format: surface_format,
                 color_space: wgpu::SurfaceColorSpace::Auto,
-                width: win.width.clamp(1, max_tex_dim),
-                height: win.height.clamp(1, max_tex_dim),
+                width,
+                height,
                 present_mode,
                 desired_maximum_frame_latency: 1,
                 alpha_mode,
@@ -440,6 +460,7 @@ impl Renderer {
             win.set_visible(!is_web);
 
             renderer.surfaces.push(RenderSurface {
+                failures: Default::default(),
                 window: win,
                 monitor_name: name,
                 wallpaper_id: final_id,
@@ -1166,10 +1187,12 @@ impl Renderer {
             let frame = match surf.surface.get_current_texture() {
                 wgpu::CurrentSurfaceTexture::Success(tex)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
-                    self.consecutive_surface_lost = 0;
+                    surf.failures.acquired();
                     tex
                 }
-                wgpu::CurrentSurfaceTexture::Lost | wgpu::CurrentSurfaceTexture::Outdated => {
+                wgpu::CurrentSurfaceTexture::Lost
+                | wgpu::CurrentSurfaceTexture::Outdated
+                | wgpu::CurrentSurfaceTexture::Validation => {
                     let (cw, ch) = surf.window.current_client_size();
                     surf.config.width = cw.clamp(1, max_tex_dim);
                     surf.config.height = ch.clamp(1, max_tex_dim);
@@ -1180,18 +1203,16 @@ impl Renderer {
                     match surf.surface.get_current_texture() {
                         wgpu::CurrentSurfaceTexture::Success(tex)
                         | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
-                            self.consecutive_surface_lost = 0;
+                            surf.failures.acquired();
                             tex
                         }
                         wgpu::CurrentSurfaceTexture::Lost
+                        | wgpu::CurrentSurfaceTexture::Outdated
                         | wgpu::CurrentSurfaceTexture::Validation => {
-                            self.consecutive_surface_lost =
-                                self.consecutive_surface_lost.saturating_add(1);
-                            if self.consecutive_surface_lost >= 3 {
+                            if surf.failures.needs_rebuild() {
                                 log::warn!(
-                                    "Surface '{}' remained Lost after reconfigure ({} consecutive frames); flagging GPU device rebuild",
-                                    surf.monitor_name,
-                                    self.consecutive_surface_lost
+                                    "Surface '{}' failed three consecutive reconfigurations, rebuilding GPU device",
+                                    surf.monitor_name
                                 );
                                 self.device_lost.store(true, Ordering::Release);
                                 bail!("GPU surface lost persistently on '{}'", surf.monitor_name);
@@ -1208,8 +1229,7 @@ impl Renderer {
                     );
                     continue;
                 }
-                wgpu::CurrentSurfaceTexture::Occluded
-                | wgpu::CurrentSurfaceTexture::Validation => {
+                wgpu::CurrentSurfaceTexture::Occluded => {
                     continue;
                 }
             };
@@ -1413,8 +1433,10 @@ impl Renderer {
         window: &WallpaperWindow,
         monitor_name: &str,
     ) -> Result<SurfaceContent> {
-        let width = window.width.max(1);
-        let height = window.height.max(1);
+        // The initial 3D depth buffer must obey the same limit as the swap chain,
+        // even when Span All covers more pixels than one GPU texture can hold.
+        let limit = self.device.limits().max_texture_dimension_2d;
+        let (width, height) = surface_extent(window.width, window.height, limit);
         match &resolved.source {
             WallpaperSource::Wgsl(src) => {
                 let compiled = validate_wgsl(src)?;
@@ -1975,6 +1997,25 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    fn healthy_primary_does_not_mask_secondary_surface_failure() {
+        let mut primary = SurfaceFailures::default();
+        let mut secondary = SurfaceFailures::default();
+        for expected in [false, false, true] {
+            primary.acquired();
+            assert_eq!(secondary.needs_rebuild(), expected);
+        }
+        secondary.acquired();
+        assert!(!secondary.needs_rebuild());
+    }
+
+    #[test]
+    fn span_scene_and_swap_chain_fit_the_same_texture_limit() {
+        assert_eq!(surface_extent(23040, 4320, 16384), (16384, 4320));
+        assert_eq!(surface_extent(1080, 23040, 8192), (1080, 8192));
+        assert_eq!(surface_extent(0, 0, 8192), (1, 1));
     }
 
     #[test]
