@@ -21,7 +21,6 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
 static BACKEND_PART_SEQ: AtomicU64 = AtomicU64::new(0);
-static YT_DLP_REFRESH_ATTEMPTED: AtomicBool = AtomicBool::new(false);
 static DETECTED_JS_RUNTIME_ARGS: OnceLock<Vec<String>> = OnceLock::new();
 static ACTIVE_YT_COOKIES_BROWSER: OnceLock<RwLock<String>> = OnceLock::new();
 
@@ -96,11 +95,12 @@ const MAX_ADVERTISED_BYTES: u64 = 100 * 1024 * 1024 * 1024; // 100 GB sanity cei
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 const MIN_LOCAL_BIN_BYTES: u64 = 1_000_000; // > 1 MB sanity check to reject corrupt/0-byte partials
 const BROWSER_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+// Update together after checking the exact yt-dlp.exe row of the tagged SHA2-256SUMS
+// against GitHub's release asset digest. Never chase a mutable "latest" at runtime.
 const YT_DLP_DOWNLOAD_URL: &str =
-    "https://github.com/yt-dlp/yt-dlp/releases/latest/download/yt-dlp.exe";
-const YT_DLP_RELEASES_API: &str =
-    "https://api.github.com/repos/yt-dlp/yt-dlp/releases/latest";
-const YT_DLP_STALE_MAX_AGE: Duration = Duration::from_secs(14 * 24 * 3600);
+    "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe";
+const YT_DLP_SHA256: &str = "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6";
+const MAX_BACKEND_BYTES: u64 = 128 * 1024 * 1024;
 const FINAL_PATH_PREFIX: &str = "OURWALLPAPER_FILE:";
 const FINAL_TITLE_PREFIX: &str = "OURWALLPAPER_TITLE:";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
@@ -1309,14 +1309,62 @@ pub fn parse_video_metadata_json(url: &str, json_str: &str) -> Result<VideoProbe
     })
 }
 
-/// Silently search for an existing `yt-dlp.exe` across local app bin, PATH, WinGet, Scoop,
-/// Chocolatey, and Python Scripts folders before ever making a network request.
-pub fn find_existing_yt_dlp() -> Option<PathBuf> {
-    let local = local_yt_dlp_path();
-    if is_valid_binary(&local, MIN_LOCAL_BIN_BYTES) {
-        return Some(local);
-    }
+/// Hold a read-only Windows share through process creation so the checked managed
+/// executable cannot be overwritten or renamed between verification and launch.
+/// Independently installed tools (WinGet, Scoop, PATH) retain their own update policy.
+pub(crate) struct VideoBackend {
+    path: PathBuf,
+    _verified: Option<std::fs::File>,
+}
 
+impl std::ops::Deref for VideoBackend {
+    type Target = Path;
+    fn deref(&self) -> &Path { &self.path }
+}
+
+impl AsRef<std::ffi::OsStr> for VideoBackend {
+    fn as_ref(&self) -> &std::ffi::OsStr { self.path.as_os_str() }
+}
+
+fn verified_backend(path: &Path) -> Result<VideoBackend> {
+    use sha2::{Digest, Sha256};
+    use std::os::windows::fs::OpenOptionsExt;
+    if !crate::engine::local_files::ordinary(path) {
+        bail!("Unsafe video engine path");
+    }
+    let mut file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
+    if !(MIN_LOCAL_BIN_BYTES..=MAX_BACKEND_BYTES).contains(&file.metadata()?.len()) {
+        bail!("Invalid video engine size");
+    }
+    let mut hash = Sha256::new();
+    let mut buf = [0; 32768];
+    loop {
+        let n = file.read(&mut buf)?;
+        if n == 0 { break; }
+        hash.update(&buf[..n]);
+    }
+    use std::fmt::Write as _;
+    let mut actual = String::with_capacity(64);
+    for byte in hash.finalize() {
+        write!(&mut actual, "{byte:02x}")?;
+    }
+    if actual != YT_DLP_SHA256 {
+        bail!("Video engine SHA-256 mismatch. Refusing to run the unverified file.");
+    }
+    crate::engine::updater::validate_windows_pe_binary(path, MIN_LOCAL_BIN_BYTES)?;
+    Ok(VideoBackend { path: path.to_owned(), _verified: Some(file) })
+}
+
+pub(crate) fn find_existing_yt_dlp() -> Option<VideoBackend> {
+    let local = local_yt_dlp_path();
+    if local.try_exists().unwrap_or(true) {
+        // Never fall through to a PATH alias of an invalid managed copy.
+        return verified_backend(&local).ok();
+    }
+    find_system_yt_dlp().map(|path| VideoBackend { path, _verified: None })
+}
+
+fn find_system_yt_dlp() -> Option<PathBuf> {
     if let Some(path_var) = std::env::var_os("PATH") {
         for dir in std::env::split_paths(&path_var) {
             let candidate = dir.join("yt-dlp.exe");
@@ -1447,112 +1495,32 @@ fn scan_for_python_scripts(python_root: &Path, filename: &str) -> Option<PathBuf
 }
 
 enum BackendOutcome {
-    Ready(PathBuf),
+    Ready(VideoBackend),
     Cancelled,
 }
 
-fn read_yt_dlp_version(path: &Path) -> Option<String> {
-    let out = Command::new(path)
-        .arg("--version")
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let ver = String::from_utf8_lossy(&out.stdout).trim().to_string();
-    if ver.is_empty() { None } else { Some(ver) }
-}
+struct BackendPartGuard(PathBuf);
 
-fn fetch_latest_yt_dlp_tag() -> Option<String> {
-    let tls = ureq::tls::TlsConfig::builder()
-        .provider(ureq::tls::TlsProvider::NativeTls)
-        .root_certs(ureq::tls::RootCerts::PlatformVerifier)
-        .build();
-    let agent = crate::engine::egress::agent(ureq::Agent::config_builder()
-        .tls_config(tls)
-        .timeout_connect(Some(Duration::from_secs(4)))
-        .timeout_recv_response(Some(Duration::from_secs(5)))
-        .timeout_per_read(Some(Duration::from_secs(4)))
-        .proxy(None)
-        .timeout_resolve(Some(Duration::from_secs(8)))
-        .timeout_global(Some(Duration::from_secs(300)))
-        .build(), false);
-    let body = agent
-        .get(YT_DLP_RELEASES_API)
-        .header("User-Agent", APP_USER_AGENT)
-        .header("Accept", "application/vnd.github+json")
-        .call()
-        .ok()?
-        .body_mut().with_config().limit(4 * 1024 * 1024)
-        .read_to_string()
-        .ok()?;
-    let val: serde_json::Value = serde_json::from_str(&body).ok()?;
-    val.get("tag_name")
-        .and_then(|v| v.as_str())
-        .map(|s| s.trim().to_string())
-        .filter(|s| !s.is_empty())
-}
-
-/// Silently refresh our managed `%APPDATA%\OurWallpaper\bin\yt-dlp.exe` once per session if it is
-/// older than 14 days (or when `force_check` is triggered after a YouTube extraction failure),
-/// preventing stale extractors from hiding 4K/2K formats or throttling downloads to ~0.4 MB/s.
-fn maybe_refresh_stale_managed_yt_dlp(
-    managed_path: &Path,
-    force_check: bool,
-    cancel: &AtomicBool,
-) -> bool {
-    let local = local_yt_dlp_path();
-    if !managed_path.eq_ignore_ascii_case(&local) {
-        return false;
-    }
-    if cancel.load(Ordering::Relaxed) {
-        return false;
-    }
-    if !force_check {
-        let is_stale = std::fs::metadata(managed_path)
-            .and_then(|m| m.modified())
-            .ok()
-            .and_then(|mt| mt.elapsed().ok())
-            .is_some_and(|age| age >= YT_DLP_STALE_MAX_AGE);
-        if !is_stale {
-            return false;
+impl Drop for BackendPartGuard {
+    fn drop(&mut self) {
+        if let Err(err) = std::fs::remove_file(&self.0)
+            && err.kind() != std::io::ErrorKind::NotFound
+        {
+            log::warn!("Could not remove temporary engine file: {err}");
         }
     }
-    if YT_DLP_REFRESH_ATTEMPTED.swap(true, Ordering::SeqCst) {
-        return false;
-    }
-    let Some(latest_tag) = fetch_latest_yt_dlp_tag() else {
-        return false;
-    };
-    let current_ver = read_yt_dlp_version(managed_path).unwrap_or_default();
-    if !current_ver.is_empty() && current_ver == latest_tag {
-        return false;
-    }
-    log::info!(
-        "Updating managed video engine {} -> {}...",
-        if current_ver.is_empty() {
-            "unknown"
-        } else {
-            &current_ver
-        },
-        latest_tag
-    );
-    let mut noop = |_: Option<f32>, _: String| {};
-    matches!(download_managed_yt_dlp(cancel, &mut noop), Ok(BackendOutcome::Ready(_)))
 }
 
-trait PathEqIgnoreCase {
-    fn eq_ignore_ascii_case(&self, other: &Path) -> bool;
-}
-impl PathEqIgnoreCase for Path {
-    fn eq_ignore_ascii_case(&self, other: &Path) -> bool {
-        self.to_string_lossy()
-            .eq_ignore_ascii_case(&other.to_string_lossy())
+fn install_backend(part: BackendPartGuard, dest: &Path) -> Result<VideoBackend> {
+    // Never publish unverified bytes, even if an older cache entry already exists.
+    drop(verified_backend(&part.0)?);
+    if let Err(err) = std::fs::rename(&part.0, dest) {
+        // A concurrent installer may already hold the correct file open.
+        return verified_backend(dest).with_context(|| format!("Could not install video engine: {err}"));
     }
+    verified_backend(dest).inspect_err(|_| {
+        let _ = std::fs::remove_file(dest);
+    })
 }
 
 fn ensure_video_backend<F>(cancel: &AtomicBool, on_progress: &mut F) -> Result<BackendOutcome>
@@ -1565,7 +1533,6 @@ where
 
     if let Some(existing) = find_existing_yt_dlp() {
         log::info!("Located existing video engine at {}", existing.display());
-        let _ = maybe_refresh_stale_managed_yt_dlp(&existing, false, cancel);
         return Ok(BackendOutcome::Ready(existing));
     }
 
@@ -1583,17 +1550,9 @@ where
     let dest = local_yt_dlp_path();
     let seq = BACKEND_PART_SEQ.fetch_add(1, Ordering::Relaxed);
     let part = dest_dir.join(format!("yt-dlp.{}.{seq}.part", std::process::id()));
-    let _ = std::fs::remove_file(&part);
-
-    struct BackendPartGuard(PathBuf);
-    impl Drop for BackendPartGuard {
-        fn drop(&mut self) {
-            if self.0.exists() {
-                let _ = std::fs::remove_file(&self.0);
-            }
-        }
+    if !crate::engine::local_files::ordinary(&part) || !crate::engine::local_files::ordinary(&dest) {
+        bail!("Unsafe video engine destination");
     }
-    let _part_guard = BackendPartGuard(part.clone());
 
     log::info!(
         "No local video engine found; downloading official binary to {}",
@@ -1635,8 +1594,10 @@ where
         .and_then(|s| s.parse::<u64>().ok());
 
     let mut reader = response.body_mut().as_reader();
-    let mut file = std::fs::File::create(&part)
+    let handle = std::fs::File::create_new(&part)
         .with_context(|| format!("Failed to create temporary file {}", part.display()))?;
+    let guard = BackendPartGuard(part);
+    let mut file = handle;
 
     let mut buf = [0u8; 64 * 1024];
     let mut downloaded = 0u64;
@@ -1682,7 +1643,7 @@ where
         if n == 0 {
             break;
         }
-        if downloaded + n as u64 > 128 * 1024 * 1024 {
+        if downloaded + n as u64 > MAX_BACKEND_BYTES {
             bail!("Video engine download exceeded the size limit");
         }
         file.write_all(&buf[..n])?;
@@ -1703,27 +1664,14 @@ where
     file.flush()?;
     drop(file);
 
-    if downloaded < MIN_LOCAL_BIN_BYTES {
-        bail!("Video engine setup was incomplete. Please try again.");
-    }
-    crate::engine::updater::validate_windows_pe_binary(&part, MIN_LOCAL_BIN_BYTES)
-        .map_err(|_| anyhow::anyhow!("Video engine setup could not be verified. Please try again."))?;
-
-    if std::fs::rename(&part, &dest).is_err() {
-        let _ = std::fs::remove_file(&dest);
-        std::fs::rename(&part, &dest)
-            .map_err(|err| {
-                log::warn!("Failed to finalize {}: {err}", dest.display());
-                anyhow::anyhow!("Could not finish installing the video engine. Please retry.")
-            })?;
-    }
+    let backend = install_backend(guard, &dest)?;
 
     log::info!(
         "Video engine installed successfully ({:.1} MB)",
         downloaded as f64 / (1024.0 * 1024.0)
     );
 
-    Ok(BackendOutcome::Ready(dest))
+    Ok(BackendOutcome::Ready(backend))
 }
 
 /// RAII process-tree guard ensuring spawned child trees are always terminated on early return or panic.
@@ -2108,45 +2056,14 @@ where
             return Ok(());
         }
         Err(err_text) => {
-            // Only attempt a managed yt-dlp refresh when the failure looks like an extractor/format
-            // break — never waste time downloading yt-dlp on an IP bot-check or private video.
-            let should_refresh = !is_bot_check_error(&err_text)
-                && !is_rate_limit(&err_text)
-                && (is_extractor_outdated_error(&err_text)
-                    || !is_fatal_non_format_error(&friendly_video_engine_error(&err_text, "")));
-            let updated = should_refresh
-                && maybe_refresh_stale_managed_yt_dlp(&engine_path, true, &cancel);
-            if updated && !cancel.load(Ordering::Relaxed) {
-                on_update(ProbeUpdate::Status(
-                    "Refreshing video engine & retrying...".to_string(),
-                ));
-                match run_probe_once(&engine_path, true)? {
-                    Ok(text) => text,
-                    Err(ref e) if e == "__CANCELLED__" => {
-                        on_update(ProbeUpdate::Cancelled);
-                        return Ok(());
-                    }
-                    Err(err2) => {
-                        log::warn!("Video quality check stderr after refresh for '{url}': {err2}");
-                        bail!(
-                            "{}",
-                            friendly_video_engine_error(
-                                &err2,
-                                "Could not read video qualities. Verify the link is public and valid."
-                            )
-                        );
-                    }
-                }
-            } else {
-                log::warn!("Video quality check stderr for '{url}': {err_text}");
-                bail!(
-                    "{}",
-                    friendly_video_engine_error(
-                        &err_text,
-                        "Could not read video qualities. Verify the link is public and valid."
-                    )
-                );
-            }
+            log::warn!("Video quality check stderr for '{url}': {err_text}");
+            bail!(
+                "{}",
+                friendly_video_engine_error(
+                    &err_text,
+                    "Could not read video qualities. Verify the link is public and valid."
+                )
+            );
         }
     };
 
@@ -2836,39 +2753,9 @@ where
                 if is_fatal_non_format_error(&msg) {
                     return Err(err);
                 }
-                if attempt_idx == 0
-                    && msg.to_ascii_lowercase().contains("video engine update required")
-                    && maybe_refresh_stale_managed_yt_dlp(&engine_path, true, &cancel)
-                    && !cancel.load(Ordering::Relaxed)
-                {
-                    on_update(DownloadUpdate::Status(
-                        "Updated video engine — retrying download...".to_string(),
-                    ));
-                    if let Ok(SingleDownloadOutcome::Downloaded { path, title }) =
-                        execute_single_download(
-                            &engine_path,
-                            &url,
-                            &staging.0,
-                            format_sel,
-                            suffix.as_deref(),
-                            max_download_size_mb,
-                            speed_limit_kbps,
-                            clip_range,
-                            true,
-                            &cancel,
-                            &mut on_update,
-                        )
-                    {
-                        (path, title)
-                    } else {
-                        last_download_err = Some(msg);
-                        continue;
-                    }
-                } else {
-                    log::warn!("Download attempt {} failed: {err}", attempt_idx + 1);
-                    last_download_err = Some(msg);
-                    continue;
-                }
+                log::warn!("Download attempt {} failed: {err}", attempt_idx + 1);
+                last_download_err = Some(msg);
+                continue;
             }
         };
 
@@ -4934,6 +4821,37 @@ fn find_newest_video(dir: &Path, since: SystemTime) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sha256_mismatch_never_returns_a_runnable_backend() {
+        // This fixture passes the existing size and PE checks, but differs from the pin.
+        let dir = std::env::temp_dir().join(format!("ow-pin-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let part = dir.join("download.part");
+        let dest = dir.join("yt-dlp.exe");
+        let mut bytes = vec![0_u8; MIN_LOCAL_BIN_BYTES as usize + 1];
+        bytes[..2].copy_from_slice(b"MZ");
+        bytes[60..64].copy_from_slice(&128_u32.to_le_bytes());
+        bytes[128..132].copy_from_slice(b"PE\0\0");
+        std::fs::write(&part, bytes).unwrap();
+        crate::engine::updater::validate_windows_pe_binary(&part, MIN_LOCAL_BIN_BYTES).unwrap();
+        std::fs::write(&dest, b"previous cache").unwrap();
+        let err = install_backend(BackendPartGuard(part.clone()), &dest).err().unwrap();
+        assert!(err.to_string().contains("SHA-256 mismatch"));
+        assert!(!part.exists());
+        assert_eq!(std::fs::read(&dest).unwrap(), b"previous cache");
+        std::fs::remove_file(&dest).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn managed_engine_pin_accepts_official_fixture_when_supplied() {
+        if let Some(path) = std::env::var_os("OURWALLPAPER_PIN_FIXTURE") {
+            let backend = verified_backend(Path::new(&path)).unwrap();
+            assert!(backend._verified.is_some());
+            assert!(std::fs::OpenOptions::new().write(true).open(&*backend).is_err());
+        }
+    }
 
     #[test]
     fn validates_video_urls_cleanly() {

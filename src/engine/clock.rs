@@ -210,7 +210,7 @@ fn shape(text: &str, display: bool, weight: f32, em: f32, tracking: f32) -> Line
     let mut glyphs = Vec::with_capacity(text.len());
     let mut cursor = 0.;
     let (mut left, mut top, mut right, mut bottom) = (i32::MAX, i32::MAX, i32::MIN, i32::MIN);
-    let tabular = text.contains(':');
+    let tabular = text.contains([':', '%', '/']);
     let digit_width = (b'0'..=b'9')
         .map(|d| scaled.h_advance(scaled.glyph_id(d as char)))
         .fold(0_f32, f32::max);
@@ -289,17 +289,54 @@ pub(crate) fn rasterize(
     viewport: [u32; 2],
     dpi: u32,
 ) -> Option<Bitmap> {
+    raster_lines(cfg, viewport, dpi, time.lines(cfg), false)
+}
+
+pub(crate) fn stats_bitmap(
+    cfg: ClockConfig,
+    stats: super::stats::Stats,
+    text: String,
+    viewport: [u32; 2],
+    dpi: u32,
+) -> Option<Bitmap> {
+    let style = ClockConfig {
+        scale: stats.scale,
+        opacity: stats.opacity,
+        color: if stats.sync_color {
+            cfg.color
+        } else {
+            stats.color
+        },
+        shadow: true,
+        ..cfg
+    };
+    raster_lines(
+        style,
+        viewport,
+        dpi,
+        [text, String::new(), String::new()],
+        true,
+    )
+}
+
+fn raster_lines(
+    cfg: ClockConfig,
+    viewport: [u32; 2],
+    dpi: u32,
+    text: [String; 3],
+    hud: bool,
+) -> Option<Bitmap> {
     let [width, height] = viewport;
     if width < 48 || height < 32 {
         return None;
     }
-    let text = time.lines(cfg);
     // Nominal size on a 1080p canvas. A single factor scales both axes even on portrait displays.
     let base = (height.min(width) as f32 / 1080.)
         .max(dpi as f32 / 96.)
         .min(4.);
     let mut scale = (base * cfg.scale as f32 / 100.).clamp(0.2, 5.);
     let (spec, gap) = match cfg.style {
+        _ if hud => ([(false, 550., 16., 0.65); 3], [0., 0.]),
         Style::Mond => (
             [
                 (true, 520., 48., 20.),
@@ -391,6 +428,7 @@ struct Target {
     dpi: u32,
 }
 
+#[derive(Clone, Copy)]
 pub(super) struct Canvas<'a> {
     pub size: [u32; 2],
     pub origin: [i32; 2],
@@ -629,32 +667,196 @@ impl Layer {
 
     pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
         let Some(a) = &self.active else { return };
-        if a.tiles.is_empty() {
-            return;
-        }
-        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-            label: Some("Desktop clock"),
-            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                view,
-                resolve_target: None,
-                depth_slice: None,
-                ops: wgpu::Operations {
-                    load: wgpu::LoadOp::Load,
-                    store: wgpu::StoreOp::Store,
-                },
-            })],
-            depth_stencil_attachment: None,
-            occlusion_query_set: None,
-            timestamp_writes: None,
-            multiview_mask: None,
+        draw_tiles(encoder, view, &a.pipeline, &a.tiles, |tile, size| {
+            tile.target.bounds.place(size, a.settings)
         });
-        pass.set_pipeline(&a.pipeline.render);
-        for tile in &a.tiles {
-            let (w, h) = (tile.texture.width(), tile.texture.height());
-            let [x, y] = tile.target.bounds.place([w, h], a.settings);
-            pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0., 1.);
-            pass.set_bind_group(0, &tile.bind, &[]);
-            pass.draw(0..3, 0..1);
+    }
+}
+
+fn draw_tiles(
+    encoder: &mut wgpu::CommandEncoder,
+    view: &wgpu::TextureView,
+    pipeline: &Pipeline,
+    tiles: &[Tile],
+    mut position: impl FnMut(&Tile, [u32; 2]) -> [u32; 2],
+) {
+    if tiles.is_empty() {
+        return;
+    }
+    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+        label: Some("Desktop clock"),
+        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+            view,
+            resolve_target: None,
+            depth_slice: None,
+            ops: wgpu::Operations {
+                load: wgpu::LoadOp::Load,
+                store: wgpu::StoreOp::Store,
+            },
+        })],
+        depth_stencil_attachment: None,
+        occlusion_query_set: None,
+        timestamp_writes: None,
+        multiview_mask: None,
+    });
+    pass.set_pipeline(&pipeline.render);
+    for tile in tiles {
+        let (w, h) = (tile.texture.width(), tile.texture.height());
+        let [x, y] = position(tile, [w, h]);
+        pass.set_viewport(x as f32, y as f32, w as f32, h as f32, 0., 1.);
+        pass.set_bind_group(0, &tile.bind, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+use super::stats::{Placement, Reading, Stats};
+type HudKey = (ClockConfig, Stats, Reading);
+
+#[derive(Default)]
+pub(super) struct Hud(Option<Box<HudCache>>);
+struct HudCache {
+    key: HudKey,
+    text: String,
+    pipeline: Pipeline,
+    tiles: Vec<Tile>,
+    positions: Vec<[u32; 2]>,
+    size: [u32; 2],
+    checked: std::time::Instant,
+    clock_size: Vec<[u32; 2]>,
+}
+
+fn hud_position(target: Target, key: HudKey, size: [u32; 2], clock_size: [u32; 2]) -> [u32; 2] {
+    let b = target.bounds;
+    let dx = b.w.saturating_sub(size[0]);
+    let dy = b.h.saturating_sub(size[1]);
+    let inset = (target.dpi / 4).min(dx);
+    let bottom = dy.saturating_sub(target.dpi * 2 / 3);
+    let (x, y) = match key.1.placement {
+        Placement::BottomLeft => (inset, bottom),
+        Placement::BottomRight => (dx - inset, bottom),
+        Placement::TopRight => (dx - inset, inset.min(dy)),
+        Placement::UnderClock if clock_size[1] == 0 => (dx / 2, dy / 5),
+        Placement::UnderClock => {
+            let [cx, cy] = b.place(clock_size, key.0);
+            let x = (cx - b.x + clock_size[0] / 2).saturating_sub(size[0] / 2);
+            let below = cy - b.y + clock_size[1];
+            let y = if below <= dy {
+                below
+            } else {
+                (cy - b.y).saturating_sub(size[1])
+            };
+            (x.min(dx), y.min(dy))
+        }
+    };
+    [b.x + x, b.y + y]
+}
+
+impl Hud {
+    pub(super) fn text(&self) -> Option<&str> {
+        self.0
+            .as_ref()
+            .filter(|c| !c.tiles.is_empty())
+            .map(|c| c.text.as_str())
+    }
+    pub fn clear(&mut self) -> bool {
+        self.0.take().is_some()
+    }
+    pub fn update(
+        &mut self,
+        device: &wgpu::Device,
+        queue: &wgpu::Queue,
+        format: wgpu::TextureFormat,
+        canvas: Canvas<'_>,
+        key: HudKey,
+        clock: &Layer,
+    ) -> bool {
+        let (cfg, stats, reading) = key;
+        if !stats.visible()
+            || reading == Reading::default()
+            || canvas.visible(cfg.all_displays).next().is_none()
+        {
+            return self.clear();
+        }
+        let sizes = || {
+            clock.active.iter().flat_map(|a| {
+                a.tiles
+                    .iter()
+                    .map(|t| [t.texture.width(), t.texture.height()])
+            })
+        };
+        let now = std::time::Instant::now();
+        if let Some(c) = &mut self.0
+            && c.key == key
+            && c.size == canvas.size
+            && c.clock_size.iter().copied().eq(sizes())
+        {
+            if c.checked.elapsed().as_secs() < 2 {
+                return false;
+            }
+            c.checked = now;
+            if c.tiles
+                .iter()
+                .map(|t| t.target)
+                .eq(canvas.targets(cfg.all_displays))
+            {
+                return false;
+            }
+        }
+        let text = stats.text(reading);
+        if text.is_empty() {
+            return self.clear();
+        }
+        let c = self.0.get_or_insert_with(|| {
+            Box::new(HudCache {
+                key,
+                text: String::new(),
+                pipeline: Pipeline::new(device, format),
+                tiles: vec![],
+                positions: vec![],
+                size: canvas.size,
+                checked: now,
+                clock_size: vec![],
+            })
+        });
+        c.key = key;
+        c.text = text.clone();
+        c.checked = now;
+        c.size = canvas.size;
+        c.positions.clear();
+        c.clock_size.clear();
+        c.clock_size.extend(sizes());
+        for (i, target) in canvas.targets(cfg.all_displays).enumerate() {
+            let b = target.bounds;
+            let Some(image) = stats_bitmap(cfg, stats, text.clone(), [b.w, b.h], target.dpi) else {
+                continue;
+            };
+            let n = c.positions.len();
+            let pos = hud_position(
+                target,
+                key,
+                image.size,
+                c.clock_size.get(i).copied().unwrap_or_default(),
+            );
+            c.positions.push(pos);
+            if let Some(tile) = c.tiles.get_mut(n) {
+                if [tile.texture.width(), tile.texture.height()] != image.size {
+                    *tile = c.pipeline.tile(device, target, image.size);
+                }
+                tile.target = target;
+            } else {
+                c.tiles.push(c.pipeline.tile(device, target, image.size));
+            }
+            c.tiles[n].upload(queue, &image);
+        }
+        c.tiles.truncate(c.positions.len());
+        true
+    }
+    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+        if let Some(c) = &self.0 {
+            let mut positions = c.positions.iter().copied();
+            draw_tiles(encoder, view, &c.pipeline, &c.tiles, |_, _| {
+                positions.next().unwrap_or_default()
+            });
         }
     }
 }
@@ -972,6 +1174,79 @@ mod tests {
     }
 
     #[test]
+    fn stats_overlay_is_cached_clamped_and_released() {
+        let monitors = [display("main", 0, 1920, 1080)];
+        let canvas = Canvas {
+            size: [1920, 1080],
+            origin: [0, 0],
+            name: "main",
+            monitors: &monitors,
+        };
+        let cfg = ClockConfig {
+            enabled: true,
+            ..Default::default()
+        };
+        let sample = Reading {
+            cpu: Some(12),
+            gpu: Some(4),
+            ram: Some((114, 32)),
+            battery: Some(83),
+        };
+        with_test_device(|device, queue| {
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let mut layer = Layer::default();
+            let mut hud = Hud::default();
+            layer.update(device, queue, format, canvas, cfg);
+            for placement in [
+                Placement::UnderClock,
+                Placement::BottomLeft,
+                Placement::BottomRight,
+                Placement::TopRight,
+            ] {
+                let stats = Stats {
+                    enabled: true,
+                    battery: true,
+                    placement,
+                    ..Default::default()
+                };
+                let key = (cfg, stats, sample);
+                assert!(hud.update(device, queue, format, canvas, key, &layer));
+                assert!(!hud.update(device, queue, format, canvas, key, &layer));
+                let c = hud.0.as_ref().unwrap();
+                assert_eq!(c.tiles.len(), 1);
+                let [x, y] = c.positions[0];
+                assert!(
+                    x + c.tiles[0].texture.width() <= 1920
+                        && y + c.tiles[0].texture.height() <= 1080
+                );
+                if let Some(dir) = std::env::var_os("OURWALLPAPER_CLOCK_SHOTS") {
+                    let pixels = crate::engine::thumbnail::render_builtin_shader_frame_sized(
+                        device,
+                        queue,
+                        &crate::engine::shaders::BUILTIN_SHADERS[0],
+                        1920,
+                        1080,
+                        1.,
+                        [1., 1., 0., 1.],
+                        Some((&layer, Some(&hud))),
+                    )
+                    .unwrap();
+                    image::save_buffer(
+                        std::path::PathBuf::from(dir).join(format!("Hud{placement:?}.png")),
+                        &pixels,
+                        1920,
+                        1080,
+                        image::ColorType::Rgba8,
+                    )
+                    .unwrap();
+                }
+            }
+            assert!(hud.clear());
+            assert!(hud.0.is_none());
+        });
+    }
+
+    #[test]
     fn clock_gpu_composite_matches_wallpaper_outside_the_tile() {
         use crate::engine::thumbnail::render_builtin_shader_frame_sized;
         let monitors = [display("main", 0, 1920, 1080)];
@@ -985,7 +1260,7 @@ mod tests {
                     1080,
                     1.,
                     [1., 1., 0., 1.],
-                    layer,
+                    layer.map(|l| (l, None)),
                 )
                 .unwrap()
             };

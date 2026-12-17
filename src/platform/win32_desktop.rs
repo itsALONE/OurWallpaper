@@ -1232,6 +1232,11 @@ pub fn pump_win32_messages() {
     unsafe {
         let mut msg = MSG::default();
         while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
+            if msg.message == windows::Win32::UI::WindowsAndMessaging::WM_HOTKEY
+                && msg.hwnd.0.is_null() && crate::automation::receive(msg.wParam.0)
+            {
+                continue;
+            }
             let _ = TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

@@ -204,12 +204,17 @@ pub struct RenderSurface {
     content: SurfaceContent,
     last_scene_failure: Option<Instant>,
     clock: super::clock::Layer,
+    hud: super::clock::Hud,
+    presented: bool,
+    presented_hud: String,
+    fade: super::fade::Fade,
     shader_time: f64,
 }
 
 impl RenderSurface {
     fn update_clock(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-                    monitors: &[MonitorDesc], config: &AppConfig) {
+                    monitors: &[MonitorDesc], clock: super::clock::ClockConfig,
+                    stats: super::stats::Stats, reading: super::stats::Reading) {
         let canvas = super::clock::Canvas {
             size: [self.config.width, self.config.height],
             origin: [self.window.screen_x, self.window.screen_y],
@@ -217,7 +222,10 @@ impl RenderSurface {
             monitors,
         };
         // Remain dirty through transient swapchain timeouts, including on disable.
-        if self.clock.update(device, queue, self.config.format, canvas, config.clock)
+        let changed = self.clock.update(device, queue, self.config.format, canvas, clock);
+        let hud_changed = self.hud.update(device, queue, self.config.format, canvas,
+            (clock, stats, reading), &self.clock);
+        if (changed || hud_changed)
             && let SurfaceContent::Video(video) = &mut self.content
         {
             video.dirty = true;
@@ -225,7 +233,9 @@ impl RenderSurface {
     }
 
     fn release_clock(&mut self) -> bool {
-        let released = self.clock.clear();
+        self.presented = false;
+        self.presented_hud.clear();
+        let released = self.clock.clear() | self.hud.clear() | self.fade.clear();
         if released && let SurfaceContent::Video(video) = &mut self.content {
             video.dirty = true;
         }
@@ -242,6 +252,10 @@ pub struct Renderer {
     shader_pipeline_layout: wgpu::PipelineLayout,
     video_bgl: wgpu::BindGroupLayout,
     video_pipeline: wgpu::RenderPipeline,
+    fade_pipeline: Option<wgpu::RenderPipeline>,
+    sampler: super::stats::Sampler,
+    pub(crate) night: Option<bool>,
+    pub(crate) widgets_hidden: bool,
     video_sampler: wgpu::Sampler,
     /// Shared per-video-path GPU texture cache so multi-monitor setups showing the same video
     /// allocate ONE set of textures and perform ONE `queue.write_texture` upload per frame.
@@ -483,6 +497,10 @@ impl Renderer {
             shader_pipeline_layout,
             video_bgl,
             video_pipeline,
+            fade_pipeline: None,
+            sampler: Default::default(),
+            night: None,
+            widgets_hidden: false,
             video_sampler,
             shared_video_textures: HashMap::new(),
             video_tex_gen_counter: 0,
@@ -549,6 +567,10 @@ impl Renderer {
                 content,
                 last_scene_failure: None,
                 clock: Default::default(),
+                hud: Default::default(),
+                presented: false,
+                presented_hud: String::new(),
+                fade: Default::default(),
                 shader_time: 0.0,
             });
         }
@@ -581,6 +603,7 @@ impl Renderer {
     /// (`0% GPU`) while keeping every desktop HWND and last rendered frame cleanly visible so
     /// the static native Windows wallpaper NEVER flashes through.
     pub fn pause_visible_freeze(&mut self) {
+        self.sampler.stop();
         let mut released = false;
         for surf in &mut self.surfaces {
             released |= surf.release_clock();
@@ -632,6 +655,65 @@ impl Renderer {
     }
 
     /// Switch the wallpaper on a specific monitor (or all monitors when `monitor == None`).
+    pub fn hud_text(&self) -> Option<String> {
+        self.surfaces.iter().find(|s| s.presented && !s.presented_hud.is_empty())
+            .map(|s| s.presented_hud.clone())
+    }
+
+    pub fn transitioning(&self) -> bool {
+        self.surfaces.iter().any(|s| s.fade.running())
+    }
+
+    // Replay the exact last draw with existing GPU buffers before replacing the content.
+    // No history copies during steady playback, and no double exposure of desktop widgets.
+    fn snapshot(&mut self, idx: usize, duration: u64) {
+        let s = &mut self.surfaces[idx];
+        if duration == 0 {
+            s.fade.clear();
+            return;
+        }
+        // Another switch before the decoder delivered a first frame keeps the original snapshot.
+        if !s.presented { return; }
+        let pipe = self.fade_pipeline.get_or_insert_with(|| super::fade::pipeline(&self.device, s.config.format));
+        let old = super::fade::Snapshot::new(&self.device, pipe, s.config.format,
+            s.config.width, s.config.height, duration);
+        let view = old.view();
+        let mut enc = self.device.create_command_encoder(&Default::default());
+        match &s.content {
+            SurfaceContent::Scene3D(scene) => {
+                let Some(p) = &self.scene3d_pipelines else { return };
+                scene.draw_existing(p, &mut enc, &view);
+            }
+            SurfaceContent::Parallax3D(scene) => {
+                let Some(p) = &self.parallax_pipelines else { return };
+                scene.draw_existing(p, &mut enc, &view);
+            }
+            content => {
+                let (pipeline, bind) = match content {
+                    SurfaceContent::Shader(sh) => (sh.pipeline.as_ref(), Some(&sh.bind_group)),
+                    SurfaceContent::Video(v) if v.has_frame => (Some(&self.video_pipeline), v.bind_group.as_ref()),
+                    _ => return,
+                };
+                let (Some(pipeline), Some(bind)) = (pipeline, bind) else { return };
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: Some("Capture outgoing wallpaper"),
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &view, resolve_target: None, depth_slice: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                    })], ..Default::default()
+                });
+                pass.set_pipeline(pipeline);
+                pass.set_bind_group(0, bind, &[]);
+                pass.draw(0..3, 0..1);
+            }
+        }
+        if let Some(fading) = s.fade.current() {
+            fading.draw(pipe, &mut enc, &view);
+        }
+        self.queue.submit(Some(enc.finish()));
+        s.fade.replace(old);
+    }
+
     pub fn apply_wallpaper(
         &mut self,
         monitor: Option<&str>,
@@ -691,6 +773,10 @@ impl Renderer {
             if is_web {
                 self.surfaces[idx].release_clock();
             }
+            if !was_web && !is_web && self.surfaces[idx].wallpaper_id != resolved.id {
+                self.snapshot(idx, config.transition.millis());
+            }
+            self.surfaces[idx].presented = false;
             self.surfaces[idx].content = content;
             self.surfaces[idx].last_scene_failure = None;
             self.surfaces[idx].wallpaper_id = resolved.id.clone();
@@ -1015,6 +1101,7 @@ impl Renderer {
     /// Release heavy video textures and compiled shader pipelines when entering paused state,
     /// draining the GPU queue so VRAM is genuinely freed while fullscreen apps/games run.
     pub fn release_vram_for_pause(&mut self) {
+        self.sampler.stop();
         if self.vram_released {
             return;
         }
@@ -1159,6 +1246,13 @@ impl Renderer {
         if self.framing_preview.as_ref().is_some_and(|(_, _, sent)| sent.elapsed().as_secs() >= 30) {
             self.framing_preview = None;
         }
+        let visible = !self.widgets_hidden && config.stats.visible() && self.surfaces.iter().any(|s| {
+            !matches!(s.content, SurfaceContent::Web3D(_)) && !matches!(&s.content, SurfaceContent::Video(v) if !v.has_frame) && s.last_scene_failure.is_none()
+                && if s.monitor_name == "SpanAll" { paused_monitors.is_empty() }
+                else { !paused_monitors.contains(&s.monitor_name) && (config.clock.all_displays ||
+                    self.monitors.iter().any(|m| m.is_primary && m.device_name == s.monitor_name)) }
+        });
+        let reading = self.sampler.update(config.stats, visible, now);
         let mut drew_shader = false;
         let mut drew_video = false;
 
@@ -1169,6 +1263,23 @@ impl Renderer {
                 paused_monitors.contains(&surf.monitor_name)
             };
             let mut tuning = config.effective_tuning_for(&surf.wallpaper_id);
+            let mut clock = config.clock;
+            let mut stats = config.stats;
+            if self.widgets_hidden {
+                clock.enabled = false;
+                stats.enabled = false;
+            }
+            if let Some(night) = self.night.filter(|_| config.schedule.applies(&surf.monitor_name)) {
+                if night { tuning.brightness *= 1.0 - config.schedule.dim_percent as f32 / 100.0; }
+                let period = config.schedule.period(night);
+                if period.override_color { clock.color = period.color; }
+            }
+            let finished = if is_mon_paused || config.transition.millis() == 0 {
+                surf.fade.clear()
+            } else { surf.fade.expire(now) };
+            if finished && let SurfaceContent::Video(v) = &mut surf.content {
+                v.dirty = true;
+            }
             if let Some((id, framing, _)) = &self.framing_preview
                 && id == &surf.wallpaper_id
             {
@@ -1235,7 +1346,7 @@ impl Renderer {
                 continue;
             }
             surf.last_scene_failure = None;
-            surf.update_clock(&self.device, &self.queue, &self.monitors, config);
+            surf.update_clock(&self.device, &self.queue, &self.monitors, clock, stats, reading);
             // Skip redundant video GPU blits/presents when neither a new decoded frame nor a
             // visual tuning/size change occurred since the last presented frame (cuts 30 FPS video
             // GPU usage by ~50% at 60 FPS cap).
@@ -1255,7 +1366,7 @@ impl Renderer {
                 SurfaceContent::Video(vs) => {
                     vs.has_frame
                         && vs.bind_group.is_some()
-                        && (vs.dirty || vs.last_tuning_bits != cur_tuning_bits)
+                        && (vs.dirty || surf.fade.current().is_some() || vs.last_tuning_bits != cur_tuning_bits)
                 }
                 SurfaceContent::Shader(ss) => ss.pipeline.is_some(),
                 SurfaceContent::Scene3D(s3d) => s3d.has_meshes(),
@@ -1278,8 +1389,9 @@ impl Renderer {
                     let (cw, ch) = surf.window.current_client_size();
                     surf.config.width = cw.clamp(1, max_tex_dim);
                     surf.config.height = ch.clamp(1, max_tex_dim);
+                    surf.fade.clear();
                     surf.surface.configure(&self.device, &surf.config);
-                    surf.update_clock(&self.device, &self.queue, &self.monitors, config);
+                    surf.update_clock(&self.device, &self.queue, &self.monitors, clock, stats, reading);
                     // Immediately re-acquire and draw on the same frame so DXGI reconfiguration
                     // never drops a visible frame or exposes background pixels.
                     match surf.surface.get_current_texture() {
@@ -1495,9 +1607,19 @@ impl Renderer {
                 SurfaceContent::Web3D(_) => {}
             }
 
+            if let Some(pipeline) = &self.fade_pipeline {
+                surf.fade.composite(&self.queue, pipeline, &mut encoder, &view, Instant::now());
+            }
             surf.clock.draw(&mut encoder, &view);
+            surf.hud.draw(&mut encoder, &view);
+            surf.presented = true;
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
+            let text = surf.hud.text().unwrap_or_default();
+            if surf.presented_hud != text {
+                surf.presented_hud.clear();
+                surf.presented_hud.push_str(text);
+            }
         }
 
         if drew_shader {
@@ -2043,6 +2165,12 @@ mod tests {
             let mut config = AppConfig { monitor_layout, ..Default::default() };
             config.clock.enabled = true;
             config.clock.seconds = true;
+            config.stats.enabled = true;
+            config.transition = crate::automation::Transition::Fast;
+            config.custom_wallpapers.push(serde_json::from_value(serde_json::json!({
+                "name":"Studio", "id":"studio", "kind":"image",
+                "path":std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("assets/icon_1024.png")
+            }))?);
             let mut renderer = Renderer::new(&host, &config)?;
             let visible = HashSet::new();
             let count = |r: &Renderer| r.surfaces.iter()
@@ -2063,7 +2191,41 @@ mod tests {
                 renderer.render_frame(&config, &visible)?;
                 assert_eq!(count(&renderer), displays);
             }
+            // Exercise the real schedule path rather than a manual switch.
+            config.schedule.enabled = true;
+            config.schedule.night.wallpaper = "studio".into();
+            let mut scheduled = crate::daemon::ScheduledDisplays::default();
+            if monitor_layout == MonitorLayout::PerMonitor && displays > 1 {
+                let covered = HashSet::from([renderer.surfaces[0].monitor_name.clone()]);
+                renderer.release_occluded_monitor_vram(&covered);
+                assert_eq!(scheduled.apply(&mut renderer, &mut config, &covered, true, true), Ok(true));
+                assert_ne!(renderer.surfaces[0].wallpaper_id, "studio");
+                assert!(renderer.surfaces[0].fade.current().is_none());
+                assert_eq!(renderer.surfaces[1].wallpaper_id, "studio");
+                assert!(renderer.surfaces[1].fade.current().is_some());
+                renderer.render_frame(&config, &covered)?;
+                assert_eq!(scheduled.apply(&mut renderer, &mut config, &visible, true, false), Ok(true));
+                renderer.render_frame(&config, &visible)?;
+                assert!(renderer.surfaces.iter().all(|s| s.wallpaper_id == "studio"));
+                assert_eq!(scheduled.apply(&mut renderer, &mut config, &visible, false, true), Ok(true));
+                renderer.render_frame(&config, &visible)?;
+            }
+            assert_eq!(scheduled.apply(&mut renderer, &mut config, &visible, true, true), Ok(true));
+            assert!(renderer.surfaces.iter().all(|s| s.fade.current().is_some()));
+            renderer.render_frame(&config, &visible)?;
+            assert!(renderer.transitioning());
+            let begin = Instant::now();
+            while renderer.transitioning() && begin.elapsed().as_secs() < 2 {
+                pump_win32_messages();
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                renderer.render_frame(&config, &visible)?;
+            }
+            assert!(renderer.surfaces.iter().all(|s| s.fade.current().is_none()));
+            assert_eq!(scheduled.apply(&mut renderer, &mut config, &visible, false, true), Ok(true));
+            renderer.render_frame(&config, &visible)?;
+            assert!(renderer.transitioning());
             renderer.pause_visible_freeze();
+            assert!(renderer.surfaces.iter().all(|s| s.fade.current().is_none()));
             assert!(empty(&renderer));
             renderer.resume_from_visible_freeze();
             for _ in 0..3 {

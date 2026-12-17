@@ -1,4 +1,6 @@
 pub mod clock;
+mod fade;
+pub mod stats;
 pub mod discover;
 pub mod hover_preview;
 pub(crate) mod egress;

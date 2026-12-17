@@ -595,6 +595,14 @@ impl CustomWallpaper {
 pub struct AppConfig {
     #[serde(default)]
     pub clock: crate::engine::clock::ClockConfig,
+    #[serde(default)]
+    pub transition: crate::automation::Transition,
+    #[serde(default)]
+    pub schedule: crate::automation::Schedule,
+    #[serde(default)]
+    pub stats: crate::engine::stats::Stats,
+    #[serde(default)]
+    pub shortcuts: crate::automation::Shortcuts,
     /// Internal schema version used for one-time safe defaults migration (e.g. legacy 30 -> 60 FPS).
     pub config_version: u32,
     pub active_wallpaper: String,
@@ -655,6 +663,10 @@ impl Default for AppConfig {
     fn default() -> Self {
         Self {
             clock: Default::default(),
+            transition: Default::default(),
+            schedule: Default::default(),
+            stats: Default::default(),
+            shortcuts: Default::default(),
             config_version: CURRENT_CONFIG_VERSION,
             active_wallpaper: DEFAULT_WALLPAPER_ID.to_string(),
             monitor_layout: MonitorLayout::PerMonitor,
@@ -781,6 +793,13 @@ impl AppConfig {
     /// Clamp numeric tuning knobs to safe bounds and migrate legacy v0/v1 configs cleanly.
     pub fn sanitize_and_migrate(&mut self) -> bool {
         let mut migrated = self.clock.sanitize();
+        let old = (self.stats, self.schedule.dim_percent, self.schedule.day.start, self.schedule.night.start);
+        self.stats.scale = self.stats.scale.clamp(50, 200);
+        self.stats.opacity = self.stats.opacity.clamp(10, 100);
+        self.schedule.dim_percent = self.schedule.dim_percent.min(50);
+        self.schedule.day.start = self.schedule.day.start.min(1439);
+        self.schedule.night.start = self.schedule.night.start.min(1439);
+        migrated |= old != (self.stats, self.schedule.dim_percent, self.schedule.day.start, self.schedule.night.start);
         if self.config_version < CURRENT_CONFIG_VERSION {
             // Migrate legacy v0/v1 configs that still held the old 30 FPS default up to 60 FPS.
             if self.fps_cap == 30 {

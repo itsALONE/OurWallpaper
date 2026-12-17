@@ -1,6 +1,7 @@
 mod ambient;
 mod chrome;
 mod clock_card;
+mod controls;
 mod crop;
 
 use crate::config::{
@@ -138,6 +139,8 @@ enum ActiveView {
 enum SettingsSection {
     General,
     Performance,
+    Schedule,
+    Hotkeys,
     PauseRules,
     DownloadsStorage,
 }
@@ -304,7 +307,7 @@ pub fn run_ui_smoke_test() -> Result<()> {
 /// asserting zero pane overlap and zero horizontal widget clipping/overflow on every view.
 pub fn run_ui_stress_test() -> Result<()> {
     println!("============================================================");
-    println!("  OurWallpaper Multi-Size 4-Tab UI Geometry Stress Test");
+    println!("  OurWallpaper Multi-Size 5-Tab UI Geometry Stress Test");
     println!("============================================================");
     run_control_panel_inner(UiTestMode::Stress)
 }
@@ -677,6 +680,7 @@ enum UiIpcCmd {
     TogglePause {
         seq: u64,
     },
+    ToggleWidgets { seq: u64 },
     NextWallpaper {
         seq: u64,
     },
@@ -1034,8 +1038,9 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             _ => {}
                         }
                     }
-                    UiIpcCmd::TogglePause { seq } => {
-                        match send_or_autostart_daemon(IpcRequest::TogglePause) {
+                    UiIpcCmd::TogglePause { seq } | UiIpcCmd::ToggleWidgets { seq } => {
+                        let widgets = matches!(cmd, UiIpcCmd::ToggleWidgets { .. });
+                        match send_or_autostart_daemon(if widgets { IpcRequest::ToggleWidgets } else { IpcRequest::TogglePause }) {
                             Ok(IpcResponse::Ok) => {
                                 if let Ok(IpcResponse::Status { telemetry }) =
                                     send_request(IpcRequest::GetStatus)
@@ -1043,7 +1048,9 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                                     let paused_now = telemetry.state == EngineRunState::Paused;
                                     emit(UiIpcEvent::Toast {
                                         kind: ToastKind::Info,
-                                        message: if paused_now {
+                                        message: if widgets {
+                                            if telemetry.widgets_hidden { "Widgets hidden" } else { "Widgets visible" }.into()
+                                        } else if paused_now {
                                             "Wallpaper engine paused".to_string()
                                         } else {
                                             "Wallpaper engine resumed".to_string()
@@ -1513,6 +1520,7 @@ struct ControlPanelApp {
     cached_free_disk_bytes: Option<(std::path::PathBuf, Instant, Option<u64>)>,
     clock_preview: Option<clock_card::Preview>,
     clock_hex: clock_card::HexDraft,
+    stats_tab: bool,
     settings_jump_target: Option<SettingsSection>,
     /// Kept separate from the one-shot scroll request.
     settings_jump_highlight: SettingsSection,
@@ -1706,6 +1714,7 @@ impl ControlPanelApp {
             cached_free_disk_bytes: None,
             clock_preview: None,
             clock_hex: Default::default(),
+            stats_tab: false,
             settings_jump_target: None,
             settings_jump_highlight: SettingsSection::General,
             settings_bento_inner_h: 0.0,
@@ -3747,7 +3756,7 @@ impl ControlPanelApp {
             ui,
             compact,
             "nav_clock",
-            "Clock",
+            "Widgets",
             NavIconKind::Clock,
             self.view == ActiveView::Clock,
         ) {
@@ -3803,7 +3812,7 @@ impl ControlPanelApp {
                     .font(font_semibold(9.8))
                     .color(TEXT_MUTED),
             );
-            if self.local_config.playlist_interval_mins > 0 {
+            if self.local_config.playlist_interval_mins > 0 && !self.local_config.schedule.enabled {
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     Frame::new()
                         .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 24))
@@ -8637,7 +8646,9 @@ impl ControlPanelApp {
                 (SettingsSection::General, "General"),
                 (SettingsSection::Performance, "Performance"),
                 (SettingsSection::PauseRules, "Pause Rules"),
-                (SettingsSection::DownloadsStorage, if ui.available_width() < 440.0 { "Storage" } else { "Downloads & Storage" }),
+                (SettingsSection::Schedule, "Schedule"),
+                (SettingsSection::Hotkeys, "Hotkeys"),
+                (SettingsSection::DownloadsStorage, if ui.available_width() < 630.0 { "Storage" } else { "Downloads & Storage" }),
             ] {
                 // Highlight persists on the last-clicked section (the one-shot scroll target
                 // below is consumed every frame, so it can't drive the highlight itself).
@@ -8763,6 +8774,8 @@ impl ControlPanelApp {
                 );
                 ui.add_space(10.0);
 
+                dirty |= self.transition_control(ui);
+                ui.add_space(5.);
                 ui.horizontal_wrapped(|ui| {
                     ui.label(RichText::new("Preset:").color(TEXT_MUTED).size(12.0));
                     for (cap, lbl) in [
@@ -9051,6 +9064,9 @@ impl ControlPanelApp {
 
         ui.add_space(12.0);
 
+        self.automation_cards(ui, pending_jump);
+        ui.add_space(12.0);
+
         // Card 3: Auto-Cycle Playlist (rotates Favorites or My Wallpapers while respecting Auto-Pause)
         let playlist_frame = Frame::new()
             .fill(BG_CARD)
@@ -9065,7 +9081,7 @@ impl ControlPanelApp {
                             .font(font_semibold(15.0))
                             .color(TEXT_PRIMARY),
                     );
-                    if self.local_config.playlist_interval_mins > 0 {
+                    if self.local_config.playlist_interval_mins > 0 && !self.local_config.schedule.enabled {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                             Frame::new()
                                 .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 24))
@@ -9091,7 +9107,11 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Automatically rotates your wallpaper on schedule and pauses cleanly during fullscreen games or battery mode.",
+                        if self.local_config.schedule.enabled {
+                            "On hold for Day / Night. Turn off the schedule to resume this playlist."
+                        } else {
+                            "Automatically rotates your wallpaper and waits while the engine is paused."
+                        },
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -9207,7 +9227,11 @@ impl ControlPanelApp {
                 );
                 ui.add_space(6.0);
                 let active_dir = self.local_config.resolved_wallpapers_dir();
-                let active_dir_str = active_dir.display().to_string();
+                let active_dir_str = if self.test_mode == UiTestMode::Stress {
+                    r"C:\Wallpapers\Studio".to_owned()
+                } else {
+                    active_dir.display().to_string()
+                };
                 ui.add(
                     egui::Label::new(
                         RichText::new(&active_dir_str)
@@ -9551,6 +9575,7 @@ impl ControlPanelApp {
             ApplyWallpaper(String),
             SwitchView(ActiveView),
             TogglePause,
+            ToggleWidgets,
             NextWallpaper,
             Toggle4kOnly,
             OpenWallpapersFolder,
@@ -9610,7 +9635,7 @@ impl ControlPanelApp {
             ("Go to Library", "Browse installed wallpapers & Favorites (Ctrl+1)", ActiveView::Library, "library home collection"),
             ("Go to Discover", "Browse 4K live wallpapers online (Ctrl+2)", ActiveView::Discover, "discover browse 4k online"),
             ("Go to Add Wallpaper", "Import from URL, local file, or Steam (Ctrl+3)", ActiveView::AddWallpaper, "add import youtube steam url"),
-            ("Go to Clock", "Style, placement and text color (Ctrl+4)", ActiveView::Clock, "clock time date mond minimal digital overlay"),
+            ("Go to Widgets · Clock & System Monitor", "Style, placement and text color (Ctrl+4)", ActiveView::Clock, "clock time date mond minimal digital overlay cpu gpu ram stats"),
             ("Go to Settings", "FPS cap, auto-pause, playlist & startup (Ctrl+5)", ActiveView::Settings, "settings preferences fps playlist"),
         ] {
             all_entries.push(PaletteEntry {
@@ -9639,6 +9664,15 @@ impl ControlPanelApp {
             accent: if is_paused { ACCENT_EMERALD } else { STUDIO_AMBER },
             keywords: "pause resume stop play engine gpu space".to_string(),
             exec: PaletteExec::TogglePause,
+        });
+        all_entries.push(PaletteEntry {
+            title: "Toggle Widgets".into(),
+            subtitle: "Show or hide the clock and system monitor".into(),
+            category: "ACTION",
+            icon: StudioIcon::Play,
+            accent: ACCENT_CYAN,
+            keywords: "toggle widgets overlay show hide".into(),
+            exec: PaletteExec::ToggleWidgets,
         });
         all_entries.push(PaletteEntry {
             title: "Next Wallpaper".to_string(),
@@ -9977,6 +10011,10 @@ impl ControlPanelApp {
                 PaletteExec::ApplyWallpaper(id) => self.apply_wallpaper_async(&id),
                 PaletteExec::SwitchView(v) => self.view = v,
                 PaletteExec::TogglePause => self.toggle_pause_async(),
+                PaletteExec::ToggleWidgets => {
+                    self.mutation_seq = self.mutation_seq.wrapping_add(1);
+                    let _ = self.ipc_tx.send(UiIpcCmd::ToggleWidgets { seq: self.mutation_seq });
+                }
                 PaletteExec::NextWallpaper => self.next_wallpaper_async(),
                 PaletteExec::Toggle4kOnly => {
                     let next_res = if self.discover_quality.resolution.is_4k() {

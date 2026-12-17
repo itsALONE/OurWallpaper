@@ -426,6 +426,10 @@ pub(crate) fn merge_ui_settings(config: &mut AppConfig, new_cfg: AppConfig) {
     config.playlist_interval_mins = new_cfg.playlist_interval_mins;
     config.playlist_source = new_cfg.playlist_source;
     config.clock = new_cfg.clock;
+    config.stats = new_cfg.stats;
+    config.schedule = new_cfg.schedule;
+    config.transition = new_cfg.transition;
+    config.shortcuts = new_cfg.shortcuts;
     config.auto_update = new_cfg.auto_update;
     config.sync_static_wallpaper = new_cfg.sync_static_wallpaper;
     config.pause_apps = new_cfg.pause_apps;
@@ -471,6 +475,79 @@ fn valid_target<'a>(
     requested.is_none_or(|name| !span && connected.any(|id| id == name))
 }
 
+/// An All Displays change is a per-surface operation. An occluded monitor
+/// keeps its resources asleep and catches up only when it becomes visible.
+#[derive(Default)]
+pub(crate) struct ScheduledDisplays {
+    pending: HashSet<String>,
+}
+
+impl ScheduledDisplays {
+    pub(crate) fn apply(
+        &mut self,
+        renderer: &mut Renderer,
+        config: &mut AppConfig,
+        hidden: &HashSet<String>,
+        night: bool,
+        boundary: bool,
+    ) -> Result<bool, &'static str> {
+        let schedule = &config.schedule;
+        let id = &schedule.period(night).wallpaper;
+        let mut visible = Vec::new();
+        let mut connected = false;
+        if boundary { self.pending.clear(); }
+        for s in &renderer.surfaces {
+            let name = &s.monitor_name;
+            if !schedule.applies(name) { continue; }
+            connected = true;
+            let covered = if name == "SpanAll" { !hidden.is_empty() } else { hidden.contains(name) };
+            if covered {
+                if boundary && s.wallpaper_id != *id {
+                    self.pending.insert(name.clone());
+                }
+                continue;
+            }
+            let catch_up = self.pending.remove(name) && config.wallpaper_for_monitor(name) == id;
+            visible.push((name.clone(), (boundary || catch_up) && s.wallpaper_id != *id));
+        }
+        if !connected { return Err("Day / Night · Waiting for display"); }
+        if visible.is_empty() { return Err("Day / Night · Target paused"); }
+
+        let available = find_builtin(id).is_some() || config.custom_wallpapers.iter().any(|item| {
+            let path = std::path::Path::new(&item.path);
+            item.id == *id && path.is_file() && crate::engine::local_files::ordinary(path)
+        });
+        if !available { return Err("Day / Night · Wallpaper unavailable"); }
+        let mut changed = false;
+        for (name, needs_switch) in visible {
+            if !needs_switch { continue; }
+            renderer.apply_wallpaper(Some(&name), id, config).map_err(|err| {
+                log::warn!("Scheduled wallpaper unavailable on {name}: {err}");
+                "Day / Night · Wallpaper unavailable"
+            })?;
+            changed = true;
+        }
+        // This choice is derived from the saved schedule. Startup re-evaluates
+        // local time, so it need not rewrite the user's config at a boundary.
+        if boundary {
+            if let Some(name) = &schedule.monitor {
+                config.per_monitor_wallpapers.insert(name.clone(), id.clone());
+            } else {
+                config.active_wallpaper.clone_from(id);
+                config.per_monitor_wallpapers.clear();
+            }
+        }
+        Ok(changed)
+    }
+}
+
+fn phase_status(schedule: &crate::automation::Schedule, night: bool) -> String {
+    let next = schedule.period(!night).start;
+    let phase = if night { "Night" } else { "Day" };
+    format!("Day / Night · {phase} active · Next {:02}:{:02}", next/60, next%60)
+}
+
+
 pub fn run_daemon() -> Result<()> {
     let mut config = AppConfig::load();
     if config.sync_wallpapers_folder() {
@@ -514,6 +591,15 @@ pub fn run_daemon() -> Result<()> {
     let mut ui_child: Option<Child> = None;
     let mut pause_sm = PauseStateMachine::new();
     let mut playlist_cycler = PlaylistCycler::new();
+    let mut shortcuts = crate::automation::Registrations::default();
+    shortcuts.install(config.shortcuts);
+    let mut widgets_hidden = false;
+    let mut timer = crate::automation::ScheduleTimer::default();
+    let mut night = None;
+    let mut schedule_status = String::from("Day / Night · Off");
+    let mut scheduled = ScheduledDisplays::default();
+    let mut tray_state: Option<(bool, String)> = None;
+    let mut check_on_resume = true;
     let mut last_auto_pause_all = false;
     let mut last_auto_reason = String::new();
     let mut last_paused_monitors: HashSet<String> = HashSet::new();
@@ -610,6 +696,7 @@ pub fn run_daemon() -> Result<()> {
             ) {
                 t.set_paused_label(effective_paused);
                 t.set_status_tooltip(&active_wallpaper_display_name(&config), effective_paused, &pause_reason);
+                tray_state = None;
                 tray = Some(t);
             }
         }
@@ -651,10 +738,11 @@ pub fn run_daemon() -> Result<()> {
         }
 
         // 3. Handle System Tray actions.
-        let tray_actions = tray
+        let mut tray_actions = tray
             .as_ref()
             .map(|t| t.poll_actions())
             .unwrap_or_default();
+        shortcuts.drain(&mut tray_actions);
         for action in tray_actions {
             match action {
                 TrayAction::OpenUi => {
@@ -663,6 +751,7 @@ pub fn run_daemon() -> Result<()> {
                         last_error = Some(err.to_string());
                     }
                 }
+                TrayAction::ToggleWidgets => widgets_hidden = !widgets_hidden,
                 TrayAction::TogglePause => {
                     let now_paused = pause_sm.toggle(last_auto_pause_all, &last_auto_reason);
                     let (_, _, next_reason) = pause_sm.evaluate(
@@ -828,8 +917,8 @@ pub fn run_daemon() -> Result<()> {
                         IpcResponse::Error { message: msg }
                     }
                 },
-                IpcRequest::GetStatus => {
-                    if removals.is_empty() && last_folder_sync.elapsed() >= Duration::from_secs(4) {
+                request @ (IpcRequest::GetStatus | IpcRequest::GetHudStatus) => {
+                    if matches!(request, IpcRequest::GetStatus) && removals.is_empty() && last_folder_sync.elapsed() >= Duration::from_secs(4) {
                         last_folder_sync = Instant::now();
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
@@ -892,6 +981,10 @@ pub fn run_daemon() -> Result<()> {
                     };
                     paused_mons_list.sort();
                     let telemetry = DaemonTelemetry {
+                        shortcut_issues: shortcuts.issues,
+                        widgets_hidden,
+                        schedule_status: schedule_status.clone(),
+                        hud_text: renderer.hud_text(),
                         ram_mb: current_process_ram_mb(),
                         fps: if reported_paused { 0.0 } else { smoothed_fps },
                         state: if reported_paused {
@@ -1069,6 +1162,10 @@ pub fn run_daemon() -> Result<()> {
                         IpcResponse::Ok
                     }
                 }
+                IpcRequest::ToggleWidgets => {
+                    widgets_hidden = !widgets_hidden;
+                    IpcResponse::Ok
+                }
                 IpcRequest::CyclePlaylistNow => {
                     if let Some(next_id) = pick_next_valid_playlist_wallpaper(&config) {
                         let prev_active = config.active_wallpaper.clone();
@@ -1213,6 +1310,18 @@ pub fn run_daemon() -> Result<()> {
                     let prev_per_mon = config.per_monitor_wallpapers.clone();
 
                     let prev_sync_static = config.sync_static_wallpaper;
+                    if new_cfg.shortcuts != config.shortcuts {
+                        shortcuts.install(new_cfg.shortcuts);
+                    }
+                    if new_cfg.clock.enabled != config.clock.enabled || new_cfg.stats.enabled != config.stats.enabled {
+                        widgets_hidden = false;
+                    }
+                    if new_cfg.schedule != config.schedule || layout_changed {
+                        timer.invalidate();
+                        scheduled.pending.clear();
+                        night = None;
+                        playlist_cycler.reset(Instant::now());
+                    }
                     merge_ui_settings(&mut config, new_cfg);
                     if !prev_sync_static && config.sync_static_wallpaper {
                         trigger_static_sync_async(config.clone(), config.active_wallpaper.clone());
@@ -1861,6 +1970,7 @@ pub fn run_daemon() -> Result<()> {
         // Log per-monitor Auto-Pause transitions & pause/unload decoders whose surfaces are all occluded.
         if !effective_paused {
             if active_paused_mons != &last_paused_monitors {
+                check_on_resume = true;
                 if active_paused_mons.is_empty() {
                     log::info!("Per-monitor Auto-Pause disengaged (all monitors visible)");
                 } else {
@@ -1893,6 +2003,61 @@ pub fn run_daemon() -> Result<()> {
             last_paused_monitors.clear();
         }
 
+        if config.schedule.enabled && config.schedule.day.start != config.schedule.night.start {
+            let force = power_changed || shell_changed || check_on_resume;
+            if effective_paused {
+                if schedule_status != "Day / Night · Engine paused" {
+                    schedule_status = "Day / Night · Engine paused".into();
+                }
+            } else {
+                let boundary = timer.check(&config.schedule, force);
+                let catch_up = force && !scheduled.pending.is_empty();
+                if let Some(is_night) = boundary.or(night.filter(|_| catch_up)) {
+                    let result = scheduled.apply(&mut renderer, &mut config, active_paused_mons,
+                        is_night, boundary.is_some());
+                    match result {
+                        Err(status) => {
+                            schedule_status = status.into();
+                            night = None;
+                            timer.retry();
+                        }
+                        Ok(changed) => {
+                            night = Some(is_night);
+                            schedule_status = phase_status(&config.schedule, is_night);
+                            if changed {
+                                sync_video_decoders(&renderer, &mut video_slots, &config, false);
+                                if config.schedule.monitor.is_none() && config.sync_static_wallpaper && boundary.is_some() {
+                                    trigger_static_sync_async(config.clone(), config.active_wallpaper.clone());
+                                }
+                            }
+                            if let Some(t) = &mut tray {
+                                t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
+                                t.set_status_tooltip(&active_wallpaper_display_name(&config), false, "");
+                            }
+                        }
+                    }
+                } else if force && let Some(current) = night {
+                    schedule_status = phase_status(&config.schedule, current);
+                }
+            }
+        } else {
+            let status = if config.schedule.enabled {
+                "Day / Night · Set distinct times"
+            } else {
+                "Day / Night · Off"
+            };
+            if schedule_status != status { schedule_status = status.into(); }
+            night = None;
+        }
+        check_on_resume = effective_paused;
+        if tray_state.as_ref().is_none_or(|(hidden, label)| *hidden != widgets_hidden || label != &schedule_status)
+            && let Some(t) = &tray {
+            t.set_widgets(widgets_hidden, &schedule_status);
+            tray_state = Some((widgets_hidden, schedule_status.clone()));
+        }
+
+        renderer.widgets_hidden = widgets_hidden;
+        renderer.night = night;
         // 6. True 0% GPU / 0% CPU / 0 MB/s Disk idle sleep when globally paused.
         if effective_paused {
             // An IPC change can build fresh resources without a pause-state transition.
@@ -1910,7 +2075,7 @@ pub fn run_daemon() -> Result<()> {
         }
 
         // 6B. Auto-Cycle Playlist rotation (strictly skipped while paused or any monitor occluded).
-        if active_paused_mons.is_empty()
+        if !config.schedule.enabled && active_paused_mons.is_empty()
             && let Some(due_id) =
                 playlist_cycler.next_due_at(&config, effective_paused, Instant::now())
             && let Some(valid_next) = pick_valid_playlist_candidate(&config, &due_id)
@@ -2049,7 +2214,7 @@ pub fn run_daemon() -> Result<()> {
             fps_window_start = Instant::now();
         }
 
-        let effective_fps_cap = sanitize_fps_cap(config.fps_cap);
+        let effective_fps_cap = if renderer.transitioning() { 60 } else { sanitize_fps_cap(config.fps_cap) };
         if effective_fps_cap > 0 {
             let target = Duration::from_secs_f64(1.0 / effective_fps_cap as f64);
             while !shutdown_requested() {
@@ -2093,6 +2258,12 @@ pub fn run_daemon() -> Result<()> {
 /// Returns `None` cleanly when the library has `0` or `1` total wallpaper (avoiding redundant
 /// surface rebuilds) and skips over missing/corrupt custom files automatically.
 fn pick_next_cycle_wallpaper(config: &AppConfig, builtins: &[&str]) -> Option<String> {
+    if !config.favorites.is_empty()
+        && let Some(next) = pick_next_valid_playlist_wallpaper(config)
+        && next != config.active_wallpaper
+    {
+        return Some(next);
+    }
     let ids = config.all_wallpaper_ids(builtins);
     if ids.len() <= 1 {
         return None;
@@ -2242,6 +2413,14 @@ fn sync_video_decoders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn next_schedule_switch_reports_the_opposite_local_boundary() {
+        let mut s = crate::automation::Schedule::default();
+        assert_eq!(phase_status(&s, true), "Day / Night · Night active · Next 06:00");
+        s.night.start = 7;
+        assert_eq!(phase_status(&s, false), "Day / Night · Day active · Next 00:07");
+    }
 
     #[test]
     fn unplugged_targets_do_not_become_global_changes() {

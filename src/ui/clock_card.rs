@@ -3,12 +3,13 @@ use crate::engine::clock::{ClockConfig, Position, Stamp, Style, rasterize};
 
 pub(super) struct Preview {
     cfg: ClockConfig,
+    stats: Option<crate::engine::stats::Stats>,
     stamp: Stamp,
     texture: TextureHandle,
     dpi: u32,
 }
 
-fn caption(ui: &mut egui::Ui, title: &str) {
+pub(super) fn caption(ui: &mut egui::Ui, title: &str) {
     ui.label(
         RichText::new(title)
             .font(font_semibold(12.))
@@ -16,7 +17,7 @@ fn caption(ui: &mut egui::Ui, title: &str) {
     );
 }
 
-fn choice<T: Copy + PartialEq>(
+pub(super) fn choice<T: Copy + PartialEq>(
     ui: &mut egui::Ui,
     title: &str,
     value: &mut T,
@@ -249,6 +250,7 @@ impl ControlPanelApp {
             return;
         }
         let current = self.local_config.clock;
+        let stats = self.stats_tab.then_some(self.local_config.stats);
         // Keep preview glyphs sharp on large / high-DPI panels.
         let dpi = (height * ui.ctx().pixels_per_point() * 144. / 330.)
             .ceil()
@@ -272,12 +274,22 @@ impl ControlPanelApp {
             .as_ref()
             .filter(|_| paused)
             .map_or_else(|| Stamp::now(cfg.seconds), |p| p.stamp);
-        if self
-            .clock_preview
-            .as_ref()
-            .is_none_or(|p| p.cfg != cfg || p.stamp != stamp || p.dpi != dpi)
-            && let Some(image) = rasterize(cfg, stamp, [4096, 1080], dpi)
-        {
+        if self.clock_preview.as_ref().is_none_or(|p| {
+            p.cfg != cfg
+                || p.stats != stats
+                || (stats.is_none() && p.stamp != stamp)
+                || p.dpi != dpi
+        }) && let Some(image) = (if let Some(s) = stats {
+            let text = s.text(crate::engine::stats::Reading {
+                cpu: Some(12),
+                gpu: Some(4),
+                ram: Some((114, 32)),
+                battery: Some(86),
+            });
+            crate::engine::clock::stats_bitmap(cfg, s, text, [4096, 1080], dpi)
+        } else {
+            rasterize(cfg, stamp, [4096, 1080], dpi)
+        }) {
             let rgba =
                 ColorImage::from_rgba_premultiplied(image.size.map(|v| v as usize), &image.pixels);
             let texture = ui
@@ -285,6 +297,7 @@ impl ControlPanelApp {
                 .load_texture("Clock sample", rgba, TextureOptions::LINEAR);
             self.clock_preview = Some(Preview {
                 cfg,
+                stats,
                 stamp,
                 texture,
                 dpi,
@@ -303,16 +316,31 @@ impl ControlPanelApp {
                 .tint(Color32::from_gray(206))
                 .paint_at(ui, rect);
         }
-        if let Some(sample) = &self.clock_preview {
+        if stats.is_some() {
+            p.text(
+                rect.left_top() + Vec2::new(15., 12.),
+                egui::Align2::LEFT_TOP,
+                "SAMPLE",
+                font_semibold(10.),
+                TEXT_SECONDARY,
+            );
+        }
+        if let Some(sample) = &self.clock_preview
+            && sample.stats == stats
+        {
             let tex = &sample.texture;
             let s = tex.resolution_vec2();
             let area = rect.shrink(8.);
             // Use one scale for both axes and the desktop's exact anchor/clamping rules.
-            let factor = (height / 330. * 144. / dpi as f32 * current.scale as f32 / 100.)
-                .min(area.width() / s.x)
-                .min(area.height() / s.y);
+            let factor = (if stats.is_some() {
+                120. / dpi as f32
+            } else {
+                height / 330. * 144. / dpi as f32 * current.scale as f32 / 100.
+            })
+            .min(area.width() / s.x)
+            .min(area.height() / s.y);
             let size = s * factor;
-            let [x, y] = current.placement(
+            let [x, y] = if stats.is_some() { cfg } else { current }.placement(
                 [area.width() as u32, area.height() as u32],
                 [size.x.ceil() as u32, size.y.ceil() as u32],
             );
@@ -331,6 +359,90 @@ impl ControlPanelApp {
         );
     }
 
+    fn stats_stage(&mut self, ui: &mut egui::Ui, width: f32) {
+        use crate::engine::stats::Placement::*;
+        self.clock_preview(ui, (width * 0.24).clamp(120., 270.));
+        let s = &mut self.local_config.stats;
+        let before = *s;
+        Frame::new()
+            .fill(BG_CARD)
+            .corner_radius(12)
+            .stroke(Stroke::new(1., BORDER_SUBTLE))
+            .inner_margin(14)
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                animated_toggle_row(
+                    ui,
+                    "stats_enabled",
+                    &mut s.enabled,
+                    "Enable System Monitor",
+                    "Updates every two seconds on clock displays. Sleeps with the wallpaper.",
+                );
+                ui.add_space(6.);
+                ui.horizontal_wrapped(|ui| {
+                    for (name, metric) in [
+                        ("CPU", &mut s.cpu),
+                        ("GPU", &mut s.gpu),
+                        ("RAM", &mut s.ram),
+                        ("Battery", &mut s.battery),
+                    ] {
+                        ui.checkbox(metric, name);
+                    }
+                });
+                if s.enabled && !s.visible() {
+                    ui.colored_label(STUDIO_AMBER, "Select a metric to show.");
+                }
+            });
+        let placement = |ui: &mut egui::Ui, s: &mut crate::engine::stats::Stats, h| {
+            card(ui, "Placement", h, |ui| {
+                choice(
+                    ui,
+                    "Position",
+                    &mut s.placement,
+                    &[
+                        (UnderClock, "Under Clock"),
+                        (BottomLeft, "Bottom Left"),
+                        (BottomRight, "Bottom Right"),
+                        (TopRight, "Top Right"),
+                    ],
+                );
+                ui.add_space(4.);
+                ui.checkbox(&mut s.sync_color, "Sync with clock color");
+                if !s.sync_color {
+                    ui.horizontal(|ui| {
+                        caption(ui, "Text color");
+                        ui.color_edit_button_srgb(&mut s.color);
+                    });
+                }
+                ui.label(
+                    RichText::new(
+                        "Battery appears on supported devices. GPU shows the busiest engine.",
+                    )
+                    .size(12.)
+                    .color(TEXT_MUTED),
+                );
+            });
+        };
+        let appearance = |ui: &mut egui::Ui, s: &mut crate::engine::stats::Stats, h| {
+            card(ui, "Appearance", h, |ui| {
+                slider(ui, "Scale", &mut s.scale, [50, 200], 100);
+                slider(ui, "Opacity", &mut s.opacity, [10, 100], 90);
+            });
+        };
+        if width >= 590. {
+            ui.columns(2, |cols| {
+                placement(&mut cols[0], s, 202.);
+                appearance(&mut cols[1], s, 202.);
+            });
+        } else {
+            placement(ui, s, 0.);
+            appearance(ui, s, 0.);
+        }
+        if before != *s {
+            self.schedule_live_config_push(!ui.input(|i| i.pointer.primary_down()));
+        }
+    }
+
     fn reset_clock(&mut self) {
         self.local_config.clock = ClockConfig::default();
         self.clock_hex.restore(self.local_config.clock.color);
@@ -339,13 +451,21 @@ impl ControlPanelApp {
     pub(super) fn clock_inspector(&self, ui: &mut egui::Ui) {
         let c = self.local_config.clock;
         ui.label(
-            RichText::new("DESKTOP CLOCK")
+            RichText::new("DESKTOP WIDGETS")
                 .font(font_semibold(10.))
                 .color(TEXT_MUTED),
         );
         ui.add_space(8.);
         for (key, value) in [
-            ("Overlay", if c.enabled { "Enabled" } else { "Off" }),
+            ("Clock", if c.enabled { "Enabled" } else { "Off" }),
+            (
+                "System monitor",
+                if self.local_config.stats.visible() {
+                    "Enabled"
+                } else {
+                    "Off"
+                },
+            ),
             (
                 "Display",
                 if c.all_displays {
@@ -371,9 +491,9 @@ impl ControlPanelApp {
                 && matches!(w.kind, CustomWallpaperKind::Web3D)
         });
         let note = if web {
-            "The clock is unavailable on web wallpapers. Choose a video, shader or 3D scene."
+            "Widgets are unavailable on web wallpapers. Choose a video, shader or 3D scene."
         } else {
-            "The clock pauses with the wallpaper. In Span All, each selected display gets its own clock."
+            "Widgets pause with the wallpaper. In Span All, each selected display gets its own overlay."
         };
         ui.label(RichText::new(note).size(12.).color(TEXT_SECONDARY));
     }
@@ -384,31 +504,46 @@ impl ControlPanelApp {
         ui.set_width(width);
         ui.spacing_mut().item_spacing = Vec2::new(14., 10.);
         ui.horizontal(|ui| {
-            ui.label(
-                RichText::new("Clock")
-                    .font(font_semibold(20.))
-                    .color(TEXT_PRIMARY),
-            );
+            ui.spacing_mut().item_spacing.x = 5.;
+            for (value, label) in [(false, "Desktop Clock"), (true, "System Monitor")] {
+                if compact_segment_pill(ui, ("widget-tab", value), label, self.stats_tab == value)
+                    .clicked()
+                {
+                    self.stats_tab = value;
+                    self.clock_preview = None;
+                }
+            }
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                 if ui
                     .add(
-                        egui::Button::new(
-                            RichText::new("Reset Clock Defaults")
-                                .size(12.)
-                                .color(TEXT_SECONDARY),
-                        )
-                        .min_size(Vec2::new(145., 29.))
-                        .fill(BG_CARD)
-                        .stroke(Stroke::new(1., BORDER_SUBTLE))
-                        .corner_radius(8),
+                        egui::Button::new(RichText::new("Reset").size(12.).color(TEXT_SECONDARY))
+                            .min_size(Vec2::new(54., 29.))
+                            .fill(BG_CARD)
+                            .stroke(Stroke::new(1., BORDER_SUBTLE))
+                            .corner_radius(8),
                     )
-                    .on_hover_text("Turn off the overlay and restore all clock settings")
+                    .on_hover_text("Restore defaults for this widget")
                     .clicked()
                 {
-                    self.reset_clock();
+                    if self.stats_tab {
+                        self.local_config.stats = Default::default();
+                        self.schedule_live_config_push(true);
+                    } else {
+                        self.reset_clock();
+                    }
                 }
             });
         });
+        if self.telemetry.as_ref().is_some_and(|t| t.widgets_hidden) {
+            ui.colored_label(
+                STUDIO_AMBER,
+                "Widgets hidden · Use Toggle Widgets to show them.",
+            );
+        }
+        if self.stats_tab {
+            self.stats_stage(ui, width);
+            return;
+        }
         // Keep the last Appearance control clear of the scroll fade on laptop screens.
         let height_cap = (ui.ctx().content_rect().height() - 598.).clamp(136., 390.);
         self.clock_preview(ui, (width * 0.29).clamp(136., height_cap));
@@ -602,12 +737,15 @@ mod tests {
                         let tint = [[164, 64, 26], [4, 26, 43], [230, 223, 210]][(i - 1) % 3];
                         for px in pixels.as_chunks_mut::<4>().0 {
                             for channel in 0..3 {
-                                px[channel] = px[channel].saturating_mul(3).saturating_add(tint[channel]);
+                                px[channel] =
+                                    px[channel].saturating_mul(3).saturating_add(tint[channel]);
                             }
                         }
                         let img = ColorImage::from_rgba_unmultiplied([640, 360], &pixels);
-                        let tex = ctx.load_texture(format!("poster {i}"), img, TextureOptions::LINEAR);
-                        app.ambient.record(&tex, &pixels, &app.thumbnails, &app.discover_thumbs);
+                        let tex =
+                            ctx.load_texture(format!("poster {i}"), img, TextureOptions::LINEAR);
+                        app.ambient
+                            .record(&tex, &pixels, &app.thumbnails, &app.discover_thumbs);
                         app.discover_thumbs.insert(format!("stress_{i}"), tex);
                     }
                 }
@@ -619,13 +757,55 @@ mod tests {
             }
             let mut tick = 0;
             let capture = std::env::var_os("OURWALLPAPER_CLOCK_SHOTS").is_some();
-            let scales = if capture { &[100, 125, 150][..] } else { &[100][..] };
-            for &(tab, palette) in &[
-                (ActiveView::Clock, false), (ActiveView::Settings, false),
-                (ActiveView::Library, false), (ActiveView::AddWallpaper, false),
-                (ActiveView::Discover, false), (ActiveView::Library, true),
+            let scales = if capture {
+                &[100, 125, 150][..]
+            } else {
+                &[100][..]
+            };
+            for &(tab, palette, stats, section) in &[
+                (ActiveView::Clock, false, false, None),
+                (ActiveView::Clock, false, true, None),
+                (
+                    ActiveView::Settings,
+                    false,
+                    false,
+                    Some(SettingsSection::General),
+                ),
+                (
+                    ActiveView::Settings,
+                    false,
+                    false,
+                    Some(SettingsSection::Performance),
+                ),
+                (
+                    ActiveView::Settings,
+                    false,
+                    false,
+                    Some(SettingsSection::Schedule),
+                ),
+                (
+                    ActiveView::Settings,
+                    false,
+                    false,
+                    Some(SettingsSection::Hotkeys),
+                ),
+                (ActiveView::Library, false, false, None),
+                (ActiveView::AddWallpaper, false, false, None),
+                (ActiveView::Discover, false, false, None),
+                (ActiveView::Library, true, false, None),
             ] {
-                if palette { app.open_command_palette(); }
+                app.stats_tab = stats;
+                app.local_config.stats.enabled = true;
+                app.local_config.stats.sync_color = false;
+                app.local_config.stats.color = [164, 228, 255];
+                app.local_config.shortcuts.enabled = true;
+                app.local_config.schedule.enabled = true;
+                app.local_config.schedule.night.override_color = true;
+                app.local_config.schedule.dim_percent = 15;
+                app.local_config.schedule.day.wallpaper = "stress_custom_1".into();
+                if palette {
+                    app.open_command_palette();
+                }
                 for &dpi in scales {
                     let scale = dpi as f32 / 100.;
                     if tab == ActiveView::Library {
@@ -633,7 +813,11 @@ mod tests {
                         app.local_config.active_wallpaper = id.to_owned();
                         app.selected_monitor = None;
                         let mut tuning = app.local_config.effective_tuning_for(id);
-                        tuning.framing = crate::config::Framing { x: 0.68, y: 0.36, zoom: 1.35 };
+                        tuning.framing = crate::config::Framing {
+                            x: 0.68,
+                            y: 0.36,
+                            zoom: 1.35,
+                        };
                         app.local_config.set_tuning_for(id, tuning);
                         let thumb = app.discover_thumbs["stress_1"].clone();
                         app.thumbnails.insert(id.to_owned(), thumb);
@@ -642,11 +826,25 @@ mod tests {
                     for [w, h] in [[960_u32, 640_u32], [1180, 740], [2560, 1440]] {
                         let mut shapes = Vec::new();
                         for pass in 0..12 {
+                            if pass == 1
+                                && let Some(target) = section
+                            {
+                                app.settings_jump_target = Some(target);
+                                app.settings_jump_highlight = target;
+                            }
                             tick += 1;
                             // Exercise the real inspector scroll path on shorter windows.
                             let mut events = Vec::new();
-                            if tab == ActiveView::Library && !palette && h < 800 && dpi == 125 && pass == 3 {
-                                events.push(egui::Event::PointerMoved(egui::pos2(w as f32 - 60., 200.)));
+                            if tab == ActiveView::Library
+                                && !palette
+                                && h < 800
+                                && dpi == 125
+                                && pass == 3
+                            {
+                                events.push(egui::Event::PointerMoved(egui::pos2(
+                                    w as f32 - 60.,
+                                    200.,
+                                )));
                                 events.push(egui::Event::MouseWheel {
                                     unit: egui::MouseWheelUnit::Point,
                                     delta: Vec2::new(0., -310.),
@@ -664,7 +862,11 @@ mod tests {
                                 time: Some(tick as f64 / 5.),
                                 ..Default::default()
                             };
-                            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                            input
+                                .viewports
+                                .get_mut(&egui::ViewportId::ROOT)
+                                .unwrap()
+                                .native_pixels_per_point = Some(scale);
                             let mut output = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
                             assert!((output.pixels_per_point - scale).abs() < 0.01);
                             for (id, deltas) in &output.textures_delta.set {
@@ -678,9 +880,21 @@ mod tests {
                             output.textures_delta.clear();
                             shapes = output.shapes;
                         }
-                        assert!(app.last_stage_content_right <= app.last_stage_viewport_right + 1.);
-                        for pane in [app.last_left_rect, app.last_center_rect, app.last_right_rect] {
-                            assert!(pane.top() >= 39. && pane.bottom() <= h as f32 + 1., "{tab:?}: {pane:?}");
+                        assert!(
+                            app.last_stage_content_right <= app.last_stage_viewport_right + 1.,
+                            "{tab:?} {section:?} stats={stats} {w}x{h} dpi={dpi} {} > {}",
+                            app.last_stage_content_right,
+                            app.last_stage_viewport_right
+                        );
+                        for pane in [
+                            app.last_left_rect,
+                            app.last_center_rect,
+                            app.last_right_rect,
+                        ] {
+                            assert!(
+                                pane.top() >= 39. && pane.bottom() <= h as f32 + 1.,
+                                "{tab:?}: {pane:?}"
+                            );
                         }
                         assert!(app.last_right_rect.width() >= 299.);
                         assert_eq!(app.clock_preview.is_some(), tab == ActiveView::Clock);
@@ -695,9 +909,17 @@ mod tests {
                         let Some(dir) = std::env::var_os("OURWALLPAPER_CLOCK_SHOTS") else {
                             continue;
                         };
-                        let view = if palette { "Palette".to_string() } else { format!("{tab:?}") };
+                        let view = if stats {
+                            "Stats".to_owned()
+                        } else if let Some(page) = section {
+                            format!("{page:?}")
+                        } else if palette {
+                            "Palette".to_string()
+                        } else {
+                            format!("{tab:?}")
+                        };
                         let name = format!("{view}-{w}x{h}-{dpi}.png");
-                        let (w,h) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+                        let (w, h) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
                         let screen = egui_wgpu::ScreenDescriptor {
                             size_in_pixels: [w, h],
                             pixels_per_point: scale,

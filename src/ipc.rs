@@ -48,6 +48,14 @@ pub struct DaemonTelemetry {
     pub shader_frames_rendered: u64,
     #[serde(default)]
     pub build_id: String,
+    #[serde(default)]
+    pub shortcut_issues: [bool; 3],
+    #[serde(default)]
+    pub widgets_hidden: bool,
+    #[serde(default)]
+    pub schedule_status: String,
+    #[serde(default)]
+    pub hud_text: Option<String>,
     pub last_error: Option<String>,
     pub start_with_windows: bool,
     pub config: AppConfig,
@@ -59,12 +67,14 @@ pub enum IpcRequest {
     Ping,
     OpenUi,
     GetStatus,
+    GetHudStatus,
     SetWallpaper {
         monitor: Option<String>,
         wallpaper_id: String,
     },
     NextWallpaper,
     CyclePlaylistNow,
+    ToggleWidgets,
     ToggleFavorite {
         wallpaper_id: String,
     },

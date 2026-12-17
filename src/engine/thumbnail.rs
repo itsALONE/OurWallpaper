@@ -984,7 +984,7 @@ pub(super) fn render_builtin_shader_frame_sized(
     height: u32,
     brightness: f32,
     visual_params: [f32; 4],
-    #[cfg(test)] overlay: Option<&super::clock::Layer>,
+    #[cfg(test)] overlay: Option<(&super::clock::Layer, Option<&super::clock::Hud>)>,
 ) -> Result<Vec<u8>> {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let unpadded_row = width * 4;
@@ -1112,8 +1112,11 @@ pub(super) fn render_builtin_shader_frame_sized(
         pass.draw(0..3, 0..1);
     }
     #[cfg(test)]
-    if let Some(layer) = overlay {
+    if let Some((layer, hud)) = overlay {
         layer.draw(&mut encoder, &target_view);
+        if let Some(hud) = hud {
+            hud.draw(&mut encoder, &target_view);
+        }
     }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {

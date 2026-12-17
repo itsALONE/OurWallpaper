@@ -1,3 +1,4 @@
+mod automation;
 mod chaos_test;
 mod config;
 mod daemon;
@@ -28,6 +29,7 @@ fn print_usage() {
            ourwallpaper.exe --ui                         Open on-demand Control Panel UI\n\
            ourwallpaper.exe --debug                      Enable verbose debug logging\n\
            ourwallpaper.exe --smoke-test                 Run automated desktop attachment, GPU render & VRAM check\n\
+           ourwallpaper.exe --hud-status                 Print the current desktop HUD and schedule status\n\
            ourwallpaper.exe --ui-smoke-test              Launch Control Panel for 2s & verify Win32 window & layout\n\
            ourwallpaper.exe --ui-stress-test             Run multi-viewport (960x640, 1180x740, Maximized) UI stress test\n\
            ourwallpaper.exe --e2e-live-test [URL]        Full live E2E test: daemon + 2K 60fps video + shader + UI\n\
@@ -69,6 +71,16 @@ fn main() -> Result<()> {
 
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ourwallpaper {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
+
+    if args.iter().any(|a| a == "--hud-status") {
+        let ipc::IpcResponse::Status { telemetry: t } = ipc::send_request(ipc::IpcRequest::GetHudStatus)? else {
+            anyhow::bail!("The running daemon does not support HUD diagnostics");
+        };
+        println!("{:?} · {} displays · {} covered", t.state, t.monitors.len(), t.paused_monitors.len());
+        println!("{}", t.schedule_status);
+        println!("{}", t.hud_text.as_deref().unwrap_or("HUD inactive or warming up"));
         return Ok(());
     }
 

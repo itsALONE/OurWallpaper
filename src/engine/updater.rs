@@ -1216,25 +1216,25 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.2.1");
+        assert_eq!(CURRENT_VERSION, "1.2.2");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{
-            "tag_name": "v1.2.1",
-            "name": "OurWallpaper v1.2.1",
+            "tag_name": "v1.2.2",
+            "name": "OurWallpaper v1.2.2",
             "body": "- Added Discover quality bar\n- Added built-in updater",
-            "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.1",
+            "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.2",
             "draft": false,
             "prerelease": false,
             "assets": [
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.1/SHA256SUMS.txt", "size": 512},
-                {"name": "OurWallpaper-v1.2.1-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.1/OurWallpaper-v1.2.1-win-x64.zip", "size": 14000000},
-                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.1/ourwallpaper.exe", "size": 15950000}
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.2/SHA256SUMS.txt", "size": 512},
+                {"name": "OurWallpaper-v1.2.2-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.2/OurWallpaper-v1.2.2-win-x64.zip", "size": 14000000},
+                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.2/ourwallpaper.exe", "size": 15950000}
             ]
         }"#;
-        match evaluate_github_release_json(json_exe, "1.2.0").unwrap() {
+        match evaluate_github_release_json(json_exe, "1.2.1").unwrap() {
             UpdateCheckResult::UpdateAvailable(info) => {
-                assert_eq!(info.version, "1.2.1");
+                assert_eq!(info.version, "1.2.2");
                 assert_eq!(info.asset_name, "ourwallpaper.exe");
                 assert!(!info.is_zip);
                 assert_eq!(info.asset_size, 15_950_000);
@@ -1244,22 +1244,22 @@ mod tests {
 
         // Same version -> UpToDate
         assert!(matches!(
-            evaluate_github_release_json(json_exe, "1.2.1").unwrap(),
+            evaluate_github_release_json(json_exe, "1.2.2").unwrap(),
             UpdateCheckResult::UpToDate { .. }
         ));
 
         // ZIP-only Windows release -> picks .zip cleanly
         let json_zip = r#"{
-            "tag_name": "v1.2.1",
+            "tag_name": "v1.2.2",
             "draft": false,
             "prerelease": false,
             "assets": [
-                {"name": "OurWallpaper-v1.2.1-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.1/OurWallpaper-v1.2.1-win-x64.zip", "size": 12000000}
+                {"name": "OurWallpaper-v1.2.2-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.2/OurWallpaper-v1.2.2-win-x64.zip", "size": 12000000}
             ]
         }"#;
         match evaluate_github_release_json(json_zip, "1.0.0").unwrap() {
             UpdateCheckResult::UpdateAvailable(info) => {
-                assert_eq!(info.version, "1.2.1");
+                assert_eq!(info.version, "1.2.2");
                 assert!(info.is_zip);
             }
             other => panic!("Expected ZIP UpdateAvailable, got {other:?}"),

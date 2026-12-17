@@ -12,6 +12,7 @@ pub enum TrayAction {
     OpenUi,
     TogglePause,
     NextWallpaper,
+    ToggleWidgets,
     SelectWallpaper(String),
     ToggleStartWithWindows(bool),
     Exit,
@@ -66,6 +67,8 @@ pub struct SystemTray {
     id_open: MenuId,
     id_pause: MenuId,
     id_next: MenuId,
+    widgets: MenuItem,
+    schedule: MenuItem,
     id_startup: MenuId,
     id_exit: MenuId,
     item_pause: MenuItem,
@@ -98,7 +101,11 @@ impl SystemTray {
         let menu = Menu::new();
         menu.append(&item_open)?;
         menu.append(&PredefinedMenuItem::separator())?;
+        let schedule = MenuItem::new("Day / Night · Off", false, None);
+        let widgets = MenuItem::new("Hide Widgets", true, None);
+        menu.append(&schedule)?;
         menu.append(&item_next)?;
+        menu.append(&widgets)?;
         menu.append(&item_pause)?;
         menu.append(&switch_submenu)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -119,6 +126,8 @@ impl SystemTray {
             id_open: item_open.id().clone(),
             id_pause: item_pause.id().clone(),
             id_next: item_next.id().clone(),
+            widgets,
+            schedule,
             id_startup: item_startup.id().clone(),
             id_exit: item_exit.id().clone(),
             item_pause,
@@ -180,6 +189,11 @@ impl SystemTray {
         }
     }
 
+    pub fn set_widgets(&self, hidden: bool, status: &str) {
+        self.widgets.set_text(if hidden { "Show Widgets" } else { "Hide Widgets" });
+        self.schedule.set_text(status);
+    }
+
     pub fn set_paused_label(&self, paused: bool) {
         self.item_pause
             .set_text(if paused { "Resume Engine" } else { "Pause Engine" });
@@ -217,6 +231,8 @@ impl SystemTray {
                 actions.push(TrayAction::OpenUi);
             } else if event.id == self.id_pause {
                 actions.push(TrayAction::TogglePause);
+            } else if event.id == *self.widgets.id() {
+                actions.push(TrayAction::ToggleWidgets);
             } else if event.id == self.id_next {
                 actions.push(TrayAction::NextWallpaper);
             } else if event.id == self.id_startup {

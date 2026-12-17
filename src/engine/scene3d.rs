@@ -1392,6 +1392,13 @@ impl GpuScene3DState {
         );
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&uniforms));
 
+        self.draw_existing(pipelines, encoder, color_view);
+    }
+
+    pub(super) fn draw_existing(
+        &self, pipelines: &Scene3DPipelines,
+        encoder: &mut wgpu::CommandEncoder, color_view: &wgpu::TextureView,
+    ) {
         let Some(ref depth_view) = self.depth_view else {
             return;
         };
@@ -1836,6 +1843,13 @@ impl GpuParallaxSceneState {
             queue.write_buffer(&layer.uniform_buf, 0, bytemuck::bytes_of(&u));
         }
 
+        self.draw_existing(pipelines, encoder, color_view);
+    }
+
+    pub(super) fn draw_existing(
+        &self, pipelines: &ParallaxPipelines,
+        encoder: &mut wgpu::CommandEncoder, color_view: &wgpu::TextureView,
+    ) {
         let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
             label: Some("OurWallpaper 3D Parallax Pass"),
             color_attachments: &[Some(wgpu::RenderPassColorAttachment {
