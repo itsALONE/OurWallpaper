@@ -1143,25 +1143,25 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.1.1");
+        assert_eq!(CURRENT_VERSION, "1.2.0");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{
-            "tag_name": "v1.1.1",
-            "name": "OurWallpaper v1.1.1",
+            "tag_name": "v1.2.0",
+            "name": "OurWallpaper v1.2.0",
             "body": "- Added Discover quality bar\n- Added built-in updater",
-            "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v1.1.1",
+            "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.0",
             "draft": false,
             "prerelease": false,
             "assets": [
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.1/SHA256SUMS.txt", "size": 512},
-                {"name": "OurWallpaper-v1.1.1-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.1/OurWallpaper-v1.1.1-win-x64.zip", "size": 14000000},
-                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.1/ourwallpaper.exe", "size": 15950000}
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.0/SHA256SUMS.txt", "size": 512},
+                {"name": "OurWallpaper-v1.2.0-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.0/OurWallpaper-v1.2.0-win-x64.zip", "size": 14000000},
+                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.0/ourwallpaper.exe", "size": 15950000}
             ]
         }"#;
         match evaluate_github_release_json(json_exe, "1.0.0").unwrap() {
             UpdateCheckResult::UpdateAvailable(info) => {
-                assert_eq!(info.version, "1.1.1");
+                assert_eq!(info.version, "1.2.0");
                 assert_eq!(info.asset_name, "ourwallpaper.exe");
                 assert!(!info.is_zip);
                 assert_eq!(info.asset_size, 15_950_000);
@@ -1171,7 +1171,7 @@ mod tests {
 
         // Same version -> UpToDate
         assert!(matches!(
-            evaluate_github_release_json(json_exe, "1.1.1").unwrap(),
+            evaluate_github_release_json(json_exe, "1.2.0").unwrap(),
             UpdateCheckResult::UpToDate { .. }
         ));
 
@@ -1298,7 +1298,7 @@ mod tests {
 
         // Version guard prevents re-downloading or looping when staged >= release
         assert!(staged_version_satisfies_release("1.0.7", "1.0.7"));
-        assert!(staged_version_satisfies_release("1.1.1", "1.0.7"));
+        assert!(staged_version_satisfies_release("1.2.0", "1.0.7"));
         assert!(!staged_version_satisfies_release("1.0.6", "1.0.7"));
 
         // Atomic swap & .bak/.old cleanup work in Windows paths containing spaces & non-ASCII Unicode

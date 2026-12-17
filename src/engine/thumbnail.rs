@@ -619,6 +619,56 @@ fn render_single_shader_thumb(
     )
 }
 
+// Match video_blit.wgsl when the user explicitly exports a Windows boot frame.
+// Crop before resizing, so zoom never creates a supersized intermediate.
+fn compose_framed_still(
+    image: &image::RgbaImage, w: u32, h: u32, tuning: crate::config::WallpaperTuning,
+) -> Vec<u8> {
+    let f = tuning.framing.sanitized();
+    let ratio = (w as f32 * image.height() as f32) / (h as f32 * image.width() as f32);
+    let axis = |size: u32, target: u32, aspect: f32, focal: f32| {
+        let extent = match tuning.fit_mode {
+            VideoScaling::Fill => aspect.min(1.0),
+            VideoScaling::Fit => aspect.max(1.0),
+            VideoScaling::Stretch => 1.0,
+        } / f.zoom;
+        let len = ((extent * size as f32).round() as u32).clamp(1, size);
+        let start = ((focal * size as f32 - len as f32 * 0.5).round() as u32).min(size - len);
+        let visible = ((target as f32 / extent).round() as u32).clamp(1, target);
+        (start, len, visible)
+    };
+    let (x, cw, rw) = axis(image.width(), w, ratio, f.x);
+    let (y, ch, rh) = axis(image.height(), h, 1.0 / ratio, f.y);
+    let crop = crop_imm(image, x, y, cw, ch);
+    let mut scaled = resize(&*crop, rw, rh, FilterType::Lanczos3);
+    for px in scaled.pixels_mut() {
+        let rgb = crate::engine::uniforms::apply_visual_grade_cpu(
+            [px[0] as f32 / 255., px[1] as f32 / 255., px[2] as f32 / 255.],
+            tuning.brightness, tuning.contrast, tuning.saturation,
+        );
+        *px = Rgba([(rgb[0] * 255.).round() as u8, (rgb[1] * 255.).round() as u8,
+                    (rgb[2] * 255.).round() as u8, 255]);
+    }
+    if (rw, rh) == (w, h) {
+        return scaled.into_raw();
+    }
+    let mut canvas = image::RgbaImage::from_pixel(w, h, Rgba([5, 5, 8, 255]));
+    image::imageops::replace(&mut canvas, &scaled, ((w - rw) / 2).into(), ((h - rh) / 2).into());
+    canvas.into_raw()
+}
+
+/// Decode only when loading a still, making its thumbnail or restoring lost VRAM.
+/// Bound dimensions and decoder allocations before reading pixel data.
+pub(crate) fn load_still(path: &Path) -> Result<image::RgbaImage> {
+    let mut reader = image::ImageReader::open(path)?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(8192);
+    limits.max_image_height = Some(8192);
+    limits.max_alloc = Some(256 * 1024 * 1024);
+    reader.limits(limits);
+    Ok(reader.decode()?.into_rgba8())
+}
+
 /// Extract a real first-frame thumbnail from a local or downloaded video file
 /// and center-crop/downsample it with `Lanczos3` to crisp `640×360` RGBA pixels.
 pub fn extract_video_thumbnail_rgba(path: &str) -> Result<Vec<u8>> {
@@ -824,31 +874,19 @@ pub fn render_static_sync_frame_png(
         .find(|w| w.id == wallpaper_id)
     {
         match cw.kind {
-            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => {
-                let (sw, sh, bgra) = extract_frame_at_pct_bgra(&cw.path, tuning.trim_start_pct)?;
-                let mut src_rgba = vec![0u8; (sw as usize) * (sh as usize) * 4];
-                for (s, d) in bgra
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(src_rgba.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    d[0] = s[2];
-                    d[1] = s[1];
-                    d[2] = s[0];
-                    d[3] = 255;
-                }
-                compose_static_frame_rgba(
-                    &src_rgba,
-                    sw,
-                    sh,
-                    dst_w,
-                    dst_h,
-                    tuning.fit_mode,
-                    brightness,
-                    contrast,
-                    saturation,
-                )
+            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo | CustomWallpaperKind::Image => {
+                let image = if cw.kind == CustomWallpaperKind::Image {
+                    load_still(Path::new(&cw.path))?
+                } else {
+                    let (sw, sh, mut bgra) = extract_frame_at_pct_bgra(&cw.path, tuning.trim_start_pct)?;
+                    for pixel in bgra.as_chunks_mut::<4>().0 {
+                        pixel.swap(0, 2);
+                        pixel[3] = 255;
+                    }
+                    image::RgbaImage::from_raw(sw, sh, bgra)
+                        .ok_or_else(|| anyhow::anyhow!("Invalid video frame"))?
+                };
+                compose_framed_still(&image, dst_w, dst_h, tuning)
             }
             CustomWallpaperKind::Scene3D => {
                 let thumb = render_3d_model_thumbnail_headless(Path::new(&cw.path))?;
@@ -1154,6 +1192,27 @@ mod tests {
             non_zero_rgb > 5000,
             "Expected visible cosmic nebula & stars in 640x360 thumbnail, got only {non_zero_rgb} lit pixels"
         );
+    }
+
+    #[test]
+    fn image_import_and_boot_frame_respect_focal_edge() {
+        use crate::config::{CustomWallpaperKind, WallpaperTuning, infer_wallpaper_kind_from_path};
+        let file = std::env::temp_dir().join(format!("crop-test-{}.PNG", std::process::id()));
+        let img = image::RgbaImage::from_fn(80, 40, |x, _| {
+            if x < 40 { Rgba([255, 0, 0, 255]) } else { Rgba([0, 0, 255, 255]) }
+        });
+        img.save(&file).unwrap();
+        assert_eq!(infer_wallpaper_kind_from_path(&file, false), CustomWallpaperKind::Image);
+        let image = load_still(&file).unwrap();
+        std::fs::remove_file(file).unwrap();
+        let mut tuning = WallpaperTuning::default();
+        tuning.framing.x = 1.;
+        let right = compose_framed_still(&image, 40, 40, tuning);
+        assert!(right.as_chunks::<4>().0.iter().all(|p| *p == [0, 0, 255, 255]));
+        tuning.framing.x = 0.;
+        tuning.framing.zoom = 2.5;
+        let left = compose_framed_still(&image, 40, 40, tuning);
+        assert!(left.as_chunks::<4>().0.iter().all(|p| *p == [255, 0, 0, 255]));
     }
 
     #[test]

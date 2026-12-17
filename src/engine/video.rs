@@ -543,7 +543,15 @@ impl VideoDecoder {
         }
     }
 
+    pub fn is_paused(&self) -> bool {
+        self.shared.paused.load(Ordering::Acquire)
+    }
+
     pub fn set_paused(&self, paused: bool) {
+        // Per-monitor visibility is evaluated every frame, transitions are rare.
+        if paused == self.is_paused() {
+            return;
+        }
         let _guard = self
             .shared
             .wake_mutex
@@ -2437,6 +2445,18 @@ mod tests {
         let mut ok_dst = vec![0u8; 64];
         assert!(copy_rgb32_to_bgra(&src, 4, 4, 16, &mut ok_dst).is_ok());
         assert_eq!(ok_dst[0], 0xAA);
+    }
+
+    #[test]
+    fn repeated_pause_does_not_wake_or_reload_a_reader() {
+        let decoder = VideoDecoder::start_with_options_paused(
+            String::new(), 1., 0., 1., false, true,
+        );
+        for _ in 0..120 {
+            decoder.set_paused(true);
+            assert!(decoder.is_paused());
+            assert!(decoder.is_reader_unloaded());
+        }
     }
 
     #[test]

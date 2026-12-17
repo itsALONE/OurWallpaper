@@ -120,6 +120,29 @@ pub struct DesktopHost {
     pub parent_is_layered: bool,
 }
 
+// Explorer sometimes publishes its child WorkerW after the initial Progman
+// fallback has already produced a valid surface. Alive HWNDs alone miss this.
+fn layer_became_available(on_progman: bool, has_defview: bool, has_worker: bool) -> bool {
+    on_progman && has_defview && has_worker
+}
+
+impl DesktopHost {
+    pub fn has_new_shell_layer(&self) -> bool {
+        if self.parent_hwnd != self.progman_hwnd {
+            return false;
+        }
+        unsafe {
+            let child = |class| FindWindowExW(Some(self.progman_hwnd), None, class, PCWSTR::null()).is_ok();
+            layer_became_available(true, child(w!("SHELLDLL_DefView")), child(w!("WorkerW")))
+                || (self.mode == DesktopAttachMode::ProgmanFallback
+                    && FindWindowExW(None, None, w!("WorkerW"), PCWSTR::null()).is_ok_and(|worker| {
+                        FindWindowExW(Some(worker), None, w!("SHELLDLL_DefView"), PCWSTR::null()).is_ok()
+                            && FindWindowExW(None, Some(worker), w!("WorkerW"), PCWSTR::null()).is_ok()
+                    }))
+        }
+    }
+}
+
 /// Wrapper around a desktop-attached Win32 HWND implementing raw-window-handle 0.6
 /// so `wgpu::Instance::create_surface` can bind directly with zero winit overhead.
 pub struct WallpaperWindow {
@@ -930,6 +953,12 @@ impl Drop for ShellEventListener {
     }
 }
 
+static POWER_CHANGED: AtomicBool = AtomicBool::new(false);
+
+pub fn take_power_change() -> bool {
+    POWER_CHANGED.swap(false, Ordering::AcqRel)
+}
+
 const WM_POWERBROADCAST_MSG: u32 = 0x0218;
 const PBT_APMRESUMESUSPEND_CODE: usize = 0x0007;
 const PBT_APMRESUMEAUTOMATIC_CODE: usize = 0x0012;
@@ -943,6 +972,9 @@ unsafe extern "system" fn shell_listener_wnd_proc(
     let tb_msg = taskbar_created_msg();
     if tb_msg != 0 && msg == tb_msg {
         DESKTOP_REATTACH_SIGNAL.store(true, Ordering::Release);
+    }
+    if msg == WM_POWERBROADCAST_MSG {
+        POWER_CHANGED.store(true, Ordering::Release);
     }
     if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED)
         || (msg == WM_POWERBROADCAST_MSG
@@ -1368,6 +1400,14 @@ fn _keep_types(_: WINDOW_STYLE) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn delayed_worker_requires_both_desktop_layers() {
+        assert!(layer_became_available(true, true, true));
+        assert!(!layer_became_available(false, true, true));
+        assert!(!layer_became_available(true, false, true));
+        assert!(!layer_became_available(true, true, false));
+    }
 
     #[test]
     fn detects_explorer_restart_and_monitor_hotplug_reattachment() {

@@ -23,7 +23,7 @@ use wgpu::util::DeviceExt;
 #[derive(Debug, Clone)]
 pub enum WallpaperSource {
     Wgsl(String),
-    Video { path: String },
+    Video { path: String, still: bool },
     Scene3D(Scene3DSource),
     Parallax3D { manifest_path: PathBuf },
     Web3D { html_path: String },
@@ -52,6 +52,7 @@ struct SharedVideoTexEntry {
 
 struct VideoSurfaceState {
     video_path: String,
+    still: bool,
     video_width: u32,
     video_height: u32,
     pixel_format: VideoPixelFormat,
@@ -61,9 +62,86 @@ struct VideoSurfaceState {
     bind_group: Option<wgpu::BindGroup>,
     uniform_buffer: wgpu::Buffer,
     last_loop_fade: f32,
-    last_tuning_bits: [u32; 7],
+    last_tuning_bits: [u32; 10],
     dirty: bool,
     has_frame: bool,
+}
+
+fn upload_still(
+    device: &wgpu::Device, queue: &wgpu::Queue, path: &str, generation: u64,
+) -> Result<SharedVideoTexEntry> {
+    let image = crate::engine::thumbnail::load_still(std::path::Path::new(path))?;
+    let (width, height) = image.dimensions();
+    if width.max(height) > device.limits().max_texture_dimension_2d {
+        bail!("Image exceeds this GPU's texture size limit");
+    }
+    let mut primary = image.into_raw();
+    for pixel in primary.as_chunks_mut::<4>().0 {
+        pixel.swap(0, 2);
+    }
+    let frame = VideoFrameBuffer {
+        width, height, primary, primary_stride: width * 4,
+        format: VideoPixelFormat::Bgra,
+        ..Default::default()
+    };
+    let (color, uv) = create_video_textures(device, &frame);
+    write_video_frame_to_textures(queue, &color, &uv, &frame);
+    Ok(SharedVideoTexEntry {
+        width, height, format: frame.format, generation,
+        primary_texture: Arc::new(color), uv_texture: Arc::new(uv),
+    })
+}
+
+impl VideoSurfaceState {
+    fn bind_shared(&mut self, device: &wgpu::Device, layout: &wgpu::BindGroupLayout,
+                   sampler: &wgpu::Sampler, entry: &SharedVideoTexEntry) {
+        let y_view = entry.primary_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let uv_view = entry.uv_texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("Video Frame BindGroup"),
+            layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.uniform_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&y_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&uv_view),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(sampler),
+                },
+            ],
+        });
+        self.primary_texture = Some(Arc::clone(&entry.primary_texture));
+        self.uv_texture = Some(Arc::clone(&entry.uv_texture));
+        self.tex_generation = entry.generation;
+        self.bind_group = Some(bind_group);
+        self.video_width = entry.width;
+        self.video_height = entry.height;
+        self.pixel_format = entry.format;
+    }
+
+
+    // Presentation owns the last visible image. Decoder input textures can be
+    // dropped independently. Do not present again until a fresh frame arrives.
+    fn release_frame(&mut self) -> bool {
+        let released = self.primary_texture.is_some() || self.uv_texture.is_some()
+            || self.bind_group.is_some();
+        self.bind_group = None;
+        self.primary_texture = None;
+        self.uv_texture = None;
+        self.tex_generation = 0;
+        self.has_frame = false;
+        self.dirty = false;
+        released
+    }
 }
 
 enum SurfaceContent {
@@ -183,6 +261,7 @@ pub struct Renderer {
     pub video_frames_rendered: u64,
     pub shader_frames_rendered: u64,
     vram_released: bool,
+    pub(crate) framing_preview: Option<(String, crate::config::Framing, Instant)>,
     device_lost: Arc<AtomicBool>,
 }
 
@@ -308,7 +387,7 @@ impl Renderer {
             entries: &[
                 wgpu::BindGroupLayoutEntry {
                     binding: 0,
-                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
                     ty: wgpu::BindingType::Buffer {
                         ty: wgpu::BufferBindingType::Uniform,
                         has_dynamic_offset: false,
@@ -420,6 +499,7 @@ impl Renderer {
             video_frames_rendered: 0,
             shader_frames_rendered: 0,
             vram_released: false,
+            framing_preview: None,
             device_lost,
         };
 
@@ -504,11 +584,15 @@ impl Renderer {
         let mut released = false;
         for surf in &mut self.surfaces {
             released |= surf.release_clock();
-            if let SurfaceContent::Web3D(wv) = &mut surf.content {
-                wv.set_paused(true, false);
+            match &mut surf.content {
+                SurfaceContent::Video(v) => released |= v.release_frame(),
+                SurfaceContent::Web3D(wv) => wv.set_paused(true, false),
+                _ => {}
             }
         }
-        // No later submissions will retire the last clock frame during a visible freeze.
+        released |= !self.shared_video_textures.is_empty();
+        self.shared_video_textures.clear();
+        // No further submissions will retire pending resources while frozen.
         if released {
             let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
@@ -542,7 +626,7 @@ impl Renderer {
     /// Return the active video path for a surface, if it is currently playing a video wallpaper.
     pub fn surface_video_path(&self, surface_idx: usize) -> Option<&str> {
         self.surfaces.get(surface_idx).and_then(|s| match &s.content {
-            SurfaceContent::Video(v) => Some(v.video_path.as_str()),
+            SurfaceContent::Video(v) if !v.still => Some(v.video_path.as_str()),
             _ => None,
         })
     }
@@ -657,15 +741,7 @@ impl Renderer {
             released_any |= surf.release_clock();
             match &mut surf.content {
                 SurfaceContent::Video(vs) => {
-                    if vs.bind_group.is_some() || vs.primary_texture.is_some() {
-                        vs.bind_group = None;
-                        vs.primary_texture = None;
-                        vs.uv_texture = None;
-                        vs.tex_generation = 0;
-                        vs.has_frame = false;
-                        vs.dirty = false;
-                        released_any = true;
-                    }
+                    released_any |= vs.release_frame();
                 }
                 SurfaceContent::Scene3D(s3d) => {
                     s3d.release_vram();
@@ -721,21 +797,15 @@ impl Renderer {
             return;
         }
 
-        let target_indices: Vec<usize> = surface_indices
-            .iter()
-            .copied()
-            .filter(|&idx| {
-                self.surfaces.get(idx).is_some_and(|s| {
-                    let is_mon_paused = if s.monitor_name == "SpanAll" {
-                        !paused_monitors.is_empty()
-                    } else {
-                        paused_monitors.contains(&s.monitor_name)
-                    };
-                    !is_mon_paused && matches!(s.content, SurfaceContent::Video(_))
-                })
-            })
-            .collect();
-        if target_indices.is_empty() {
+        let visible_video = |surface: &RenderSurface| {
+            let hidden = if surface.monitor_name == "SpanAll" {
+                !paused_monitors.is_empty()
+            } else {
+                paused_monitors.contains(&surface.monitor_name)
+            };
+            !hidden && matches!(surface.content, SurfaceContent::Video(_))
+        };
+        if !surface_indices.iter().any(|&idx| self.surfaces.get(idx).is_some_and(visible_video)) {
             return;
         }
 
@@ -774,46 +844,19 @@ impl Renderer {
             1.0
         };
 
-        for surf_idx in target_indices {
+        for &surf_idx in surface_indices {
             let Some(surf) = self.surfaces.get_mut(surf_idx) else {
                 continue;
             };
+            if !visible_video(surf) {
+                continue;
+            }
             let tuning = config.effective_tuning_for(&surf.wallpaper_id);
             let SurfaceContent::Video(vs) = &mut surf.content else {
                 continue;
             };
             if vs.bind_group.is_none() || vs.tex_generation != tex_gen {
-                let y_view = primary_tex.create_view(&wgpu::TextureViewDescriptor::default());
-                let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
-                let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                    label: Some("Video Frame BindGroup"),
-                    layout: &self.video_bgl,
-                    entries: &[
-                        wgpu::BindGroupEntry {
-                            binding: 0,
-                            resource: vs.uniform_buffer.as_entire_binding(),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 1,
-                            resource: wgpu::BindingResource::TextureView(&y_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 2,
-                            resource: wgpu::BindingResource::TextureView(&uv_view),
-                        },
-                        wgpu::BindGroupEntry {
-                            binding: 3,
-                            resource: wgpu::BindingResource::Sampler(&self.video_sampler),
-                        },
-                    ],
-                });
-                vs.primary_texture = Some(Arc::clone(&primary_tex));
-                vs.uv_texture = Some(Arc::clone(&uv_tex));
-                vs.tex_generation = tex_gen;
-                vs.bind_group = Some(bind_group);
-                vs.video_width = frame.width;
-                vs.video_height = frame.height;
-                vs.pixel_format = frame.format;
+                vs.bind_shared(&self.device, &self.video_bgl, &self.video_sampler, entry);
             }
             let (brightness, contrast, saturation, blur_radius) =
                 crate::engine::uniforms::clamp_visual_params(
@@ -829,6 +872,9 @@ impl Renderer {
                 saturation.to_bits(),
                 blur_radius.to_bits(),
                 tuning.fit_mode.as_u32(),
+                tuning.framing.x.to_bits(),
+                tuning.framing.y.to_bits(),
+                tuning.framing.zoom.to_bits(),
                 surf.config.width,
                 surf.config.height,
             ];
@@ -836,6 +882,7 @@ impl Renderer {
                 screen_size: [surf.config.width as f32, surf.config.height as f32],
                 video_size: [frame.width as f32, frame.height as f32],
                 scaling_mode: tuning.fit_mode.as_u32(),
+                framing: tuning.framing.uniform(),
                 pixel_format: frame.format.uniform_code(),
                 brightness,
                 contrast,
@@ -939,6 +986,9 @@ impl Renderer {
                 saturation.to_bits(),
                 blur_radius.to_bits(),
                 tuning.fit_mode.as_u32(),
+                tuning.framing.x.to_bits(),
+                tuning.framing.y.to_bits(),
+                tuning.framing.zoom.to_bits(),
                 surf.config.width,
                 surf.config.height,
             ];
@@ -946,6 +996,7 @@ impl Renderer {
                 screen_size: [surf.config.width as f32, surf.config.height as f32],
                 video_size: [frame.width as f32, frame.height as f32],
                 scaling_mode: tuning.fit_mode.as_u32(),
+                framing: tuning.framing.uniform(),
                 pixel_format: frame.format.uniform_code(),
                 brightness,
                 contrast,
@@ -974,12 +1025,7 @@ impl Renderer {
                     ss.pipeline = None;
                 }
                 SurfaceContent::Video(vs) => {
-                    vs.bind_group = None;
-                    vs.primary_texture = None;
-                    vs.uv_texture = None;
-                    vs.tex_generation = 0;
-                    vs.has_frame = false;
-                    vs.dirty = false;
+                    vs.release_frame();
                 }
                 SurfaceContent::Scene3D(s3d) => {
                     s3d.release_vram();
@@ -1109,6 +1155,10 @@ impl Renderer {
             None
         };
 
+        // Discard an abandoned drag if the panel disconnects before committing.
+        if self.framing_preview.as_ref().is_some_and(|(_, _, sent)| sent.elapsed().as_secs() >= 30) {
+            self.framing_preview = None;
+        }
         let mut drew_shader = false;
         let mut drew_video = false;
 
@@ -1118,7 +1168,12 @@ impl Renderer {
             } else {
                 paused_monitors.contains(&surf.monitor_name)
             };
-            let tuning = config.effective_tuning_for(&surf.wallpaper_id);
+            let mut tuning = config.effective_tuning_for(&surf.wallpaper_id);
+            if let Some((id, framing, _)) = &self.framing_preview
+                && id == &surf.wallpaper_id
+            {
+                tuning.framing = *framing;
+            }
             let (brightness, contrast, saturation, blur_radius) =
                 crate::engine::uniforms::clamp_visual_params(
                     tuning.brightness,
@@ -1144,6 +1199,30 @@ impl Renderer {
             if surf.last_scene_failure.is_some_and(|last| last.elapsed().as_secs() < 5) {
                 continue;
             }
+            // One upload per source, shared across monitors. On resume a visible
+            // sibling may still own the texture. Rebind without reading the file.
+            if let SurfaceContent::Video(vs) = &mut surf.content
+                && vs.still && !vs.has_frame
+            {
+                let key = crate::config::normalize_path_key(&vs.video_path);
+                let entry = match self.shared_video_textures.entry(key) {
+                    std::collections::hash_map::Entry::Occupied(slot) => slot.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(slot) => {
+                        self.video_tex_gen_counter = self.video_tex_gen_counter.wrapping_add(1).max(1);
+                        match upload_still(&self.device, &self.queue, &vs.video_path, self.video_tex_gen_counter) {
+                            Ok(texture) => slot.insert(texture),
+                            Err(err) => {
+                                surf.last_scene_failure = Some(Instant::now());
+                                log::warn!("Cannot restore image on {}: {err}", surf.monitor_name);
+                                continue;
+                            }
+                        }
+                    }
+                };
+                vs.bind_shared(&self.device, &self.video_bgl, &self.video_sampler, entry);
+                vs.has_frame = true;
+                vs.dirty = true;
+            }
             if let Err(err) = surf.content.restore_visible_scene(
                 &self.device,
                 &self.queue,
@@ -1166,6 +1245,9 @@ impl Renderer {
                 saturation.to_bits(),
                 blur_radius.to_bits(),
                 tuning.fit_mode.as_u32(),
+                tuning.framing.x.to_bits(),
+                tuning.framing.y.to_bits(),
+                tuning.framing.zoom.to_bits(),
                 surf.config.width,
                 surf.config.height,
             ];
@@ -1308,6 +1390,7 @@ impl Renderer {
                             vs.video_height.max(1) as f32,
                         ],
                         scaling_mode: tuning.fit_mode.as_u32(),
+                        framing: tuning.framing.uniform(),
                         pixel_format: vs.pixel_format.uniform_code(),
                         brightness,
                         contrast,
@@ -1442,11 +1525,12 @@ impl Renderer {
                 let compiled = validate_wgsl(src)?;
                 self.create_shader_surface_state(compiled)
             }
-            WallpaperSource::Video { path } => {
+            WallpaperSource::Video { path, still } => {
                 let vu = VideoUniforms {
                     screen_size: [width as f32, height as f32],
                     video_size: [1920.0, 1080.0],
                     scaling_mode: 0,
+                    framing: crate::config::Framing::default().uniform(),
                     pixel_format: VideoPixelFormat::Nv12.uniform_code(),
                     brightness: 1.0,
                     contrast: 1.0,
@@ -1464,6 +1548,7 @@ impl Renderer {
                         });
                 Ok(SurfaceContent::Video(VideoSurfaceState {
                     video_path: path.clone(),
+                    still: *still,
                     video_width: 0,
                     video_height: 0,
                     pixel_format: VideoPixelFormat::Nv12,
@@ -1473,7 +1558,7 @@ impl Renderer {
                     bind_group: None,
                     uniform_buffer,
                     last_loop_fade: 1.0,
-                    last_tuning_bits: [0; 7],
+                    last_tuning_bits: [0; 10],
                     dirty: false,
                     has_frame: false,
                 }))
@@ -1906,11 +1991,12 @@ pub fn resolve_wallpaper(id: &str, config: &AppConfig) -> Result<ResolvedWallpap
 
     if let Some(custom) = config.custom_wallpapers.iter().find(|w| w.id == id) {
         match custom.kind {
-            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => {
+            CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo | CustomWallpaperKind::Image => {
                 return Ok(ResolvedWallpaper {
                     id: custom.id.clone(),
                     source: WallpaperSource::Video {
                         path: custom.path.clone(),
+                        still: custom.kind == CustomWallpaperKind::Image,
                     },
                 });
             }
@@ -2009,6 +2095,102 @@ mod tests {
         }
         secondary.acquired();
         assert!(!secondary.needs_rebuild());
+    }
+
+    #[test]
+    fn gpu_focal_bounds_portrait_ultrawide_span_and_zoom() {
+        crate::engine::thumbnail::with_test_device(|device, queue| {
+            // Run the production transform on GPU, including corner cases where
+            // the intended focal point cannot be placed in the center.
+            let source = format!("{VIDEO_BLIT_WGSL}{}", r#"
+                @group(0) @binding(4) var<storage, read_write> result: array<vec4<f32>, 8>;
+                fn bounds(screen: vec2f, mode: u32, f: vec3f) -> vec4f {
+                    let src = vec2f(3840., 2160.);
+                    return vec4f(framed_uv(vec2f(0.), screen, src, mode, f),
+                                 framed_uv(vec2f(1.), screen, src, mode, f));
+                }
+                @compute @workgroup_size(1) fn verify() {
+                    let wide = vec2f(7680., 2160.);
+                    let normal = vec2f(1920., 1080.);
+                    let portrait = vec2f(1080., 1920.);
+                    result[0] = bounds(normal, 0u, vec3f(0.5, 0.5, 1.));
+                    result[1] = bounds(portrait, 0u, vec3f(0., 1., 1.));
+                    result[2] = bounds(portrait, 0u, vec3f(1., 0., 1.));
+                    result[3] = bounds(wide, 0u, vec3f(1., 1., 1.));
+                    result[4] = bounds(normal, 0u, vec3f(0.6, 0.4, 2.));
+                    result[5] = bounds(normal, 0u, vec3f(-2., 2., 9.));
+                    result[6] = bounds(wide, 1u, vec3f(0., 1., 0.));
+                    result[7] = bounds(wide, 2u, vec3f(1., 0., 2.5));
+                }
+            "#);
+            let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: None, source: wgpu::ShaderSource::Wgsl(source.into()),
+            });
+            let pipeline = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+                label: None, layout: None, module: &shader, entry_point: Some("verify"),
+                compilation_options: Default::default(), cache: None,
+            });
+            let buffer = |usage| device.create_buffer(&wgpu::BufferDescriptor {
+                label: None, size: 128, mapped_at_creation: false, usage,
+            });
+            use wgpu::BufferUsages as Usage;
+            let results = buffer(Usage::STORAGE | Usage::COPY_SRC);
+            let read = buffer(Usage::MAP_READ | Usage::COPY_DST);
+            let bind = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None, layout: &pipeline.get_bind_group_layout(0),
+                entries: &[wgpu::BindGroupEntry { binding: 4, resource: results.as_entire_binding() }],
+            });
+            let mut encoder = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = encoder.begin_compute_pass(&Default::default());
+                pass.set_pipeline(&pipeline);
+                pass.set_bind_group(0, &bind, &[]);
+                pass.dispatch_workgroups(1, 1, 1);
+            }
+            encoder.copy_buffer_to_buffer(&results, 0, &read, 0, 128);
+            queue.submit(Some(encoder.finish()));
+            read.slice(..).map_async(wgpu::MapMode::Read, |r| r.unwrap());
+            device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+            let data = read.slice(..).get_mapped_range().unwrap();
+            let narrow = 81. / 256.;
+            let expected = [
+                [0., 0., 1., 1.], [0., 0., narrow, 1.], [1.-narrow, 0., 1., 1.],
+                [0., 0.5, 1., 1.], [0.35, 0.15, 0.85, 0.65], [0., 0.6, 0.4, 1.],
+                [-0.5, 0., 1.5, 1.], [0.6, 0., 1., 0.4],
+            ];
+            let values: &[f32] = bytemuck::cast_slice(&data);
+            for (actual, wanted) in values.iter().zip(expected.into_iter().flatten()) {
+                assert!((actual - wanted).abs() < 0.00001, "{actual} vs {wanted}");
+            }
+        });
+    }
+
+    #[test]
+    fn frozen_video_drops_both_planes_and_waits_for_a_new_frame() {
+        crate::engine::thumbnail::with_test_device(|device, _| {
+            let frame = VideoFrameBuffer {
+                width: 64, height: 64, uv_width: 32, uv_height: 32,
+                format: VideoPixelFormat::Nv12, ..Default::default()
+            };
+            let (y, uv) = create_video_textures(device, &frame);
+            let (y, uv) = (Arc::new(y), Arc::new(uv));
+            let mut state = VideoSurfaceState {
+                video_path: String::new(), still: false, video_width: 64, video_height: 64,
+                pixel_format: VideoPixelFormat::Nv12,
+                primary_texture: Some(y.clone()), uv_texture: Some(uv.clone()),
+                tex_generation: 7, bind_group: None,
+                uniform_buffer: device.create_buffer(&wgpu::BufferDescriptor {
+                    label: None, size: 64, usage: wgpu::BufferUsages::UNIFORM,
+                    mapped_at_creation: false,
+                }),
+                last_loop_fade: 1., last_tuning_bits: [0; 10], dirty: true, has_frame: true,
+            };
+            assert!(state.release_frame());
+            assert_eq!((Arc::strong_count(&y), Arc::strong_count(&uv)), (1, 1));
+            assert!(!state.has_frame && !state.dirty);
+            assert_eq!(state.tex_generation, 0);
+            assert!(!state.release_frame());
+        });
     }
 
     #[test]

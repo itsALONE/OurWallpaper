@@ -55,6 +55,7 @@ pub struct VideoUniforms {
     /// Smooth-loop crossfade multiplier (`0.0..=1.0`, default `1.0`).
     pub loop_fade: f32,
     pub _pad: f32,
+    pub framing: [f32; 4],
 }
 
 impl Default for VideoUniforms {
@@ -69,6 +70,7 @@ impl Default for VideoUniforms {
             saturation: 1.0,
             blur_radius: 0.0,
             loop_fade: 1.0,
+            framing: crate::config::Framing::default().uniform(),
             _pad: 0.0,
         }
     }
@@ -133,7 +135,7 @@ mod tests {
     fn uniforms_are_16_byte_aligned_with_visual_defaults() {
         assert_eq!(std::mem::size_of::<ShaderUniforms>(), 320);
         assert_eq!(std::mem::size_of::<ShaderUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<VideoUniforms>(), 48);
+        assert_eq!(std::mem::size_of::<VideoUniforms>(), 64);
         assert_eq!(std::mem::size_of::<VideoUniforms>() % 16, 0);
 
         let su = ShaderUniforms::default();

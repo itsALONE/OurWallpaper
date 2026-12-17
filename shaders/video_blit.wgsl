@@ -14,6 +14,7 @@ struct VideoParams {
     blur_radius: f32,  // 0.0..=10.0
     loop_fade: f32,    // 0.0..=1.0 (<= 0.001 defaults to 1.0)
     _pad0: f32,
+    framing: vec4<f32>, // source X, Y, zoom, reserved
 };
 
 @group(0) @binding(0)
@@ -33,6 +34,24 @@ struct VsOut {
     @location(0) uv: vec2<f32>,
 };
 
+// Affine mapping runs only at the three full-screen triangle vertices.
+// Clamp the crop center, never the vertices (two lie outside the viewport).
+fn framed_uv(uv: vec2<f32>, screen: vec2<f32>, source: vec2<f32>, mode: u32, framing: vec3<f32>) -> vec2<f32> {
+    let ratio = (screen.x * source.y) / (screen.y * source.x);
+    let aspects = vec2<f32>(ratio, 1.0 / ratio);
+    let one = vec2<f32>(1.0);
+    var extent = one;
+    if (mode == 0u) {
+        extent = min(one, aspects);
+    } else if (mode == 1u) {
+        extent = max(one, aspects);
+    }
+    extent /= clamp(framing.z, 1.0, 2.5);
+    let margin = min(one, extent) * 0.5;
+    let center = clamp(framing.xy, margin, one - margin);
+    return center + (uv - 0.5) * extent;
+}
+
 @vertex
 fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     let x = f32(i32(vi & 1u) * 4 - 1);
@@ -40,7 +59,9 @@ fn vs_main(@builtin(vertex_index) vi: u32) -> VsOut {
     var out: VsOut;
     out.pos = vec4<f32>(x, y, 0.0, 1.0);
     // Map clip space [-1, 1] -> texture UV [0, 1] with top-left origin
-    out.uv = vec2<f32>((x + 1.0) * 0.5, (1.0 - y) * 0.5);
+    let uv = vec2<f32>((x + 1.0) * 0.5, (1.0 - y) * 0.5);
+    out.uv = framed_uv(uv, max(vp.screen_size, vec2<f32>(1.0)),
+        max(vp.video_size, vec2<f32>(1.0)), vp.scaling_mode, vp.framing.xyz);
     return out;
 }
 
@@ -75,31 +96,7 @@ fn apply_visual_grade(rgb_in: vec3<f32>, brightness: f32, contrast: f32, saturat
 
 @fragment
 fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
-    let screen_aspect = max(vp.screen_size.x, 1.0) / max(vp.screen_size.y, 1.0);
-    let video_aspect = max(vp.video_size.x, 1.0) / max(vp.video_size.y, 1.0);
-
-    var uv = inp.uv;
-    if (vp.scaling_mode == 0u) {
-        // Fill / Crop
-        if (screen_aspect > video_aspect) {
-            let scale = video_aspect / screen_aspect;
-            uv.y = (uv.y - 0.5) * scale + 0.5;
-        } else {
-            let scale = screen_aspect / video_aspect;
-            uv.x = (uv.x - 0.5) * scale + 0.5;
-        }
-    } else if (vp.scaling_mode == 1u) {
-        // Fit / Letterbox
-        if (screen_aspect > video_aspect) {
-            let scale = screen_aspect / video_aspect;
-            uv.x = (uv.x - 0.5) * scale + 0.5;
-        } else {
-            let scale = video_aspect / screen_aspect;
-            uv.y = (uv.y - 0.5) * scale + 0.5;
-        }
-    }
-    // mode == 2u: Stretch uses uv directly
-
+    let uv = inp.uv;
     if (vp.scaling_mode == 1u && (uv.x < 0.0 || uv.x > 1.0 || uv.y < 0.0 || uv.y > 1.0)) {
         return vec4<f32>(0.02, 0.02, 0.03, 1.0);
     }

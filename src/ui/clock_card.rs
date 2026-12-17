@@ -600,13 +600,36 @@ mod tests {
                 );
             }
             let mut tick = 0;
-            for tab in [ActiveView::Clock, ActiveView::Settings] {
+            for tab in [ActiveView::Clock, ActiveView::Settings, ActiveView::Library] {
+                if tab == ActiveView::Library {
+                    let id = "stress_custom_1";
+                    app.local_config.active_wallpaper = id.to_owned();
+                    app.selected_monitor = None;
+                    let mut tuning = app.local_config.effective_tuning_for(id);
+                    tuning.framing = crate::config::Framing { x: 0.68, y: 0.36, zoom: 1.35 };
+                    app.local_config.set_tuning_for(id, tuning);
+                    let thumb = app.thumbnails.get(DEFAULT_WALLPAPER_ID).unwrap().clone();
+                    app.thumbnails.insert(id.to_owned(), thumb);
+                }
                 app.view = tab;
-                for [w, h] in [[1180_u32, 740_u32], [2560, 1440]] {
+                for [w, h] in [[960_u32, 640_u32], [1180, 740], [2560, 1440]] {
                     let mut shapes = Vec::new();
-                    for _ in 0..12 {
+                    for pass in 0..12 {
                         tick += 1;
+                        // Exercise the real inspector scroll path on shorter windows.
+                        let mut events = Vec::new();
+                        if tab == ActiveView::Library && h < 800 && pass == 3 {
+                            events.push(egui::Event::PointerMoved(egui::pos2(w as f32 - 60., 200.)));
+                            events.push(egui::Event::MouseWheel {
+                                unit: egui::MouseWheelUnit::Point,
+                                delta: Vec2::new(0., -310.),
+                                phase: egui::TouchPhase::Move,
+                                source: egui::MouseWheelSource::Unknown,
+                                modifiers: Default::default(),
+                            });
+                        }
                         let input = egui::RawInput {
+                            events,
                             screen_rect: Some(Rect::from_min_size(
                                 egui::Pos2::ZERO,
                                 Vec2::new(w as f32, h as f32),

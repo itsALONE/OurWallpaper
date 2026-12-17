@@ -72,6 +72,10 @@ pub enum IpcRequest {
     SetPaused {
         paused: bool,
     },
+    PreviewFraming {
+        wallpaper_id: String,
+        framing: crate::config::Framing,
+    },
     UpdateConfig {
         config: Box<AppConfig>,
     },

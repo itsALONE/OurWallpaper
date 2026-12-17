@@ -1747,7 +1747,14 @@ impl Drop for ChildKillGuard {
     }
 }
 
-/// Returns true when raw `yt-dlp` stderr indicates a YouTube bot-check / IP sign-in gate.
+pub(crate) fn is_rate_limit(raw: &str) -> bool {
+    let low = raw.to_ascii_lowercase();
+    ["http error 429", "http 429", "http status code 429", "http status 429",
+     "http/1.1 429", "http/2 429", "rate limit exceeded", "too many requests",
+     "rate-limited", "rate-limiting"].iter().any(|s| low.contains(s))
+}
+
+/// Returns true when raw yt-dlp stderr indicates a YouTube bot-check / IP sign-in gate.
 pub(crate) fn is_bot_check_error(raw: &str) -> bool {
     let low = raw.to_ascii_lowercase();
     low.contains("sign in to confirm")
@@ -1767,6 +1774,7 @@ fn is_ipv4_connectivity_error(raw: &str) -> bool {
         || low.contains("10051")
         || low.contains("10065"))
         && !is_bot_check_error(raw)
+        && !is_rate_limit(raw)
 }
 
 /// Returns true when raw `yt-dlp` stderr indicates an outdated extractor / player-response break.
@@ -1782,7 +1790,8 @@ fn is_extractor_outdated_error(raw: &str) -> bool {
 /// (retrying different format strings will only waste time and hammer the host).
 pub(crate) fn is_fatal_non_format_error(msg: &str) -> bool {
     let low = msg.to_ascii_lowercase();
-    low.contains("bot-check")
+    is_rate_limit(msg)
+        || low.contains("bot-check")
         || low.contains("browser cookies")
         || low.contains("sign-in")
         || low.contains("signing in")
@@ -1792,7 +1801,6 @@ pub(crate) fn is_fatal_non_format_error(msg: &str) -> bool {
         || low.contains("not a supported video")
         || low.contains("http 404")
         || low.contains("max download size limit")
-        || low.contains("rate-limiting")
 }
 
 /// Sanitize raw video-engine stderr lines so end users see crisp, actionable reasons instead of
@@ -1806,6 +1814,10 @@ fn friendly_video_engine_error(raw: &str, fallback: &str) -> String {
         || (low.contains("could not find") && low.contains("cookies"))
     {
         return "Browser cookies could not be read (browser database is locked or missing) — close that browser, try Firefox, or set Browser Cookies to Off in Settings."
+            .to_string();
+    }
+    if is_rate_limit(raw) {
+        return "The video host is temporarily rate-limiting requests (HTTP 429). Please wait a moment and retry."
             .to_string();
     }
     if is_bot_check_error(&low) {
@@ -1844,10 +1856,6 @@ fn friendly_video_engine_error(raw: &str, fallback: &str) -> String {
     }
     if low.contains("http error 404") || low.contains("404 not found") {
         return "The video link could not be found (HTTP 404).".to_string();
-    }
-    if low.contains("http error 429") || low.contains("too many requests") {
-        return "The video host is temporarily rate-limiting requests (HTTP 429). Please wait a moment and retry."
-            .to_string();
     }
     if low.contains("timed out") || low.contains("timeout") {
         return "The video host timed out. Check your internet connection and try again.".to_string();
@@ -2093,6 +2101,7 @@ where
             // Only attempt a managed yt-dlp refresh when the failure looks like an extractor/format
             // break — never waste time downloading yt-dlp on an IP bot-check or private video.
             let should_refresh = !is_bot_check_error(&err_text)
+                && !is_rate_limit(&err_text)
                 && (is_extractor_outdated_error(&err_text)
                     || !is_fatal_non_format_error(&friendly_video_engine_error(&err_text, "")));
             let updated = should_refresh
@@ -5756,6 +5765,17 @@ mod tests {
         assert!(specs.width >= 3840, "expected 3840w 4K, got {}x{}", specs.width, specs.height);
         assert!(mb > 80.0, "expected high-bitrate 4K > 80 MB, got {mb:.1} MB");
         assert!(speed_mbs > 2.0, "expected fast accelerated speed > 2 MB/s (not 0.4 MB/s), got {speed_mbs:.2} MB/s");
+    }
+
+    #[test]
+    fn throttling_precedes_extractor_and_connectivity_retries() {
+        for status in ["HTTP/2 429", "HTTP status 429", "HTTP Error 429", "rate-limited"] {
+            let raw = format!("{status}: unable to extract. getaddrinfo failed");
+            assert!(!is_ipv4_connectivity_error(&raw));
+            assert!(is_fatal_non_format_error(&raw));
+            assert!(friendly_video_engine_error(&raw, "").contains("429"));
+        }
+        assert!(!is_rate_limit("video 429 unavailable"));
     }
 
     #[test]

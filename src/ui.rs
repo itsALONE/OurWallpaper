@@ -1,4 +1,5 @@
 mod clock_card;
+mod crop;
 
 use crate::config::{
     MAX_APP_RULES, AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MAX_BLUR,
@@ -97,6 +98,11 @@ const DEFAULT_WIN_W: f32 = 1180.0;
 const DEFAULT_WIN_H: f32 = 740.0;
 const LEFT_RAIL_W: f32 = 210.0;
 const RIGHT_INSPECTOR_W: f32 = 300.0;
+
+fn inspector_width(window_width: f32) -> f32 {
+    // Keep the library usable at minimum width. Grow the inspector gradually.
+    (RIGHT_INSPECTOR_W + ((window_width - 980.0) * 0.1).clamp(0.0, 60.0)).round()
+}
 
 // Wallpaper Engine-inspired Deep Obsidian Studio Palette
 const BG_LEFT_RAIL: Color32 = Color32::from_rgb(8, 11, 17); // #080B11
@@ -579,6 +585,12 @@ enum UiIpcCmd {
         seq: u64,
         monitor: Option<String>,
         wallpaper_id: String,
+        confirmation: String,
+    },
+    PreviewFraming {
+        wallpaper_id: String,
+        framing: crate::config::Framing,
+        busy: Arc<AtomicBool>,
     },
     UpdateConfig {
         seq: u64,
@@ -705,12 +717,14 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                         seq,
                         monitor,
                         wallpaper_id,
+                        confirmation,
                     } => {
                         match send_or_autostart_daemon(IpcRequest::SetWallpaper {
                             monitor,
                             wallpaper_id,
                         }) {
                             Ok(IpcResponse::Ok) => {
+                                emit(UiIpcEvent::Toast { kind: ToastKind::Success, message: confirmation });
                                 if let Ok(IpcResponse::Status { telemetry }) =
                                     send_request(IpcRequest::GetStatus)
                                 {
@@ -732,6 +746,10 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                             }
                             _ => {}
                         }
+                    }
+                    UiIpcCmd::PreviewFraming { wallpaper_id, framing, busy } => {
+                        let _ = send_request(IpcRequest::PreviewFraming { wallpaper_id, framing });
+                        busy.store(false, Ordering::Release);
                     }
                     UiIpcCmd::UpdateConfig { seq, mut config } => {
                         config.sanitize_and_migrate();
@@ -1189,7 +1207,7 @@ enum UpdaterUiState {
 impl UpdaterUiState {
     fn default_idle() -> Self {
         Self::Idle {
-            status: format!("Current version · v{CURRENT_VERSION}"),
+            status: String::new(),
             is_error: false,
         }
     }
@@ -1264,6 +1282,13 @@ fn spawn_custom_thumb_pool(
                     };
                     let pixels = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         match kind {
+                            CustomWallpaperKind::Image => {
+                                crate::engine::thumbnail::load_still(Path::new(&path)).ok().map(|img| {
+                                    crate::engine::thumbnail::resize_rgba_cover(
+                                        &img, img.width(), img.height(), 640, 360,
+                                    )
+                                })
+                            }
                             CustomWallpaperKind::Video | CustomWallpaperKind::YouTubeVideo => {
                                 extract_video_thumbnail_rgba(&path).ok()
                             }
@@ -1377,6 +1402,7 @@ struct ControlPanelApp {
 
     // Smooth debounced live-tuning IPC push (for Brightness / Speed drags)
     pending_config_push: bool,
+    crop_preview: crop::Preview,
     last_config_push: Instant,
 
     // Async background IPC & folder-sync worker (zero GUI thread blocking!)
@@ -1577,6 +1603,7 @@ impl ControlPanelApp {
             command_palette_focus_requested: false,
             focus_search_requested: false,
             pending_config_push: false,
+            crop_preview: crop::Preview::default(),
             last_config_push: Instant::now() - Duration::from_secs(1),
             ipc_tx,
             ipc_rx,
@@ -1774,8 +1801,7 @@ impl ControlPanelApp {
     fn current_active_wallpaper_id(&self) -> String {
         self.selected_monitor
             .as_deref()
-            .and_then(|m| self.local_config.per_monitor_wallpapers.get(m))
-            .cloned()
+            .map(|m| self.local_config.wallpaper_for_monitor(m).to_owned())
             .unwrap_or_else(|| self.local_config.active_wallpaper.clone())
     }
 
@@ -2785,6 +2811,8 @@ impl ControlPanelApp {
     }
 
     fn push_config_async(&mut self) {
+        self.crop_preview.pending = None;
+        self.crop_preview.queued = None;
         self.pending_config_push = false;
         self.last_config_push = Instant::now();
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
@@ -2803,7 +2831,15 @@ impl ControlPanelApp {
         }
     }
 
-    fn flush_pending_config_push(&mut self) {
+    fn flush_pending_config_push(&mut self, pointer_down: bool) {
+        if let Some(last) = self.crop_preview.pending {
+            if !pointer_down && last.elapsed() >= Duration::from_millis(220) {
+                self.push_config_async();
+            } else {
+                self.send_queued_crop();
+            }
+            return;
+        }
         if self.pending_config_push && self.last_config_push.elapsed() >= Duration::from_millis(60)
         {
             self.push_config_async();
@@ -2826,6 +2862,12 @@ impl ControlPanelApp {
     }
 
     fn apply_wallpaper_to_target(&mut self, id: &str, target_monitor: Option<String>) {
+        if target_monitor.as_ref().is_some_and(|name| {
+            !self.known_monitors.iter().any(|m| m.device_name == *name)
+        }) {
+            self.error_banner = Some("Display disconnected. Select a connected display and try again.".into());
+            return;
+        }
         self.confirm_delete_id = None;
         self.inspector_confirm_delete_id = None;
         self.discover_confirm_delete_id = None;
@@ -2856,13 +2898,12 @@ impl ControlPanelApp {
         } else {
             format!("Applied '{wp_name}'")
         };
-        self.toasts.push(ToastKind::Success, toast_msg);
-
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         let _ = self.ipc_tx.send(UiIpcCmd::SetWallpaper {
             seq: self.mutation_seq,
             monitor: target_monitor,
             wallpaper_id: id.to_string(),
+            confirmation: toast_msg,
         });
     }
 
@@ -3429,6 +3470,7 @@ impl ControlPanelApp {
                             .to_string(),
                     };
                     let desc = match kind {
+                        CustomWallpaperKind::Image => "Local image".to_string(),
                         CustomWallpaperKind::Scene3D => "Local 3D Model (.glb/.gltf)".to_string(),
                         CustomWallpaperKind::Web3D => "Interactive 3D WebGL Scene".to_string(),
                         CustomWallpaperKind::Parallax3D => "3D Parallax Scene".to_string(),
@@ -3524,7 +3566,7 @@ impl ControlPanelApp {
         if supported.is_empty() {
             self.toasts.push(
                 ToastKind::Error,
-                "Unsupported file type. Drop .mp4, .webm, .glb, .gltf, or .html.",
+                "Drop a video, JPG, PNG, WebP, 3D model or HTML scene.",
             );
             return;
         }
@@ -3548,6 +3590,7 @@ impl ControlPanelApp {
                     .to_string(),
             };
             let desc = match kind {
+                CustomWallpaperKind::Image => "Local image".to_string(),
                 CustomWallpaperKind::Scene3D => "Local 3D Model (.glb/.gltf)".to_string(),
                 CustomWallpaperKind::Web3D => "Interactive 3D WebGL Scene".to_string(),
                 CustomWallpaperKind::Parallax3D => "3D Parallax Scene".to_string(),
@@ -4314,7 +4357,7 @@ impl ControlPanelApp {
             if let Some(ref cw) = active_custom {
                 let col = match cw.kind {
                     CustomWallpaperKind::YouTubeVideo => ACCENT_CYAN,
-                    CustomWallpaperKind::Video => ACCENT_EMERALD,
+                    CustomWallpaperKind::Video | CustomWallpaperKind::Image => ACCENT_EMERALD,
                     CustomWallpaperKind::Scene3D | CustomWallpaperKind::Parallax3D => ACCENT_VIOLET,
                     CustomWallpaperKind::Web3D => ACCENT_CYAN,
                 };
@@ -4375,53 +4418,24 @@ impl ControlPanelApp {
             .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
             .auto_shrink([false, false])
             .show(ui, |ui| {
-                // Header
+                // Keep numeric readouts clear of the floating scroll thumb.
+                ui.set_max_width((ui.available_width() - 8.).max(220.));
+                // Keep the image unobstructed. Show the media type and resolution above it.
                 ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("ACTIVE WALLPAPER")
-                            .font(font_semibold(10.0))
-                            .color(TEXT_MUTED),
-                    );
+                    ui.label(RichText::new("Active wallpaper").font(font_semibold(14.0)).color(TEXT_PRIMARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        Frame::new()
-                            .fill(Color32::from_rgba_unmultiplied(129, 140, 248, 22))
-                            .corner_radius(CornerRadius::same(10))
-                            .stroke(Stroke::new(
-                                0.8,
-                                Color32::from_rgba_unmultiplied(129, 140, 248, 95),
-                            ))
-                            .inner_margin(Margin::symmetric(7, 2))
-                            .show(ui, |ui| {
-                                ui.label(
-                                    RichText::new(target_label)
-                                        .font(font_semibold(9.5))
-                                        .color(ACCENT_INDIGO),
-                                );
-                            });
+                        ui.label(RichText::new(&active_tag).font(font_semibold(11.0)).color(active_tag_col));
                     });
                 });
-
-                ui.add_space(5.0);
-
-                // 1. Live Active Preview Card (compact widescreen so Visual Adjustments & Playback & Loop
-                // both sit 100% unclipped above the fold at 1180x740)
+                ui.add_space(8.0);
                 let preview_w = ui.available_width().max(220.0);
-                let preview_h = ((preview_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)) - 26.0)
-                    .clamp(108.0, 126.0)
-                    .round();
+                let preview_h = (preview_w * 9.0 / 16.0).round();
                 let (preview_rect, _) =
                     ui.allocate_exact_size(Vec2::new(preview_w, preview_h), Sense::hover());
 
                 let (g1, g2) = placeholder_gradient_colors(&active_id);
                 let thumb = self.thumbnails.get(&active_id);
 
-                // Subtle outer cyan glow
-                ui.painter().rect_stroke(
-                    preview_rect.expand(1.5),
-                    CornerRadius::same(11),
-                    Stroke::new(2.0, Color32::from_rgba_unmultiplied(56, 189, 248, 42)),
-                    StrokeKind::Outside,
-                );
                 paint_fullbleed_thumbnail(
                     ui.painter(),
                     preview_rect,
@@ -4434,13 +4448,11 @@ impl ControlPanelApp {
                 ui.painter().rect_stroke(
                     preview_rect,
                     CornerRadius::same(10),
-                    Stroke::new(1.2, Color32::from_rgba_unmultiplied(56, 189, 248, 175)),
+                    Stroke::new(1.0, BORDER_PANEL),
                     StrokeKind::Inside,
                 );
-                paint_active_badge(ui.painter(), preview_rect);
-                paint_kind_pill_bottom_left(ui.painter(), preview_rect, &active_tag, active_tag_col);
 
-                ui.add_space(6.0);
+                ui.add_space(8.0);
                 let active_is_fav = self.local_config.is_favorite(&active_id);
                 let mut toggle_active_fav = false;
                 ui.horizontal(|ui| {
@@ -4494,44 +4506,15 @@ impl ControlPanelApp {
                     self.toggle_favorite_async(&active_id);
                 }
 
-                if let Some(ref specs_line) = active_specs_badge {
-                    ui.add_space(4.0);
-                    Frame::new()
-                        .fill(Color32::from_rgba_unmultiplied(
-                            active_tag_col.r(),
-                            active_tag_col.g(),
-                            active_tag_col.b(),
-                            20,
-                        ))
-                        .corner_radius(CornerRadius::same(6))
-                        .stroke(Stroke::new(
-                            0.9,
-                            Color32::from_rgba_unmultiplied(
-                                active_tag_col.r(),
-                                active_tag_col.g(),
-                                active_tag_col.b(),
-                                105,
-                            ),
-                        ))
-                        .inner_margin(Margin::symmetric(8, 3))
-                        .show(ui, |ui| {
-                            ui.label(
-                                RichText::new(specs_line)
-                                    .font(font_semibold(10.8))
-                                    .color(active_tag_col),
-                            );
-                        });
-                } else {
-                    ui.add_space(2.0);
+                let detail = active_specs_badge.as_deref().unwrap_or(&active_sub);
+                if !detail.is_empty() {
                     ui.add(
-                        egui::Label::new(
-                            RichText::new(&active_sub)
-                                .font(FontId::proportional(11.2))
-                                .color(TEXT_MUTED),
-                        )
-                        .wrap()
-                        .selectable(false),
-                    );
+                        egui::Label::new(RichText::new(detail)
+                            .font(FontId::proportional(11.5))
+                            .color(TEXT_MUTED))
+                            .wrap()
+                            .selectable(false),
+                    ).on_hover_text(detail);
                 }
 
                 // Compact Wallpaper Quick-Action Row (demotes destructive Delete out of hero slot;
@@ -4686,27 +4669,41 @@ impl ControlPanelApp {
                     }
                 }
 
-                ui.add_space(6.0);
+                ui.add_space(9.0);
                 inspector_divider(ui);
-                ui.add_space(6.0);
+                ui.add_space(9.0);
 
                 if self.view == ActiveView::Clock {
                     self.clock_inspector(ui);
                     return;
                 }
 
-                // 2. Proportional Spatial Multi-Monitor Topology Canvas with Live Mini-Previews
+                // Show the target once. The display map keeps per-screen details on hover.
+                let is_span = self.local_config.monitor_layout == MonitorLayout::SpanAll;
+                let map_title = if is_span {
+                    "Span all displays".to_string()
+                } else if self.selected_monitor.is_some() {
+                    target_label.clone()
+                } else {
+                    "Target display".to_string()
+                };
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("TARGET DISPLAY")
-                            .font(font_semibold(10.0))
-                            .color(TEXT_MUTED),
+                        RichText::new(map_title)
+                            .font(font_semibold(13.0))
+                            .color(TEXT_PRIMARY),
                     );
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         let all_active = self.local_config.monitor_layout
                             == MonitorLayout::PerMonitor
                             && self.selected_monitor.is_none();
-                        if compact_segment_pill(ui, "insp_all_disp", "All Displays", all_active)
+                        let label = if all_active {
+                            format!("All displays ({})", self.known_monitors.len().max(1))
+                        } else {
+                            "All displays".into()
+                        };
+                        if compact_segment_pill(ui, "insp_all_disp", &label, all_active)
+                            .on_hover_text("Apply the next wallpaper to every display separately")
                             .clicked()
                         {
                             let mut changed = false;
@@ -4724,13 +4721,12 @@ impl ControlPanelApp {
 
                 ui.add_space(4.0);
 
-                let monitors = self.known_monitors.clone();
-                let is_span = self.local_config.monitor_layout == MonitorLayout::SpanAll;
+                let monitors = &self.known_monitors;
                 let mut layout_dirty = false;
                 let mut clicked_monitor_dev: Option<(String, bool)> = None;
 
                 let map_w = ui.available_width().max(220.0);
-                let map_h = 78.0;
+                let map_h = (map_w * 0.29).clamp(78.0, 98.0).round();
                 let (canvas_rect, _) =
                     ui.allocate_exact_size(Vec2::new(map_w, map_h), Sense::hover());
 
@@ -4757,7 +4753,7 @@ impl ControlPanelApp {
                     StrokeKind::Inside,
                 );
 
-                let mon_rects = compute_monitor_topology_rects(&monitors, canvas_rect);
+                let mon_rects = compute_monitor_topology_rects(monitors, canvas_rect);
                 for (m, m_rect) in monitors.iter().zip(mon_rects.iter().copied()) {
                     let is_selected = is_span
                         || self.selected_monitor.is_none()
@@ -4959,78 +4955,9 @@ impl ControlPanelApp {
                     self.push_config_async();
                 }
 
-                // Clear target-display pill under the Spatial Monitor Map
-                ui.add_space(5.0);
-                let (map_caption, map_accent) = if is_span {
-                    let vd = virtual_desktop_rect();
-                    (
-                        format!(
-                            "Spanning {} {} · {}×{}",
-                            monitors.len(),
-                            if monitors.len() == 1 {
-                                "display"
-                            } else {
-                                "displays"
-                            },
-                            vd.width,
-                            vd.height
-                        ),
-                        ACCENT_INDIGO,
-                    )
-                } else if let Some(ref dev) = self.selected_monitor {
-                    (
-                        monitors
-                            .iter()
-                            .find(|m| &m.device_name == dev)
-                            .map(|m| {
-                                format!(
-                                    "Applying to: Display {} ({}×{})",
-                                    m.index + 1,
-                                    m.width,
-                                    m.height
-                                )
-                            })
-                            .unwrap_or_else(|| "Applying to: All Displays".to_string()),
-                        ACCENT_CYAN,
-                    )
-                } else {
-                    (
-                        format!(
-                            "Applying to: All Displays ({})",
-                            monitors.len().max(1)
-                        ),
-                        TEXT_SECONDARY,
-                    )
-                };
-                Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(
-                        map_accent.r(),
-                        map_accent.g(),
-                        map_accent.b(),
-                        18,
-                    ))
-                    .corner_radius(CornerRadius::same(6))
-                    .stroke(Stroke::new(
-                        0.8,
-                        Color32::from_rgba_unmultiplied(
-                            map_accent.r(),
-                            map_accent.g(),
-                            map_accent.b(),
-                            70,
-                        ),
-                    ))
-                    .inner_margin(Margin::symmetric(8, 3))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(map_caption)
-                                .font(font_semibold(10.5))
-                                .color(map_accent),
-                        );
-                    });
-
-                ui.add_space(5.0);
+                ui.add_space(9.0);
                 inspector_divider(ui);
-                ui.add_space(6.0);
+                ui.add_space(9.0);
 
                 // 3. Per-Wallpaper Quick Properties (saved independently per wallpaper ID — ZERO audio controls)
                 let mut tuning: WallpaperTuning =
@@ -5042,9 +4969,9 @@ impl ControlPanelApp {
 
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("PROPERTIES")
-                            .font(font_semibold(10.0))
-                            .color(TEXT_MUTED),
+                        RichText::new("Wallpaper settings")
+                            .font(font_semibold(13.0))
+                            .color(TEXT_PRIMARY),
                     );
                     if has_custom_tuning {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
@@ -5097,54 +5024,56 @@ impl ControlPanelApp {
 
                 ui.add_space(5.0);
 
-                // Playback Speed (0.25x - 2.00x) with 1.0x center detent tick & quick reset
-                let speed_modified = (tuning.playback_speed - 1.0).abs() > 0.01;
-                ui.horizontal(|ui| {
-                    ui.label(
-                        RichText::new("Playback Speed")
-                            .font(font_semibold(12.2))
-                            .color(TEXT_SECONDARY),
-                    );
-                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                        if speed_modified
-                            && compact_segment_pill(ui, "insp_reset_spd", "1.0×", true)
-                                .on_hover_text("Reset speed to 1.00×")
-                                .clicked()
-                        {
-                            tuning.playback_speed = 1.0;
-                            live_changed = true;
-                            commit_immediate = true;
-                        }
+                if !active_custom.as_ref().is_some_and(|w| w.kind == CustomWallpaperKind::Image) {
+                    // Playback Speed (0.25x - 2.00x) with 1.0x center detent tick & quick reset
+                    let speed_modified = (tuning.playback_speed - 1.0).abs() > 0.01;
+                    ui.horizontal(|ui| {
                         ui.label(
-                            RichText::new(format!("{:.2}×", tuning.playback_speed))
-                                .font(font_tabular(11.6))
-                                .color(ACCENT_CYAN),
+                            RichText::new("Playback Speed")
+                                .font(font_semibold(12.2))
+                                .color(TEXT_SECONDARY),
                         );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if speed_modified
+                                && compact_segment_pill(ui, "insp_reset_spd", "1.0×", true)
+                                    .on_hover_text("Reset speed to 1.00×")
+                                    .clicked()
+                            {
+                                tuning.playback_speed = 1.0;
+                                live_changed = true;
+                                commit_immediate = true;
+                            }
+                            ui.label(
+                                RichText::new(format!("{:.2}×", tuning.playback_speed))
+                                    .font(font_tabular(11.6))
+                                    .color(ACCENT_CYAN),
+                            );
+                        });
                     });
-                });
-                ui.add_space(1.0);
-                let sp_resp = studio_slider(
-                    ui,
-                    ("insp_speed", &active_id),
-                    &mut tuning.playback_speed,
-                    MIN_PLAYBACK_SPEED,
-                    MAX_PLAYBACK_SPEED,
-                    Some(0.05),
-                    Some(1.0),
-                    ACCENT_INDIGO,
-                    ACCENT_CYAN,
-                );
-                if sp_resp.changed {
-                    tuning.playback_speed = tuning
-                        .playback_speed
-                        .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
-                    live_changed = true;
-                }
-                if sp_resp.drag_stopped {
-                    commit_immediate = true;
-                }
+                    ui.add_space(1.0);
+                    let sp_resp = studio_slider(
+                        ui,
+                        ("insp_speed", &active_id),
+                        &mut tuning.playback_speed,
+                        MIN_PLAYBACK_SPEED,
+                        MAX_PLAYBACK_SPEED,
+                        Some(0.05),
+                        Some(1.0),
+                        ACCENT_INDIGO,
+                        ACCENT_CYAN,
+                    );
+                    if sp_resp.changed {
+                        tuning.playback_speed = tuning
+                            .playback_speed
+                            .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED);
+                        live_changed = true;
+                    }
+                    if sp_resp.drag_stopped {
+                        commit_immediate = true;
+                    }
 
-                ui.add_space(6.0);
+                    ui.add_space(6.0);
+                }
 
                 // Fit Mode segmented pills (saved per-wallpaper)
                 ui.label(
@@ -5173,6 +5102,16 @@ impl ControlPanelApp {
                         }
                     }
                 });
+
+                let original_frame = tuning.framing;
+                let can_frame = active_custom.as_ref().is_some_and(|w| {
+                    w.kind.is_video() || w.kind == CustomWallpaperKind::Image
+                });
+                let finished = can_frame && crop::controls(ui, &active_id, &mut tuning.framing);
+                let crop_changed = original_frame != tuning.framing;
+                if finished && (crop_changed || self.crop_preview.pending.is_some()) {
+                    commit_immediate = true;
+                }
 
                 if reset_tuning_clicked {
                     self.local_config.reset_tuning_for(&active_id);
@@ -5461,8 +5400,11 @@ impl ControlPanelApp {
                         );
                     }
 
-                    if live_changed || commit_immediate {
+                    if live_changed || commit_immediate || crop_changed {
                         self.local_config.set_tuning_for(&active_id, tuning);
+                        if crop_changed && !commit_immediate {
+                            self.preview_crop(&active_id, tuning.framing);
+                        }
                     }
                 }
 
@@ -5472,9 +5414,9 @@ impl ControlPanelApp {
 
                 // Global Auto-Pause quick pills (clearly separated from per-wallpaper properties)
                 ui.label(
-                    RichText::new("GLOBAL AUTO-PAUSE")
-                        .font(font_semibold(10.0))
-                        .color(TEXT_MUTED),
+                    RichText::new("Auto-pause")
+                        .font(font_semibold(13.0))
+                        .color(TEXT_PRIMARY),
                 );
                 ui.add_space(5.0);
                 let pause_w = ((ui.available_width() - 10.0) / 3.0).floor().max(64.0);
@@ -7852,7 +7794,7 @@ impl ControlPanelApp {
 
         ui.add_space(14.0);
 
-        // Card 2: Import Local Video or 3D Scene
+        // Card 2: Import Local Wallpaper
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
@@ -7863,14 +7805,14 @@ impl ControlPanelApp {
                 ui.set_width(card2_w);
 
                 ui.label(
-                    RichText::new("Import Local Video or 3D Scene")
+                    RichText::new("Import Local Wallpaper")
                         .font(font_semibold(16.0))
                         .color(TEXT_PRIMARY),
                 );
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Select any local video (.mp4 / .webm / .mkv / .mov / .avi), native 3D model (.glb / .gltf), or interactive 3D WebGL scene (.html).",
+                        "Select a video, image (JPG, PNG or WebP), 3D model (.glb / .gltf) or interactive WebGL scene (.html).",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -7882,7 +7824,7 @@ impl ControlPanelApp {
                     RichText::new(if pick_busy {
                         "Opening File Picker..."
                     } else {
-                        "Browse Video or 3D Scene..."
+                        "Browse Files..."
                     })
                     .font(font_semibold(12.2))
                     .color(if pick_busy { TEXT_MUTED } else { TEXT_PRIMARY }),
@@ -7904,12 +7846,13 @@ impl ControlPanelApp {
                         .spawn(move || {
                             let picked = rfd::FileDialog::new()
                                 .add_filter(
-                                    "Videos & 3D Scenes",
+                                    "Videos, Images & 3D Scenes",
                                     &[
-                                        "mp4", "mkv", "webm", "mov", "avi", "glb", "gltf", "html",
+                                        "jpg", "jpeg", "png", "webp", "mp4", "mkv", "webm", "mov", "avi", "glb", "gltf", "html",
                                         "htm",
                                     ],
                                 )
+                                .add_filter("Image Files", &["jpg", "jpeg", "png", "webp"])
                                 .add_filter("Video Files", &["mp4", "mkv", "webm", "mov", "avi"])
                                 .add_filter("3D Models (.glb / .gltf)", &["glb", "gltf"])
                                 .add_filter("3D WebGL Scenes (.html)", &["html", "htm"])
@@ -8202,13 +8145,13 @@ impl ControlPanelApp {
         );
         drop_ui.add_space(6.0);
         drop_ui.label(
-            RichText::new("Drop video, .glb 3D model, or .html scene here")
+            RichText::new("Drop a video, image or 3D scene here")
                 .font(font_semibold(12.2))
                 .color(lerp_color(TEXT_SECONDARY, ACCENT_CYAN, drop_hov)),
         );
         drop_ui.add_space(2.0);
         drop_ui.label(
-            RichText::new("MP4 · WebM · MKV · GLB · GLTF · HTML — drag anywhere or click to browse")
+            RichText::new("MP4 · WebM · JPG · PNG · WebP · GLB · HTML · Click to browse")
                 .font(FontId::proportional(10.8))
                 .color(TEXT_MUTED),
         );
@@ -8221,11 +8164,12 @@ impl ControlPanelApp {
                 .spawn(move || {
                     let picked = rfd::FileDialog::new()
                         .add_filter(
-                            "Videos & 3D Scenes",
+                            "Videos, Images & 3D Scenes",
                             &[
-                                "mp4", "mkv", "webm", "mov", "avi", "glb", "gltf", "html", "htm",
+                                "jpg", "jpeg", "png", "webp", "mp4", "mkv", "webm", "mov", "avi", "glb", "gltf", "html", "htm",
                             ],
                         )
+                        .add_filter("Image Files", &["jpg", "jpeg", "png", "webp"])
                         .add_filter("Video Files", &["mp4", "mkv", "webm", "mov", "avi"])
                         .add_filter("3D Models (.glb / .gltf)", &["glb", "gltf"])
                         .add_filter("3D WebGL Scenes (.html)", &["html", "htm"])
@@ -8297,7 +8241,7 @@ impl ControlPanelApp {
                     "toggle_auto_update",
                     &mut self.local_config.auto_update,
                     "Auto-Update",
-                    "Download new GitHub releases in the background and apply on restart",
+                    "Install new releases on restart after downloading them",
                 ) {
                     *dirty = true;
                 }
@@ -8306,6 +8250,7 @@ impl ControlPanelApp {
                 match &self.updater_state {
                     UpdaterUiState::Idle { status, is_error } => {
                         ui.horizontal_wrapped(|ui| {
+                            ui.add_space(48.0 + ui.spacing().item_spacing.x);
                             let btn = egui::Button::new(
                                 RichText::new("Check for Updates")
                                     .font(font_semibold(12.0))
@@ -8322,12 +8267,14 @@ impl ControlPanelApp {
                             if resp.clicked() {
                                 *trigger_update_check = true;
                             }
-                            ui.add_space(4.0);
-                            ui.label(
-                                RichText::new(status)
-                                    .font(FontId::proportional(11.4))
-                                    .color(if *is_error { ACCENT_ROSE } else { TEXT_MUTED }),
-                            );
+                            if !status.is_empty() {
+                                ui.add_space(4.0);
+                                ui.label(
+                                    RichText::new(status)
+                                        .font(FontId::proportional(11.4))
+                                        .color(if *is_error { ACCENT_ROSE } else { TEXT_MUTED }),
+                                );
+                            }
                         });
                     }
                     UpdaterUiState::Checking { .. } => {
@@ -8570,7 +8517,7 @@ impl ControlPanelApp {
                     "toggle_mouse_reactive",
                     &mut self.local_config.mouse_reactive,
                     "Mouse Reactivity",
-                    "Cursor parallax on Starfield Nebula & 3D scenes",
+                    "Move the view with the pointer in supported scenes",
                 ) {
                     *dirty = true;
                 }
@@ -8581,7 +8528,7 @@ impl ControlPanelApp {
                     "toggle_sync_static_wallpaper",
                     &mut self.local_config.sync_static_wallpaper,
                     "Sync Static Boot Frame",
-                    "Mirror active frame to Windows background for zero-flash unlock",
+                    "Use a still frame of your wallpaper at sign-in and unlock",
                 ) {
                     *dirty = true;
                 }
@@ -8593,6 +8540,7 @@ impl ControlPanelApp {
                     "Sync Static Frame Now"
                 };
                 ui.horizontal(|ui| {
+                    ui.add_space(48.0 + ui.spacing().item_spacing.x);
                     let sync_btn = egui::Button::new(
                         RichText::new(sync_lbl)
                             .font(font_semibold(11.8))
@@ -8637,7 +8585,7 @@ impl ControlPanelApp {
         );
         ui.label(
             RichText::new(
-                "Customize startup, performance, pause rules and storage.",
+                "Manage startup, playback, automatic pauses and storage.",
             )
             .font(FontId::proportional(12.0))
             .color(TEXT_MUTED),
@@ -8895,7 +8843,7 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Automatically pauses rendering (0% GPU) on covered displays or battery power, releasing VRAM while games or fullscreen apps run.",
+                        "Choose when covered displays stop rendering. Visible displays can keep playing.",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -9213,7 +9161,7 @@ impl ControlPanelApp {
                 ui.add_space(4.0);
                 ui.label(
                     RichText::new(
-                        "Videos and 3D scenes saved or dropped into this folder sync automatically into My Wallpapers.",
+                        "Videos, images and 3D scenes in this folder sync automatically into My Wallpapers.",
                     )
                     .font(FontId::proportional(12.0))
                     .color(TEXT_MUTED),
@@ -9854,7 +9802,7 @@ impl ControlPanelApp {
                                 ctx.input(|i| i.pointer.delta().length_sq() > 0.25);
                             egui::ScrollArea::vertical()
                                 .id_salt("cmd_palette_results")
-                                .max_height(336.0)
+                                .max_height(palette_height(ui.spacing().item_spacing.y))
                                 .show(ui, |ui| {
                                     for (row_idx, (_, _, entry)) in ranked.iter().enumerate() {
                                         let is_sel = row_idx == self.command_palette_selected;
@@ -10331,7 +10279,7 @@ impl eframe::App for ControlPanelApp {
 
         self.poll_ipc_events();
         self.poll_delete_and_dialog_events();
-        self.flush_pending_config_push();
+        self.flush_pending_config_push(ui.input(|i| i.pointer.primary_down()));
         self.poll_thumbnails(ui.ctx());
         self.poll_video_url_flow();
         self.poll_discover_events(ui.ctx());
@@ -10410,9 +10358,9 @@ impl eframe::App for ControlPanelApp {
             });
         self.last_left_rect = left_resp.response.rect;
 
-        // 2. Right "Active Wallpaper Inspector" Panel (300px, #0B0F18)
+        // 2. Right inspector scales with the available workspace.
         let right_resp = egui::Panel::right("ourwallpaper_right_inspector")
-            .exact_size(RIGHT_INSPECTOR_W)
+            .exact_size(inspector_width(ui.ctx().content_rect().width()))
             .resizable(false)
             .show_separator_line(true)
             .frame(
@@ -11632,6 +11580,11 @@ fn inspector_collapsible_card(
         });
 }
 
+fn palette_height(gap: f32) -> f32 {
+    // Align the viewport with the bottom of a complete command row.
+    7.0 * 40.0 + 6.0 * gap
+}
+
 fn animated_toggle_row(
     ui: &mut egui::Ui,
     id_salt: &str,
@@ -11889,40 +11842,6 @@ fn paint_active_badge(painter: &egui::Painter, rect: Rect) {
         "ACTIVE",
         FontId::proportional(9.5),
         ACCENT_CYAN,
-    );
-}
-
-fn paint_kind_pill_bottom_left(
-    painter: &egui::Painter,
-    rect: Rect,
-    label: &str,
-    accent: Color32,
-) {
-    let tag_w = (label.chars().count() as f32 * 6.4 + 12.0).max(44.0);
-    let tag_rect = Rect::from_min_size(
-        pos2(rect.left() + 8.0, rect.bottom() - 25.0),
-        Vec2::new(tag_w, 17.0),
-    );
-    painter.rect_filled(
-        tag_rect,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(8, 11, 19, 215),
-    );
-    painter.rect_stroke(
-        tag_rect,
-        CornerRadius::same(4),
-        Stroke::new(
-            0.8,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 125),
-        ),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        tag_rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(9.0),
-        accent,
     );
 }
 
@@ -12391,6 +12310,7 @@ fn draw_studio_video_card(
                     "Rendering 3D preview..."
                 }
                 CustomWallpaperKind::Web3D => "Loading 3D Web preview...",
+                CustomWallpaperKind::Image => "Loading image...",
                 _ => "Loading video frame...",
             };
             paint_fullbleed_thumbnail(
@@ -12457,7 +12377,7 @@ fn draw_studio_video_card(
                     RichText::new(if cw.kind.is_3d() {
                         "Move 3D scene to Recycle Bin?"
                     } else {
-                        "Move video to Recycle Bin?"
+                        "Move wallpaper to Recycle Bin?"
                     })
                     .font(font_semibold(if compact_ov { 11.2 } else { 12.2 }))
                     .color(TEXT_PRIMARY),
@@ -12537,7 +12457,7 @@ fn draw_studio_video_card(
                     s if s.ends_with('p') => ACCENT_EMERALD,
                     _ => match cw.kind {
                         CustomWallpaperKind::YouTubeVideo => ACCENT_CYAN,
-                        CustomWallpaperKind::Video => ACCENT_EMERALD,
+                        CustomWallpaperKind::Video | CustomWallpaperKind::Image => ACCENT_EMERALD,
                         CustomWallpaperKind::Scene3D | CustomWallpaperKind::Parallax3D => {
                             ACCENT_VIOLET
                         }
@@ -12649,7 +12569,7 @@ fn draw_studio_video_card(
                     r.on_hover_text(if cw.kind.is_3d() {
                         "Move 3D wallpaper to Recycle Bin"
                     } else {
-                        "Move video wallpaper to Recycle Bin"
+                        "Move wallpaper to Recycle Bin"
                     });
                 }
 
@@ -13666,6 +13586,38 @@ mod tests {
         assert_ne!(panel_title(UiTestMode::Smoke), CONTROL_PANEL_TITLE);
         assert_ne!(panel_title(UiTestMode::Stress), CONTROL_PANEL_TITLE);
         assert_ne!(panel_title(UiTestMode::Smoke), panel_title(UiTestMode::Stress));
+    }
+
+    #[test]
+    fn inspector_grows_without_squeezing_small_windows() {
+        assert_eq!(inspector_width(960.0), 300.0);
+        assert_eq!(inspector_width(1180.0), 320.0);
+        assert_eq!(inspector_width(2560.0), 360.0);
+    }
+
+    #[test]
+    fn offline_display_keeps_assignments_and_success_waits_for_ipc() {
+        let mut app = ControlPanelApp::new(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()),
+            UiTestMode::Stress, new_smoke_state(), Arc::new(AtomicBool::new(true)),
+        );
+        let (tx, rx) = mpsc::channel();
+        app.ipc_tx = tx;
+        let previous = app.local_config.per_monitor_wallpapers.clone();
+        let count = app.toasts.len();
+        app.apply_wallpaper_to_target("example", Some("unplugged".into()));
+        assert!(app.error_banner.is_some());
+        assert_eq!(previous, app.local_config.per_monitor_wallpapers);
+        assert!(rx.try_recv().is_err());
+        app.apply_wallpaper_to_target("example", None);
+        assert_eq!(app.toasts.len(), count);
+        assert!(matches!(rx.try_recv(), Ok(UiIpcCmd::SetWallpaper { .. })));
+    }
+
+    #[test]
+    fn palette_height_fits_seven_complete_commands() {
+        assert_eq!(palette_height(4.0), 304.0);
+        assert_eq!(palette_height(6.0), 316.0);
     }
 
     #[test]

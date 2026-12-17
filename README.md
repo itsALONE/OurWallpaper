@@ -7,10 +7,10 @@
 </p>
 
 <p align="center">
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.1.1"><img src="https://img.shields.io/badge/release-v1.1.1-2842E2?style=flat-square" alt="Release v1.1.1" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/release-v1.2.0-2842E2?style=flat-square" alt="Release v1.2.0" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
-  <img src="https://img.shields.io/badge/size-~17.6%20MB%20Portable-10B981?style=flat-square" alt="~17.6 MB Portable" />
+  <img src="https://img.shields.io/badge/size-~17.64%20MB%20Portable-10B981?style=flat-square" alt="~17.64 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -23,7 +23,7 @@
 
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.1.1-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.0-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ### 🛡️ Windows SmartScreen & Security Verification
@@ -33,12 +33,15 @@ Because `ourwallpaper.exe` is an independent open-source release without a paid 
   ```powershell
   gh attestation verify ourwallpaper.exe --repo itsALONE/OurWallpaper
   ```
-- **Release Checksums:** Verify downloads against [`SHA256SUMS.txt`](https://github.com/itsALONE/OurWallpaper/releases/download/v1.1.1/SHA256SUMS.txt) on the `v1.1.1` release (or scan the binary directly on [VirusTotal](https://www.virustotal.com/)).
+- **Release Checksums:** Verify downloads against [`SHA256SUMS.txt`](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.0/SHA256SUMS.txt) on the `v1.2.0` release (or scan the binary directly on [VirusTotal](https://www.virustotal.com/)).
 - **Verify Yourself:** The project is 100% open source — you can audit every line of code or compile it locally via `cargo build --release`.
 
 ---
 
 ## Key Features
+
+- **[Smart Crop & Focal Point](#smart-crop--focal-point)** — Keep a subject in view across portrait and ultrawide displays. The GPU applies your focal point and 1.00×–2.50× zoom to videos and static JPG, PNG and WebP images without changing the source file.
+- **Responsive Active Wallpaper inspector** — See the preview, target display and framing controls together. Drag the focal pad or type precise X and Y percentages. On smaller windows, scroll the inspector independently of the library.
 
 - **[Native GPU Desktop Clock](#native-gpu-desktop-clock)** — Preview **Mond**, **Minimal**, or **Digital** in the Clock tab. The wallpaper renderer draws the time and date directly with `wgpu` on the primary display or on every display.
 - **4K 60 FPS Hardware Video Engine:** Decodes `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) natively via Windows Media Foundation (`IMFSourceReader`), uploading native `NV12` (`Y` + `UV`) planes directly to the GPU with BT.709 shader conversion and wall-clock PTS pacing locked to `1.00×`.
@@ -57,18 +60,26 @@ Because `ourwallpaper.exe` is an independent open-source release without a paid 
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.1.1** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.2.0** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | **~16–33 MB** working set | ~60–180 MB | ~150–400+ MB |
 | **Daemon RAM (Paused)** | **< 1 MB** working set *(VRAM freed)* | ~40–90 MB | ~120–250 MB |
 | **GPU Usage When Gaming** | **0.0%** *(per-monitor auto-pause)* | ~0% | ~0–2% |
 | **Resume Latency** | **~3–4 ms** | ~50–200 ms | ~100–500 ms |
-| **Package Size** | **Single portable ~17.6 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
+| **Package Size** | **Single portable ~17.64 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
 | **Win11 24H2+ Raised Desktop** | Native auto-detection | Supported | Supported |
 | **License** | **MIT (Open Source)** | Proprietary | GPL-3.0 |
 
 ---
+
+## Smart Crop & Focal Point
+
+Apply a video or an image (JPG, PNG or WebP). In **Active wallpaper**, scroll below **Fit Mode** to **Smart Crop**. Drag the dot toward the subject or click **X** and **Y** to enter percentages. The top left is 0% / 0%. **Reset** restores the center and 1.00× zoom without changing the other wallpaper settings.
+
+- **Fill** keeps every edge covered. When an axis already shows the entire picture, increase **Zoom** up to 2.50× to make room to pan. **Fit** can retain borders, and **Stretch** follows the display shape.
+- Framing follows each wallpaper. **Per-Monitor** frames the same subject for each display shape. **Span All** uses one crop across the combined desktop.
+- The GPU previews the crop as you drag. Releasing saves the setting. The original media stays unchanged.
 
 ## Native GPU Desktop Clock
 
@@ -78,7 +89,7 @@ Open **Clock** with **Ctrl+4** or search for **Clock** in the **Ctrl+K** command
 - Choose 12- or 24-hour time and optional seconds. Pick a swatch or paste a `#RRGGBB` color. Incomplete edits leave your last valid color in place.
 - Choose a position, then drag a percentage or click to type. Scale, opacity, shadow and offsets update live. **Reset Clock Defaults** restores Mond, turns off the clock and leaves other preferences alone.
 
-The overlay follows Windows local time and uses English day and month names. It draws on native video, shader, model and parallax wallpapers. Each targeted display gets its own clock, including in Span All. WebView wallpapers use a separate window. The clock freezes with playback, releases its GPU resources during pause and refreshes on resume. The static boot wallpaper stays free of timestamps.
+The overlay follows Windows local time and uses English day and month names. It draws on native video, image, shader, model and parallax wallpapers. Each targeted display gets its own clock, including in Span All. WebView wallpapers use a separate window. The clock freezes with playback, releases its GPU resources during pause and refreshes on resume. The static boot wallpaper stays free of timestamps.
 
 The app code uses the MIT license. The unmodified [Orbitron](assets/fonts/Orbitron-OFL.txt) and [Outfit](assets/fonts/Outfit-OFL.txt) fonts retain the SIL Open Font License 1.1. Run `ourwallpaper.exe --font-licenses` to read both notices in the portable build.
 
@@ -93,7 +104,7 @@ The app code uses the MIT license. The unmodified [Orbitron](assets/fonts/Orbitr
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run 154 unit tests by default (clock, config, NV12, WGSL, 8x accelerator, YouTube VP9/AV1, Discover, updater & UI)
+# Run 173 unit tests by default (Smart Crop, clock, config, NV12, WGSL, 8x accelerator, YouTube VP9/AV1, Discover, updater & UI)
 cargo test
 
 # Optional clock test on an interactive desktop. Creates temporary wallpaper surfaces.

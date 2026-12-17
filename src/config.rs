@@ -258,6 +258,39 @@ impl VideoScaling {
     }
 }
 
+/// Source-space fractions with the origin at the top left. The same point
+/// remains selected when a different monitor changes the visible crop.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Framing {
+    pub x: f32,
+    pub y: f32,
+    pub zoom: f32,
+}
+
+impl Default for Framing {
+    fn default() -> Self {
+        Self { x: 0.5, y: 0.5, zoom: 1.0 }
+    }
+}
+
+impl Framing {
+    pub fn sanitized(self) -> Self {
+        let bounded = |v: f32, min, max, fallback| {
+            if v.is_finite() { v.clamp(min, max) } else { fallback }
+        };
+        Self {
+            x: bounded(self.x, 0.0, 1.0, 0.5),
+            y: bounded(self.y, 0.0, 1.0, 0.5),
+            zoom: bounded(self.zoom, 1.0, 2.5, 1.0),
+        }
+    }
+
+    pub fn uniform(self) -> [f32; 4] {
+        [self.x, self.y, self.zoom, 0.0]
+    }
+}
+
 /// Per-wallpaper saved rendering properties (`Brightness`, `Contrast`, `Saturation`, `Blur`,
 /// `Playback Speed`, `Fit Mode`, and video `Trim Start/End` + `Smooth Loop`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
@@ -269,6 +302,8 @@ pub struct WallpaperTuning {
     pub blur: f32,
     pub playback_speed: f32,
     pub fit_mode: VideoScaling,
+    #[serde(default)]
+    pub framing: Framing,
     pub trim_start_pct: f32,
     pub trim_end_pct: f32,
     pub smooth_loop: bool,
@@ -283,6 +318,7 @@ impl Default for WallpaperTuning {
             blur: 0.0,
             playback_speed: 1.0,
             fit_mode: VideoScaling::Fill,
+            framing: Framing::default(),
             trim_start_pct: 0.0,
             trim_end_pct: 1.0,
             smooth_loop: false,
@@ -319,6 +355,7 @@ impl WallpaperTuning {
             1.0
         };
         let (ts, te) = sanitize_trim_bounds(self.trim_start_pct, self.trim_end_pct);
+        self.framing = self.framing.sanitized();
         self.trim_start_pct = ts;
         self.trim_end_pct = te;
         self
@@ -353,6 +390,7 @@ impl WallpaperTuning {
             && (self.blur - other.blur).abs() < 0.05
             && (self.playback_speed - other.playback_speed).abs() < 0.005
             && self.fit_mode == other.fit_mode
+            && self.framing == other.framing
             && (self.trim_start_pct - other.trim_start_pct).abs() < 0.002
             && (self.trim_end_pct - other.trim_end_pct).abs() < 0.002
             && self.smooth_loop == other.smooth_loop
@@ -440,6 +478,7 @@ impl PlaylistCycler {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum CustomWallpaperKind {
+    Image,
     Video,
     YouTubeVideo,
     /// Native `wgpu` 3D `.glb` / `.gltf` model.
@@ -461,6 +500,7 @@ impl CustomWallpaperKind {
 
     pub fn badge_label(&self) -> &'static str {
         match self {
+            Self::Image => "IMAGE",
             Self::Video | Self::YouTubeVideo => "VIDEO",
             Self::Scene3D | Self::Parallax3D => "3D",
             Self::Web3D => "3D WEB",
@@ -482,6 +522,7 @@ pub fn infer_wallpaper_kind_from_path(path: &Path, from_url: bool) -> CustomWall
         .map(|e| e.to_ascii_lowercase())
         .as_deref()
     {
+        Some("png" | "jpg" | "jpeg" | "webp") => CustomWallpaperKind::Image,
         Some("glb" | "gltf") => CustomWallpaperKind::Scene3D,
         Some("html" | "htm") => CustomWallpaperKind::Web3D,
         _ if from_url => CustomWallpaperKind::YouTubeVideo,
@@ -740,7 +781,6 @@ impl AppConfig {
     /// Clamp numeric tuning knobs to safe bounds and migrate legacy v0/v1 configs cleanly.
     pub fn sanitize_and_migrate(&mut self) -> bool {
         let mut migrated = self.clock.sanitize();
-
         if self.config_version < CURRENT_CONFIG_VERSION {
             // Migrate legacy v0/v1 configs that still held the old 30 FPS default up to 60 FPS.
             if self.fps_cap == 30 {
@@ -1270,6 +1310,8 @@ impl AppConfig {
                         CustomWallpaperKind::Video,
                         "Synced from Wallpapers folder".to_string(),
                     ))
+                } else if infer_wallpaper_kind_from_path(&path, false) == CustomWallpaperKind::Image {
+                    Some((CustomWallpaperKind::Image, "Local image".to_string()))
                 } else if is_supported_3d_model_file(&path) {
                     Some((
                         CustomWallpaperKind::Scene3D,
@@ -1403,7 +1445,8 @@ pub fn folder_video_stats(dir: &Path) -> (usize, u64) {
                 count += 1;
                 total_bytes = total_bytes.saturating_add(dir_total_bytes(&path));
             }
-        } else if (is_supported_video_file(&path) || is_supported_3d_model_file(&path))
+        } else if (is_supported_video_file(&path) || is_supported_3d_model_file(&path)
+            || infer_wallpaper_kind_from_path(&path, false) == CustomWallpaperKind::Image)
             && let Ok(meta) = entry.metadata()
         {
             count += 1;
@@ -1876,6 +1919,16 @@ mod tests {
         assert_eq!(verified_tier_label_from_dims(1920, 1080), "1080p");
         assert_eq!(verified_tier_label_from_dims(1280, 720), "720p");
         assert_eq!(verified_tier_label_from_dims(960, 540), "540p");
+    }
+
+    #[test]
+    fn obsolete_preview_section_does_not_discard_live_preferences() {
+        let cfg: AppConfig = toml::from_str(
+            "fps_cap = 45\n[clock]\nenabled = true\n[taskbar]\nstyle = 'acrylic'\nopacity = 100"
+        ).unwrap();
+        assert_eq!(cfg.fps_cap, 45);
+        assert!(cfg.clock.enabled);
+        assert!(!toml::to_string(&cfg).unwrap().contains("[taskbar]"));
     }
 
     #[test]
@@ -2396,6 +2449,7 @@ fit_mode = "fit"
                 blur: 99.0,
                 playback_speed: 10.0,
                 fit_mode: VideoScaling::Fill,
+                framing: Framing::default(),
                 trim_start_pct: 0.95,
                 trim_end_pct: 0.96,
                 smooth_loop: true,
@@ -2428,5 +2482,36 @@ fit_mode = "fit"
         std::fs::write(&tmp, b"\x89PNG\r\n\x1a\nfakebody").unwrap();
         assert!(validate_static_frame_path(&tmp).is_ok());
         let _ = std::fs::remove_file(&tmp);
+    }
+}
+
+#[cfg(test)]
+mod framing_tests {
+    use super::*;
+
+    #[test]
+    fn old_and_partial_tuning_deserialize_centered_and_framing_roundtrips() {
+        let old: WallpaperTuning = toml::from_str("brightness = 0.8").unwrap();
+        assert_eq!(old.framing, Framing::default());
+        let partial: WallpaperTuning = toml::from_str("[framing]\nx = 0.1").unwrap();
+        assert_eq!(partial.framing, Framing { x: 0.1, ..Default::default() });
+        let mut cfg = AppConfig::default();
+        let mut tuning = cfg.effective_tuning_for("one");
+        tuning.framing = Framing { x: 0.25, y: 0.9, zoom: 2.5 };
+        cfg.set_tuning_for("one", tuning);
+        let mut copy: AppConfig = toml::from_str(&toml::to_string(&cfg).unwrap()).unwrap();
+        assert_eq!(copy.effective_tuning_for("one"), tuning);
+        assert_eq!(copy.effective_tuning_for("two").framing, Framing::default());
+        tuning.framing = Framing::default();
+        copy.set_tuning_for("one", tuning);
+        assert!(!copy.has_custom_tuning("one"));
+    }
+
+    #[test]
+    fn framing_rejects_invalid_coordinates_and_zoom() {
+        assert_eq!(Framing { x: f32::NAN, y: f32::INFINITY, zoom: f32::NEG_INFINITY }.sanitized(),
+                   Framing::default());
+        assert_eq!(Framing { x: -1.0, y: 2.0, zoom: 9.0 }.sanitized().uniform(), [0., 1., 2.5, 0.]);
+        assert_eq!(Framing { zoom: 0., ..Default::default() }.sanitized().zoom, 1.0);
     }
 }

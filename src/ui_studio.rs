@@ -1149,7 +1149,7 @@ pub fn classify_dropped_wallpaper_paths(paths: &[PathBuf]) -> Vec<(PathBuf, Cust
         };
         let supported = matches!(
             ext.to_ascii_lowercase().as_str(),
-            "mp4" | "mkv" | "webm" | "mov" | "avi" | "glb" | "gltf" | "html" | "htm"
+            "jpg" | "jpeg" | "png" | "webp" | "mp4" | "mkv" | "webm" | "mov" | "avi" | "glb" | "gltf" | "html" | "htm"
         );
         if supported {
             let kind = infer_wallpaper_kind_from_path(path, false);
@@ -1223,7 +1223,7 @@ pub fn paint_dnd_overlay(ctx: &egui::Context, hovered_count: usize) {
             painter.text(
                 pos2(c.x, c.y + 44.0),
                 Align2::CENTER_CENTER,
-                "Supports .mp4, .mkv, .webm, .mov, .avi, .glb, .gltf, .html & 3D scene folders",
+                "Supports videos, JPG, PNG, WebP, 3D models & scene folders",
                 FontId::proportional(12.5),
                 STUDIO_TEXT_MUTED,
             );

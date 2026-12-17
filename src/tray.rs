@@ -48,6 +48,19 @@ pub fn load_app_icon_rgba() -> (Vec<u8>, u32, u32) {
     decode_embedded_icon_png(EMBEDDED_APP_ICON_PNG, 128)
 }
 
+// Show the active item even when it falls outside the first 20 library entries.
+fn menu_entries(library: &[CustomWallpaper], active_id: &str) -> Vec<(String, String)> {
+    const LIMIT: usize = 20;
+    let mut entries: Vec<_> = library.iter().take(LIMIT)
+        .map(|item| (item.id.clone(), item.name.clone())).collect();
+    if library.len() > LIMIT && !entries.iter().any(|(id, _)| id == active_id)
+        && let Some(active) = library[LIMIT..].iter().find(|item| item.id == active_id)
+    {
+        entries[LIMIT - 1] = (active.id.clone(), active.name.clone());
+    }
+    entries
+}
+
 pub struct SystemTray {
     _tray: TrayIcon,
     id_open: MenuId,
@@ -122,10 +135,7 @@ impl SystemTray {
     /// Synchronize the `Switch Wallpaper` submenu items (user videos + built-in shaders)
     /// and update the active checkmark cleanly.
     pub fn sync_wallpapers(&mut self, custom_wallpapers: &[CustomWallpaper], active_id: &str) {
-        let desired_entries: Vec<(String, String)> = custom_wallpapers
-            .iter()
-            .map(|c| (c.id.clone(), c.name.clone()))
-            .collect();
+        let desired_entries = menu_entries(custom_wallpapers, active_id);
 
         if desired_entries != self.cached_entries || self.wp_id_to_item.is_empty() {
             // Clear existing submenu items before repopulating
@@ -135,12 +145,12 @@ impl SystemTray {
 
             // 1. User videos first (matching Library tab order)
             if !custom_wallpapers.is_empty() {
-                for cw in custom_wallpapers.iter().take(20) {
-                    let label = escape_win32_menu_label(&truncate_menu_label(&cw.name, 40));
-                    let item = CheckMenuItem::new(label, true, cw.id == active_id, None);
+                for (id, name) in &desired_entries {
+                    let label = escape_win32_menu_label(&truncate_menu_label(name, 40));
+                    let item = CheckMenuItem::new(label, true, id == active_id, None);
                     if self.switch_submenu.append(&item).is_ok() {
-                        self.wp_menu_to_id.insert(item.id().clone(), cw.id.clone());
-                        self.wp_id_to_item.insert(cw.id.clone(), item);
+                        self.wp_menu_to_id.insert(item.id().clone(), id.clone());
+                        self.wp_id_to_item.insert(id.clone(), item);
                     }
                 }
                 let _ = self
@@ -300,6 +310,20 @@ mod tests {
         assert_eq!(u16::from_le_bytes([ico_bytes[2], ico_bytes[3]]), 1); // type = ICO
         let entry_count = u16::from_le_bytes([ico_bytes[4], ico_bytes[5]]);
         assert_eq!(entry_count, 7, "Expected 7 resolutions (16..256) in assets/icon.ico");
+    }
+
+    #[test]
+    fn tray_includes_the_active_wallpaper_beyond_the_first_twenty() {
+        let library: Vec<_> = (0..35).map(|n| CustomWallpaper {
+            id: n.to_string(), name: format!("Video {n}"), path: String::new(),
+            kind: crate::config::CustomWallpaperKind::Video, description: String::new(),
+            video_width: None, video_height: None, video_fps: None, file_size_bytes: None,
+        }).collect();
+        let items = menu_entries(&library, "34");
+        assert_eq!(items.len(), 20);
+        assert_eq!(items[19].0, "34");
+        assert_eq!(menu_entries(&library, "3")[19].0, "19");
+        assert_eq!(menu_entries(&library, "builtin")[19].0, "19");
     }
 
     #[test]

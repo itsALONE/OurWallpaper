@@ -249,6 +249,12 @@ impl ActivityMonitor {
         &self.last_decision
     }
 
+    /// Sample new shell geometry immediately without restarting the confirmation
+    /// timer for a still-covered display. The next scan drops uncovered IDs.
+    pub fn refresh_shell(&mut self) {
+        self.last_poll = None;
+    }
+
     /// Force immediate re-evaluation on next poll (e.g., right after switching wallpapers via IPC).
     pub fn invalidate(&mut self) {
         self.last_poll = None;
@@ -272,7 +278,8 @@ pub fn evaluate_power_pause(
     if system_status_flag == 1 {
         return Some("Windows Power Saver active");
     }
-    let has_battery = battery_flag != 128 && battery_flag != 255;
+    // BatteryFlag is a bit mask. No-system-battery can coexist with other flags.
+    let has_battery = battery_flag & 0x80 == 0;
     if ac_line_status == 0 && has_battery {
         return Some("Running on Battery power");
     }
@@ -1047,6 +1054,26 @@ mod tests {
     use super::*;
 
     #[test]
+    fn shell_refresh_keeps_confirmed_coverage_but_resumes_immediately_on_uncover() {
+        let mut monitor = ActivityMonitor::new();
+        let t = Instant::now();
+        let covered = || ActivityDecision {
+            pause_all: true, can_release_vram: true,
+            paused_monitors: HashSet::from(["monitor".into()]),
+            ..ActivityDecision::active()
+        };
+        assert!(!monitor.debouncer.filter(covered(), t).pause_all);
+        let later = t + Duration::from_secs(1);
+        assert!(monitor.debouncer.filter(covered(), later).pause_all);
+        monitor.last_poll = Some(later);
+        monitor.refresh_shell();
+        assert!(monitor.last_poll.is_none());
+        assert!(monitor.debouncer.filter(covered(), later).pause_all);
+        assert!(!monitor.debouncer.filter(ActivityDecision::active(), later).pause_all);
+        assert!(!monitor.debouncer.filter(covered(), later).pause_all);
+    }
+
+    #[test]
     fn power_pause_handles_battery_power_saver_ac_and_desktop_pc() {
         // Toggle disabled -> never pauses
         assert_eq!(evaluate_power_pause(false, 0, 1, 1), None);
@@ -1056,6 +1083,8 @@ mod tests {
 
         // Desktop PC with no battery (battery_flag = 128) -> never falsely pauses
         assert_eq!(evaluate_power_pause(true, 0, 128, 0), None);
+        assert_eq!(evaluate_power_pause(true, 0, 0x81, 0), None);
+        assert_eq!(evaluate_power_pause(true, 0, 255, 0), None);
         assert_eq!(evaluate_power_pause(true, 1, 128, 0), None);
 
         // Laptop unplugged on battery -> pauses
