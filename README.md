@@ -3,6 +3,7 @@
 <p align="center">Live wallpapers, still images and a native desktop clock for Windows 10 and 11.<br />Built with Rust, wgpu and Media Foundation.</p>
 
 <p align="center">
+  <a href="https://itsalone.github.io/OurWallpaper/"><img src="https://img.shields.io/badge/Official%20Website-3B82F6?style=flat-square" alt="Official website" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.3"><img src="https://img.shields.io/badge/release-v1.2.3-2842E2?style=flat-square" alt="Release v1.2.3" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />

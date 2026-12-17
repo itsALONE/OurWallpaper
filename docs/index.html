@@ -1,0 +1,173 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>OurWallpaper — Native live wallpapers for Windows</title>
+  <meta name="description" content="Set 4K video, images and 3D scenes as your Windows wallpaper. Frame each display, add a clock and pause automatically during fullscreen games. Free and open source.">
+  <meta name="theme-color" content="#09090b">
+  <link rel="canonical" href="https://itsalone.github.io/OurWallpaper/">
+  <meta property="og:type" content="website">
+  <meta property="og:url" content="https://itsalone.github.io/OurWallpaper/">
+  <meta property="og:title" content="OurWallpaper — Live wallpapers for Windows">
+  <meta property="og:description" content="A portable Windows wallpaper engine built with Rust and wgpu. Free under the MIT license.">
+  <meta property="og:image" content="https://itsalone.github.io/OurWallpaper/assets/library.webp">
+  <meta property="og:image:alt" content="The OurWallpaper Studio library and active wallpaper inspector">
+  <meta name="twitter:card" content="summary_large_image">
+  <meta name="twitter:title" content="OurWallpaper — Live wallpapers for Windows">
+  <meta name="twitter:description" content="4K wallpapers, a native clock and automatic per-display pause. Free and open source.">
+  <meta name="twitter:image" content="https://itsalone.github.io/OurWallpaper/assets/library.webp">
+  <link rel="icon" type="image/png" href="./assets/favicon.png">
+  <link rel="stylesheet" href="./styles.css">
+  <script defer src="./app.js"></script>
+</head>
+<body>
+  <svg class="symbols" aria-hidden="true" xmlns="http://www.w3.org/2000/svg">
+    <symbol id="github" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M12 .7a11.6 11.6 0 0 0-3.67 22.6c.58.11.79-.25.79-.56v-2.18c-3.23.7-3.91-1.38-3.91-1.38-.53-1.34-1.29-1.7-1.29-1.7-1.05-.72.08-.7.08-.7 1.16.08 1.77 1.19 1.77 1.19 1.04 1.77 2.72 1.26 3.39.96.1-.75.4-1.26.74-1.55-2.58-.29-5.29-1.29-5.29-5.73 0-1.27.45-2.31 1.19-3.12-.12-.3-.52-1.48.11-3.08 0 0 .98-.31 3.2 1.19a11.2 11.2 0 0 1 5.8 0c2.21-1.5 3.19-1.19 3.19-1.19.64 1.6.24 2.78.12 3.08.74.81 1.19 1.85 1.19 3.12 0 4.45-2.72 5.43-5.3 5.72.42.36.79 1.07.79 2.16v3.21c0 .31.2.68.8.56A11.6 11.6 0 0 0 12 .7Z"/></symbol>
+    <symbol id="external" viewBox="0 0 24 24"><path d="M6 18 18 6M6 6h12v12"/></symbol>
+    <symbol id="windows" viewBox="0 0 24 24"><path fill="currentColor" stroke="none" d="M1 1h10.2v10.2H1zm11.8 0H23v10.2H12.8zM1 12.8h10.2V23H1zm11.8 0H23V23H12.8z"/></symbol>
+    <symbol id="archive" viewBox="0 0 24 24"><path d="M13 2H5a1 1 0 0 0-1 1v18a1 1 0 0 0 1 1h14a1 1 0 0 0 1-1V9ZM13 2v7h7M9 3h1m-2 3h1m0 3h1m-2 3h1m-1 3h3v3H8z"/></symbol>
+    <symbol id="grid" viewBox="0 0 24 24"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></symbol>
+    <symbol id="clock" viewBox="0 0 24 24"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3.5 2"/></symbol>
+    <symbol id="sliders" viewBox="0 0 24 24"><path d="M3 7h3m5 0h10M3 17h10m5 0h3"/><circle cx="8.5" cy="7" r="2.5"/><circle cx="15.5" cy="17" r="2.5"/></symbol>
+    <symbol id="copy" viewBox="0 0 24 24"><rect x="8" y="8" width="13" height="13" rx="2"/><path d="M16 5V4a1 1 0 0 0-1-1H4a1 1 0 0 0-1 1v11a1 1 0 0 0 1 1h1"/></symbol>
+    <symbol id="expand" viewBox="0 0 24 24"><path d="M4 10V4h6m4 0h6v6M4 14v6h6m4 0h6v-6"/></symbol>
+  </svg>
+  <a href="#main" class="skip">Skip to content</a>
+  <header>
+    <div class="nav wrap">
+      <a class="brand" href="#main"><img src="./assets/emblem.png" alt="" width="34" height="34">OurWallpaper</a>
+      <nav id="nav" aria-label="Sections">
+        <a href="#features">Features</a><a href="#compare">Comparison</a><a href="#security">Security</a>
+      </nav>
+      <a class="repo" href="https://github.com/itsALONE/OurWallpaper"><svg aria-hidden="true"><use href="#github"/></svg><span>View on GitHub</span><svg class="arrow" aria-hidden="true"><use href="#external"/></svg></a>
+      <button type="button" class="menu" aria-label="Menu" aria-expanded="false" aria-controls="nav"><svg viewBox="0 0 24 24" aria-hidden="true"><path d="M3 6h18M3 12h18M3 18h18"/></svg></button>
+    </div>
+  </header>
+  <main id="main">
+    <div class="intro">
+      <a id="release" href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.3"><i></i><span data-tag>v1.2.3</span><span class="separator"></span>Windows 10 &amp; 11<svg class="arrow" aria-hidden="true"><use href="#external"/></svg></a>
+      <h1>Live wallpapers<br class="mobile"> <span>for Windows.</span></h1>
+      <p class="specs"><span>~<span data-size>17.78 MB</span> portable</span><span>Pure Rust + wgpu</span><span>0.0% GPU in fullscreen games</span><span>MIT Open Source</span></p>
+      <div class="actions">
+        <a class="cta primary" id="download" href="https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.3/ourwallpaper.exe"><svg aria-hidden="true"><use href="#windows"/></svg>Download for Windows (x64)</a>
+        <a class="cta secondary" id="zip" href="https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.3/OurWallpaper-v1.2.3-win-x64.zip"><svg aria-hidden="true"><use href="#archive"/></svg>Portable ZIP</a>
+      </div>
+      <div class="showcase" id="studio">
+        <div role="tablist" aria-label="OurWallpaper Studio v1.2.3">
+          <button role="tab" id="tab-library" aria-selected="true" aria-controls="library"><svg aria-hidden="true"><use href="#grid"/></svg>Studio Library</button>
+          <button role="tab" id="tab-widgets" aria-selected="false" aria-controls="widgets" tabindex="-1"><svg aria-hidden="true"><use href="#clock"/></svg>Widgets &amp; HUD</button>
+          <button role="tab" id="tab-schedule" aria-selected="false" aria-controls="schedule" tabindex="-1"><svg aria-hidden="true"><use href="#sliders"/></svg>Schedule &amp; Hotkeys</button>
+        </div>
+        <div class="frame">
+          <div role="tabpanel" id="library" aria-labelledby="tab-library"><img src="./assets/library.webp" width="1180" height="740" alt="Studio v1.2.3 library with Alpine Midnight selected and the active wallpaper inspector on two displays."></div>
+          <div role="tabpanel" id="widgets" aria-labelledby="tab-widgets" hidden><img src="./assets/widgets.webp" width="1180" height="740" alt="Desktop Clock preview, Mond style, offsets and widget settings with System Monitor enabled."></div>
+          <div role="tabpanel" id="schedule" aria-labelledby="tab-schedule" hidden><img src="./assets/schedule.webp" width="1180" height="740" alt="Day wallpaper at 06:00, night wallpaper at 18:00 and global hotkeys for pause, next wallpaper and widgets."></div>
+          <button class="zoom" aria-label="Enlarge Studio screenshot" title="Enlarge screenshot"><svg aria-hidden="true"><use href="#expand"/></svg></button>
+        </div>
+      </div>
+    </div>
+    <section id="features" class="wrap">
+      <p class="eyebrow">Features</p>
+      <h2>Control every display.</h2>
+      <div class="bento">
+        <article class="video">
+          <div class="art" aria-hidden="true"><span>4K</span><b>60 FPS</b><i></i></div>
+          <h3>Hardware video playback</h3>
+          <p>Play 4K video at 60 FPS with Windows Media Foundation and wgpu. The native engine runs without Electron.</p>
+        </article>
+        <article class="crop">
+          <div class="art" aria-hidden="true"><i></i></div>
+          <h3>Smart Crop &amp; Focal Point</h3>
+          <p>Drag the focal point and zoom up to 2.5×. The GPU keeps your subject in frame on portrait and ultrawide screens.</p>
+        </article>
+        <article class="widgets">
+          <div class="art" aria-hidden="true"><b>FRIDAY</b><small>– 10:24 –</small><span>CPU 12% · GPU 4% · RAM 8 GB</span></div>
+          <h3>Native clock &amp; system HUD</h3>
+          <p>Show the time, CPU, GPU, RAM and battery right on the wallpaper. Both widgets pause with playback.</p>
+        </article>
+        <article class="schedule">
+          <div class="art" aria-hidden="true"><span>06:00</span><span>18:00</span></div>
+          <h3>Day, night &amp; GPU crossfade</h3>
+          <p>Set a wallpaper for each part of your day. Switch on a local schedule with a 60 FPS shader crossfade.</p>
+        </article>
+        <article class="pause">
+          <div class="art" aria-hidden="true"><span>0.0% <small>GPU</small></span><svg viewBox="0 0 300 50" preserveAspectRatio="none"><path d="M0 32 12 26 20 30 29 12 40 21 51 8 61 24 69 17 82 20 94 7 106 17 117 11 128 38 300 38"/></svg></div>
+          <h3>Per-monitor auto-pause</h3>
+          <p>Fullscreen games free wallpaper VRAM on that display. Paused rendering uses 0.0% GPU and resumes in ~3–4 ms. Eight layout switches showed no DX12 handle accumulation.</p>
+        </article>
+        <article class="keys">
+          <div class="art" aria-hidden="true"><kbd>Ctrl</kbd> + <kbd>K</kbd></div>
+          <h3>10 security layers &amp; hotkeys</h3>
+          <p>Use Ctrl+K, global shortcuts or the tray to control playback. Downloads of yt-dlp 2026.12.12 are checked against a pinned SHA-256 hash.</p>
+        </article>
+      </div>
+    </section>
+    <section id="compare" class="wrap">
+      <p class="eyebrow">Comparison</p>
+      <h2>Resource usage</h2>
+      <p>Figures from the <a href="https://github.com/itsALONE/OurWallpaper/tree/v1.2.3#resource-usage-comparison">v1.2.3 README</a>. Actual usage varies with hardware, media and display settings.</p>
+      <div class="table-box">
+        <table aria-label="Windows wallpaper engine resource usage">
+          <thead><tr><th scope="col">Metric</th><th scope="col">OurWallpaper <small>v1.2.3</small></th><th scope="col">Wallpaper Engine</th><th scope="col">Lively Wallpaper</th></tr></thead>
+          <tbody>
+            <tr><th scope="row">Runtime stack</th><td data-product="OurWallpaper v1.2.3">Pure Rust + wgpu (DX12 / Vulkan)</td><td data-product="Wallpaper Engine">C++ / DirectX + CEF</td><td data-product="Lively Wallpaper">.NET / WinUI + WebView2 / mpv</td></tr>
+            <tr><th scope="row">Daemon RAM (active)</th><td data-product="OurWallpaper v1.2.3">~16–33 MB working set</td><td data-product="Wallpaper Engine">~60–180 MB</td><td data-product="Lively Wallpaper">~150–400+ MB</td></tr>
+            <tr><th scope="row">Daemon RAM (paused)</th><td data-product="OurWallpaper v1.2.3">&lt; 1 MB working set (VRAM freed)</td><td data-product="Wallpaper Engine">~40–90 MB</td><td data-product="Lively Wallpaper">~120–250 MB</td></tr>
+            <tr><th scope="row">GPU usage when gaming</th><td data-product="OurWallpaper v1.2.3">0.0% (per-monitor auto-pause)</td><td data-product="Wallpaper Engine">~0%</td><td data-product="Lively Wallpaper">~0–2%</td></tr>
+            <tr><th scope="row">Resume latency</th><td data-product="OurWallpaper v1.2.3">~3–4 ms</td><td data-product="Wallpaper Engine">~50–200 ms</td><td data-product="Lively Wallpaper">~100–500 ms</td></tr>
+            <tr><th scope="row">Package size</th><td data-product="OurWallpaper v1.2.3">Single portable ~17.77 MB .exe</td><td data-product="Wallpaper Engine">~400 MB+ installed</td><td data-product="Lively Wallpaper">~300 MB+ installed</td></tr>
+            <tr><th scope="row">Win11 24H2+ Raised Desktop</th><td data-product="OurWallpaper v1.2.3">Native auto-detection</td><td data-product="Wallpaper Engine">Supported</td><td data-product="Lively Wallpaper">Supported</td></tr>
+            <tr><th scope="row">License</th><td data-product="OurWallpaper v1.2.3">MIT (Open Source)</td><td data-product="Wallpaper Engine">Proprietary</td><td data-product="Lively Wallpaper">GPL-3.0</td></tr>
+          </tbody>
+        </table>
+      </div>
+      <p class="note">The table uses the local v1.2.3 build size. The GitHub release for <span data-tag>v1.2.3</span> is <span data-size>17.78 MB</span> (<span id="bytes">17,775,616</span> bytes).</p>
+    </section>
+    <section id="security" class="wrap">
+      <p class="eyebrow">Security</p>
+      <h2>Verify your download</h2>
+      <p>The portable executable is unsigned. <a href="https://learn.microsoft.com/en-us/windows/apps/package-and-deploy/smartscreen-reputation">Windows SmartScreen</a> may warn if it doesn’t recognize the publisher or file. Check the download before opening it.</p>
+      <div class="checks">
+        <h3>1. Compare the SHA-256 hash</h3>
+        <p>Open PowerShell in the download folder. Compare the output with <a id="sums" href="https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.3/SHA256SUMS.txt">SHA256SUMS.txt</a> for <span data-tag>v1.2.3</span>. If they differ, don’t run the file.</p>
+        <div class="command"><code>Get-FileHash .\ourwallpaper.exe -Algorithm SHA256</code><button><svg aria-hidden="true"><use href="#copy"/></svg><span aria-live="polite">Copy</span></button></div>
+        <p class="digest">Expected EXE hash <code id="hash">46dfca0c7849b9f70725ff3f71675abcf75b064774758e5f682c3cabd5fa3f81</code></p>
+        <h3>2. Verify build provenance</h3>
+        <p>With the <a href="https://cli.github.com/">GitHub CLI</a>, verify that the executable came from the repository’s tagged build.</p>
+        <div class="command"><code id="attest">gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.3</code><button><svg aria-hidden="true"><use href="#copy"/></svg><span aria-live="polite">Copy</span></button></div>
+        <details>
+          <summary>Explore the 10 security layers</summary>
+          <ol>
+            <li>HTTP and HTTPS address and redirect checks</li>
+            <li>Network timeouts and download limits</li>
+            <li>Windows file name and path validation</li>
+            <li>Recycle Bin deletion within the library</li>
+            <li>Image dimension and memory limits</li>
+            <li>3D geometry and texture budgets</li>
+            <li>Restricted web scene navigation</li>
+            <li>Local IPC message and endpoint limits</li>
+            <li>Update source, version and hash checks</li>
+            <li>UTF-16 text handling and scoped Windows handles</li>
+          </ol>
+          <p>OurWallpaper v1.2.3 pins the app-managed <a href="https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12">yt-dlp 2026.12.12</a> executable and rejects SHA-256 mismatches before launch.</p>
+        </details>
+        <p class="note">v1.2.3 passed 228 automated unit tests and two interactive GPU tests. Reproduce the multi-DPI checks with <a href="https://github.com/itsALONE/OurWallpaper/blob/v1.2.3/scripts/verify-studio.ps1">scripts/verify-studio.ps1</a>.</p>
+      </div>
+    </section>
+  </main>
+  <footer>
+    <div class="wrap">
+      <a class="brand" href="#main"><img src="./assets/emblem.png" width="28" height="28" alt="">OurWallpaper</a>
+      <nav aria-label="Project links">
+        <a href="https://github.com/itsALONE/OurWallpaper">GitHub</a>
+        <a href="https://github.com/itsALONE/OurWallpaper/releases/latest">Latest releases</a>
+        <a href="https://github.com/itsALONE/OurWallpaper/blob/main/LICENSE">MIT License</a>
+        <a href="https://github.com/itsALONE/OurWallpaper/issues">Issues</a>
+        <a href="https://github.com/itsALONE/OurWallpaper/blob/main/scripts/verify-studio.ps1">verify-studio.ps1</a>
+      </nav>
+    </div>
+  </footer>
+  <dialog aria-label="Enlarged Studio screenshot"><button aria-label="Close screenshot">×</button><div></div></dialog>
+</body>
+</html>
