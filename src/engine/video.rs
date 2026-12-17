@@ -329,6 +329,15 @@ impl PtsPacer {
         has_published_first: bool,
     ) -> PacerAction {
         let frame_100ns = (self.frame_duration.as_nanos() / 100).max(1) as i64;
+        // A broken timestamp can jump hours ahead. Preserve low-FPS material
+        // and VFR gaps, but don't put the decoder to sleep for a corrupt epoch.
+        if self.base_pts_100ns.is_some()
+            && raw_pts_100ns.saturating_sub(self.last_effective_pts_100ns)
+                > frame_100ns.saturating_mul(120).max(300_000_000)
+        {
+            self.base_pts_100ns = None;
+            self.loop_floor_instant = None;
+        }
         let effective_pts_100ns = match self.base_pts_100ns {
             None => {
                 self.base_pts_100ns = Some(raw_pts_100ns);
@@ -768,6 +777,28 @@ fn sleep_until_or_interrupt(
     }
 }
 
+// A successful open is not evidence of a playable frame. Bound recovery
+// attempts until the reader actually publishes a sample.
+#[derive(Default)]
+struct ReadRecovery {
+    errors: u8,
+    reopened: bool,
+}
+impl ReadRecovery {
+    fn failed(&mut self) -> Result<bool> {
+        self.errors = self.errors.saturating_add(1);
+        if self.errors < 4 {
+            return Ok(false);
+        }
+        if self.reopened {
+            bail!("ReadSample repeatedly failed after reopening the video");
+        }
+        self.reopened = true;
+        self.errors = 0;
+        Ok(true)
+    }
+}
+
 fn video_worker_loop(path: &str, shared: &SharedVideoState) {
     let sleeper = HighResSleeper::new();
     let stream_index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -780,7 +811,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
     let mut has_logged_open = false;
     let mut consecutive_eos = 0u32;
     let mut consecutive_trim_wraps = 0u32;
-    let mut consecutive_read_errors = 0u32;
+    let mut recovery = ReadRecovery::default();
     let mut conversion_failures = 0u8;
     let mut seen_trim = shared.trim_bounds.load(Ordering::Acquire);
     let mut preroll_target = 0;
@@ -894,7 +925,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
             }
             consecutive_eos = 0;
             consecutive_trim_wraps = 0;
-            consecutive_read_errors = 0;
+            recovery = ReadRecovery::default();
             opened_opt = Some(reopened);
         }
 
@@ -938,11 +969,16 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
         };
 
         if let Err(err) = read_res {
-            consecutive_read_errors = consecutive_read_errors.saturating_add(1);
-            log::debug!(
-                "Transient Media Foundation ReadSample error #{consecutive_read_errors} on '{path}': {err}"
-            );
-            if consecutive_read_errors >= 4 {
+            let reopen = match recovery.failed() {
+                Ok(reopen) => reopen,
+                Err(context) => {
+                    set_video_error(shared, format!("{context}: {err}"));
+                    drop(opened_opt.take());
+                    shared.reader_unloaded.store(true, Ordering::Release);
+                    return;
+                }
+            };
+            if reopen {
                 // Attempt seamless off-thread reader reopen (e.g. GPU reset or transient VFR glitch)
                 // while keeping the last valid GPU texture frozen cleanly on screen.
                 drop(opened_opt.take());
@@ -956,7 +992,6 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                     }
                     opened_opt = Some(reopened);
                     pacer.reset_for_loop(Instant::now());
-                    consecutive_read_errors = 0;
                     log::info!("Recovered video decoder cleanly after transient ReadSample error on '{path}'");
                 } else {
                     set_video_error(shared, format!("Video decode error: {err}"));
@@ -968,7 +1003,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
             }
             continue;
         }
-        consecutive_read_errors = 0;
+        recovery.errors = 0;
 
         if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
             refresh_reader_metrics(opened, stream_index);
@@ -1074,6 +1109,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                             wall_offset = Duration::ZERO;
                         }
 
+                        recovery.reopened = false;
                         seq = seq.wrapping_add(1);
                         work_buf.seq = seq;
                         work_buf.pts_100ns = effective_pts_100ns;
@@ -2200,6 +2236,35 @@ mod tests {
         assert_eq!(buf.uv.len(), 2048 * 540);
         assert_eq!(buf.primary[0], 42);
         assert_eq!(buf.uv[0], 130);
+    }
+
+    #[test]
+    fn audit_reader_reopen_requires_progress_before_another_retry() {
+        let mut r = ReadRecovery::default();
+        for _ in 0..3 { assert!(!r.failed().unwrap()); }
+        assert!(r.failed().unwrap());
+        for _ in 0..3 { assert!(!r.failed().unwrap()); }
+        assert!(r.failed().is_err());
+    }
+
+    #[test]
+    fn audit_pts_discontinuity_and_sleep_recover_at_normal_cadence() {
+        let start = Instant::now();
+        let frame = Duration::from_millis(40);
+        let mut clock = PtsPacer::new(frame, start);
+        clock.evaluate(0, start, false);
+        // An hour-long discontinuity in a 25 fps stream must not sleep for an hour.
+        let gap = 36_000_000_000;
+        let PacerAction::Present { target_instant, .. } = clock.evaluate(gap, start, true)
+            else { panic!("expected a new anchor") };
+        assert!(target_instant <= start + frame);
+        let wake = start + Duration::from_secs(7200);
+        let PacerAction::Present { target_instant, .. } = clock.evaluate(gap + 400_000, wake, true)
+            else { panic!("expected reanchor after sleep") };
+        assert_eq!(target_instant, wake);
+        let PacerAction::Present { target_instant, .. } = clock.evaluate(gap + 800_000, wake, true)
+            else { panic!("expected normal cadence") };
+        assert_eq!(target_instant, wake + frame);
     }
 
     #[test]

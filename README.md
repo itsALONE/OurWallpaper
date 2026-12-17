@@ -3,10 +3,10 @@
 <p align="center">Live wallpapers, still images and a native desktop clock for Windows 10 and 11.<br />Built with Rust, wgpu and Media Foundation.</p>
 
 <p align="center">
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.2"><img src="https://img.shields.io/badge/release-v1.2.2-2842E2?style=flat-square" alt="Release v1.2.2" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.3"><img src="https://img.shields.io/badge/release-v1.2.3-2842E2?style=flat-square" alt="Release v1.2.3" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
-  <img src="https://img.shields.io/badge/size-~17.73%20MB%20Portable-10B981?style=flat-square" alt="~17.73 MB Portable" />
+  <img src="https://img.shields.io/badge/size-~17.77%20MB%20Portable-10B981?style=flat-square" alt="~17.77 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -17,7 +17,34 @@
 
 ---
 
-## New in v1.2.2
+## New in v1.2.3
+
+This stability release includes **13 runtime fixes** for everyday playback and desktop changes.
+
+- **Display recovery.** Layout and desktop rebuilds reuse a healthy DX12 device. Across eight alternating Per-Monitor and Span All rounds, handle counts returned to the same values for each layout. GPU memory errors and device loss now trigger controlled recovery.
+- **Playback after sleep.** Video timing catches up after wake and resets on extreme timestamp jumps. Broken media gets limited retries, and missing files fall back on the affected display.
+- **Reliable controls.** Rapid hotkeys run in order. Studio waits briefly for pending settings on exit and clears stale HUD status when the daemon disconnects. Idle frames no longer inflate FPS.
+- **Wallpaper changes.** Day/Night checks follow display availability and phase boundaries. Changing an Auto-Cycle playlist starts a fresh interval. Static boot frames publish in order so older work cannot overwrite a newer selection.
+
+Regression tests cover concurrent saves on Unicode paths and truncated video, image and 3D files.
+
+The local Windows x64 build is **17,771,008 bytes**. Verification passed **228 unit tests** and **2 interactive GPU tests** on two displays.
+
+## Quick Start
+
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.3-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
+
+### Verify the download
+
+The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.3/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
+
+```powershell
+Get-FileHash .\ourwallpaper.exe -Algorithm SHA256
+gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.3
+```
+
+## Key Features
 
 - **GPU crossfade** softens wallpaper changes. Choose Fast (400 ms), Smooth (800 ms), Cinematic (1,400 ms), or Off.
 - **Day/Night Wallpaper Schedule** switches one display or all displays at local times you choose. Settings shows the active phase and next switch. Covered displays catch up when they become visible.
@@ -25,25 +52,6 @@
 - **Global hotkeys and tray actions** let you pause or resume, skip to the next wallpaper and toggle the widgets. Enable shortcuts in Settings to use `Ctrl+Alt+P`, `Ctrl+Alt+N` and `Ctrl+Alt+W`, or choose your own keys.
 - **Verified yt-dlp downloads** pin the app-managed `yt-dlp.exe` to [2026.12.12](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12). OurWallpaper rejects downloads that fail the SHA-256 check before they can run.
 - **Reproducible multi-DPI checks** cover 54 Studio screenshots and four HUD positions. Run [`pwsh -File .\scripts\verify-studio.ps1`](scripts/verify-studio.ps1) from the repository root on Windows.
-
-The local Windows x64 release build measures **17,733,120 bytes**. The default suite passes **213 unit tests**.
-
-## Quick Start
-
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.2-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
-2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
-
-### Verify the download
-
-The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.2/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
-
-```powershell
-Get-FileHash .\ourwallpaper.exe -Algorithm SHA256
-gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.2
-```
-
-## Key Features
-
 - **[Smart Crop & Focal Point](#smart-crop--focal-point)** — Keep a subject in view across portrait and ultrawide displays. The GPU applies your focal point and 1.00×–2.50× zoom to videos and static JPG, PNG and WebP images without changing the source file.
 - **Responsive Active Wallpaper inspector** — See the preview, target display and framing controls together. Drag the focal pad or type precise X and Y percentages. On smaller windows, scroll the inspector independently of the library.
 - **[Native GPU Desktop Clock](#native-gpu-desktop-clock)** — Preview **Mond**, **Minimal**, or **Digital** in the Clock tab. The wallpaper renderer draws the time and date directly with `wgpu` on the primary display or on every display.
@@ -80,14 +88,14 @@ Native web requests use direct connections. If your network requires a proxy or 
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.2.2** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.2.3** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | **~16–33 MB** working set | ~60–180 MB | ~150–400+ MB |
 | **Daemon RAM (Paused)** | **< 1 MB** working set *(VRAM freed)* | ~40–90 MB | ~120–250 MB |
 | **GPU Usage When Gaming** | **0.0%** *(per-monitor auto-pause)* | ~0% | ~0–2% |
 | **Resume Latency** | **~3–4 ms** | ~50–200 ms | ~100–500 ms |
-| **Package Size** | **Single portable ~17.73 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
+| **Package Size** | **Single portable ~17.77 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
 | **Win11 24H2+ Raised Desktop** | Native auto-detection | Supported | Supported |
 | **License** | **MIT (Open Source)** | Proprietary | GPL-3.0 |
 
@@ -124,12 +132,14 @@ The app code uses the MIT license. The unmodified [Orbitron](assets/fonts/Orbitr
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run 213 unit tests and check all targets
+# Run 228 unit tests and check all targets
 cargo clippy --all-targets -- -D warnings
 cargo test
 
-# Optional clock test on an interactive desktop. Creates temporary wallpaper surfaces.
-cargo test desktop_clock_pause_resume_on_real_displays -- --ignored
+# Optional interactive GPU tests create temporary wallpaper surfaces.
+# Point this variable at a short H.264 video on this PC.
+$env:OURWALLPAPER_TEST_MP4 = 'C:\Media\sample.mp4'
+cargo test -- desktop_clock_pause_resume_on_real_displays desktop_rapid_media_and_host_recovery --ignored --test-threads=1
 
 # Live desktop attachment, GPU render & VRAM pause/resume verification
 .\target\release\ourwallpaper.exe --smoke-test

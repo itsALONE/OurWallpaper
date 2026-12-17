@@ -345,7 +345,12 @@ fn build_native_options(test_mode: UiTestMode) -> eframe::NativeOptions {
             .with_title(panel_title(test_mode))
             .with_decorations(false)
             .with_resizable(true)
-            .with_inner_size([DEFAULT_WIN_W, DEFAULT_WIN_H])
+            .with_inner_size(if test_mode == UiTestMode::Stress {
+                // The first stress sample must not race a delayed native resize.
+                [960.0, 640.0]
+            } else {
+                [DEFAULT_WIN_W, DEFAULT_WIN_H]
+            })
             .with_min_inner_size([960.0, 580.0])
             .with_position([pos_x, pos_y])
             .with_active(true)
@@ -637,6 +642,7 @@ enum VideoUrlFlowState {
 /// Commands dispatched off the GUI thread to the background IPC + folder-sync worker so
 /// the Studio UI NEVER freezes or shows `(Not Responding)` on startup or clicks.
 enum UiIpcCmd {
+    Flush(Sender<()>),
     PollStatus {
         seq: u64,
         sync_folder: bool,
@@ -737,6 +743,9 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
 
             while let Ok(cmd) = cmd_rx.recv() {
                 match cmd {
+                    UiIpcCmd::Flush(done) => {
+                        let _ = done.send(());
+                    }
                     UiIpcCmd::PollStatus { seq, sync_folder } => {
                         match send_request(IpcRequest::GetStatus) {
                             Ok(IpcResponse::Status { telemetry }) => {
@@ -1164,6 +1173,9 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                         }) {
                             Ok(IpcResponse::Ok) => Ok(()),
                             Ok(IpcResponse::Error { message }) => Err(message),
+                            Err(err) if engine_still_running() => {
+                                Err(format!("Could not confirm static sync with the engine: {err}"))
+                            }
                             Err(_) => {
                                 // Daemon offline: render & apply directly in the IPC worker thread.
                                 let cfg = AppConfig::load();
@@ -1175,6 +1187,7 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                                     &cfg,
                                     &target_id,
                                     &out_path,
+                                    None,
                                 )
                                 .and_then(|()| {
                                     crate::platform::win32_desktop::set_static_desktop_wallpaper(
@@ -1906,17 +1919,18 @@ impl ControlPanelApp {
                     telemetry,
                     folder_stats,
                 } => {
+                    if seq < self.mutation_seq {
+                        continue;
+                    }
                     self.folder_stats = folder_stats;
                     if !telemetry.monitors.is_empty() {
                         self.known_monitors = telemetry.monitors.clone();
                         prune_stale_selected_monitor(&mut self.selected_monitor, &self.known_monitors);
                     }
-                    if seq >= self.mutation_seq {
-                        self.start_with_windows = telemetry.start_with_windows;
-                        if !self.pending_config_push {
-                            self.local_config = telemetry.config.clone();
-                            config_updated = true;
-                        }
+                    self.start_with_windows = telemetry.start_with_windows;
+                    if !self.pending_config_push {
+                        self.local_config = telemetry.config.clone();
+                        config_updated = true;
                     }
                     self.telemetry = Some(*telemetry);
                 }
@@ -1925,8 +1939,12 @@ impl ControlPanelApp {
                     config,
                     folder_stats,
                 } => {
+                    if seq < self.mutation_seq {
+                        continue;
+                    }
+                    self.telemetry = None;
                     self.folder_stats = folder_stats;
-                    if seq >= self.mutation_seq && !self.pending_config_push {
+                    if !self.pending_config_push {
                         self.local_config = *config;
                         config_updated = true;
                     }
@@ -3510,7 +3528,7 @@ impl ControlPanelApp {
             if let Some(stats) = outcome.folder_stats {
                 self.folder_stats = stats;
             }
-            if let Some(telemetry) = outcome.telemetry {
+            if let Some(telemetry) = outcome.telemetry.filter(|_| outcome.seq >= self.mutation_seq) {
                 if !telemetry.monitors.is_empty() {
                     self.known_monitors = telemetry.monitors.clone();
                     prune_stale_selected_monitor(&mut self.selected_monitor, &self.known_monitors);
@@ -3524,6 +3542,7 @@ impl ControlPanelApp {
                 && outcome.seq >= self.mutation_seq
                 && !self.pending_config_push
             {
+                self.telemetry = None;
                 self.local_config = *cfg;
                 config_updated = true;
             }
@@ -10197,10 +10216,26 @@ impl ControlPanelApp {
     }
 }
 
+// The control panel is a separate process. Its worker would otherwise be
+// terminated with queued mutations as soon as the window closes.
+fn flush_ipc_before_exit(tx: &Sender<UiIpcCmd>) {
+    let (done, ack) = mpsc::channel();
+    if tx.send(UiIpcCmd::Flush(done)).is_ok()
+        && ack.recv_timeout(Duration::from_secs(2)).is_err()
+    {
+        log::warn!("Studio closed before the IPC worker confirmed pending changes");
+    }
+}
+
 impl Drop for ControlPanelApp {
     fn drop(&mut self) {
-        if self.pending_config_push && self.test_mode == UiTestMode::Normal {
-            self.push_config_async();
+        if self.test_mode == UiTestMode::Normal {
+            if self.pending_config_push {
+                self.push_config_async();
+            }
+            if self.mutation_seq != 0 {
+                flush_ipc_before_exit(&self.ipc_tx);
+            }
         }
         self.hover_preview
             .stop_with_timeout(Duration::from_millis(450));
@@ -13576,6 +13611,54 @@ mod tests {
     }
 
     #[test]
+    fn audit_offline_and_late_polls_clear_stale_hud_and_shortcut_state() {
+        let mut app = ControlPanelApp::new(
+            &eframe::CreationContext::_new_kittest(egui::Context::default()),
+            UiTestMode::Stress, new_smoke_state(), Arc::new(AtomicBool::new(true)),
+        );
+        let (tx, rx) = mpsc::channel();
+        app.ipc_rx = rx;
+        app.mutation_seq = 5;
+        let stale = || UiIpcEvent::Telemetry {
+            seq: 4, folder_stats: (99, 999),
+            telemetry: Box::new(serde_json::from_value(serde_json::json!({
+                "ram_mb":1.0, "fps":60.0, "state":"rendering", "pause_reason":"",
+                "active_wallpaper":"test", "vram_mode":"active", "attach_mode":"ClassicWorkerW",
+                "monitors":[], "last_error":null, "start_with_windows":false,
+                "shortcut_issues":[true,false,false], "widgets_hidden":true,
+                "config":AppConfig::default()
+            })).unwrap()),
+        };
+        if let UiIpcEvent::Telemetry { telemetry, .. } = stale() {
+            app.telemetry = Some(*telemetry);
+        }
+        tx.send(UiIpcEvent::OfflineConfig {
+            seq: 5, folder_stats: (1, 2), config: Box::default(),
+        }).unwrap();
+        tx.send(stale()).unwrap();
+        app.poll_ipc_events();
+        assert!(app.telemetry.is_none());
+        assert_eq!(app.folder_stats, (1, 2));
+    }
+
+    #[test]
+    fn audit_close_waits_for_ordered_settings_delivery() {
+        let (tx, rx) = mpsc::channel();
+        let applied = Arc::new(AtomicBool::new(false));
+        let flag = applied.clone();
+        let worker = std::thread::spawn(move || {
+            assert!(matches!(rx.recv(), Ok(UiIpcCmd::UpdateConfig { seq: 42, .. })));
+            let UiIpcCmd::Flush(done) = rx.recv().unwrap() else { panic!("missing barrier") };
+            flag.store(true, Ordering::Release);
+            done.send(()).unwrap();
+        });
+        tx.send(UiIpcCmd::UpdateConfig { seq: 42, config: Box::default() }).unwrap();
+        flush_ipc_before_exit(&tx);
+        assert!(applied.load(Ordering::Acquire));
+        worker.join().unwrap();
+    }
+
+    #[test]
     fn offline_display_keeps_assignments_and_success_waits_for_ipc() {
         let mut app = ControlPanelApp::new(
             &eframe::CreationContext::_new_kittest(egui::Context::default()),
@@ -13592,6 +13675,14 @@ mod tests {
         app.apply_wallpaper_to_target("example", None);
         assert_eq!(app.toasts.len(), count);
         assert!(matches!(rx.try_recv(), Ok(UiIpcCmd::SetWallpaper { .. })));
+    }
+
+    #[test]
+    fn audit_stress_starts_at_first_measured_window_size() {
+        let viewport = build_native_options(UiTestMode::Stress).viewport;
+        assert_eq!(viewport.inner_size, Some(Vec2::new(960., 640.)));
+        let normal = build_native_options(UiTestMode::Normal).viewport;
+        assert_eq!(normal.inner_size, Some(Vec2::new(DEFAULT_WIN_W, DEFAULT_WIN_H)));
     }
 
     #[test]

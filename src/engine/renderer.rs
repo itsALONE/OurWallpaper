@@ -202,6 +202,7 @@ pub struct RenderSurface {
     surface: wgpu::Surface<'static>,
     config: wgpu::SurfaceConfiguration,
     content: SurfaceContent,
+    restore_failures: u8,
     last_scene_failure: Option<Instant>,
     clock: super::clock::Layer,
     hud: super::clock::Hud,
@@ -212,6 +213,15 @@ pub struct RenderSurface {
 }
 
 impl RenderSurface {
+    pub(crate) fn restore_failed(&self) -> bool {
+        self.restore_failures >= 2
+    }
+
+    fn record_restore_error(&mut self) {
+        self.restore_failures = self.restore_failures.saturating_add(1);
+        self.last_scene_failure = Some(Instant::now());
+    }
+
     fn update_clock(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
                     monitors: &[MonitorDesc], clock: super::clock::ClockConfig,
                     stats: super::stats::Stats, reading: super::stats::Reading) {
@@ -244,7 +254,8 @@ impl RenderSurface {
 }
 
 pub struct Renderer {
-    _instance: wgpu::Instance,
+    instance: wgpu::Instance,
+    adapter: wgpu::Adapter,
     device: wgpu::Device,
     queue: wgpu::Queue,
     surface_format: wgpu::TextureFormat,
@@ -279,6 +290,14 @@ pub struct Renderer {
     device_lost: Arc<AtomicBool>,
 }
 
+// wgpu 30 reports OOM through the device error callback rather than
+// CurrentSurfaceTexture. Schedule recovery on the owner thread.
+fn report_device_error(lost: &AtomicBool, error: wgpu::Error) {
+    if !lost.swap(true, Ordering::AcqRel) {
+        log::error!("Uncaptured desktop GPU error, requesting rebuild: {error}");
+    }
+}
+
 impl Renderer {
     /// Initialize `wgpu` and create desktop-attached render surfaces for all monitors
     /// (either spanning one canvas or per-monitor canvases according to `config.monitor_layout`).
@@ -287,6 +306,20 @@ impl Renderer {
     /// Vulkan ICD (~120+ MB extra working set on NVIDIA/AMD), falling back to Vulkan only if
     /// no DX12 adapter is available.
     pub fn new(host: &DesktopHost, config: &AppConfig) -> Result<Self> {
+        Self::build(host, config, None)
+    }
+
+    // Replacing HWNDs should not recreate the DX12 device. Probe every
+    // replacement surface, falling back to adapter selection on incompatibility.
+    pub fn reattach(&self, host: &DesktopHost, config: &AppConfig) -> Result<Self> {
+        Self::build(host, config, Some(self))
+    }
+
+    pub(crate) fn static_gpu(&self) -> (wgpu::Device, wgpu::Queue) {
+        (self.device.clone(), self.queue.clone())
+    }
+
+    fn build(host: &DesktopHost, config: &AppConfig, previous: Option<&Self>) -> Result<Self> {
         let monitors = enumerate_monitors();
         let mut windows: Vec<(Arc<WallpaperWindow>, String)> = Vec::new();
 
@@ -322,33 +355,52 @@ impl Renderer {
             bail!("No desktop monitors available to attach OurWallpaper surfaces");
         }
 
-        let (instance, raw_surfaces, adapter) = init_instance_and_adapter(&windows)?;
-
-        let info = adapter.get_info();
-        log::info!(
-            "Selected GPU adapter: '{}' ({:?}, backend={:?})",
-            info.name,
-            info.device_type,
-            info.backend
-        );
-
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            label: Some("OurWallpaper Device"),
-            required_features: wgpu::Features::empty(),
-            required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
-            memory_hints: wgpu::MemoryHints::MemoryUsage,
-            ..Default::default()
-        }))
-        .context("Failed to create wgpu logical device")?;
-
-        let device_lost = Arc::new(AtomicBool::new(false));
-        let lost_flag = Arc::clone(&device_lost);
-        device.set_device_lost_callback(move |reason, msg| {
-            if reason != wgpu::DeviceLostReason::Destroyed {
-                log::warn!("GPU device lost ({reason:?}): {msg}");
-                lost_flag.store(true, Ordering::Release);
+        let reuse = previous.filter(|r| !r.needs_device_rebuild()).and_then(|r| {
+            let mut surfaces = Vec::with_capacity(windows.len());
+            for (window, name) in &windows {
+                let surface = r.instance.create_surface(Arc::clone(window)).ok()?;
+                if !r.adapter.is_surface_supported(&surface) {
+                    return None;
+                }
+                surfaces.push((Arc::clone(window), name.clone(), surface));
             }
+            Some((r, surfaces))
         });
+        let (instance, raw_surfaces, adapter, device, queue, device_lost) = if let Some((r, surfaces)) = reuse {
+            (r.instance.clone(), surfaces, r.adapter.clone(), r.device.clone(),
+             r.queue.clone(), Arc::clone(&r.device_lost))
+        } else {
+            let (instance, raw_surfaces, adapter) = init_instance_and_adapter(&windows)?;
+
+            let info = adapter.get_info();
+            log::info!(
+                "Selected GPU adapter: '{}' ({:?}, backend={:?})",
+                info.name,
+                info.device_type,
+                info.backend
+            );
+
+            let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
+                label: Some("OurWallpaper Device"),
+                required_features: wgpu::Features::empty(),
+                required_limits: wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits()),
+                memory_hints: wgpu::MemoryHints::MemoryUsage,
+                ..Default::default()
+            }))
+            .context("Failed to create wgpu logical device")?;
+
+            let device_lost = Arc::new(AtomicBool::new(false));
+            let error_flag = Arc::clone(&device_lost);
+            device.on_uncaptured_error(Arc::new(move |error| report_device_error(&error_flag, error)));
+            let lost_flag = Arc::clone(&device_lost);
+            device.set_device_lost_callback(move |reason, msg| {
+                if reason != wgpu::DeviceLostReason::Destroyed {
+                    log::warn!("GPU device lost ({reason:?}): {msg}");
+                    lost_flag.store(true, Ordering::Release);
+                }
+            });
+            (instance, raw_surfaces, adapter, device, queue, device_lost)
+        };
 
         let caps = raw_surfaces[0].2.get_capabilities(&adapter);
         // Prefer non-sRGB BGRA8/RGBA8 so Media Foundation video frames and built-in shaders
@@ -489,7 +541,8 @@ impl Renderer {
 
         let monitor_sig = monitor_topology_signature(&monitors);
         let mut renderer = Self {
-            _instance: instance,
+            instance,
+            adapter,
             device,
             queue,
             surface_format,
@@ -565,6 +618,7 @@ impl Renderer {
                 surface,
                 config: surf_config,
                 content,
+                restore_failures: 0,
                 last_scene_failure: None,
                 clock: Default::default(),
                 hud: Default::default(),
@@ -778,6 +832,7 @@ impl Renderer {
             }
             self.surfaces[idx].presented = false;
             self.surfaces[idx].content = content;
+            self.surfaces[idx].restore_failures = 0;
             self.surfaces[idx].last_scene_failure = None;
             self.surfaces[idx].wallpaper_id = resolved.id.clone();
             if was_web && !is_web {
@@ -1323,7 +1378,7 @@ impl Renderer {
                         match upload_still(&self.device, &self.queue, &vs.video_path, self.video_tex_gen_counter) {
                             Ok(texture) => slot.insert(texture),
                             Err(err) => {
-                                surf.last_scene_failure = Some(Instant::now());
+                                surf.record_restore_error();
                                 log::warn!("Cannot restore image on {}: {err}", surf.monitor_name);
                                 continue;
                             }
@@ -1341,10 +1396,11 @@ impl Renderer {
                 self.parallax_pipelines.as_ref(),
                 (surf.config.width, surf.config.height),
             ) {
-                surf.last_scene_failure = Some(Instant::now());
+                surf.record_restore_error();
                 log::warn!("Could not restore scene on {}: {err}", surf.monitor_name);
                 continue;
             }
+            surf.restore_failures = 0;
             surf.last_scene_failure = None;
             surf.update_clock(&self.device, &self.queue, &self.monitors, clock, stats, reading);
             // Skip redundant video GPU blits/presents when neither a new decoded frame nor a
@@ -2245,6 +2301,127 @@ mod tests {
             }
         }
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "interactive Windows desktop, set OURWALLPAPER_TEST_MP4 to a short local H.264 clip"]
+    fn desktop_rapid_media_and_host_recovery() -> Result<()> {
+        use crate::engine::video::VideoDecoder;
+        use crate::platform::win32_desktop::{
+            discover_desktop_host, process_resource_snapshot, pump_win32_messages,
+        };
+        let clip = std::env::var("OURWALLPAPER_TEST_MP4")?;
+        let root = std::env::temp_dir().join(format!("ow_rapid_{}", std::process::id()));
+        std::fs::create_dir_all(&root)?;
+        let model = root.join("مشهد.glb");
+        std::fs::write(&model, super::super::scene3d::tests::build_minimal_valid_glb([0.; 3], 1.))?;
+        let image = root.join("سماء 🌙.png");
+        image::RgbaImage::new(64, 64).save(&image)?;
+        let host = discover_desktop_host()?;
+        let visible = HashSet::new();
+        let mut samples = Vec::new();
+        let mut r = Renderer::new(&host, &AppConfig::default())?;
+        let initial_device = r.device_lost.clone();
+        for round in 0..8 {
+            let mut cfg = AppConfig {
+                monitor_layout: if round % 2 == 0 { MonitorLayout::PerMonitor } else { MonitorLayout::SpanAll },
+                ..Default::default()
+            };
+            cfg.clock.enabled = true;
+            cfg.clock.all_displays = true;
+            cfg.stats.enabled = true;
+            cfg.transition = crate::automation::Transition::Cinematic;
+            for (id, kind, path) in [
+                ("clip", CustomWallpaperKind::Video, PathBuf::from(&clip)),
+                ("still", CustomWallpaperKind::Image, image.clone()),
+                ("scene", CustomWallpaperKind::Scene3D, model.clone()),
+                ("missing", CustomWallpaperKind::Image, root.join("deleted.jpg")),
+            ] {
+                cfg.custom_wallpapers.push(serde_json::from_value(serde_json::json!({
+                    "id":id, "kind":kind, "name":id, "path":path,
+                }))?);
+            }
+            r = r.reattach(&host, &cfg)?;
+            assert!(Arc::ptr_eq(&initial_device, &r.device_lost));
+            r.render_frame(&cfg, &visible)?;
+            let mut stale = host;
+            stale.parent_hwnd = Default::default();
+            assert!(!r.ensure_surfaces_visible(&stale));
+            assert!(r.ensure_surfaces_visible(&host));
+            for id in ["clip", "still", "scene", crate::config::DEFAULT_WALLPAPER_ID, "clip"] {
+                pump_win32_messages();
+                r.apply_wallpaper(None, id, &cfg)?;
+                if id == "clip" {
+                    let decoder = VideoDecoder::start(clip.clone());
+                    let mut frame = VideoFrameBuffer::default();
+                    let mut seq = 0;
+                    let indices: Vec<_> = (0..r.surfaces.len()).collect();
+                    for _ in 0..2 {
+                        let start = Instant::now();
+                        decoder.set_paused(false);
+                        while !decoder.take_if_newer(&mut seq, &mut frame) {
+                            if let Some(err) = decoder.last_error() { bail!("{err}"); }
+                            anyhow::ensure!(start.elapsed().as_secs() < 8, "stalled reader");
+                            pump_win32_messages();
+                            std::thread::sleep(std::time::Duration::from_millis(5));
+                        }
+                        r.upload_shared_video_frame(&crate::config::normalize_path_key(&clip),
+                            &indices, &frame, &cfg, &visible);
+                        r.render_frame(&cfg, &visible)?;
+                        decoder.set_paused(true);
+                        assert!(decoder.wait_until_unloaded(std::time::Duration::from_secs(3)));
+                    }
+                    let start = Instant::now();
+                    drop(decoder);
+                    assert!(start.elapsed().as_secs() < 3);
+                }
+                r.render_frame(&cfg, &visible)?;
+                assert!(!r.needs_device_rebuild());
+                assert!(r.surfaces.iter().all(|s| s.presented && s.wallpaper_id == id));
+            }
+            r.apply_wallpaper(None, "missing", &cfg)?;
+            r.render_frame(&cfg, &visible)?;
+            for s in &mut r.surfaces {
+                assert!(!s.restore_failed());
+                s.last_scene_failure = Instant::now().checked_sub(std::time::Duration::from_secs(6));
+            }
+            r.render_frame(&cfg, &visible)?;
+            assert!(r.surfaces.iter().all(RenderSurface::restore_failed));
+            r.apply_wallpaper(None, crate::config::DEFAULT_WALLPAPER_ID, &cfg)?;
+            r.render_frame(&cfg, &visible)?;
+            assert!(r.surfaces.iter().all(|s| s.presented && !s.restore_failed()));
+            r.release_vram_for_pause();
+            assert!(r.shared_video_textures.is_empty());
+            assert!(r.surfaces.iter().all(|s| s.fade.current().is_none()));
+            pump_win32_messages();
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            let snap = process_resource_snapshot(std::process::id()).context("process counters")?;
+            println!("round {round}: handles {} GDI {} USER {} private {:.1} MiB",
+                snap.handle_count, snap.gdi_objects, snap.user_objects, snap.private_mb);
+            samples.push(snap);
+        }
+        // Compare like layouts after Media Foundation and the graphics driver warm up.
+        for i in [2, 3] {
+            assert!(samples[i+2].user_objects <= samples[i].user_objects + 2);
+            assert!(samples[i+2].gdi_objects <= samples[i].gdi_objects + 2);
+            assert!(samples[i+4].handle_count <= samples[i].handle_count + 3);
+        }
+        r.device_lost.store(true, Ordering::Release);
+        r = r.reattach(&host, &AppConfig::default())?;
+        assert!(!Arc::ptr_eq(&initial_device, &r.device_lost));
+        r.render_frame(&AppConfig::default(), &visible)?;
+        assert!(!r.needs_device_rebuild());
+        std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    fn audit_uncaptured_oom_requests_owner_thread_recovery() {
+        let lost = AtomicBool::new(false);
+        report_device_error(&lost, wgpu::Error::OutOfMemory {
+            source: Box::new(std::io::Error::other("simulated allocation failure")),
+        });
+        assert!(lost.load(Ordering::Acquire));
     }
 
     #[test]

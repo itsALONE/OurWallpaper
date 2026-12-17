@@ -1240,13 +1240,7 @@ impl AppConfig {
         let mut removed_ids: HashSet<String> = HashSet::new();
         self.custom_wallpapers.retain(|cw| {
             let path = Path::new(&cw.path);
-            let deleted = match path.metadata() {
-                Ok(meta) => !meta.is_file(),
-                Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
-                    path.parent().is_some_and(Path::is_dir)
-                }
-                Err(_) => false,
-            };
+            let deleted = confirmed_missing(path);
             if deleted {
                 removed_ids.insert(cw.id.clone());
                 changed = true;
@@ -1501,6 +1495,16 @@ pub fn is_supported_3d_model_file(path: &Path) -> bool {
     path.extension()
         .and_then(|e| e.to_str())
         .is_some_and(|ext| ext.eq_ignore_ascii_case("glb") || ext.eq_ignore_ascii_case("gltf"))
+}
+
+// A missing parent can be an unplugged drive. Don't discard that selection
+// or treat a transient sharing / permission error as a deletion.
+pub(crate) fn confirmed_missing(path: &std::path::Path) -> bool {
+    match path.metadata() {
+        Ok(meta) => !meta.is_file(),
+        Err(err) => err.kind() == std::io::ErrorKind::NotFound
+            && path.parent().is_some_and(std::path::Path::is_dir),
+    }
 }
 
 pub fn normalize_path_key(path: &str) -> String {
@@ -1889,6 +1893,29 @@ mod tests {
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "# original");
         std::fs::remove_file(&path).unwrap();
         assert!(available_disk_space_bytes(&path.join("not-created")).is_some());
+    }
+
+    #[test]
+    fn audit_concurrent_config_replacements_are_complete_on_unicode_paths() {
+        let dir = std::env::temp_dir().join(format!("ow_إعدادات 🌙_{}", std::process::id()));
+        let file = dir.join("config.toml");
+        let a = "name = 'موجة 🌊'\\n".to_owned() + &"#A".repeat(2048);
+        let b = "name = '星空'\\n".to_owned() + &"#B".repeat(1234);
+        atomic_write_text(&file, &a).unwrap();
+        std::thread::scope(|scope| {
+            for text in [&a, &b] {
+                let path = &file;
+                scope.spawn(move || {
+                    for _ in 0..16 { atomic_write_text(path, text).unwrap(); }
+                });
+            }
+            for _ in 0..120 {
+                let text = std::fs::read_to_string(&file).unwrap();
+                assert!(text == a || text == b);
+            }
+        });
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -81,6 +81,9 @@ impl Schedule {
     pub fn period(&self, night: bool) -> &Period {
         if night { &self.night } else { &self.day }
     }
+    pub fn target_connected<'a>(&self, mut names: impl Iterator<Item = &'a str>) -> bool {
+        self.monitor.is_none() || names.any(|name| self.applies(name))
+    }
     pub fn applies(&self, name: &str) -> bool {
         self.monitor
             .as_deref()
@@ -91,6 +94,7 @@ impl Schedule {
 #[derive(Default)]
 pub struct ScheduleTimer {
     next: Option<Instant>,
+    retry_at: Option<Instant>,
     // The date of the last boundary matters after a full day of sleep.
     last: Option<((u16, u16, u16), bool)>,
 }
@@ -102,6 +106,9 @@ impl ScheduleTimer {
         let now = Instant::now();
         if !schedule.enabled || (!force && self.next.is_some_and(|t| now < t)) {
             return None;
+        }
+        if force && self.retry_at.is_some() {
+            self.retry_at = Some(now);
         }
         self.next = Some(now + Duration::from_secs(2));
         self.at(schedule, unsafe { GetLocalTime() })
@@ -132,11 +139,16 @@ impl ScheduleTimer {
             };
         }
         let key = (date, night);
-        (self.last.replace(key) != Some(key)).then_some(night)
+        if self.last == Some(key) && self.retry_at.is_none_or(|when| Instant::now() < when) {
+            return None;
+        }
+        self.retry_at = None;
+        self.last = Some(key);
+        Some(night)
     }
     pub fn retry(&mut self) {
-        self.last = None;
-        self.next = Some(Instant::now() + Duration::from_secs(30));
+        // Back off only the failing period. Keep polling for a new boundary.
+        self.retry_at = Some(Instant::now() + Duration::from_secs(30));
     }
 }
 
@@ -160,13 +172,17 @@ fn parse_key(ch: char) -> Option<u32> {
         .then(|| u32::from(ch.to_ascii_uppercase()))
 }
 const BASE: i32 = 0x4f20;
-thread_local! {static PENDING:std::cell::Cell<u8>=const{std::cell::Cell::new(0)};}
+// MOD_NOREPEAT already filters key repeat. Preserve distinct presses and
+// their order when several messages arrive before the next frame.
+thread_local! {
+    static PENDING: std::cell::RefCell<Vec<usize>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 pub fn receive(id: usize) -> bool {
     let n = id.wrapping_sub(BASE as usize);
     if n >= 3 {
         return false;
     }
-    PENDING.with(|p| p.set(p.get() | 1 << n));
+    PENDING.with_borrow_mut(|p| p.push(n));
     true
 }
 #[derive(Default)]
@@ -201,22 +217,20 @@ impl Registrations {
                 let _ = unsafe { UnregisterHotKey(None, BASE + i as i32) };
             }
         }
-        PENDING.with(|p| p.set(0));
+        PENDING.with_borrow_mut(Vec::clear);
     }
     pub fn drain(&self, actions: &mut Vec<TrayAction>) {
-        let bits = PENDING.with(|p| p.replace(0));
-        for (i, a) in [
-            TrayAction::TogglePause,
-            TrayAction::NextWallpaper,
-            TrayAction::ToggleWidgets,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            if self.active[i] && bits & (1 << i) != 0 {
-                actions.push(a)
+        PENDING.with_borrow_mut(|pending| {
+            for i in pending.drain(..) {
+                if self.active[i] {
+                    actions.push(match i {
+                        0 => TrayAction::TogglePause,
+                        1 => TrayAction::NextWallpaper,
+                        _ => TrayAction::ToggleWidgets,
+                    });
+                }
             }
-        }
+        });
     }
 }
 impl Drop for Registrations {
@@ -236,6 +250,34 @@ fn register(keys: [char; 3], mut acquire: impl FnMut(usize, u32) -> bool) -> [bo
 mod tests {
     use super::*;
     #[test]
+    fn audit_hotkey_burst_preserves_order_and_repeated_presses() {
+        // Simulate registered keys without taking any real desktop shortcuts.
+        let mut reg = Registrations { active: [true; 3], ..Default::default() };
+        for id in [2, 1, 0, 0, 1, 2] {
+            assert!(receive(BASE as usize + id));
+        }
+        let mut actions = Vec::new();
+        reg.drain(&mut actions);
+        reg.active = [false; 3];
+        use TrayAction::*;
+        assert_eq!(actions, [ToggleWidgets, NextWallpaper, TogglePause, TogglePause,
+                             NextWallpaper, ToggleWidgets]);
+    }
+
+    #[test]
+    fn audit_retry_does_not_silence_the_next_boundary() {
+        let mut timer = ScheduleTimer::default();
+        let s = Schedule { enabled: true, ..Default::default() };
+        let time = |h, m| windows::Win32::Foundation::SYSTEMTIME {
+            wYear: 2026, wMonth: 12, wDay: 17, wHour: h, wMinute: m, ..Default::default()
+        };
+        assert_eq!(timer.at(&s, time(17, 59)), Some(false));
+        timer.retry();
+        assert_eq!(timer.at(&s, time(17, 59)), None, "same phase must back off");
+        assert_eq!(timer.at(&s, time(18, 0)), Some(true));
+    }
+
+    #[test]
     fn schedule_includes_start_excludes_end() {
         let mut s = Schedule {
             enabled: true,
@@ -251,6 +293,16 @@ mod tests {
         s.day.start = s.night.start;
         assert_eq!(s.night_at(0), None);
     }
+    #[test]
+    fn audit_unplugged_schedule_target_is_rechecked_between_periods() {
+        let mut s = Schedule { monitor: Some("left".into()), ..Default::default() };
+        assert!(s.target_connected(["left", "right"].into_iter()));
+        assert!(!s.target_connected(["right"].into_iter()));
+        assert!(!s.target_connected(["SpanAll"].into_iter()));
+        s.monitor = None;
+        assert!(s.target_connected(["SpanAll"].into_iter()));
+    }
+
     #[test]
     fn disconnected_target_never_falls_back_to_all() {
         let s = Schedule {

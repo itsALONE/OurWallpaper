@@ -27,45 +27,105 @@ use anyhow::{Context, Result};
 use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, mpsc};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-static STATIC_SYNC_SEQ: AtomicU64 = AtomicU64::new(0);
+// One encoder owns the temporary PNG. A burst replaces only the waiting
+// job, never the file Windows is using. The lock is not held during GPU or SPI work.
+struct StaticJob {
+    gpu: Option<(wgpu::Device, wgpu::Queue)>,
+    config: AppConfig,
+    wallpaper: String,
+    reply: Option<mpsc::Sender<IpcResponse>>,
+}
+impl StaticJob {
+    fn finish(self, result: Result<()>) {
+        if let Some(reply) = self.reply {
+            let _ = reply.send(match result {
+                Ok(()) => IpcResponse::Ok,
+                Err(err) => IpcResponse::Error { message: format!("Static frame sync failed: {err}") },
+            });
+        } else if let Err(err) = result {
+            log::warn!("Static frame sync failed: {err}");
+        }
+    }
+}
 
-/// Render and apply the Seamless Static Boot Frame (`%APPDATA%\OurWallpaper\cache\static_sync.png`)
-/// on a short-lived background thread so wallpaper switches never block the live GPU render loop.
-fn trigger_static_sync_async(config: AppConfig, wallpaper_id: String) {
-    let seq = STATIC_SYNC_SEQ.fetch_add(1, Ordering::SeqCst).wrapping_add(1);
-    let _ = std::thread::Builder::new()
-        .name("ourwallpaper-static-sync".to_string())
-        .spawn(move || {
-            let out_path = crate::config::static_sync_frame_path();
-            if let Err(err) = crate::engine::thumbnail::render_static_sync_frame_png(
-                &config,
-                &wallpaper_id,
-                &out_path,
-            ) {
-                log::warn!("Static boot frame render failed for '{wallpaper_id}': {err}");
-                return;
+#[derive(Default)]
+struct StaticQueue {
+    running: bool,
+    pending: Option<StaticJob>,
+    cancelled: bool,
+}
+
+impl StaticQueue {
+    fn enqueue(&mut self, job: StaticJob) -> bool {
+        if let Some(old) = self.pending.replace(job) {
+            old.finish(Err(anyhow::anyhow!("Superseded by a newer wallpaper")));
+        }
+        !std::mem::replace(&mut self.running, true)
+    }
+
+    fn take(&mut self) -> Option<StaticJob> {
+        self.cancelled = false;
+        let job = self.pending.take();
+        self.running = job.is_some();
+        job
+    }
+
+    fn publish(&self, staged: &std::path::Path, out: &std::path::Path) -> Result<()> {
+        anyhow::ensure!(!self.cancelled && self.pending.is_none(), "Wallpaper changed while rendering");
+        std::fs::rename(staged, out).context("Replacing static wallpaper")
+    }
+}
+
+static STATIC_QUEUE: std::sync::LazyLock<Mutex<StaticQueue>> = std::sync::LazyLock::new(Default::default);
+fn static_queue() -> std::sync::MutexGuard<'static, StaticQueue> {
+    STATIC_QUEUE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn cancel_static_sync() {
+    let mut queue = static_queue();
+    queue.cancelled = true;
+    if let Some(job) = queue.pending.take() {
+        job.finish(Err(anyhow::anyhow!("Static sync cancelled")));
+    }
+}
+
+fn trigger_static_sync_async(renderer: &Renderer, config: AppConfig, wallpaper: String) {
+    queue_static_frame(StaticJob { gpu: Some(renderer.static_gpu()), config, wallpaper, reply: None });
+}
+
+fn queue_static_frame(job: StaticJob) {
+    let mut queue = static_queue();
+    if !queue.enqueue(job) {
+        return;
+    }
+    if let Err(err) = std::thread::Builder::new()
+        .name("ourwallpaper-static-sync".into())
+        .spawn(|| {
+            let out = crate::config::static_sync_frame_path();
+            let staged = out.with_extension(format!("{}.png", std::process::id()));
+            loop {
+                let Some(job) = static_queue().take() else { break };
+                let result = crate::engine::thumbnail::render_static_sync_frame_png(
+                    &job.config, &job.wallpaper, &staged, job.gpu.as_ref(),
+                )
+                .and_then(|()| static_queue().publish(&staged, &out))
+                .and_then(|()| crate::platform::win32_desktop::set_static_desktop_wallpaper(&out));
+                if result.is_err() {
+                    let _ = std::fs::remove_file(&staged);
+                }
+                job.finish(result);
             }
-            // Drop stale writes if a newer wallpaper switch already superseded this job.
-            if STATIC_SYNC_SEQ.load(Ordering::SeqCst) != seq {
-                return;
-            }
-            if let Err(err) =
-                crate::platform::win32_desktop::set_static_desktop_wallpaper(&out_path)
-            {
-                log::warn!("Static boot frame apply failed: {err}");
-            } else {
-                log::info!(
-                    "Synced static Windows boot frame for '{}' -> {}",
-                    wallpaper_id,
-                    out_path.display()
-                );
-            }
-        });
+        })
+    {
+        queue.running = false;
+        if let Some(job) = queue.pending.take() {
+            job.finish(Err(err.into()));
+        }
+    }
 }
 
 struct VideoSlot {
@@ -314,6 +374,14 @@ pub fn validate_wallpaper_asset(
     }
 }
 
+// An unchanged video/still or an unavailable swapchain skips present(),
+// so even an uncapped renderer needs a wait on those ticks.
+fn frame_limit(requested: u32, transitioning: bool, drew: bool) -> u32 {
+    if transitioning { 60 }
+    else if requested == 0 && !drew { 120 }
+    else { sanitize_fps_cap(requested) }
+}
+
 fn should_attempt_gpu_rebuild(
     device_lost: bool,
     last_attempt: Option<Instant>,
@@ -373,7 +441,7 @@ fn ensure_desktop_attached(
     }
     log::warn!("Desktop wallpaper host changed or lost (Explorer restart / Win+D); re-attaching...");
     if let Ok(new_host) = discover_desktop_host() {
-        match Renderer::new(&new_host, config) {
+        match renderer.reattach(&new_host, config) {
             Ok(new_renderer) => {
                 *host = new_host;
                 video_slots.clear();
@@ -442,11 +510,31 @@ pub(crate) fn merge_ui_settings(config: &mut AppConfig, new_cfg: AppConfig) {
     config.sanitize_and_migrate();
 }
 
+enum MediaProbe {
+    Specs(String, String),
+    ActiveFiles(Vec<(String, String)>),
+}
+
+fn playlist_changed(current: &AppConfig, next: &AppConfig) -> bool {
+    current.playlist_interval_mins != next.playlist_interval_mins
+        || current.playlist_source != next.playlist_source
+}
+
+fn failed_selection(config: &mut AppConfig, name: &str, failed: &str) -> String {
+    if config.per_monitor_wallpapers.get(name).map(String::as_str) == Some(failed) {
+        config.per_monitor_wallpapers.remove(name);
+    }
+    if config.active_wallpaper == failed {
+        config.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
+    }
+    config.wallpaper_for_monitor(name).to_string()
+}
+
 // Reserve before sending, including jobs queued behind a slow Media Foundation reader.
 fn queue_missing_specs(
     library: &[CustomWallpaper],
     pending: &Mutex<HashSet<String>>,
-    tx: &mpsc::Sender<(String, String)>,
+    tx: &mpsc::Sender<MediaProbe>,
     limit: usize,
 ) {
     let mut ids = pending.lock().unwrap_or_else(|e| e.into_inner());
@@ -458,7 +546,7 @@ fn queue_missing_specs(
         {
             continue;
         }
-        if tx.send((item.id.clone(), item.path.clone())).is_err() {
+        if tx.send(MediaProbe::Specs(item.id.clone(), item.path.clone())).is_err() {
             ids.remove(&item.id);
             break;
         }
@@ -613,14 +701,24 @@ pub fn run_daemon() -> Result<()> {
 
     // Dedicated background metadata probe worker so `GetStatus` NEVER runs Media Foundation
     // synchronously on the render thread (eliminates 100-600ms frame freezes during folder sync).
-    let (probe_req_tx, probe_req_rx) = mpsc::channel::<(String, String)>();
+    let (probe_req_tx, probe_req_rx) = mpsc::channel::<MediaProbe>();
+    let (missing_tx, missing_rx) = mpsc::channel();
+    let mut next_file_check = Some(Instant::now() + Duration::from_secs(10));
     let (probe_res_tx, probe_res_rx) = mpsc::channel::<(String, String, Option<VideoSpecs>)>();
     let probed_ids_inflight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
     let probe_inflight_bg = Arc::clone(&probed_ids_inflight);
     let probe_worker = std::thread::Builder::new()
         .name("ourwallpaper-meta-probe".to_string())
         .spawn(move || {
-            while let Ok((id, path)) = probe_req_rx.recv() {
+            while let Ok(probe) = probe_req_rx.recv() {
+                let (id, path) = match probe {
+                    MediaProbe::Specs(id, path) => (id, path),
+                    MediaProbe::ActiveFiles(mut files) => {
+                        files.retain(|(_, path)| crate::config::confirmed_missing(std::path::Path::new(path)));
+                        let _ = missing_tx.send(files);
+                        continue;
+                    }
+                };
                 if shutdown_requested() {
                     if let Ok(mut set) = probe_inflight_bg.lock() {
                         set.remove(&id);
@@ -808,7 +906,7 @@ pub fn run_daemon() -> Result<()> {
                         }
                         let _ = config.save();
                         if config.sync_static_wallpaper {
-                            trigger_static_sync_async(config.clone(), config.active_wallpaper.clone());
+                            trigger_static_sync_async(&renderer, config.clone(), config.active_wallpaper.clone());
                         }
                     }
                 }
@@ -865,6 +963,7 @@ pub fn run_daemon() -> Result<()> {
                             let _ = config.save();
                             if config.sync_static_wallpaper {
                                 trigger_static_sync_async(
+                                    &renderer,
                                     config.clone(),
                                     config.active_wallpaper.clone(),
                                 );
@@ -1068,7 +1167,7 @@ pub fn run_daemon() -> Result<()> {
                             }
                             let result = persist_applied_wallpaper(&config, &crate::config::config_file_path());
                             if config.sync_static_wallpaper {
-                                trigger_static_sync_async(config.clone(), wallpaper_id.clone());
+                                trigger_static_sync_async(&renderer, config.clone(), wallpaper_id.clone());
                             }
                             log::info!(
                                 "Applied wallpaper '{}' (target={:?})",
@@ -1137,6 +1236,7 @@ pub fn run_daemon() -> Result<()> {
                                 let result = persist_applied_wallpaper(&config, &crate::config::config_file_path());
                                 if config.sync_static_wallpaper {
                                     trigger_static_sync_async(
+                                        &renderer,
                                         config.clone(),
                                         config.active_wallpaper.clone(),
                                     );
@@ -1208,6 +1308,7 @@ pub fn run_daemon() -> Result<()> {
                                 let result = persist_applied_wallpaper(&config, &crate::config::config_file_path());
                                 if config.sync_static_wallpaper {
                                     trigger_static_sync_async(
+                                        &renderer,
                                         config.clone(),
                                         config.active_wallpaper.clone(),
                                     );
@@ -1316,6 +1417,10 @@ pub fn run_daemon() -> Result<()> {
                     if new_cfg.clock.enabled != config.clock.enabled || new_cfg.stats.enabled != config.stats.enabled {
                         widgets_hidden = false;
                     }
+                    if playlist_changed(&config, &new_cfg)
+                    {
+                        playlist_cycler.reset(Instant::now());
+                    }
                     if new_cfg.schedule != config.schedule || layout_changed {
                         timer.invalidate();
                         scheduled.pending.clear();
@@ -1323,8 +1428,11 @@ pub fn run_daemon() -> Result<()> {
                         playlist_cycler.reset(Instant::now());
                     }
                     merge_ui_settings(&mut config, new_cfg);
+                    if prev_sync_static && !config.sync_static_wallpaper {
+                        cancel_static_sync();
+                    }
                     if !prev_sync_static && config.sync_static_wallpaper {
-                        trigger_static_sync_async(config.clone(), config.active_wallpaper.clone());
+                        trigger_static_sync_async(&renderer, config.clone(), config.active_wallpaper.clone());
                     }
 
                     if folder_changed {
@@ -1362,7 +1470,7 @@ pub fn run_daemon() -> Result<()> {
                     let mut layout_error = None;
                     if layout_changed {
                         let candidate_host = discover_desktop_host().unwrap_or(host);
-                        match Renderer::new(&candidate_host, &config) {
+                        match renderer.reattach(&candidate_host, &config) {
                             Ok(new_renderer) => {
                                 host = candidate_host;
                                 video_slots.clear();
@@ -1787,36 +1895,12 @@ pub fn run_daemon() -> Result<()> {
                     let target_id = wallpaper_id
                         .filter(|id| !id.trim().is_empty())
                         .unwrap_or_else(|| config.active_wallpaper.clone());
-                    let cfg_bg = config.clone();
-                    let reply_tx = cmd.reply_tx;
-                    let _ = std::thread::Builder::new()
-                        .name("ourwallpaper-static-sync-ipc".to_string())
-                        .spawn(move || {
-                            let out_path = crate::config::static_sync_frame_path();
-                            let resp = match crate::engine::thumbnail::render_static_sync_frame_png(
-                                &cfg_bg,
-                                &target_id,
-                                &out_path,
-                            )
-                            .and_then(|()| {
-                                crate::platform::win32_desktop::set_static_desktop_wallpaper(
-                                    &out_path,
-                                )
-                            }) {
-                                Ok(()) => {
-                                    log::info!(
-                                        "Synced static Windows boot frame on demand for '{}' -> {}",
-                                        target_id,
-                                        out_path.display()
-                                    );
-                                    IpcResponse::Ok
-                                }
-                                Err(err) => IpcResponse::Error {
-                                    message: format!("Static frame sync failed: {err}"),
-                                },
-                            };
-                            let _ = reply_tx.send(resp);
-                        });
+                    queue_static_frame(StaticJob {
+                        gpu: Some(renderer.static_gpu()),
+                        config: config.clone(),
+                        wallpaper: target_id,
+                        reply: Some(cmd.reply_tx),
+                    });
                     continue;
                 }
                 IpcRequest::Shutdown => {
@@ -2009,6 +2093,14 @@ pub fn run_daemon() -> Result<()> {
                 if schedule_status != "Day / Night · Engine paused" {
                     schedule_status = "Day / Night · Engine paused".into();
                 }
+            } else if !config.schedule.target_connected(renderer.surfaces.iter().map(|s| s.monitor_name.as_str()))
+            {
+                // Hot-unplug can occur in the middle of a successful period.
+                if schedule_status != "Day / Night · Waiting for display" {
+                    schedule_status = "Day / Night · Waiting for display".into();
+                    night = None;
+                    timer.invalidate();
+                }
             } else {
                 let boundary = timer.check(&config.schedule, force);
                 let catch_up = force && !scheduled.pending.is_empty();
@@ -2027,7 +2119,7 @@ pub fn run_daemon() -> Result<()> {
                             if changed {
                                 sync_video_decoders(&renderer, &mut video_slots, &config, false);
                                 if config.schedule.monitor.is_none() && config.sync_static_wallpaper && boundary.is_some() {
-                                    trigger_static_sync_async(config.clone(), config.active_wallpaper.clone());
+                                    trigger_static_sync_async(&renderer, config.clone(), config.active_wallpaper.clone());
                                 }
                             }
                             if let Some(t) = &mut tray {
@@ -2095,7 +2187,7 @@ pub fn run_daemon() -> Result<()> {
                 }
                 let _ = config.save();
                 if config.sync_static_wallpaper {
-                    trigger_static_sync_async(config.clone(), valid_next.clone());
+                    trigger_static_sync_async(&renderer, config.clone(), valid_next.clone());
                 }
                 log::info!("Auto-cycle playlist switched wallpaper -> '{valid_next}'");
             } else {
@@ -2106,7 +2198,33 @@ pub fn run_daemon() -> Result<()> {
 
         // 7. Upload freshly decoded 256-byte-aligned NV12/BGRA video frames ONCE per unique video path
         // into shared wgpu textures (skipping occluded/paused monitors to avoid wasted DX12 upload heaps).
-        let mut fallback_indices = Vec::new();
+        // Stills and scenes are loaded lazily. If the initial load and the
+        // delayed retry both failed, use the same fallback as a dead decoder.
+        let mut fallback_indices: Vec<usize> = renderer.surfaces.iter().enumerate()
+            .filter_map(|(idx, surface)| surface.restore_failed().then_some(idx))
+            .collect();
+        // Cached images and scenes may need no reads for days. Check only
+        // active paths on the existing worker, even with Studio closed.
+        if let Ok(missing) = missing_rx.try_recv() {
+            next_file_check = Some(Instant::now() + Duration::from_secs(10));
+            for (id, path) in missing {
+                if config.custom_wallpapers.iter().any(|w| w.id == id && w.path == path) {
+                    fallback_indices.extend(renderer.surfaces.iter().enumerate()
+                        .filter_map(|(i, s)| (s.wallpaper_id == id).then_some(i)));
+                }
+            }
+        }
+        if next_file_check.is_some_and(|next| frame_start >= next) {
+            let files: Vec<_> = config.custom_wallpapers.iter()
+                .filter(|w| renderer.surfaces.iter().any(|s| s.wallpaper_id == w.id))
+                .map(|w| (w.id.clone(), w.path.clone())).collect();
+            next_file_check = if files.is_empty() {
+                Some(frame_start + Duration::from_secs(10))
+            } else {
+                let _ = probe_req_tx.send(MediaProbe::ActiveFiles(files));
+                None
+            };
+        }
         let mut failed_keys = Vec::new();
         for (key, slot) in &mut video_slots {
             // Leave an occluded decoder asleep. Do not swap the last in-flight frame
@@ -2139,22 +2257,15 @@ pub fn run_daemon() -> Result<()> {
             for key in failed_keys {
                 video_slots.remove(&key);
             }
+            fallback_indices.sort_unstable();
+            fallback_indices.dedup();
             for idx in fallback_indices {
                 if let Some((mon_name, failed_wp)) = renderer
                     .surfaces
                     .get(idx)
                     .map(|s| (s.monitor_name.clone(), s.wallpaper_id.clone()))
                 {
-                    if config.per_monitor_wallpapers.get(&mon_name).map(String::as_str)
-                        == Some(failed_wp.as_str())
-                    {
-                        config.per_monitor_wallpapers.remove(&mon_name);
-                    }
-                    // Only reset global active_wallpaper when it was actually the failing wallpaper.
-                    if config.active_wallpaper == failed_wp {
-                        config.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
-                    }
-                    let fallback_id = config.wallpaper_for_monitor(&mon_name).to_string();
+                    let fallback_id = failed_selection(&mut config, &mon_name, &failed_wp);
                     let _ = renderer.apply_wallpaper(Some(&mon_name), &fallback_id, &config);
                 }
             }
@@ -2171,9 +2282,13 @@ pub fn run_daemon() -> Result<()> {
         }
 
         // 8. Render one GPU frame across all visible (non-covered) desktop surfaces.
-        if let Err(err) = renderer.render_frame(&config, active_paused_mons) {
+        let before = (renderer.shader_frames_rendered, renderer.video_frames_rendered);
+        if !renderer.needs_device_rebuild()
+            && let Err(err) = renderer.render_frame(&config, active_paused_mons)
+        {
             log::warn!("Render frame warning: {err}");
         }
+        let drew = before != (renderer.shader_frames_rendered, renderer.video_frames_rendered);
         // Self-heal cleanly after GPU driver resets (`Win+Ctrl+Shift+B` / TDR / `DXGI_ERROR_DEVICE_REMOVED`)
         // with a 2s cooldown so persistent hardware removal never spins 100% CPU.
         if should_attempt_gpu_rebuild(
@@ -2201,7 +2316,7 @@ pub fn run_daemon() -> Result<()> {
         }
 
         // 9. Rolling FPS calculation and smooth FPS-cap pacing.
-        fps_frames += 1;
+        fps_frames += u32::from(drew);
         let win_elapsed = fps_window_start.elapsed();
         if win_elapsed >= Duration::from_millis(500) {
             let inst_fps = fps_frames as f32 / win_elapsed.as_secs_f32();
@@ -2214,7 +2329,7 @@ pub fn run_daemon() -> Result<()> {
             fps_window_start = Instant::now();
         }
 
-        let effective_fps_cap = if renderer.transitioning() { 60 } else { sanitize_fps_cap(config.fps_cap) };
+        let effective_fps_cap = frame_limit(config.fps_cap, renderer.transitioning(), drew);
         if effective_fps_cap > 0 {
             let target = Duration::from_secs_f64(1.0 / effective_fps_cap as f64);
             while !shutdown_requested() {
@@ -2234,6 +2349,7 @@ pub fn run_daemon() -> Result<()> {
     }
 
     log::info!("Shutting down OurWallpaper daemon and restoring native Windows desktop...");
+    cancel_static_sync();
     drop(probe_req_tx);
     if let Some(handle) = probe_worker {
         let _ = handle.join();
@@ -2415,6 +2531,66 @@ mod tests {
     use super::*;
 
     #[test]
+    fn audit_static_sync_keeps_only_latest_and_preserves_previous_png() {
+        let dir = std::env::temp_dir().join(format!("ow_boot_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let out = dir.join("boot.png");
+        let staged = dir.join("candidate.png");
+        std::fs::write(&out, b"valid").unwrap();
+        std::fs::write(&staged, b"late").unwrap();
+        let (tx, rx) = mpsc::channel();
+        let job = |id: &str, reply| StaticJob {
+            gpu: None, config: AppConfig::default(), wallpaper: id.into(), reply,
+        };
+        let mut q = StaticQueue::default();
+        assert!(q.enqueue(job("first", None)));
+        let first = q.take().unwrap();
+        assert!(!q.enqueue(job("second", Some(tx))));
+        assert!(!q.enqueue(job("third", None)));
+        assert!(matches!(rx.try_recv(), Ok(IpcResponse::Error { .. })));
+        assert!(q.publish(&staged, &out).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"valid");
+        assert_eq!(first.wallpaper, "first");
+        assert_eq!(q.take().unwrap().wallpaper, "third");
+        std::fs::write(&staged, b"third").unwrap();
+        q.publish(&staged, &out).unwrap();
+        assert!(q.publish(&staged, &out).is_err());
+        assert_eq!(std::fs::read(&out).unwrap(), b"third");
+        assert!(q.take().is_none());
+        assert!(!q.running);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn audit_playlist_reenable_starts_a_new_interval() {
+        let cfg = AppConfig::default();
+        let mut next = cfg.clone();
+        next.brightness = 0.5;
+        assert!(!playlist_changed(&cfg, &next));
+        next.playlist_interval_mins = 15;
+        assert!(playlist_changed(&cfg, &next));
+    }
+
+    #[test]
+    fn audit_deleted_asset_falls_back_without_clearing_other_monitors() {
+        let root = std::env::temp_dir().join(format!("ow_missing_{}", std::process::id()));
+        std::fs::create_dir_all(&root).unwrap();
+        let path = root.join("فقاعة 🌙.png");
+        std::fs::write(&path, b"cached").unwrap();
+        assert!(!crate::config::confirmed_missing(&path));
+        std::fs::remove_file(&path).unwrap();
+        assert!(crate::config::confirmed_missing(&path));
+        std::fs::remove_dir(&root).unwrap();
+        assert!(!crate::config::confirmed_missing(&path));
+        let mut cfg = AppConfig { active_wallpaper: "global".into(), ..Default::default() };
+        cfg.per_monitor_wallpapers.insert("left".into(), "broken".into());
+        cfg.per_monitor_wallpapers.insert("right".into(), "ok".into());
+        assert_eq!(failed_selection(&mut cfg, "left", "broken"), "global");
+        assert_eq!(failed_selection(&mut cfg, "left", "global"), DEFAULT_WALLPAPER_ID);
+        assert_eq!(cfg.wallpaper_for_monitor("right"), "ok");
+    }
+
+    #[test]
     fn next_schedule_switch_reports_the_opposite_local_boundary() {
         let mut s = crate::automation::Schedule::default();
         assert_eq!(phase_status(&s, true), "Day / Night · Night active · Next 06:00");
@@ -2547,6 +2723,28 @@ mod tests {
     }
 
     #[test]
+    fn audit_truncated_media_on_unicode_paths_fails_cleanly() {
+        let root = std::env::temp_dir().join(format!("ow_media_{}", std::process::id()));
+        let folder = root.join("خلفيات 🌒").join("day and night").join("画面".repeat(18));
+        std::fs::create_dir_all(&folder).unwrap();
+        for (ext, kind, bytes) in [
+            ("png", CustomWallpaperKind::Image, &b"\\x89PNG\\r\\n\\x1a\\n"[..]),
+            ("jpg", CustomWallpaperKind::Image, &b"\\xff\\xd8\\xff\\xe0"[..]),
+            ("webp", CustomWallpaperKind::Image, &b"RIFF0000WEBPVP8 "[..]),
+            ("mp4", CustomWallpaperKind::Video, &b"\\0\\0\\0\\x18ftypmp42"[..]),
+            ("glb", CustomWallpaperKind::Scene3D, &b"glTF\\x02\\0\\0\\0"[..]),
+        ] {
+            let path = folder.join(format!("ليلة 01.{ext}"));
+            std::fs::write(&path, bytes).unwrap();
+            assert!(validate_wallpaper_asset(&path, &kind).is_err(), "{ext}");
+        }
+        let ok = folder.join("نجوم ⭐.png");
+        image::RgbaImage::new(8, 8).save(&ok).unwrap();
+        assert!(validate_wallpaper_asset(&ok, &CustomWallpaperKind::Image).is_ok());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
     fn validate_wallpaper_asset_rejects_corrupt_and_missing_files() {
         let tmp = std::env::temp_dir().join(format!("ourwallpaper_val_test_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&tmp);
@@ -2665,6 +2863,14 @@ mod tests {
         covered.insert("display1".into());
         assert!(span_fully_covered(&monitors, &covered));
         assert!(!span_fully_covered(&[], &covered));
+    }
+
+    #[test]
+    fn audit_uncapped_idle_and_lost_surfaces_do_not_busy_spin() {
+        assert_eq!(frame_limit(0, false, false), 120);
+        assert_eq!(frame_limit(0, false, true), 0);
+        assert_eq!(frame_limit(0, true, true), 60);
+        assert_eq!(frame_limit(30, false, false), 30);
     }
 
     #[test]

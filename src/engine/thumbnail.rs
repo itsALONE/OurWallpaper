@@ -865,6 +865,7 @@ pub fn render_static_sync_frame_png(
     config: &AppConfig,
     wallpaper_id: &str,
     out_path: &Path,
+    shared: Option<&(wgpu::Device, wgpu::Queue)>,
 ) -> Result<()> {
     let (_, _, pm_w, pm_h) = crate::platform::win32_desktop::primary_monitor_bounds();
     let dst_w = pm_w.clamp(1280, 2560);
@@ -898,7 +899,10 @@ pub fn render_static_sync_frame_png(
                 compose_framed_still(&image, dst_w, dst_h, tuning)
             }
             CustomWallpaperKind::Scene3D => {
-                let thumb = render_3d_model_thumbnail_headless(Path::new(&cw.path))?;
+                let thumb = match shared {
+                    Some((device, queue)) => render_3d_model_thumbnail_rgba(device, queue, Path::new(&cw.path))?,
+                    None => render_3d_model_thumbnail_headless(Path::new(&cw.path))?,
+                };
                 compose_static_frame_rgba(
                     &thumb,
                     THUMB_WIDTH,
@@ -912,7 +916,10 @@ pub fn render_static_sync_frame_png(
                 )
             }
             CustomWallpaperKind::Parallax3D => {
-                let thumb = render_parallax_thumbnail_headless(Path::new(&cw.path))?;
+                let thumb = match shared {
+                    Some((device, queue)) => render_parallax_thumbnail_rgba(device, queue, Path::new(&cw.path))?,
+                    None => render_parallax_thumbnail_headless(Path::new(&cw.path))?,
+                };
                 compose_static_frame_rgba(
                     &thumb,
                     THUMB_WIDTH,
@@ -942,10 +949,17 @@ pub fn render_static_sync_frame_png(
         }
     } else {
         let shader = find_builtin(wallpaper_id).unwrap_or(&BUILTIN_SHADERS[0]);
-        let gpu = create_headless_thumb_device()?;
+        let standalone;
+        let (device, queue) = match shared {
+            Some((device, queue)) => (device, queue),
+            None => {
+                standalone = create_headless_thumb_device()?;
+                (&standalone.device, &standalone.queue)
+            }
+        };
         render_builtin_shader_frame_sized(
-            &gpu.device,
-            &gpu.queue,
+            device,
+            queue,
             shader,
             dst_w,
             dst_h,
@@ -963,14 +977,13 @@ pub fn render_static_sync_frame_png(
     let img = ImageBuffer::<Rgba<u8>, _>::from_raw(dst_w, dst_h, rgba)
         .context("Constructing RGBA image for static boot frame")?;
     let tmp = out_path.with_extension(format!("png.{}.tmp", std::process::id()));
-    img.save_with_format(&tmp, image::ImageFormat::Png)
-        .with_context(|| format!("Writing static boot frame '{}'", tmp.display()))?;
+    if let Err(err) = img.save_with_format(&tmp, image::ImageFormat::Png) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("Writing static boot frame '{}'", tmp.display()));
+    }
     if let Err(err) = std::fs::rename(&tmp, out_path) {
-        let _ = std::fs::remove_file(out_path);
-        if std::fs::rename(&tmp, out_path).is_err() {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(err).with_context(|| format!("Replacing '{}'", out_path.display()));
-        }
+        let _ = std::fs::remove_file(&tmp);
+        return Err(err).with_context(|| format!("Replacing '{}'", out_path.display()));
     }
     Ok(())
 }
@@ -1235,7 +1248,7 @@ mod tests {
             std::process::id()
         ));
         let _ = std::fs::remove_file(&out);
-        render_static_sync_frame_png(&cfg, crate::config::DEFAULT_WALLPAPER_ID, &out)
+        render_static_sync_frame_png(&cfg, crate::config::DEFAULT_WALLPAPER_ID, &out, None)
             .expect("Static boot frame PNG render must succeed");
         crate::config::validate_static_frame_path(&out)
             .expect("Rendered static boot frame must pass PNG validation");
