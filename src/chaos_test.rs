@@ -1473,8 +1473,8 @@ pub fn run_chaos_torture_suite() -> Result<()> {
         .status();
     std::thread::sleep(Duration::from_millis(400));
 
-    // 4B. Multi-size UI Geometry Stress Test (960x640, 1180x740, Maximized x all 4 tabs)
-    println!("  [4B] Launching multi-size UI geometry stress test (960x640, 1180x740, Maximized x 4 tabs)...");
+    // 4B. Multi-size UI Geometry Stress Test (960x640, 1180x740, Maximized x all 5 tabs)
+    println!("  [4B] Launching multi-size UI geometry stress test (960x640, 1180x740, Maximized x 5 tabs)...");
     if let Err(err) = crate::ui::run_ui_stress_test() {
         failures.push(format!("Pillar 4B UI geometry stress test failed: {err:#}"));
     }

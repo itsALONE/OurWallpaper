@@ -385,6 +385,35 @@ fn active_wallpaper_display_name(config: &AppConfig) -> String {
         .unwrap_or_else(|| "Starfield Nebula".to_string())
 }
 
+pub(crate) fn merge_ui_settings(config: &mut AppConfig, new_cfg: AppConfig) {
+    // Merge UI-controlled settings cleanly without clobbering daemon-authoritative
+    // active selections or background-probed video specs (`width`/`height`/`fps`).
+    config.monitor_layout = new_cfg.monitor_layout;
+    config.fps_cap = new_cfg.fps_cap;
+    config.pause_mode = new_cfg.pause_mode;
+    config.pause_on_battery = new_cfg.pause_on_battery;
+    config.mouse_reactive = new_cfg.mouse_reactive;
+    config.video_scaling = new_cfg.video_scaling;
+    config.brightness = new_cfg.brightness;
+    config.playback_speed = new_cfg.playback_speed;
+    config.wallpapers_dir = new_cfg.wallpapers_dir;
+    config.wallpaper_overrides = new_cfg.wallpaper_overrides;
+    config.favorites = new_cfg.favorites;
+    config.playlist_interval_mins = new_cfg.playlist_interval_mins;
+    config.playlist_source = new_cfg.playlist_source;
+    config.clock = new_cfg.clock;
+    config.auto_update = new_cfg.auto_update;
+    config.sync_static_wallpaper = new_cfg.sync_static_wallpaper;
+    config.pause_apps = new_cfg.pause_apps;
+    config.never_pause_apps = new_cfg.never_pause_apps;
+    config.max_download_size_mb = new_cfg.max_download_size_mb;
+    config.download_speed_limit_kbps = new_cfg.download_speed_limit_kbps;
+    config.download_speed_auto_80 = new_cfg.download_speed_auto_80;
+    config.download_speed_measured_mbps = new_cfg.download_speed_measured_mbps;
+    config.youtube_cookies_browser = new_cfg.youtube_cookies_browser;
+    config.sanitize_and_migrate();
+}
+
 pub fn run_daemon() -> Result<()> {
     let mut config = AppConfig::load();
     let mut cfg_dirty = config.sync_wallpapers_folder();
@@ -1118,32 +1147,8 @@ pub fn run_daemon() -> Result<()> {
                     let prev_active = config.active_wallpaper.clone();
                     let prev_per_mon = config.per_monitor_wallpapers.clone();
 
-                    // Merge UI-controlled settings cleanly without clobbering daemon-authoritative
-                    // active selections or background-probed video specs (`width`/`height`/`fps`).
-                    config.monitor_layout = new_cfg.monitor_layout;
-                    config.fps_cap = new_cfg.fps_cap;
-                    config.pause_mode = new_cfg.pause_mode;
-                    config.pause_on_battery = new_cfg.pause_on_battery;
-                    config.mouse_reactive = new_cfg.mouse_reactive;
-                    config.video_scaling = new_cfg.video_scaling;
-                    config.brightness = new_cfg.brightness;
-                    config.playback_speed = new_cfg.playback_speed;
-                    config.wallpapers_dir = new_cfg.wallpapers_dir;
-                    config.wallpaper_overrides = new_cfg.wallpaper_overrides;
-                    config.favorites = new_cfg.favorites;
-                    config.playlist_interval_mins = new_cfg.playlist_interval_mins;
-                    config.playlist_source = new_cfg.playlist_source;
                     let prev_sync_static = config.sync_static_wallpaper;
-                    config.auto_update = new_cfg.auto_update;
-                    config.sync_static_wallpaper = new_cfg.sync_static_wallpaper;
-                    config.pause_apps = new_cfg.pause_apps;
-                    config.never_pause_apps = new_cfg.never_pause_apps;
-                    config.max_download_size_mb = new_cfg.max_download_size_mb;
-                    config.download_speed_limit_kbps = new_cfg.download_speed_limit_kbps;
-                    config.download_speed_auto_80 = new_cfg.download_speed_auto_80;
-                    config.download_speed_measured_mbps = new_cfg.download_speed_measured_mbps;
-                    config.youtube_cookies_browser = new_cfg.youtube_cookies_browser;
-                    config.sanitize_and_migrate();
+                    merge_ui_settings(&mut config, new_cfg);
                     if !prev_sync_static && config.sync_static_wallpaper {
                         trigger_static_sync_async(config.clone(), config.active_wallpaper.clone());
                     }
@@ -2131,6 +2136,31 @@ fn sync_video_decoders(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn live_clock_update_survives_ipc_and_preserves_daemon_selection() {
+        let mut panel = AppConfig::default();
+        panel.clock.enabled = true;
+        panel.clock.style = crate::engine::clock::Style::Digital;
+        panel.clock.offset_x = -129;
+        panel.clock.color = [255, 117, 88];
+        let mut daemon = AppConfig { active_wallpaper: "live".into(), ..Default::default() };
+        for opacity in [75, 120] {
+            panel.clock.opacity = opacity;
+            let request = IpcRequest::UpdateConfig { config: Box::new(panel.clone()) };
+            let bytes = serde_json::to_vec(&request).unwrap();
+            let IpcRequest::UpdateConfig { config } = serde_json::from_slice(&bytes).unwrap() else {
+                panic!("unexpected IPC variant");
+            };
+            merge_ui_settings(&mut daemon, *config);
+            assert_eq!(daemon.active_wallpaper, "live");
+            assert_eq!(daemon.clock.opacity, opacity.min(100));
+            let saved: AppConfig = toml::from_str(&toml::to_string(&daemon).unwrap()).unwrap();
+            let mut expected = panel.clock;
+            expected.sanitize();
+            assert_eq!(saved.clock, expected);
+        }
+    }
 
     #[test]
     fn pending_removal_blocks_reimport_and_overlapping_bundle_only() {

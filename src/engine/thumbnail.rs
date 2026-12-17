@@ -120,7 +120,7 @@ struct HeadlessGpu {
 }
 
 #[cfg(test)]
-pub(super) fn with_test_device(run: impl FnOnce(&wgpu::Device, &wgpu::Queue)) {
+pub(crate) fn with_test_device(run: impl FnOnce(&wgpu::Device, &wgpu::Queue)) {
     let gpu = create_headless_thumb_device().expect("headless test GPU");
     run(&gpu.device, &gpu.queue);
 }
@@ -445,7 +445,7 @@ fn render_scene3d_thumb_into(
     )
 }
 
-fn readback_texture_rgba(
+pub(crate) fn readback_texture_rgba(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     mut encoder: wgpu::CommandEncoder,
@@ -466,12 +466,12 @@ fn readback_texture_rgba(
             layout: wgpu::TexelCopyBufferLayout {
                 offset: 0,
                 bytes_per_row: Some(padded_row),
-                rows_per_image: Some(THUMB_HEIGHT),
+                rows_per_image: Some(target_tex.height()),
             },
         },
         wgpu::Extent3d {
-            width: THUMB_WIDTH,
-            height: THUMB_HEIGHT,
+            width: target_tex.width(),
+            height: target_tex.height(),
             depth_or_array_layers: 1,
         },
     );
@@ -491,8 +491,8 @@ fn readback_texture_rgba(
     let mapped = slice
         .get_mapped_range()
         .context("Failed to read mapped GPU thumbnail buffer")?;
-    let mut rgba = Vec::with_capacity((unpadded_row * THUMB_HEIGHT) as usize);
-    for y in 0..THUMB_HEIGHT as usize {
+    let mut rgba = Vec::with_capacity((unpadded_row * target_tex.height()) as usize);
+    for y in 0..target_tex.height() as usize {
         let start = y * padded_row as usize;
         let end = start + unpadded_row as usize;
         rgba.extend_from_slice(&mapped[start..end]);
@@ -904,6 +904,8 @@ pub fn render_static_sync_frame_png(
             dst_h,
             brightness,
             [contrast, saturation, blur_radius, 1.0],
+            #[cfg(test)]
+            None,
         )?
     };
 
@@ -927,7 +929,7 @@ pub fn render_static_sync_frame_png(
 }
 
 #[allow(clippy::too_many_arguments)]
-fn render_builtin_shader_frame_sized(
+pub(super) fn render_builtin_shader_frame_sized(
     device: &wgpu::Device,
     queue: &wgpu::Queue,
     shader: &BuiltinShader,
@@ -935,6 +937,7 @@ fn render_builtin_shader_frame_sized(
     height: u32,
     brightness: f32,
     visual_params: [f32; 4],
+    #[cfg(test)] overlay: Option<&super::clock::Layer>,
 ) -> Result<Vec<u8>> {
     let format = wgpu::TextureFormat::Rgba8Unorm;
     let unpadded_row = width * 4;
@@ -1060,6 +1063,10 @@ fn render_builtin_shader_frame_sized(
         pass.set_pipeline(&pipeline);
         pass.set_bind_group(0, &bg, &[]);
         pass.draw(0..3, 0..1);
+    }
+    #[cfg(test)]
+    if let Some(layer) = overlay {
+        layer.draw(&mut encoder, &target_view);
     }
     encoder.copy_texture_to_buffer(
         wgpu::TexelCopyTextureInfo {

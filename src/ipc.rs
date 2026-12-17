@@ -483,6 +483,43 @@ mod tests {
     }
 
     #[test]
+    fn consecutive_clock_updates_reach_the_same_daemon_over_loopback() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (rx, worker) = spawn_ipc_listener(listener, "test".into(), stop.clone()).unwrap();
+        let handler = std::thread::spawn(move || {
+            let mut live = AppConfig::default();
+            let mut states = Vec::new();
+            for _ in 0..3 {
+                let cmd = rx.recv_timeout(Duration::from_secs(5)).unwrap();
+                let IpcRequest::UpdateConfig { config } = cmd.request else { panic!("expected settings") };
+                crate::daemon::merge_ui_settings(&mut live, *config);
+                states.push(live.clock);
+                cmd.reply_tx.send(IpcResponse::Ok).unwrap();
+            }
+            states
+        });
+        let mut expected = Vec::new();
+        let mut panel = AppConfig::default();
+        for (enabled, offset) in [(true, 0), (true, 15), (false, 15)] {
+            panel.clock.enabled = enabled;
+            panel.clock.offset_x = offset;
+            expected.push(panel.clock);
+            let mut message = serde_json::to_vec(&Envelope {
+                token: "test".into(),
+                request: IpcRequest::UpdateConfig { config: Box::new(panel.clone()) },
+            }).unwrap();
+            message.push(b'\n');
+            let reply = send_raw(port, &message).unwrap();
+            assert!(matches!(serde_json::from_str(&reply), Ok(IpcResponse::Ok)));
+        }
+        stop.store(true, std::sync::atomic::Ordering::Release);
+        worker.join().unwrap();
+        assert_eq!(handler.join().unwrap(), expected);
+    }
+
+    #[test]
     fn stalled_half_open_clients_never_block_valid_ipc_requests() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();

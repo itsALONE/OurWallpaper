@@ -35,6 +35,7 @@ fn print_usage() {
            ourwallpaper.exe --test-youtube-qualities URL Test 480p->4K 60fps download & decode with cleanup\n\
            ourwallpaper.exe --test-steam-workshop URL    Probe & download a Steam Workshop video with cleanup\n\
            ourwallpaper.exe --test-discover              Verify live Discover 4K catalog, thumbnails & MP4 decode\n\
+           ourwallpaper.exe --font-licenses              Show desktop clock font licenses\n\
            ourwallpaper.exe --version                    Print version information\n\
            ourwallpaper.exe --help                       Show this help message",
         env!("CARGO_PKG_VERSION")
@@ -60,6 +61,12 @@ fn main() -> Result<()> {
         print_usage();
         return Ok(());
     }
+    if args.iter().any(|a| a == "--font-licenses") {
+        println!("{}\n{}", include_str!("../assets/fonts/Orbitron-OFL.txt"),
+            include_str!("../assets/fonts/Outfit-OFL.txt"));
+        return Ok(());
+    }
+
     if args.iter().any(|a| a == "--version" || a == "-V") {
         println!("ourwallpaper {}", env!("CARGO_PKG_VERSION"));
         return Ok(());
@@ -85,7 +92,7 @@ fn main() -> Result<()> {
         return ui::run_ui_smoke_test();
     }
 
-    // Automated multi-size (960x640, 1180x740, Maximized) x 4-tab UI geometry stress test.
+    // Automated multi-size (960x640, 1180x740, Maximized) x 5-tab UI geometry stress test.
     if args.iter().any(|a| a == "--ui-stress-test") {
         logging::init(true, debug_logs);
         install_ui_panic_hook();

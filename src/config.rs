@@ -552,6 +552,8 @@ impl CustomWallpaper {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
+    #[serde(default)]
+    pub clock: crate::engine::clock::ClockConfig,
     /// Internal schema version used for one-time safe defaults migration (e.g. legacy 30 -> 60 FPS).
     pub config_version: u32,
     pub active_wallpaper: String,
@@ -611,6 +613,7 @@ pub struct AppConfig {
 impl Default for AppConfig {
     fn default() -> Self {
         Self {
+            clock: Default::default(),
             config_version: CURRENT_CONFIG_VERSION,
             active_wallpaper: DEFAULT_WALLPAPER_ID.to_string(),
             monitor_layout: MonitorLayout::PerMonitor,
@@ -716,7 +719,7 @@ pub fn atomic_write_text(path: &Path, body: &str) -> Result<()> {
 impl AppConfig {
     /// Clamp numeric tuning knobs to safe bounds and migrate legacy v0/v1 configs cleanly.
     pub fn sanitize_and_migrate(&mut self) -> bool {
-        let mut migrated = false;
+        let mut migrated = self.clock.sanitize();
 
         if self.config_version < CURRENT_CONFIG_VERSION {
             // Migrate legacy v0/v1 configs that still held the old 30 FPS default up to 60 FPS.

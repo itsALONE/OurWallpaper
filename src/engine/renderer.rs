@@ -104,7 +104,34 @@ pub struct RenderSurface {
     config: wgpu::SurfaceConfiguration,
     content: SurfaceContent,
     last_scene_failure: Option<Instant>,
+    clock: super::clock::Layer,
     shader_time: f64,
+}
+
+impl RenderSurface {
+    fn update_clock(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
+                    monitors: &[MonitorDesc], config: &AppConfig) {
+        let canvas = super::clock::Canvas {
+            size: [self.config.width, self.config.height],
+            origin: [self.window.screen_x, self.window.screen_y],
+            name: &self.monitor_name,
+            monitors,
+        };
+        // Remain dirty through transient swapchain timeouts, including on disable.
+        if self.clock.update(device, queue, self.config.format, canvas, config.clock)
+            && let SurfaceContent::Video(video) = &mut self.content
+        {
+            video.dirty = true;
+        }
+    }
+
+    fn release_clock(&mut self) -> bool {
+        let released = self.clock.clear();
+        if released && let SurfaceContent::Video(video) = &mut self.content {
+            video.dirty = true;
+        }
+        released
+    }
 }
 
 pub struct Renderer {
@@ -127,7 +154,7 @@ pub struct Renderer {
     host: DesktopHost,
     pub surfaces: Vec<RenderSurface>,
     pub monitors: Vec<MonitorDesc>,
-    monitor_sig: Vec<(String, i32, i32, u32, u32)>,
+    monitor_sig: Vec<(String, i32, i32, u32, u32, bool)>,
     pub attach_mode: DesktopAttachMode,
     shader_time: f64,
     last_frame_time: Instant,
@@ -420,6 +447,7 @@ impl Renderer {
                 config: surf_config,
                 content,
                 last_scene_failure: None,
+                clock: Default::default(),
                 shader_time: 0.0,
             });
         }
@@ -452,10 +480,16 @@ impl Renderer {
     /// (`0% GPU`) while keeping every desktop HWND and last rendered frame cleanly visible so
     /// the static native Windows wallpaper NEVER flashes through.
     pub fn pause_visible_freeze(&mut self) {
+        let mut released = false;
         for surf in &mut self.surfaces {
+            released |= surf.release_clock();
             if let SurfaceContent::Web3D(wv) = &mut surf.content {
                 wv.set_paused(true, false);
             }
+        }
+        // No later submissions will retire the last clock frame during a visible freeze.
+        if released {
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         }
     }
 
@@ -549,6 +583,9 @@ impl Renderer {
             };
             let is_web = matches!(content, SurfaceContent::Web3D(_));
             // Drop any previous WebView2 host BEFORE showing the wgpu window (zero flicker / zombie WebView2).
+            if is_web {
+                self.surfaces[idx].release_clock();
+            }
             self.surfaces[idx].content = content;
             self.surfaces[idx].last_scene_failure = None;
             self.surfaces[idx].wallpaper_id = resolved.id.clone();
@@ -596,6 +633,7 @@ impl Renderer {
             if !is_occluded {
                 continue;
             }
+            released_any |= surf.release_clock();
             match &mut surf.content {
                 SurfaceContent::Video(vs) => {
                     if vs.bind_group.is_some() || vs.primary_texture.is_some() {
@@ -909,6 +947,7 @@ impl Renderer {
             return;
         }
         for surf in &mut self.surfaces {
+            surf.release_clock();
             match &mut surf.content {
                 SurfaceContent::Shader(ss) => {
                     ss.pipeline = None;
@@ -1096,6 +1135,7 @@ impl Renderer {
                 continue;
             }
             surf.last_scene_failure = None;
+            surf.update_clock(&self.device, &self.queue, &self.monitors, config);
             // Skip redundant video GPU blits/presents when neither a new decoded frame nor a
             // visual tuning/size change occurred since the last presented frame (cuts 30 FPS video
             // GPU usage by ~50% at 60 FPS cap).
@@ -1134,6 +1174,7 @@ impl Renderer {
                     surf.config.width = cw.clamp(1, max_tex_dim);
                     surf.config.height = ch.clamp(1, max_tex_dim);
                     surf.surface.configure(&self.device, &surf.config);
+                    surf.update_clock(&self.device, &self.queue, &self.monitors, config);
                     // Immediately re-acquire and draw on the same frame so DXGI reconfiguration
                     // never drops a visible frame or exposes background pixels.
                     match surf.surface.get_current_texture() {
@@ -1351,6 +1392,7 @@ impl Renderer {
                 SurfaceContent::Web3D(_) => {}
             }
 
+            surf.clock.draw(&mut encoder, &view);
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
         }
@@ -1883,6 +1925,57 @@ pub fn resolve_wallpaper(id: &str, config: &AppConfig) -> Result<ResolvedWallpap
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and creates temporary wallpaper surfaces"]
+    fn desktop_clock_pause_resume_on_real_displays() -> Result<()> {
+        use crate::platform::win32_desktop::{discover_desktop_host, pump_win32_messages};
+        let host = discover_desktop_host()?;
+        for monitor_layout in [MonitorLayout::PerMonitor, MonitorLayout::SpanAll] {
+            let mut config = AppConfig { monitor_layout, ..Default::default() };
+            config.clock.enabled = true;
+            config.clock.seconds = true;
+            let mut renderer = Renderer::new(&host, &config)?;
+            let visible = HashSet::new();
+            let count = |r: &Renderer| r.surfaces.iter()
+                .filter_map(|s| s.clock.tile_count()).sum::<usize>();
+            let empty = |r: &Renderer| r.surfaces.iter().all(|s| s.clock.tile_count().is_none());
+            let displays = renderer.monitors.len();
+            println!("{monitor_layout:?} on {displays} displays");
+            renderer.render_frame(&config, &visible)?;
+            assert_eq!(count(&renderer), 1);
+            config.clock.all_displays = true;
+            renderer.render_frame(&config, &visible)?;
+            assert_eq!(count(&renderer), displays);
+            if monitor_layout == MonitorLayout::PerMonitor && displays > 1 {
+                let hidden = HashSet::from([renderer.monitors[0].device_name.clone()]);
+                renderer.release_occluded_monitor_vram(&hidden);
+                renderer.render_frame(&config, &hidden)?;
+                assert_eq!(count(&renderer), displays - 1);
+                renderer.render_frame(&config, &visible)?;
+                assert_eq!(count(&renderer), displays);
+            }
+            renderer.pause_visible_freeze();
+            assert!(empty(&renderer));
+            renderer.resume_from_visible_freeze();
+            for _ in 0..3 {
+                pump_win32_messages();
+                renderer.render_frame(&config, &visible)?;
+                assert_eq!(count(&renderer), displays);
+                renderer.release_vram_for_pause();
+                let frame = renderer.frame_counter;
+                assert!(empty(&renderer));
+                std::thread::sleep(std::time::Duration::from_millis(1050));
+                renderer.render_frame(&config, &visible)?;
+                assert_eq!(renderer.frame_counter, frame);
+                assert!(empty(&renderer));
+                renderer.resume_from_pause()?;
+                renderer.render_frame(&config, &visible)?;
+                assert_eq!(count(&renderer), displays);
+            }
+        }
+        Ok(())
+    }
 
     #[test]
     fn partial_monitor_resume_rebuilds_meshes_and_layers_without_global_pause() {

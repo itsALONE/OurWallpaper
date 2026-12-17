@@ -1,3 +1,5 @@
+mod clock_card;
+
 use crate::config::{
     MAX_APP_RULES, AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MAX_BLUR,
     MAX_BRIGHTNESS, MAX_CONTRAST, MAX_FPS_CAP, MAX_PLAYBACK_SPEED, MAX_SATURATION, MAX_TRIM_END,
@@ -119,6 +121,7 @@ enum ActiveView {
     Library,
     Discover,
     AddWallpaper,
+    Clock,
     Settings,
 }
 
@@ -267,7 +270,7 @@ pub fn run_ui_smoke_test() -> Result<()> {
 }
 
 /// Automated multi-size UI geometry stress test (`ourwallpaper.exe --ui-stress-test`):
-/// Cycles through ALL 4 tabs (`Library`, `Discover`, `Add Wallpaper`, `Settings`) at
+/// Cycles through ALL 5 tabs (`Library`, `Discover`, `Add Wallpaper`, `Clock`, `Settings`) at
 /// `960×640` (narrow min), `1180×740` (default Studio), and `Maximized` (`2560×1440`),
 /// asserting zero pane overlap and zero horizontal widget clipping/overflow on every view.
 pub fn run_ui_stress_test() -> Result<()> {
@@ -442,7 +445,7 @@ fn run_control_panel_inner(test_mode: UiTestMode) -> Result<()> {
             );
         }
         if !report.verified {
-            bail!("UI stress test exited before completing all 13 size×tab/modal checks");
+            bail!("UI stress test exited before completing all 16 size×tab/modal checks");
         }
         println!("============================================================");
         println!(
@@ -1423,6 +1426,8 @@ struct ControlPanelApp {
     url_flow: VideoUrlFlowState,
     url_error: Option<String>,
     cached_free_disk_bytes: Option<(std::path::PathBuf, Instant, Option<u64>)>,
+    clock_preview: Option<clock_card::Preview>,
+    clock_hex: clock_card::HexDraft,
     settings_jump_target: Option<SettingsSection>,
     /// Kept separate from the one-shot scroll request.
     settings_jump_highlight: SettingsSection,
@@ -1611,6 +1616,8 @@ impl ControlPanelApp {
             url_flow: VideoUrlFlowState::Idle,
             url_error: None,
             cached_free_disk_bytes: None,
+            clock_preview: None,
+            clock_hex: Default::default(),
             settings_jump_target: None,
             settings_jump_highlight: SettingsSection::General,
             settings_bento_inner_h: 0.0,
@@ -3657,6 +3664,16 @@ impl ControlPanelApp {
         ui.add_space(2.0);
         if sidebar_nav_item(
             ui,
+            "nav_clock",
+            "Clock",
+            NavIconKind::Clock,
+            self.view == ActiveView::Clock,
+        ) {
+            self.view = ActiveView::Clock;
+        }
+        ui.add_space(2.0);
+        if sidebar_nav_item(
+            ui,
             "nav_settings",
             "Settings",
             NavIconKind::Sliders,
@@ -4650,6 +4667,11 @@ impl ControlPanelApp {
                 ui.add_space(6.0);
                 inspector_divider(ui);
                 ui.add_space(6.0);
+
+                if self.view == ActiveView::Clock {
+                    self.clock_inspector(ui);
+                    return;
+                }
 
                 // 2. Proportional Spatial Multi-Monitor Topology Canvas with Live Mini-Previews
                 ui.horizontal(|ui| {
@@ -8601,21 +8623,20 @@ impl ControlPanelApp {
         );
         ui.label(
             RichText::new(
-                "Tune GPU performance, automatic game & battery pause rules, storage, and startup.",
+                "Customize startup, performance, pause rules and storage.",
             )
             .font(FontId::proportional(12.0))
             .color(TEXT_MUTED),
         );
         ui.add_space(8.0);
 
-        // Compact section jump pills (`General` · `Performance` · `Pause Rules` · `Downloads & Storage`)
         ui.horizontal_wrapped(|ui| {
             ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
             for (sec, lbl) in [
                 (SettingsSection::General, "General"),
                 (SettingsSection::Performance, "Performance"),
                 (SettingsSection::PauseRules, "Pause Rules"),
-                (SettingsSection::DownloadsStorage, "Downloads & Storage"),
+                (SettingsSection::DownloadsStorage, if ui.available_width() < 440.0 { "Storage" } else { "Downloads & Storage" }),
             ] {
                 // Highlight persists on the last-clicked section (the one-shot scroll target
                 // below is consumed every frame, so it can't drive the highlight itself).
@@ -9588,7 +9609,8 @@ impl ControlPanelApp {
             ("Go to Library", "Browse installed wallpapers & Favorites (Ctrl+1)", ActiveView::Library, "library home collection"),
             ("Go to Discover", "Browse 4K live wallpapers online (Ctrl+2)", ActiveView::Discover, "discover browse 4k online"),
             ("Go to Add Wallpaper", "Import from URL, local file, or Steam (Ctrl+3)", ActiveView::AddWallpaper, "add import youtube steam url"),
-            ("Go to Settings", "FPS cap, auto-pause, playlist & startup (Ctrl+4)", ActiveView::Settings, "settings preferences fps playlist"),
+            ("Go to Clock", "Style, placement and text color (Ctrl+4)", ActiveView::Clock, "clock time date mond minimal digital overlay"),
+            ("Go to Settings", "FPS cap, auto-pause, playlist & startup (Ctrl+5)", ActiveView::Settings, "settings preferences fps playlist"),
         ] {
             all_entries.push(PaletteEntry {
                 title: lbl.to_string(),
@@ -9991,21 +10013,24 @@ impl ControlPanelApp {
     }
 
     fn tick_stress_test(&mut self, ctx: &egui::Context) {
-        // 13 deterministic layout steps: 3 window sizes × 4 tabs + Command Palette (`Ctrl+K`) open!
+        // 16 deterministic layout steps: 3 window sizes × 5 tabs + Command Palette (`Ctrl+K`) open!
         type StressStep = (&'static str, Option<[f32; 2]>, bool, ActiveView, &'static str, bool);
-        let schedule: [StressStep; 13] = [
+        let schedule: [StressStep; 16] = [
             ("960x640", Some([960.0, 640.0]), false, ActiveView::Library, "Library", false),
             ("960x640", None, false, ActiveView::Discover, "Discover", false),
             ("960x640", None, false, ActiveView::AddWallpaper, "AddWallpaper", false),
+            ("960x640", None, false, ActiveView::Clock, "Clock", false),
             ("960x640", None, false, ActiveView::Settings, "Settings", false),
             ("1180x740", Some([1180.0, 740.0]), false, ActiveView::Library, "Library", false),
             ("1180x740", None, false, ActiveView::Discover, "Discover", false),
             ("1180x740", None, false, ActiveView::AddWallpaper, "AddWallpaper", false),
+            ("1180x740", None, false, ActiveView::Clock, "Clock", false),
             ("1180x740", None, false, ActiveView::Settings, "Settings", false),
             ("1180x740", None, false, ActiveView::Library, "CtrlKPalette", true),
             ("Maximized", None, true, ActiveView::Library, "Library", false),
             ("Maximized", None, true, ActiveView::Discover, "Discover", false),
             ("Maximized", None, true, ActiveView::AddWallpaper, "AddWallpaper", false),
+            ("Maximized", None, true, ActiveView::Clock, "Clock", false),
             ("Maximized", None, true, ActiveView::Settings, "Settings", false),
         ];
 
@@ -10045,7 +10070,7 @@ impl ControlPanelApp {
             return;
         }
 
-        let settle_ms = if req_size.is_some() || (want_max && self.stress_step == 9) {
+        let settle_ms = if req_size.is_some() || (want_max && target_view == ActiveView::Library) {
             700
         } else {
             220
@@ -10131,6 +10156,9 @@ impl ControlPanelApp {
 
 impl Drop for ControlPanelApp {
     fn drop(&mut self) {
+        if self.pending_config_push && self.test_mode == UiTestMode::Normal {
+            self.push_config_async();
+        }
         self.hover_preview
             .stop_with_timeout(Duration::from_millis(450));
         match &self.url_flow {
@@ -10157,6 +10185,17 @@ impl Drop for ControlPanelApp {
     }
 }
 
+fn workspace_shortcut(events: &[egui::Event], editing: bool) -> Option<ActiveView> {
+    use egui::Key::*;
+    [
+        (Num1, ActiveView::Library),
+        (Num2, ActiveView::Discover),
+        (Num3, ActiveView::AddWallpaper),
+        (Num4, ActiveView::Clock),
+        (Num5, ActiveView::Settings),
+    ].into_iter().find_map(|(key, view)| studio_shortcut(events, key, editing).then_some(view))
+}
+
 // Use modifiers from the press event. Frame-end modifiers can already have changed.
 fn studio_shortcut(events: &[egui::Event], target: egui::Key, editing: bool) -> bool {
     !editing && events.iter().any(|event| {
@@ -10178,21 +10217,18 @@ impl eframe::App for ControlPanelApp {
             }
         }
 
-        // Global Power-User Keyboard Shortcuts (`Ctrl+K`, `Ctrl+F`, `Ctrl+1..4`, guarded `Space`, `Esc`)
+        // Global Power-User Keyboard Shortcuts (`Ctrl+K`, `Ctrl+F`, `Ctrl+1..5`, guarded `Space`, `Esc`)
         let focused = ui.ctx().memory(|memory| memory.focused());
         let editing = !self.command_palette_open
             && focused.is_some_and(|id| egui::TextEdit::load_state(ui.ctx(), id).is_some());
-        let (esc, ctrl_k, ctrl_f, ctrl_1, ctrl_2, ctrl_3, ctrl_4, space_pressed, has_mods) =
+        let (esc, ctrl_k, ctrl_f, workspace, space_pressed, has_mods) =
             ui.input(|i| {
                 let shortcut = |key| studio_shortcut(&i.events, key, editing);
                 (
                     i.key_pressed(egui::Key::Escape),
                     shortcut(egui::Key::K),
                     shortcut(egui::Key::F),
-                    shortcut(egui::Key::Num1),
-                    shortcut(egui::Key::Num2),
-                    shortcut(egui::Key::Num3),
-                    shortcut(egui::Key::Num4),
+                    workspace_shortcut(&i.events, editing),
                     shortcut(egui::Key::Space),
                     i.modifiers.ctrl || i.modifiers.alt || i.modifiers.command,
                 )
@@ -10226,30 +10262,12 @@ impl eframe::App for ControlPanelApp {
                 self.view = ActiveView::Library;
             }
             self.focus_search_requested = true;
-        } else if ctrl_1 {
+        } else if let Some(view) = workspace {
             self.command_palette_open = false;
             self.renaming_wallpaper = None;
             self.rename_focus_requested = false;
             egui::Popup::close_all(ui.ctx());
-            self.view = ActiveView::Library;
-        } else if ctrl_2 {
-            self.command_palette_open = false;
-            self.renaming_wallpaper = None;
-            self.rename_focus_requested = false;
-            egui::Popup::close_all(ui.ctx());
-            self.view = ActiveView::Discover;
-        } else if ctrl_3 {
-            self.command_palette_open = false;
-            self.renaming_wallpaper = None;
-            self.rename_focus_requested = false;
-            egui::Popup::close_all(ui.ctx());
-            self.view = ActiveView::AddWallpaper;
-        } else if ctrl_4 {
-            self.command_palette_open = false;
-            self.renaming_wallpaper = None;
-            self.rename_focus_requested = false;
-            egui::Popup::close_all(ui.ctx());
-            self.view = ActiveView::Settings;
+            self.view = view;
         } else if space_pressed
             && should_trigger_space_pause(
                 ui.ctx().egui_wants_keyboard_input(),
@@ -10511,6 +10529,10 @@ impl eframe::App for ControlPanelApp {
                 if self.view == ActiveView::Settings {
                     self.render_settings_header(ui);
                 }
+                if self.view != ActiveView::Clock {
+                    self.clock_hex = Default::default();
+                    self.clock_preview = None;
+                }
                 let scroll_out = egui::ScrollArea::vertical()
                     .id_salt(self.view)
                     .auto_shrink([false, false])
@@ -10519,6 +10541,7 @@ impl eframe::App for ControlPanelApp {
                             ActiveView::Library => self.render_library_stage(ui),
                             ActiveView::Discover => self.render_discover_stage(ui),
                             ActiveView::AddWallpaper => self.render_add_wallpaper_stage(ui),
+                            ActiveView::Clock => self.render_clock_stage(ui),
                             ActiveView::Settings => {
                                 let width = ui.available_width();
                                 ui.allocate_ui_with_layout(
@@ -10785,6 +10808,7 @@ enum NavIconKind {
     LibraryGrid,
     DiscoverCompass,
     AddCloud,
+    Clock,
     Sliders,
 }
 
@@ -10833,6 +10857,12 @@ fn paint_nav_icon(painter: &egui::Painter, rect: Rect, kind: NavIconKind, color:
                 [pos2(c.x, c.y - 3.2), pos2(c.x, c.y + 3.2)],
                 Stroke::new(1.5, color),
             );
+        }
+        NavIconKind::Clock => {
+            let stroke = Stroke::new(1.4, color);
+            painter.circle_stroke(c, 6.5, stroke);
+            painter.line_segment([c, c - Vec2::new(0., 4.)], stroke);
+            painter.line_segment([c, c + Vec2::new(3.2, 1.6)], stroke);
         }
         NavIconKind::Sliders => {
             let w = 6.2;
@@ -13566,6 +13596,7 @@ mod tests {
                     (ActiveView::Library, LibraryFilter::All, "空🌌لايوجد"),
                     (ActiveView::Discover, LibraryFilter::All, ""),
                     (ActiveView::AddWallpaper, LibraryFilter::All, ""),
+                    (ActiveView::Clock, LibraryFilter::All, ""),
                     (ActiveView::Settings, LibraryFilter::All, ""),
                 ] {
                     app.view = view;

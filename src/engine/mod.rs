@@ -1,3 +1,4 @@
+pub mod clock;
 pub mod discover;
 pub mod hover_preview;
 pub mod net_accel;

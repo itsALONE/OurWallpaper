@@ -157,10 +157,10 @@ pub fn needs_desktop_reattach(
 }
 
 /// Canonical display topology fingerprint used to detect monitor hot-plug/unplug or resolution changes.
-pub fn monitor_topology_signature(monitors: &[MonitorDesc]) -> Vec<(String, i32, i32, u32, u32)> {
+pub fn monitor_topology_signature(monitors: &[MonitorDesc]) -> Vec<(String, i32, i32, u32, u32, bool)> {
     monitors
         .iter()
-        .map(|m| (m.device_name.clone(), m.x, m.y, m.width, m.height))
+        .map(|m| (m.device_name.clone(), m.x, m.y, m.width, m.height, m.is_primary))
         .collect()
 }
 
@@ -1406,5 +1406,8 @@ mod tests {
             monitor_topology_signature(&m1),
             monitor_topology_signature(&m2)
         );
+        let mut secondary = m1.clone();
+        secondary[0].is_primary = false;
+        assert_ne!(monitor_topology_signature(&m1), monitor_topology_signature(&secondary));
     }
 }
