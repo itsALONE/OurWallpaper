@@ -267,6 +267,12 @@ pub fn validate_wallpaper_asset(
     if !path.is_file() {
         return Err(format!("Wallpaper file not found: {}", path.display()));
     }
+    if !crate::engine::local_files::ordinary(path)
+        || (kind.is_video() && !crate::config::is_supported_video_file(path))
+        || (!kind.is_video() && crate::config::infer_wallpaper_kind_from_path(path, false) != *kind)
+    {
+        return Err("Choose a supported local wallpaper file of the selected type.".into());
+    }
     let path_str = path.to_string_lossy();
     match kind {
         CustomWallpaperKind::Image => crate::engine::thumbnail::load_still(path)
@@ -290,15 +296,15 @@ pub fn validate_wallpaper_asset(
             }
         }
         CustomWallpaperKind::Parallax3D => {
-            let raw = std::fs::read_to_string(path)
+            let raw = crate::engine::local_files::read_small(path, 1024 * 1024)
                 .map_err(|e| format!("Can't read parallax scene manifest: {e}"))?;
-            let manifest: ParallaxManifest = serde_json::from_str(&raw)
+            let manifest: ParallaxManifest = serde_json::from_slice(&raw)
                 .map_err(|e| format!("Invalid parallax scene manifest: {e}"))?;
             let base = path.parent().unwrap_or(std::path::Path::new("."));
             let any_layer = manifest
                 .layers
                 .iter()
-                .any(|l| base.join(&l.path).is_file());
+                .take(6).any(|l| crate::engine::local_files::inside(base, &base.join(&l.path)) && base.join(&l.path).is_file());
             if any_layer {
                 Ok(None)
             } else {
@@ -1522,6 +1528,14 @@ pub fn run_daemon() -> Result<()> {
                         continue;
                     };
                     let delete_job = delete_file.then(|| config.removal_target(&config.custom_wallpapers[position]));
+                    if let Some((target, _)) = &delete_job
+                        && !crate::engine::local_files::inside(&config.resolved_wallpapers_dir(), target)
+                    {
+                        let _ = cmd.reply_tx.send(IpcResponse::Error {
+                            message: "Only managed files in the wallpaper folder can be deleted.".into(),
+                        });
+                        continue;
+                    }
                     let scope = match &delete_job {
                         Some((target, folder)) => RemovalScope::new(&target.to_string_lossy(), *folder),
                         None => RemovalScope::new(&config.custom_wallpapers[position].path, false),

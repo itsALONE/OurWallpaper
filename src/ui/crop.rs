@@ -56,13 +56,13 @@ fn focal_pad(ui: &mut egui::Ui, f: &mut Framing, width: f32) -> egui::Response {
     let p = ui.painter();
     let active = response.hovered() || response.dragged();
     let stroke = Stroke::new(1., if active { ACCENT_CYAN } else { BORDER_PANEL });
-    p.rect_filled(rect, 8., Color32::from_rgb(12, 23, 38));
-    p.rect_stroke(rect, 8., stroke, StrokeKind::Inside);
+    p.rect_filled(rect, 10., BG_STAGE);
+    p.rect_stroke(rect, 10., stroke, StrokeKind::Inside);
     for step in 0..=4 {
         let t = step as f32 / 4.;
         let grid = Stroke::new(
             1.,
-            Color32::from_white_alpha(if step == 2 { 42 } else { 18 }),
+            Color32::from_white_alpha(if step == 2 { 34 } else { 14 }),
         );
         p.vline(area.left() + area.width() * t, area.y_range(), grid);
         p.hline(area.x_range(), area.top() + area.height() * t, grid);
@@ -71,10 +71,11 @@ fn focal_pad(ui: &mut egui::Ui, f: &mut Framing, width: f32) -> egui::Response {
     let guide = Stroke::new(1., ACCENT_CYAN.gamma_multiply(0.55));
     p.vline(point.x, area.y_range(), guide);
     p.hline(area.x_range(), point.y, guide);
+    p.circle_filled(point, 10., ACCENT_CYAN.gamma_multiply(0.14));
     p.circle(
         point,
         6.5,
-        Color32::from_rgb(8, 28, 42),
+        selected_surface(ACCENT_CYAN),
         Stroke::new(1.5, ACCENT_CYAN),
     );
     p.circle_filled(point, 2.5, Color32::WHITE);

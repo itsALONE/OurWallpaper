@@ -157,8 +157,8 @@ pub fn current_build_id() -> String {
 }
 
 pub fn read_running_endpoint() -> Option<IpcEndpoint> {
-    let raw = std::fs::read_to_string(endpoint_file_path()).ok()?;
-    serde_json::from_str::<IpcEndpoint>(&raw).ok()
+    let raw = crate::engine::local_files::read_small(&endpoint_file_path(), 4096).ok()?;
+    serde_json::from_slice::<IpcEndpoint>(&raw).ok()
 }
 
 fn generate_token() -> String {
@@ -275,9 +275,7 @@ fn spawn_ipc_listener(
                         }
                         if active.fetch_add(1, Ordering::AcqRel) >= MAX_CONCURRENT_IPC_CONNECTIONS {
                             active.fetch_sub(1, Ordering::AcqRel);
-                            let _ = std::thread::Builder::new()
-                                .name("ourwallpaper-ipc-busy".to_string())
-                                .spawn(move || reject_busy(stream));
+                            reject_busy(stream);
                             continue;
                         }
                         let tx_c = tx.clone();
@@ -312,8 +310,19 @@ fn spawn_ipc_listener(
 
 const MAX_CONCURRENT_IPC_CONNECTIONS: usize = 16;
 
+fn bounded_reply(encoded: &str) -> &str {
+    if encoded.len() as u64 >= MAX_IPC_LINE_BYTES {
+        r#"{"type":"error","message":"Response exceeds IPC size limit"}"#
+    } else {
+        encoded
+    }
+}
+
 fn reject_busy(mut stream: TcpStream) {
-    let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+    // At capacity, never block the accept loop or allocate another worker.
+    if stream.set_nonblocking(true).is_err() {
+        return;
+    }
     if let Ok(encoded) = serde_json::to_string(&IpcResponse::Error {
         message: "Daemon IPC is busy; please retry".to_string(),
     }) {
@@ -393,7 +402,7 @@ fn handle_ipc_connection(
     };
 
     if let Ok(encoded) = serde_json::to_string(&response) {
-        let _ = stream.write_all(encoded.as_bytes());
+        let _ = stream.write_all(bounded_reply(&encoded).as_bytes());
         let _ = stream.write_all(b"\n");
         let _ = stream.flush();
     }
@@ -438,7 +447,7 @@ pub fn send_request_with_timeout(
     read_timeout: Duration,
 ) -> Result<IpcResponse> {
     let path = endpoint_file_path();
-    let raw = std::fs::read_to_string(&path)
+    let raw = String::from_utf8(crate::engine::local_files::read_small(&path, 4096)?)
         .with_context(|| format!("OurWallpaper daemon is not reachable ({})", path.display()))?;
     let endpoint: IpcEndpoint =
         serde_json::from_str(&raw).context("Corrupted ipc.json endpoint file")?;
@@ -454,6 +463,9 @@ pub fn send_request_with_timeout(
         request,
     };
     let line = serde_json::to_string(&env)?;
+    if line.len() as u64 >= MAX_IPC_LINE_BYTES {
+        bail!("Request exceeds the IPC message limit");
+    }
     stream.write_all(line.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
@@ -470,6 +482,16 @@ pub fn send_request_with_timeout(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn reply_budget_reserves_space_for_newline() {
+        let line = "x".repeat(MAX_IPC_LINE_BYTES as usize);
+        assert_eq!(bounded_reply(&line[1..]), &line[1..]);
+        assert!(matches!(
+            serde_json::from_str::<IpcResponse>(bounded_reply(&line)),
+            Ok(IpcResponse::Error { .. })
+        ));
+    }
 
     fn send_raw(port: u16, payload: &[u8]) -> Option<String> {
         let mut s = TcpStream::connect(("127.0.0.1", port)).ok()?;

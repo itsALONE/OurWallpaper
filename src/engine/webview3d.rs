@@ -163,7 +163,11 @@ fn percent_encode_path_segment(input: &str) -> String {
     out
 }
 
-fn percent_decode(input: &str) -> String {
+fn scene_navigation(entry: &str, target: &str) -> bool {
+    target.split('#').next() == Some(entry)
+}
+
+pub(crate) fn percent_decode(input: &str) -> String {
     let bytes = input.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut i = 0;
@@ -379,7 +383,7 @@ fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
         let _ = stream.write_all(b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     };
-    if !resolved.starts_with(canonical_root) || !resolved.is_file() {
+    if !crate::engine::local_files::inside(canonical_root, &candidate) || !resolved.is_file() {
         let _ = stream.write_all(b"HTTP/1.1 403 Forbidden\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
         return;
     }
@@ -392,7 +396,7 @@ fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
     let mime = mime_type_for_path(&resolved);
     // Same-origin loopback server: omit wildcard CORS so external websites cannot probe local assets.
     let header = format!(
-        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {file_len}\r\nCache-Control: no-cache\r\nConnection: close\r\n\r\n"
+        "HTTP/1.1 200 OK\r\nContent-Type: {mime}\r\nContent-Length: {file_len}\r\nCache-Control: no-cache\r\nContent-Security-Policy: base-uri 'self'; object-src 'none'; frame-src 'none'; frame-ancestors 'none'; form-action 'none'; default-src 'self' https: data: blob: 'unsafe-inline' 'unsafe-eval'\r\nReferrer-Policy: no-referrer\r\nConnection: close\r\n\r\n"
     );
     if stream.write_all(header.as_bytes()).is_ok() && method == "GET" {
         let _ = std::io::copy(&mut file, &mut stream);
@@ -452,7 +456,11 @@ impl WebViewWallpaperHost {
             size: PhysicalSize::new(width.max(1), height.max(1)).into(),
         };
 
+        let entry = url.clone();
         let webview = WebViewBuilder::new_with_web_context(&mut web_context)
+            .with_navigation_handler(move |target| scene_navigation(&entry, &target))
+            .with_new_window_req_handler(|_, _| wry::NewWindowResponse::Deny)
+            .with_download_started_handler(|_, _| false)
             .with_url(&url)
             .with_bounds(bounds)
             .with_background_color((8, 11, 17, 255))
@@ -668,5 +676,15 @@ mod tests {
 
         drop(server);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+}
+
+#[test]
+fn scene_navigation_only_allows_entry_and_fragments() {
+    let entry = "http://127.0.0.1:1234/index.html";
+    assert!(scene_navigation(entry, &format!("{entry}#view")));
+    for target in ["https://example.com", "file:///view", "mailto:test@example.com",
+        "http://127.0.0.1:1235/index.html", "http://127.0.0.1:1234/index.html.other"] {
+        assert!(!scene_navigation(entry, target));
     }
 }

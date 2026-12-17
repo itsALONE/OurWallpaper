@@ -1,48 +1,49 @@
-<p align="center">
-  <img src="assets/banner.png" alt="OurWallpaper Studio — Ultra-Light Open-Source 4K & 3D Live Wallpaper Engine" width="100%" />
-</p>
+<p align="center"><img src="assets/icon_128.png" alt="" width="72" /></p>
+<h1 align="center">OurWallpaper</h1>
+<p align="center">Live wallpapers, still images and a native desktop clock for Windows 10 and 11.<br />Built with Rust, wgpu and Media Foundation.</p>
 
 <p align="center">
-  <strong>Ultra-lightweight open-source 4K &amp; 3D live wallpaper engine for Windows 10 &amp; Windows 11 (24H2+), built in pure Rust &amp; <code>wgpu</code>.</strong>
-</p>
-
-<p align="center">
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.0"><img src="https://img.shields.io/badge/release-v1.2.0-2842E2?style=flat-square" alt="Release v1.2.0" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.1"><img src="https://img.shields.io/badge/release-v1.2.1-2842E2?style=flat-square" alt="Release v1.2.1" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
-  <img src="https://img.shields.io/badge/size-~17.64%20MB%20Portable-10B981?style=flat-square" alt="~17.64 MB Portable" />
+  <img src="https://img.shields.io/badge/size-~17.44%20MB%20Portable-10B981?style=flat-square" alt="~17.44 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
 </p>
 
 <p align="center">
-  <img src="assets/showcase-demo.webp" alt="OurWallpaper v1.0.9 Studio Preview — Library, Curated 4K Discover, Live Visual Adjustments & Paste 4K URL Import" width="100%" />
+  <img src="assets/showcase-demo.webp" alt="OurWallpaper v1.2.1 Obsidian Studio showing the sample Library, docked inspector and Clock tab" width="100%" />
 </p>
 
 ---
 
+## New in v1.2.1
+
+- **Frameless Obsidian Studio** keeps the Active wallpaper inspector docked beside every tab. Drag the title bar to move the window or double-click it to maximize and restore.
+- **Dynamic ambient lighting** samples the active thumbnail once and softly transitions the header and preview to its dominant color. Dark scenes and built-in shaders use cobalt.
+- **Full-bleed poster cards** put the artwork first in Library and Discover. Titles and playback details sit over a shaded lower edge.
+- **[10 layers of security hardening](#security-hardening)** cover imports, local files, media decoding, scene navigation, IPC and updates.
+
+The Windows x64 release build is approximately **17.44 MB**. The default suite runs **195 unit tests**.
+
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.0-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.1-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
-### 🛡️ Windows SmartScreen & Security Verification
-Because `ourwallpaper.exe` is an independent open-source release without a paid code-signing certificate, Windows Defender SmartScreen may show an **"Unrecognized app"** prompt on first run. Click **More info → Run anyway** to launch it.
+### Verify the download
 
-- **GitHub Actions Build Provenance:** Official release binaries are built directly on GitHub-hosted `windows-latest` runners with cryptographic SLSA Build Provenance Attestation. Verify any downloaded binary with GitHub CLI:
-  ```powershell
-  gh attestation verify ourwallpaper.exe --repo itsALONE/OurWallpaper
-  ```
-- **Release Checksums:** Verify downloads against [`SHA256SUMS.txt`](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.0/SHA256SUMS.txt) on the `v1.2.0` release (or scan the binary directly on [VirusTotal](https://www.virustotal.com/)).
-- **Verify Yourself:** The project is 100% open source — you can audit every line of code or compile it locally via `cargo build --release`.
+The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.1/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
 
----
+```powershell
+Get-FileHash .\ourwallpaper.exe -Algorithm SHA256
+gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.1
+```
 
 ## Key Features
 
 - **[Smart Crop & Focal Point](#smart-crop--focal-point)** — Keep a subject in view across portrait and ultrawide displays. The GPU applies your focal point and 1.00×–2.50× zoom to videos and static JPG, PNG and WebP images without changing the source file.
 - **Responsive Active Wallpaper inspector** — See the preview, target display and framing controls together. Drag the focal pad or type precise X and Y percentages. On smaller windows, scroll the inspector independently of the library.
-
 - **[Native GPU Desktop Clock](#native-gpu-desktop-clock)** — Preview **Mond**, **Minimal**, or **Digital** in the Clock tab. The wallpaper renderer draws the time and date directly with `wgpu` on the primary display or on every display.
 - **4K 60 FPS Hardware Video Engine:** Decodes `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) natively via Windows Media Foundation (`IMFSourceReader`), uploading native `NV12` (`Y` + `UV`) planes directly to the GPU with BT.709 shader conversion and wall-clock PTS pacing locked to `1.00×`.
 - **Native 3D & Interactive WebGL Scenes:** Render `.glb` / `.gltf` 3D models and 2.5D/3D parallax scenes natively in `wgpu` (`Depth32Float`, ACES tone mapping, cursor parallax), or host local interactive Three.js / WebGL `index.html` scenes via on-demand Windows 11 WebView2 (auto-suspended at `0%` GPU on fullscreen apps).
@@ -51,23 +52,40 @@ Because `ourwallpaper.exe` is an independent open-source release without a paid 
 - **Per-Wallpaper Visual Adjustments, Trim & Smooth Loop:** Fine-tune **Brightness**, **Contrast**, **Saturation**, and real-time single-pass GPU **Blur** per wallpaper inside bordered collapsible Right Inspector cards (zero CPU overhead, 1-click **Reset**), plus **Trim Start / End** and **Smooth Loop** (`0.35s` crossfade across loop seams) for videos, **Playback Speed**, **Fit Mode** (`Fill` / `Fit` / `Stretch`), Favorites, and timed **Auto-Cycle Playlists**.
 - **Keyboard-First Studio Workflow:** Instant **`Ctrl+K`** fuzzy Command Palette, **`Space`** pause/resume toggle, **`Ctrl+1..5`** tab navigation, **`Ctrl+F`** search focus, right-click context menus, and global drag-and-drop import.
 - **Smart Per-Monitor Auto-Pause + Seamless Static Boot Frame:** Detects fullscreen games and battery/power-saver states per monitor with a `500 ms` debounce. Frees VRAM at **`0.0%` GPU** behind occluded displays, freezes visibly when the desktop remains exposed, and optionally syncs a static PNG boot frame via **Sync Static Desktop Frame** for zero-flash Windows startup and lock-screen wake.
-- **Safe Deletion & Live Folder Sync:** Any video or 3D scene placed in your Wallpapers folder appears automatically under **My Wallpapers**. Deleting a wallpaper uses inline confirmation and moves files safely to the Windows Recycle Bin (never bypassing recovery).
+- **Library and folder sync** pick up supported files in your wallpaper folder. Removing a managed wallpaper sends it to the Recycle Bin. Removing an external wallpaper keeps the original file.
 - **8× Accelerated Downloader, `Auto 80%` Bandwidth Cap & Clip-Before-Download:** Click **Paste** in **Add Wallpaper** to inspect links from **live wallpaper websites**, YouTube, X, Instagram, TikTok, or direct video URLs with live per-quality & per-FPS file sizes (`MB`/`GB`), automatic **Clip Segment** (`00:00 → 00:30` with `15s`/`30s`/`60s` presets) for long videos (`> 2 min`), native **8-connection HTTP Range acceleration** across direct & YouTube streams, and a smart **`Auto 80%`** bandwidth limiter in **Settings** (`Unlimited`, `Auto 80%`, `5–50 MB/s`) that measures your real line speed so browsing and gaming stay lag-free. Drop local `.mp4`/`.glb`/`.html` assets directly onto the window, or use the 1-click **Local Steam Workshop** folder scanner.
 - **Hands-Free GitHub Auto-Updater & Quick Tray Controls:** Enable **Auto-Update** in **Settings → Updates** to automatically download and PE-verify new GitHub releases in the background with a one-click **Restart Now** banner (or automatic apply on exit), and control playback anytime from the Windows System Tray (**Open OurWallpaper**, **Next Wallpaper**, **Pause / Resume Engine**, **Switch Wallpaper**, **Start with Windows**, **Quit**).
 - **Single-Binary Dual-Mode Footprint:** Closing the Control Panel exits the UI process completely, leaving only the headless `wgpu` daemon behind your Windows 10 or Windows 11 24H2+ desktop (`Starfield Nebula` included as the sole ultra-light built-in fallback).
 
 ---
 
+## Security hardening
+
+| Layer | What the app checks |
+| --- | --- |
+| 1. Web addresses | Native imports accept HTTP and HTTPS and check resolved destinations, including redirects. |
+| 2. Network limits | Timeouts and byte limits apply to metadata and streamed downloads. |
+| 3. Windows paths | File names are checked for reserved devices, alternate data streams and invalid characters. |
+| 4. Library removal | The app checks the managed folder boundary and rejects links and junctions before recycling files. |
+| 5. Images | Dimension, pixel and allocation limits apply before decoding. |
+| 6. 3D models | Model resources stay within the scene directory or embedded data. Geometry, texture and hierarchy budgets limit work. |
+| 7. Web scenes | The scene host restricts navigation and disables popups and downloads. |
+| 8. Local IPC | Message and endpoint sizes are bounded. Busy connections can be declined without creating extra workers. |
+| 9. Updates | The updater checks the repository, release version and SHA-256, then verifies the executable again before launch. |
+| 10. Windows integration | Window text reads respect UTF-16 buffer lengths. Process queries use scoped handles. |
+
+Native web requests use direct connections. If your network requires a proxy or your library uses a junction, use a supported local file in an ordinary folder.
+
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.2.0** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.2.1** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | **~16–33 MB** working set | ~60–180 MB | ~150–400+ MB |
 | **Daemon RAM (Paused)** | **< 1 MB** working set *(VRAM freed)* | ~40–90 MB | ~120–250 MB |
 | **GPU Usage When Gaming** | **0.0%** *(per-monitor auto-pause)* | ~0% | ~0–2% |
 | **Resume Latency** | **~3–4 ms** | ~50–200 ms | ~100–500 ms |
-| **Package Size** | **Single portable ~17.64 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
+| **Package Size** | **Single portable ~17.44 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
 | **Win11 24H2+ Raised Desktop** | Native auto-detection | Supported | Supported |
 | **License** | **MIT (Open Source)** | Proprietary | GPL-3.0 |
 
@@ -104,7 +122,8 @@ The app code uses the MIT license. The unmodified [Orbitron](assets/fonts/Orbitr
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run 173 unit tests by default (Smart Crop, clock, config, NV12, WGSL, 8x accelerator, YouTube VP9/AV1, Discover, updater & UI)
+# Run 195 unit tests and check all targets
+cargo clippy --all-targets -- -D warnings
 cargo test
 
 # Optional clock test on an interactive desktop. Creates temporary wallpaper surfaces.

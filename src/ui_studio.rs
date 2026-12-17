@@ -11,12 +11,12 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 // Shared Deep Obsidian Studio Color Tokens (synchronized with ui.rs)
-pub const STUDIO_CYAN: Color32 = Color32::from_rgb(56, 189, 248);
-pub const STUDIO_EMERALD: Color32 = Color32::from_rgb(16, 185, 129);
+pub const STUDIO_CYAN: Color32 = Color32::from_rgb(160, 183, 255);
+pub const STUDIO_EMERALD: Color32 = Color32::from_rgb(70, 208, 166);
 pub const STUDIO_AMBER: Color32 = Color32::from_rgb(251, 191, 36);
 pub const STUDIO_ROSE: Color32 = Color32::from_rgb(244, 63, 94);
-pub const STUDIO_TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 251);
-pub const STUDIO_TEXT_MUTED: Color32 = Color32::from_rgb(138, 152, 182);
+pub const STUDIO_TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 245);
+pub const STUDIO_TEXT_MUTED: Color32 = Color32::from_rgb(161, 161, 170);
 
 pub const SEMIBOLD_FAMILY: &str = "studio_semibold";
 
@@ -458,7 +458,14 @@ pub fn mix_color(a: Color32, b: Color32, t: f32) -> Color32 {
 // =============================================================================
 
 fn rounded_rect_perimeter(rect: Rect, rounding: CornerRadius, segments_per_corner: usize) -> Vec<Pos2> {
-    let max_r = (rect.width().min(rect.height()) * 0.5).max(0.0);
+    // A scrim cap has square top corners. Its bottom arcs can use the full
+    // height, so its perimeter coincides with the artwork underneath.
+    let height_limit = if rounding.nw == 0 && rounding.ne == 0 {
+        rect.height()
+    } else {
+        rect.height() * 0.5
+    };
+    let max_r = (rect.width() * 0.5).min(height_limit).max(0.);
     let nw = (rounding.nw as f32).min(max_r);
     let ne = (rounding.ne as f32).min(max_r);
     let se = (rounding.se as f32).min(max_r);
@@ -558,7 +565,7 @@ pub fn paint_smooth_bottom_scrim(painter: &egui::Painter, rect: Rect, rounding: 
         return;
     }
 
-    let y_top = rect.top() + h * 0.40;
+    let y_top = rect.bottom() - (h * 0.67).max(98.).min(h);
     let y_bot = rect.bottom();
     let scrim_h = (y_bot - y_top).max(1.0);
     let r_se = (rounding.se as f32).min(w * 0.45).min(scrim_h * 0.45);
@@ -568,9 +575,9 @@ pub fn paint_smooth_bottom_scrim(painter: &egui::Painter, rect: Rect, rounding: 
 
     let alpha_at = |y: f32| -> Color32 {
         let t = ((y - y_top) / scrim_h).clamp(0.0, 1.0);
-        // Smooth quadratic-ish ramp: invisible top, gentle legibility middle, rich deep base
-        let a = (t.powf(1.85) * 234.0).round() as u8;
-        Color32::from_rgba_unmultiplied(7, 10, 17, a)
+        // Preserve artwork above the title, including on very small, bright posters.
+        let opacity = t * t * (3.0 - 2.0 * t);
+        Color32::from_black_alpha((opacity * 235.).round() as u8)
     };
 
     let mut mesh = Mesh::default();
@@ -588,9 +595,11 @@ pub fn paint_smooth_bottom_scrim(painter: &egui::Painter, rect: Rect, rounding: 
         mesh.indices.extend_from_slice(&[base, base + 1, base + 2, base, base + 2, base + 3]);
     };
 
-    // Upper & middle vertex-interpolated gradient bands
-    push_band(&mut mesh, y_top, y_mid);
-    push_band(&mut mesh, y_mid, y_arc_top);
+    let step = (y_arc_top - y_top) / 10.;
+    for i in 0..10 {
+        let y = y_top + i as f32 * step;
+        push_band(&mut mesh, y, y + step);
+    }
 
     // Bottom rounded-corner cap tessellated from top-center of cap to SE/SW arcs
     let cap_rect = Rect::from_min_max(pos2(rect.left(), y_arc_top), rect.max);
@@ -704,16 +713,9 @@ pub fn studio_slider(
         .ctx()
         .animate_bool_with_time(id, resp.hovered() || resp.dragged(), 0.12);
 
-    // 1. Dark recessed 4px rail
-    let rail_rect = Rect::from_min_max(pos2(track_left, cy - 2.0), pos2(track_right, cy + 2.0));
-    ui.painter()
-        .rect_filled(rail_rect, CornerRadius::same(2), Color32::from_rgb(22, 30, 48));
-    ui.painter().rect_stroke(
-        rail_rect,
-        CornerRadius::same(2),
-        Stroke::new(0.8, Color32::from_rgb(38, 49, 74)),
-        StrokeKind::Inside,
-    );
+    // Keep the fill and track on the same subpixel grid.
+    let rail_rect = Rect::from_min_max(pos2(track_left, cy - 1.5), pos2(track_right, cy + 1.5));
+    ui.painter().rect_filled(rail_rect, CornerRadius::same(2), Color32::from_rgb(54, 54, 62));
 
     // 2. Subtle detent tick mark (e.g. `1.0×` on Playback Speed)
     if let Some(d) = detent
@@ -726,7 +728,7 @@ pub fn studio_slider(
         let tick_col = if at_detent {
             STUDIO_CYAN
         } else {
-            Color32::from_rgb(76, 92, 122)
+            Color32::from_rgb(79, 79, 86)
         };
         ui.painter().line_segment(
             [pos2(dx, cy - 5.5), pos2(dx, cy + 5.5)],
@@ -736,7 +738,7 @@ pub fn studio_slider(
 
     // 3. Glowing gradient active track fill
     if thumb_x > track_left + 1.5 {
-        let fill_rect = Rect::from_min_max(pos2(track_left, cy - 2.0), pos2(thumb_x, cy + 2.0));
+        let fill_rect = Rect::from_min_max(rail_rect.min, pos2(thumb_x, rail_rect.bottom()));
         // Soft ambient glow behind active fill
         ui.painter().rect_filled(
             fill_rect.expand(1.5),
@@ -760,7 +762,7 @@ pub fn studio_slider(
 
     // 4. Crisp animated circular thumb with cyan halo
     let thumb_center = pos2(thumb_x, cy);
-    let thumb_r = 6.0 + active_t * 2.0;
+    let thumb_r = 5.25 + active_t * 1.25;
     if active_t > 0.02 {
         ui.painter().circle_filled(
             thumb_center,
@@ -778,7 +780,7 @@ pub fn studio_slider(
     ui.painter().circle_stroke(
         thumb_center,
         thumb_r,
-        Stroke::new(1.5 + active_t * 0.4, accent_end),
+        Stroke::new(1.0, if resp.has_focus() { accent_end } else { Color32::from_black_alpha(72) }),
     );
 
     StudioSliderResponse {
@@ -1390,6 +1392,15 @@ pub fn should_trigger_space_pause(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn poster_and_gradient_share_the_same_lower_arcs() {
+        let panel = Rect::from_min_size(Pos2::ZERO, Vec2::new(320., 180.));
+        let cap = Rect::from_min_max(pos2(0., 168.), panel.max);
+        let full = rounded_rect_perimeter(panel, CornerRadius::same(12), 7);
+        let lower = rounded_rect_perimeter(cap, CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 }, 7);
+        assert_eq!(&full[16..], &lower[2..]);
+    }
 
     #[test]
     fn font_loader_loads_windows_system_fonts_and_falls_back_gracefully() {

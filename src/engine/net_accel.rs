@@ -259,14 +259,16 @@ pub fn build_accel_agent(read_timeout_secs: u64) -> ureq::Agent {
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
-    ureq::Agent::config_builder()
+    crate::engine::egress::agent(ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(10)))
         .timeout_recv_response(Some(Duration::from_secs(18)))
         .timeout_per_read(Some(Duration::from_secs(read_timeout_secs)))
         .max_redirects(8)
-        .build()
-        .into()
+        .proxy(None)
+        .timeout_resolve(Some(Duration::from_secs(8)))
+        .timeout_global(Some(Duration::from_secs(86400)))
+        .build(), false)
 }
 
 /// Measure real internet line throughput using 4 parallel Cloudflare streams over ~2.5s,
@@ -532,6 +534,12 @@ where
         return Ok(false);
     }
 
+    if !crate::engine::local_files::ordinary(opts.dest_part) {
+        anyhow::bail!("Choose a local wallpaper folder without links or junctions");
+    }
+    if !crate::engine::egress::valid_link(opts.url) {
+        anyhow::bail!("Expected a public web address");
+    }
     let (probed_total, supports_ranges) =
         probe_range_support(opts.url, opts.headers, opts.known_total_bytes);
     if cancel.load(Ordering::Relaxed) {
@@ -543,9 +551,8 @@ where
         opts.known_total_bytes
     };
 
-    if let Some(limit_bytes) = opts.max_bytes
-        && total_bytes > limit_bytes
-    {
+    let limit_bytes = download_limit(opts.max_bytes);
+    if total_bytes > limit_bytes {
         let limit_mb = limit_bytes / (1024 * 1024);
         bail!(
             "Wallpaper ({}) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings.",
@@ -850,9 +857,8 @@ where
         .filter(|&n| n > 0);
     let stream_total = declared_length.unwrap_or(fallback_total);
 
-    if let Some(limit_bytes) = opts.max_bytes
-        && stream_total > limit_bytes
-    {
+    let limit_bytes = download_limit(opts.max_bytes);
+    if stream_total > limit_bytes {
         let limit_mb = limit_bytes / (1024 * 1024);
         bail!(
             "Wallpaper ({}) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings.",
@@ -890,9 +896,8 @@ where
             return Ok(false);
         }
         downloaded += n as u64;
-        if let Some(limit_bytes) = opts.max_bytes
-            && downloaded > limit_bytes
-        {
+        let limit_bytes = download_limit(opts.max_bytes);
+        if downloaded > limit_bytes {
             drop(out);
             let _ = std::fs::remove_file(opts.dest_part);
             let limit_mb = limit_bytes / (1024 * 1024);
@@ -943,9 +948,21 @@ where
     Ok(true)
 }
 
+pub(crate) fn download_limit(requested: Option<u64>) -> u64 {
+    const MAX: u64 = 100 * 1024 * 1024 * 1024;
+    requested.unwrap_or(MAX).min(MAX)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn download_budget_keeps_stricter_limit() {
+        assert_eq!(download_limit(Some(500)), 500);
+        assert_eq!(download_limit(Some(u64::MAX)), download_limit(None));
+        assert_eq!(download_limit(None), 100 * 1024 * 1024 * 1024);
+    }
 
     #[test]
     fn mb_and_gb_formatting_switches_cleanly_at_1024_mb() {

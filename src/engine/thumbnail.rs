@@ -326,9 +326,10 @@ pub fn extract_web3d_thumbnail_rgba(html_path: &Path) -> Result<Vec<u8>> {
         ] {
             let p = dir.join(cand);
             if p.is_file()
-                && let Ok(img) = image::open(&p)
+                && crate::engine::local_files::inside(dir, &p)
+                && let Ok(img) = load_still(&p)
             {
-                let rgba = img.to_rgba8();
+                let rgba = img;
                 let (w, h) = rgba.dimensions();
                 if w > 0 && h > 0 {
                     return Ok(resize_rgba_cover(
@@ -660,13 +661,21 @@ fn compose_framed_still(
 /// Decode only when loading a still, making its thumbnail or restoring lost VRAM.
 /// Bound dimensions and decoder allocations before reading pixel data.
 pub(crate) fn load_still(path: &Path) -> Result<image::RgbaImage> {
-    let mut reader = image::ImageReader::open(path)?;
+    let bytes = crate::engine::local_files::read_small(path, 96 * 1024 * 1024)?;
+    Ok(decode_limited(&bytes, 36 * 1024 * 1024)?.into_rgba8())
+}
+
+pub(crate) fn decode_limited(bytes: &[u8], pixels: u64) -> Result<image::DynamicImage> {
+    let open = || image::ImageReader::new(std::io::Cursor::new(bytes)).with_guessed_format();
+    let (w, h) = open()?.into_dimensions()?;
+    anyhow::ensure!(w > 0 && h > 0 && u64::from(w) * u64::from(h) <= pixels, "Image exceeds pixel budget");
+    let mut reader = open()?;
     let mut limits = image::Limits::default();
     limits.max_image_width = Some(8192);
     limits.max_image_height = Some(8192);
     limits.max_alloc = Some(256 * 1024 * 1024);
     reader.limits(limits);
-    Ok(reader.decode()?.into_rgba8())
+    Ok(reader.decode()?)
 }
 
 /// Extract a real first-frame thumbnail from a local or downloaded video file
@@ -1231,4 +1240,13 @@ mod tests {
         assert!(meta.len() > 20_000, "Expected crisp full-res PNG, got {} bytes", meta.len());
         let _ = std::fs::remove_file(&out);
     }
+}
+
+#[test]
+fn image_dimensions_respect_remaining_pixel_budget() {
+    let mut bytes = std::io::Cursor::new(Vec::new());
+    image::RgbaImage::new(4, 8).write_to(&mut bytes, image::ImageFormat::Png).unwrap();
+    assert!(decode_limited(bytes.get_ref(), 32).is_ok());
+    assert!(decode_limited(bytes.get_ref(), 31).is_err());
+    assert!(decode_limited(b"", 32).is_err());
 }

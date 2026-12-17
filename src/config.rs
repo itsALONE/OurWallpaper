@@ -1264,6 +1264,9 @@ impl AppConfig {
                 Vec::new();
             for entry in entries.flatten() {
                 let path = entry.path();
+                if !crate::engine::local_files::ordinary(&path) {
+                    continue;
+                }
                 if path.is_dir() {
                     let modified = entry
                         .metadata()
@@ -1296,7 +1299,9 @@ impl AppConfig {
                             )
                         })
                     };
-                    if let Some((entry_path, kind, name, desc)) = candidate {
+                    if let Some((entry_path, kind, name, desc)) = candidate
+                        && crate::engine::local_files::ordinary(&entry_path)
+                    {
                         let key = normalize_path_key(&entry_path.to_string_lossy());
                         if !known_paths.contains(&key) {
                             discovered.push((modified, entry_path, kind, name, desc));
@@ -1512,6 +1517,8 @@ pub fn is_reserved_windows_device_name(stem: &str) -> bool {
             | "PRN"
             | "AUX"
             | "NUL"
+            | "CONIN$" | "CONOUT$"
+            | "COM¹" | "COM²" | "COM³" | "LPT¹" | "LPT²" | "LPT³"
             | "COM1"
             | "COM2"
             | "COM3"
@@ -1551,7 +1558,11 @@ pub fn sanitize_windows_filename(raw: &str, fallback: &str, max_chars: usize) ->
         .collect();
     let clean = trimmed.trim_matches(|c: char| c == '.' || c.is_whitespace());
     if clean.is_empty() {
-        return fallback.to_string();
+        return if crate::engine::local_files::valid_leaf(fallback) {
+            fallback.to_string()
+        } else {
+            "Wallpaper".to_string()
+        };
     }
     if is_reserved_windows_device_name(clean) {
         return format!("_{clean}");
@@ -1681,6 +1692,9 @@ fn delete_with_recycler(
     use_recycle_bin: bool,
     recycle: impl FnOnce(&Path) -> std::io::Result<()>,
 ) -> std::io::Result<bool> {
+    if !crate::engine::local_files::ordinary(path) {
+        return Err(std::io::Error::other("Expected a local wallpaper without links or junctions"));
+    }
     if !path.try_exists()? {
         if !path.parent().is_some_and(Path::is_dir) {
             return Err(std::io::Error::new(std::io::ErrorKind::NotFound, "Wallpaper folder unavailable"));

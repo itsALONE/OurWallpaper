@@ -292,7 +292,7 @@ impl ControlPanelApp {
         }
         let p = ui.painter_at(rect);
         let radius = CornerRadius::same(9);
-        p.rect_filled(rect, radius, Color32::from_rgb(12, 21, 42));
+        p.rect_filled(rect, radius, Color32::from_rgb(14, 14, 16));
         if let Some(tex) = self.thumbnails.get("starfield_nebula") {
             let ratio = tex.aspect_ratio() / rect.aspect_ratio();
             let half = Vec2::new((1. / ratio).min(1.), ratio.min(1.)) * 0.5;
@@ -409,7 +409,9 @@ impl ControlPanelApp {
                 }
             });
         });
-        self.clock_preview(ui, (width * 0.29).clamp(158., 390.));
+        // Keep the last Appearance control clear of the scroll fade on laptop screens.
+        let height_cap = (ui.ctx().content_rect().height() - 598.).clamp(136., 390.);
+        self.clock_preview(ui, (width * 0.29).clamp(136., height_cap));
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(12)
@@ -593,6 +595,22 @@ mod tests {
             let thumbs =
                 crate::engine::thumbnail::render_builtin_shader_thumbnails(device, queue).unwrap();
             for (name, data) in thumbs {
+                // Exercise poster contrast over a dark scene, warm midtones and a bright sky.
+                if name == DEFAULT_WALLPAPER_ID {
+                    for i in 1..=6 {
+                        let mut pixels = data.clone();
+                        let tint = [[164, 64, 26], [4, 26, 43], [230, 223, 210]][(i - 1) % 3];
+                        for px in pixels.as_chunks_mut::<4>().0 {
+                            for channel in 0..3 {
+                                px[channel] = px[channel].saturating_mul(3).saturating_add(tint[channel]);
+                            }
+                        }
+                        let img = ColorImage::from_rgba_unmultiplied([640, 360], &pixels);
+                        let tex = ctx.load_texture(format!("poster {i}"), img, TextureOptions::LINEAR);
+                        app.ambient.record(&tex, &pixels, &app.thumbnails, &app.discover_thumbs);
+                        app.discover_thumbs.insert(format!("stress_{i}"), tex);
+                    }
+                }
                 let image = ColorImage::from_rgba_unmultiplied([640, 360], &data);
                 app.thumbnails.insert(
                     name,
@@ -600,133 +618,152 @@ mod tests {
                 );
             }
             let mut tick = 0;
-            for tab in [ActiveView::Clock, ActiveView::Settings, ActiveView::Library] {
-                if tab == ActiveView::Library {
-                    let id = "stress_custom_1";
-                    app.local_config.active_wallpaper = id.to_owned();
-                    app.selected_monitor = None;
-                    let mut tuning = app.local_config.effective_tuning_for(id);
-                    tuning.framing = crate::config::Framing { x: 0.68, y: 0.36, zoom: 1.35 };
-                    app.local_config.set_tuning_for(id, tuning);
-                    let thumb = app.thumbnails.get(DEFAULT_WALLPAPER_ID).unwrap().clone();
-                    app.thumbnails.insert(id.to_owned(), thumb);
-                }
-                app.view = tab;
-                for [w, h] in [[960_u32, 640_u32], [1180, 740], [2560, 1440]] {
-                    let mut shapes = Vec::new();
-                    for pass in 0..12 {
-                        tick += 1;
-                        // Exercise the real inspector scroll path on shorter windows.
-                        let mut events = Vec::new();
-                        if tab == ActiveView::Library && h < 800 && pass == 3 {
-                            events.push(egui::Event::PointerMoved(egui::pos2(w as f32 - 60., 200.)));
-                            events.push(egui::Event::MouseWheel {
-                                unit: egui::MouseWheelUnit::Point,
-                                delta: Vec2::new(0., -310.),
-                                phase: egui::TouchPhase::Move,
-                                source: egui::MouseWheelSource::Unknown,
-                                modifiers: Default::default(),
-                            });
-                        }
-                        let input = egui::RawInput {
-                            events,
-                            screen_rect: Some(Rect::from_min_size(
-                                egui::Pos2::ZERO,
-                                Vec2::new(w as f32, h as f32),
-                            )),
-                            time: Some(tick as f64 / 5.),
-                            ..Default::default()
-                        };
-                        let mut output = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
-                        for (id, deltas) in &output.textures_delta.set {
-                            for delta in deltas {
-                                painter.update_texture(device, queue, *id, delta);
+            let capture = std::env::var_os("OURWALLPAPER_CLOCK_SHOTS").is_some();
+            let scales = if capture { &[100, 125, 150][..] } else { &[100][..] };
+            for &(tab, palette) in &[
+                (ActiveView::Clock, false), (ActiveView::Settings, false),
+                (ActiveView::Library, false), (ActiveView::AddWallpaper, false),
+                (ActiveView::Discover, false), (ActiveView::Library, true),
+            ] {
+                if palette { app.open_command_palette(); }
+                for &dpi in scales {
+                    let scale = dpi as f32 / 100.;
+                    if tab == ActiveView::Library {
+                        let id = "stress_custom_1";
+                        app.local_config.active_wallpaper = id.to_owned();
+                        app.selected_monitor = None;
+                        let mut tuning = app.local_config.effective_tuning_for(id);
+                        tuning.framing = crate::config::Framing { x: 0.68, y: 0.36, zoom: 1.35 };
+                        app.local_config.set_tuning_for(id, tuning);
+                        let thumb = app.discover_thumbs["stress_1"].clone();
+                        app.thumbnails.insert(id.to_owned(), thumb);
+                    }
+                    app.view = tab;
+                    for [w, h] in [[960_u32, 640_u32], [1180, 740], [2560, 1440]] {
+                        let mut shapes = Vec::new();
+                        for pass in 0..12 {
+                            tick += 1;
+                            // Exercise the real inspector scroll path on shorter windows.
+                            let mut events = Vec::new();
+                            if tab == ActiveView::Library && !palette && h < 800 && dpi == 125 && pass == 3 {
+                                events.push(egui::Event::PointerMoved(egui::pos2(w as f32 - 60., 200.)));
+                                events.push(egui::Event::MouseWheel {
+                                    unit: egui::MouseWheelUnit::Point,
+                                    delta: Vec2::new(0., -310.),
+                                    phase: egui::TouchPhase::Move,
+                                    source: egui::MouseWheelSource::Unknown,
+                                    modifiers: Default::default(),
+                                });
                             }
-                        }
-                        for id in &output.textures_delta.free {
-                            painter.free_texture(id);
-                        }
-                        output.textures_delta.clear();
-                        shapes = output.shapes;
-                    }
-                    assert!(app.last_stage_content_right <= app.last_stage_viewport_right + 1.);
-                    assert_eq!(app.clock_preview.is_some(), tab == ActiveView::Clock);
-                    if tab == ActiveView::Settings {
-                        assert!(!app.last_settings_card_rects.is_empty());
-                        assert!(
-                            app.last_settings_card_rects
-                                .iter()
-                                .all(|(name, _, _)| !name.contains("Clock"))
-                        );
-                    }
-                    let Some(dir) = std::env::var_os("OURWALLPAPER_CLOCK_SHOTS") else {
-                        continue;
-                    };
-                    let screen = egui_wgpu::ScreenDescriptor {
-                        size_in_pixels: [w, h],
-                        pixels_per_point: 1.,
-                    };
-                    let jobs = ctx.tessellate(shapes, 1.);
-                    let tex = device.create_texture(&wgpu::TextureDescriptor {
-                        label: Some("Settings capture"),
-                        size: wgpu::Extent3d {
-                            width: w,
-                            height: h,
-                            depth_or_array_layers: 1,
-                        },
-                        mip_level_count: 1,
-                        sample_count: 1,
-                        dimension: wgpu::TextureDimension::D2,
-                        format,
-                        usage: wgpu::TextureUsages::RENDER_ATTACHMENT
-                            | wgpu::TextureUsages::COPY_SRC,
-                        view_formats: &[],
-                    });
-                    let view = tex.create_view(&Default::default());
-                    let mut encoder = device.create_command_encoder(&Default::default());
-                    queue.submit(painter.update_buffers(
-                        device,
-                        queue,
-                        &mut encoder,
-                        &jobs,
-                        &screen,
-                    ));
-                    {
-                        let mut pass = encoder
-                            .begin_render_pass(&wgpu::RenderPassDescriptor {
-                                label: Some("Settings snapshot"),
-                                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-                                    view: &view,
-                                    resolve_target: None,
-                                    depth_slice: None,
-                                    ops: wgpu::Operations {
-                                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
-                                        store: wgpu::StoreOp::Store,
-                                    },
-                                })],
+                            let mut input = egui::RawInput {
+                                events,
+                                screen_rect: Some(Rect::from_min_size(
+                                    egui::Pos2::ZERO,
+                                    Vec2::new(w as f32, h as f32),
+                                )),
+                                time: Some(tick as f64 / 5.),
                                 ..Default::default()
-                            })
-                            .forget_lifetime();
-                        painter.render(&mut pass, &jobs, &screen);
+                            };
+                            input.viewports.get_mut(&egui::ViewportId::ROOT).unwrap().native_pixels_per_point = Some(scale);
+                            let mut output = ctx.run_ui(input, |ui| app.ui(ui, &mut frame));
+                            assert!((output.pixels_per_point - scale).abs() < 0.01);
+                            for (id, deltas) in &output.textures_delta.set {
+                                for delta in deltas {
+                                    painter.update_texture(device, queue, *id, delta);
+                                }
+                            }
+                            for id in &output.textures_delta.free {
+                                painter.free_texture(id);
+                            }
+                            output.textures_delta.clear();
+                            shapes = output.shapes;
+                        }
+                        assert!(app.last_stage_content_right <= app.last_stage_viewport_right + 1.);
+                        for pane in [app.last_left_rect, app.last_center_rect, app.last_right_rect] {
+                            assert!(pane.top() >= 39. && pane.bottom() <= h as f32 + 1., "{tab:?}: {pane:?}");
+                        }
+                        assert!(app.last_right_rect.width() >= 299.);
+                        assert_eq!(app.clock_preview.is_some(), tab == ActiveView::Clock);
+                        if tab == ActiveView::Settings {
+                            assert!(!app.last_settings_card_rects.is_empty());
+                            assert!(
+                                app.last_settings_card_rects
+                                    .iter()
+                                    .all(|(name, _, _)| !name.contains("Clock"))
+                            );
+                        }
+                        let Some(dir) = std::env::var_os("OURWALLPAPER_CLOCK_SHOTS") else {
+                            continue;
+                        };
+                        let view = if palette { "Palette".to_string() } else { format!("{tab:?}") };
+                        let name = format!("{view}-{w}x{h}-{dpi}.png");
+                        let (w,h) = ((w as f32 * scale) as u32, (h as f32 * scale) as u32);
+                        let screen = egui_wgpu::ScreenDescriptor {
+                            size_in_pixels: [w, h],
+                            pixels_per_point: scale,
+                        };
+                        let jobs = ctx.tessellate(shapes, scale);
+                        let tex = device.create_texture(&wgpu::TextureDescriptor {
+                            label: Some("Settings capture"),
+                            size: wgpu::Extent3d {
+                                width: w,
+                                height: h,
+                                depth_or_array_layers: 1,
+                            },
+                            mip_level_count: 1,
+                            sample_count: 1,
+                            dimension: wgpu::TextureDimension::D2,
+                            format,
+                            usage: wgpu::TextureUsages::RENDER_ATTACHMENT
+                                | wgpu::TextureUsages::COPY_SRC,
+                            view_formats: &[],
+                        });
+                        let view = tex.create_view(&Default::default());
+                        let mut encoder = device.create_command_encoder(&Default::default());
+                        queue.submit(painter.update_buffers(
+                            device,
+                            queue,
+                            &mut encoder,
+                            &jobs,
+                            &screen,
+                        ));
+                        {
+                            let mut pass = encoder
+                                .begin_render_pass(&wgpu::RenderPassDescriptor {
+                                    label: Some("Settings snapshot"),
+                                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                                        view: &view,
+                                        resolve_target: None,
+                                        depth_slice: None,
+                                        ops: wgpu::Operations {
+                                            load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                                            store: wgpu::StoreOp::Store,
+                                        },
+                                    })],
+                                    ..Default::default()
+                                })
+                                .forget_lifetime();
+                            painter.render(&mut pass, &jobs, &screen);
+                        }
+                        let row = (4 * w).div_ceil(256) * 256;
+                        let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                            label: None,
+                            size: u64::from(row * h),
+                            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                            mapped_at_creation: false,
+                        });
+                        let pixels =
+                            readback_texture_rgba(device, queue, encoder, &tex, &buf, 4 * w, row)
+                                .unwrap();
+                        image::save_buffer(
+                            std::path::PathBuf::from(dir).join(name),
+                            &pixels,
+                            w,
+                            h,
+                            image::ColorType::Rgba8,
+                        )
+                        .unwrap();
                     }
-                    let row = (4 * w).div_ceil(256) * 256;
-                    let buf = device.create_buffer(&wgpu::BufferDescriptor {
-                        label: None,
-                        size: u64::from(row * h),
-                        usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-                        mapped_at_creation: false,
-                    });
-                    let pixels =
-                        readback_texture_rgba(device, queue, encoder, &tex, &buf, 4 * w, row)
-                            .unwrap();
-                    image::save_buffer(
-                        std::path::PathBuf::from(dir).join(format!("{tab:?}-{w}x{h}.png")),
-                        &pixels,
-                        w,
-                        h,
-                        image::ColorType::Rgba8,
-                    )
-                    .unwrap();
                 }
             }
         });

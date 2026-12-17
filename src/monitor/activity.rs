@@ -3,7 +3,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::OnceLock;
 use std::time::{Duration, Instant};
-use windows::Win32::Foundation::{COLORREF, CloseHandle, HWND, LPARAM, RECT};
+use windows::Win32::Foundation::{COLORREF, HWND, LPARAM, RECT};
 use windows::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
 use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
@@ -858,11 +858,19 @@ fn compact_title_label(title: &str) -> Option<String> {
     Some(out)
 }
 
+fn window_text(buf: &[u16], len: i32) -> Option<String> {
+    let text = buf.get(..usize::try_from(len).ok()?)?;
+    let text = text.split(|&c| c == 0).next()?;
+    (!text.is_empty()).then(|| String::from_utf16_lossy(text))
+}
+
 unsafe fn window_title_for_hwnd(hwnd: HWND) -> Option<String> {
+    if hwnd.0.is_null() {
+        return None;
+    }
     let mut buf = [0u16; 256];
     let len = unsafe { GetWindowTextW(hwnd, &mut buf) };
-    if len > 0 {
-        let s = String::from_utf16_lossy(&buf[..(len as usize).min(buf.len())]);
+    if let Some(s) = window_text(&buf, len) {
         let trimmed = s.trim();
         if !trimmed.is_empty() {
             return Some(trimmed.to_string());
@@ -969,13 +977,12 @@ unsafe fn is_transparent_or_translucent_overlay(hwnd: HWND, ex_style: u32) -> bo
 }
 
 unsafe fn window_class_name(hwnd: HWND) -> Option<String> {
-    let mut class_buf = [0u16; 128];
-    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
-    if len <= 0 {
+    if hwnd.0.is_null() {
         return None;
     }
-    let safe_len = (len as usize).min(class_buf.len());
-    Some(String::from_utf16_lossy(&class_buf[..safe_len]))
+    let mut class_buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+    window_text(&class_buf, len)
 }
 
         // Keep `is_ignored_window` helper cleanly retired since `enum_proc` checks class & exe once.
@@ -1026,7 +1033,10 @@ unsafe fn process_exe_name_for_hwnd(hwnd: HWND) -> Option<String> {
 
 unsafe fn process_exe_name_for_pid(pid: u32) -> Option<String> {
     unsafe {
+        use std::os::windows::io::{FromRawHandle, OwnedHandle};
         let handle = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid).ok()?;
+        // SAFETY: OpenProcess returned an owned handle. The query only borrows it.
+        let _owner = OwnedHandle::from_raw_handle(handle.0);
         let mut buf = [0u16; 520];
         let mut len = buf.len() as u32;
         let ok = QueryFullProcessImageNameW(
@@ -1036,12 +1046,10 @@ unsafe fn process_exe_name_for_pid(pid: u32) -> Option<String> {
             &mut len,
         )
         .is_ok();
-        let _ = CloseHandle(handle);
         if !ok || len == 0 {
             return None;
         }
-        let safe_len = (len as usize).min(buf.len());
-        let full = String::from_utf16_lossy(&buf[..safe_len]);
+        let full = window_text(&buf, i32::try_from(len).ok()?)?;
         std::path::Path::new(&full)
             .file_name()
             .and_then(|n| n.to_str())
@@ -1052,6 +1060,16 @@ unsafe fn process_exe_name_for_pid(pid: u32) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn win32_text_respects_lengths_and_nul() {
+        let text = [0x645, 0, 65];
+        assert_eq!(window_text(&text, 3).as_deref(), Some("م"));
+        for invalid in [-1, 0, 4] {
+            assert!(window_text(&text, invalid).is_none());
+        }
+        assert_eq!(window_text(&[0xd800], 1).as_deref(), Some("�"));
+    }
 
     #[test]
     fn shell_refresh_keeps_confirmed_coverage_but_resumes_immediately_on_uncover() {

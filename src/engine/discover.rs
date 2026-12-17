@@ -719,14 +719,16 @@ fn build_http_agent_with_timeouts(
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
-    ureq::Agent::config_builder()
+    crate::engine::egress::agent(ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(connect_secs.max(1))))
         .timeout_recv_response(Some(Duration::from_secs(recv_secs.max(1))))
         .timeout_per_read(Some(Duration::from_secs(read_timeout_secs.max(1))))
         .max_redirects(8)
-        .build()
-        .new_agent()
+        .proxy(None)
+        .timeout_resolve(Some(Duration::from_secs(8)))
+        .timeout_global(Some(Duration::from_secs(180)))
+        .build(), false)
 }
 
 fn build_http_agent(read_timeout_secs: u64) -> ureq::Agent {
@@ -954,7 +956,7 @@ pub fn load_curated_catalog() -> Vec<DiscoverItem> {
         .header("User-Agent", USER_AGENT)
         .call()
         .ok()
-        .and_then(|mut resp| resp.body_mut().read_to_string().ok())
+        .and_then(|mut resp| resp.body_mut().with_config().limit(4 * 1024 * 1024).read_to_string().ok())
         .and_then(|body| parse_catalog_document(&body).ok());
 
     let (used_remote, items) = select_preferred_catalog(remote, embedded);
@@ -1050,7 +1052,7 @@ pub fn fetch_discover_page(url: &str) -> Result<DiscoverPage> {
             anyhow::anyhow!("{}", friendly_network_error(&err))
         })?;
     let body = resp
-        .body_mut()
+        .body_mut().with_config().limit(4 * 1024 * 1024)
         .read_to_string()
         .context("Wallpaper catalog response was unreadable. Please retry.")?;
     let items = parse_catalog_json(&body)
@@ -1185,10 +1187,10 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
         .collect();
     let cache_file = cache_dir.join(format!("{THUMB_CACHE_PREFIX}{safe_id}.jpg"));
 
-    if let Ok(bytes) = std::fs::read(&cache_file)
+    if let Ok(bytes) = crate::engine::local_files::read_small(&cache_file, 10 * 1024 * 1024)
         && bytes.len() > 256
     {
-        if let Ok(img) = image::load_from_memory(&bytes) {
+        if let Ok(img) = crate::engine::thumbnail::decode_limited(&bytes, 16 * 1024 * 1024) {
             let decoded = img.to_rgba8();
             let (w, h) = decoded.dimensions();
             return Ok(resize_rgba_cover(
@@ -1213,13 +1215,16 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
     let mut buf = Vec::new();
     resp.body_mut()
         .as_reader()
-        .take(10 * 1024 * 1024)
+        .take(10 * 1024 * 1024 + 1)
         .read_to_end(&mut buf)?;
+    if buf.len() > 10 * 1024 * 1024 {
+        bail!("Thumbnail exceeded 10 MB");
+    }
     if buf.len() <= 256 {
         bail!("Empty thumbnail response");
     }
 
-    let decoded = image::load_from_memory(&buf)
+    let decoded = crate::engine::thumbnail::decode_limited(&buf, 16 * 1024 * 1024)
         .context("Failed to decode Discover thumbnail")?
         .to_rgba8();
 

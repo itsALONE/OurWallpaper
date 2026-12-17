@@ -1,3 +1,5 @@
+mod ambient;
+mod chrome;
 mod clock_card;
 mod crop;
 
@@ -105,22 +107,23 @@ fn inspector_width(window_width: f32) -> f32 {
 }
 
 // Wallpaper Engine-inspired Deep Obsidian Studio Palette
-const BG_LEFT_RAIL: Color32 = Color32::from_rgb(8, 11, 17); // #080B11
-const BG_INSPECTOR: Color32 = Color32::from_rgb(11, 15, 24); // #0B0F18
-const BG_STAGE: Color32 = Color32::from_rgb(13, 17, 27); // #0D111B
-const BG_CARD: Color32 = Color32::from_rgb(18, 24, 38); // #121826
-const BG_CARD_HOVER: Color32 = Color32::from_rgb(24, 32, 50); // #182032
-const BG_INPUT: Color32 = Color32::from_rgb(15, 20, 32);
-const BORDER_SUBTLE: Color32 = Color32::from_rgb(34, 44, 64); // #222C40
-const BORDER_PANEL: Color32 = Color32::from_rgb(26, 34, 52);
-const ACCENT_CYAN: Color32 = Color32::from_rgb(56, 189, 248); // #38BDF8
-const ACCENT_INDIGO: Color32 = Color32::from_rgb(129, 140, 248); // #818CF8
+const BG_LEFT_RAIL: Color32 = Color32::from_rgb(14, 14, 17);
+const BG_INSPECTOR: Color32 = Color32::from_rgb(14, 14, 17);
+const BG_STAGE: Color32 = Color32::from_rgb(9, 9, 11);
+const BG_CARD: Color32 = Color32::from_rgb(20, 20, 24);
+const BG_CARD_HOVER: Color32 = Color32::from_rgb(28, 28, 34);
+const BG_INPUT: Color32 = Color32::from_rgb(18, 18, 22);
+const BORDER_SUBTLE: Color32 = Color32::from_rgba_premultiplied(15, 15, 15, 15);
+const BORDER_HOVER: Color32 = Color32::from_rgba_premultiplied(31, 31, 31, 31);
+const BORDER_PANEL: Color32 = BORDER_SUBTLE;
+const ACCENT_CYAN: Color32 = Color32::from_rgb(160, 183, 255);
+const ACCENT_INDIGO: Color32 = Color32::from_rgb(174, 164, 255);
 const ACCENT_VIOLET: Color32 = Color32::from_rgb(167, 139, 250); // #A78BFA (3D accent)
-const ACCENT_EMERALD: Color32 = Color32::from_rgb(16, 185, 129); // #10B981
+const ACCENT_EMERALD: Color32 = Color32::from_rgb(70, 208, 166);
 const ACCENT_ROSE: Color32 = Color32::from_rgb(244, 63, 94); // #F43F5E
-const TEXT_PRIMARY: Color32 = Color32::from_rgb(238, 242, 251);
-const TEXT_SECONDARY: Color32 = Color32::from_rgb(174, 186, 210);
-const TEXT_MUTED: Color32 = Color32::from_rgb(128, 142, 170);
+const TEXT_PRIMARY: Color32 = Color32::from_rgb(244, 244, 245);
+const TEXT_SECONDARY: Color32 = Color32::from_rgb(199, 199, 207);
+const TEXT_MUTED: Color32 = Color32::from_rgb(161, 161, 170);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 enum ActiveView {
@@ -189,6 +192,26 @@ fn compact_pause_badge_line(reason: &str) -> String {
     format!("{short} · 0% GPU")
 }
 
+// The Discover card already shows the selected resolution in a separate badge.
+fn discover_specs(full: &str, width: f32) -> &str {
+    if width < 185.0
+        && let Some((_, rest)) = full.split_once(" · ")
+        && let Some((specs, _)) = rest.rsplit_once(" · ")
+        && !specs.is_empty()
+    {
+        return specs;
+    }
+    full
+}
+
+fn removal_prompt(managed: bool) -> (&'static str, &'static str) {
+    if managed {
+        ("Move to Recycle Bin?", "Recycle")
+    } else {
+        ("Remove and keep file?", "Remove")
+    }
+}
+
 fn card_delete_context(cw: &CustomWallpaper, active: bool) -> String {
     if !active {
         return format_delete_confirm_context(cw, None);
@@ -211,8 +234,8 @@ fn format_delete_confirm_context(cw: &CustomWallpaper, active_display_note: Opti
     match (active_display_note, size_part) {
         (Some(disp), Some(sz)) => format!("Active on {disp} · {sz} — switches to Starfield Nebula"),
         (Some(disp), None) => format!("Active on {disp} — switches to Starfield Nebula"),
-        (None, Some(sz)) => format!("{sz} · Moves safely to Windows Recycle Bin"),
-        (None, None) => "Moves safely to Windows Recycle Bin".to_string(),
+        (None, Some(sz)) => format!("{sz} · Remove from library"),
+        (None, None) => "Remove from library".to_string(),
     }
 }
 
@@ -317,6 +340,8 @@ fn build_native_options(test_mode: UiTestMode) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(panel_title(test_mode))
+            .with_decorations(false)
+            .with_resizable(true)
             .with_inner_size([DEFAULT_WIN_W, DEFAULT_WIN_H])
             .with_min_inner_size([960.0, 580.0])
             .with_position([pos_x, pos_y])
@@ -477,32 +502,37 @@ fn apply_studio_theme(ctx: &egui::Context) {
     );
 
     let mut visuals = egui::Visuals::dark();
-    visuals.window_fill = Color32::from_rgb(14, 19, 31);
+    visuals.window_fill = BG_CARD;
+    visuals.override_text_color = None;
+    visuals.weak_text_color = Some(TEXT_MUTED);
+    visuals.widgets.inactive.weak_bg_fill = BG_CARD_HOVER;
+    visuals.widgets.hovered.weak_bg_fill = BG_CARD_HOVER;
+    visuals.widgets.active.weak_bg_fill = Color32::from_rgb(48, 48, 57);
     visuals.window_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.window_corner_radius = CornerRadius::same(10);
     visuals.menu_corner_radius = CornerRadius::same(9);
     visuals.panel_fill = BG_STAGE;
     visuals.faint_bg_color = BG_CARD;
-    visuals.extreme_bg_color = Color32::from_rgb(7, 10, 16);
+    visuals.extreme_bg_color = Color32::from_rgb(8, 8, 10);
 
     visuals.widgets.noninteractive.bg_fill = BG_CARD;
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.noninteractive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(22, 29, 46);
+    visuals.widgets.inactive.bg_fill = Color32::from_rgb(23, 23, 26);
     visuals.widgets.inactive.fg_stroke = Stroke::new(1.0, TEXT_PRIMARY);
     visuals.widgets.inactive.bg_stroke = Stroke::new(1.0, BORDER_SUBTLE);
     visuals.widgets.inactive.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(30, 40, 62);
+    visuals.widgets.hovered.bg_fill = Color32::from_rgb(32, 32, 37);
     visuals.widgets.hovered.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0, BORDER_HOVER);
     visuals.widgets.hovered.corner_radius = CornerRadius::same(8);
 
-    visuals.widgets.active.bg_fill = Color32::from_rgb(20, 54, 78);
+    visuals.widgets.active.bg_fill = Color32::from_rgb(48, 48, 57);
     visuals.widgets.active.fg_stroke = Stroke::new(1.0, Color32::WHITE);
-    visuals.widgets.active.bg_stroke = Stroke::new(1.4, ACCENT_CYAN);
+    visuals.widgets.active.bg_stroke = Stroke::new(1.0, ACCENT_CYAN);
     visuals.widgets.active.corner_radius = CornerRadius::same(8);
 
     visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 44);
@@ -510,12 +540,39 @@ fn apply_studio_theme(ctx: &egui::Context) {
     visuals.interact_cursor = Some(CursorIcon::PointingHand);
 
     ctx.set_visuals(visuals);
+    ctx.global_style_mut(|style| {
+        let scroll = &mut style.spacing.scroll;
+        scroll.floating = true;
+        scroll.bar_width = 6.0;
+        scroll.floating_width = 3.0;
+        scroll.handle_min_length = 32.0;
+        scroll.dormant_handle_opacity = 0.32;
+        scroll.active_handle_opacity = 0.58;
+        scroll.interact_handle_opacity = 0.86;
+        scroll.foreground_color = false;
+    });
+}
+
+fn selected_surface(accent: Color32) -> Color32 {
+    lerp_color(BG_CARD_HOVER, accent, 0.105)
+}
+
+fn control_edge(accent: Color32) -> Color32 {
+    lerp_color(BORDER_SUBTLE, accent, 0.115)
+}
+
+fn field_focus(ui: &egui::Ui, resp: &egui::Response) {
+    if resp.has_focus() {
+        let line = resp.rect.expand2(Vec2::new(1., 3.));
+        ui.painter().hline(line.x_range(), line.bottom(), Stroke::new(1., ACCENT_CYAN));
+    }
 }
 
 fn lerp_color(a: Color32, b: Color32, t: f32) -> Color32 {
     let t = t.clamp(0.0, 1.0);
+    // Color32 stores premultiplied components. Preserve alpha during transitions.
     let mix = |x: u8, y: u8| -> u8 { (x as f32 + (y as f32 - x as f32) * t).round() as u8 };
-    Color32::from_rgba_unmultiplied(
+    Color32::from_rgba_premultiplied(
         mix(a.r(), b.r()),
         mix(a.g(), b.g()),
         mix(a.b(), b.b()),
@@ -1414,6 +1471,8 @@ struct ControlPanelApp {
 
     // Unified flagship brand icon texture rendered in Left Sidebar (matches .exe, taskbar & tray)
     brand_icon_tex: Option<TextureHandle>,
+    chrome: chrome::Chrome,
+    ambient: ambient::Ambient,
 
     // Crisp 640x360 GPU shader, 3D model & first-frame video thumbnails loaded asynchronously
     thumbnails: HashMap<String, TextureHandle>,
@@ -1611,6 +1670,8 @@ impl ControlPanelApp {
             poll_in_flight: false,
             last_poll: Instant::now() - Duration::from_secs(5),
             brand_icon_tex: None,
+            chrome: chrome::Chrome::default(),
+            ambient: ambient::Ambient::default(),
             thumbnails: HashMap::new(),
             video_thumb_in_flight: HashSet::new(),
             thumb_rx,
@@ -1936,6 +1997,7 @@ impl ControlPanelApp {
                     &rgba,
                 );
                 let handle = ctx.load_texture(format!("thumb_{id}"), img, TextureOptions::LINEAR);
+                self.ambient.record(&handle, &rgba, &self.thumbnails, &self.discover_thumbs);
                 self.thumbnails.insert(id, handle);
             }
         }
@@ -2377,6 +2439,7 @@ impl ControlPanelApp {
                 let handle =
                     ctx.load_texture(format!("discover_thumb_{id}"), img, TextureOptions::LINEAR);
                 self.discover_thumbs_failed.remove(&id);
+                self.ambient.record(&handle, &rgba, &self.thumbnails, &self.discover_thumbs);
                 self.discover_thumbs.insert(id, handle);
             } else {
                 self.discover_thumbs_failed.insert(id);
@@ -3285,6 +3348,7 @@ impl ControlPanelApp {
         let preview_handles = self.hover_preview.take_workers_for_background_join();
 
         let wp_name = self.wallpaper_display_name(&id);
+        let managed = Path::new(&path).starts_with(self.local_config.resolved_wallpapers_dir());
         self.confirm_delete_id = None;
         self.inspector_confirm_delete_id = None;
         self.discover_confirm_delete_id = None;
@@ -3326,14 +3390,18 @@ impl ControlPanelApp {
                 match send_request_with_timeout(
                     IpcRequest::RemoveCustomWallpaper {
                         id: id.clone(),
-                        delete_file: true,
+                        delete_file: managed,
                         use_recycle_bin: true,
                     },
                     Duration::from_secs(25),
                 ) {
                     Ok(IpcResponse::Ok) => {
                         outcome.toast_kind = Some(ToastKind::Info);
-                        outcome.toast_msg = Some(format!("Moved '{wp_name}' to Recycle Bin"));
+                        outcome.toast_msg = Some(if managed {
+                            format!("Moved '{wp_name}' to Recycle Bin")
+                        } else {
+                            format!("Removed '{wp_name}' from library. Original kept.")
+                        });
                         if let Ok(IpcResponse::Status { telemetry }) = send_request_with_timeout(
                             IpcRequest::GetStatus,
                             Duration::from_secs(5),
@@ -3367,7 +3435,11 @@ impl ControlPanelApp {
                             .find(|w| w.id == id && w.path == path)
                             .ok_or_else(|| std::io::Error::other("Wallpaper changed. Refresh the library."))
                             .and_then(|entry| {
+                                if !managed { return Ok(false); }
                                 let (target, is_dir) = cfg.removal_target(entry);
+                                if !crate::engine::local_files::inside(&cfg.resolved_wallpapers_dir(), &target) {
+                                    return Err(std::io::Error::other("Cannot recycle files outside the wallpaper folder"));
+                                }
                                 crate::config::delete_path_for_user(&target, is_dir, true)
                             });
                         if let Err(err) = result {
@@ -3390,7 +3462,11 @@ impl ControlPanelApp {
                                 outcome.error = Some(msg);
                             } else {
                                 outcome.toast_kind = Some(ToastKind::Info);
-                                outcome.toast_msg = Some(format!("Moved '{wp_name}' to Recycle Bin"));
+                                outcome.toast_msg = Some(if managed {
+                            format!("Moved '{wp_name}' to Recycle Bin")
+                        } else {
+                            format!("Removed '{wp_name}' from library. Original kept.")
+                        });
                             }
                         }
                         outcome.folder_stats = Some(cfg.wallpapers_folder_stats());
@@ -3625,54 +3701,6 @@ impl ControlPanelApp {
         if compact {
             ui.spacing_mut().item_spacing.y = 1.0;
         }
-
-        // 1. Brand Header with unified flagship OurWallpaper emblem (identical across .exe, taskbar, tray & sidebar)
-        if self.brand_icon_tex.is_none() {
-            let (rgba, bw, bh) = load_app_icon_rgba();
-            let img = egui::ColorImage::from_rgba_unmultiplied([bw as usize, bh as usize], &rgba);
-            self.brand_icon_tex = Some(ui.ctx().load_texture(
-                "ourwallpaper_brand_emblem",
-                img,
-                egui::TextureOptions::LINEAR,
-            ));
-        }
-        ui.horizontal(|ui| {
-            let (icon_rect, _) = ui.allocate_exact_size(Vec2::splat(34.0), Sense::hover());
-            if let Some(ref tex) = self.brand_icon_tex {
-                ui.painter().image(
-                    tex.id(),
-                    icon_rect,
-                    Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0)),
-                    Color32::WHITE,
-                );
-            }
-            ui.add_space(4.0);
-            ui.vertical(|ui| {
-                ui.spacing_mut().item_spacing.y = 1.0;
-                ui.label(
-                    RichText::new("OurWallpaper")
-                        .font(font_semibold(15.5))
-                        .color(TEXT_PRIMARY),
-                );
-                Frame::new()
-                    .fill(Color32::from_rgba_unmultiplied(56, 189, 248, 22))
-                    .corner_radius(CornerRadius::same(4))
-                    .stroke(Stroke::new(
-                        0.8,
-                        Color32::from_rgba_unmultiplied(56, 189, 248, 100),
-                    ))
-                    .inner_margin(Margin::symmetric(5, 1))
-                    .show(ui, |ui| {
-                        ui.label(
-                            RichText::new(format!("STUDIO  ·  v{CURRENT_VERSION}"))
-                                .font(font_semibold(8.5))
-                                .color(ACCENT_CYAN),
-                        );
-                    });
-            });
-        });
-
-        ui.add_space(if compact { 5.0 } else { 13.0 });
 
         // 2. Primary Studio Navigation with vector icons
         ui.label(
@@ -3934,7 +3962,7 @@ impl ControlPanelApp {
         let _footer = ui.with_layout(Layout::bottom_up(Align::Min), |ui| {
             let mut layout_changed = false;
             Frame::new()
-                .fill(Color32::from_rgb(13, 18, 29))
+                .fill(Color32::from_rgb(14, 14, 16))
                 .corner_radius(CornerRadius::same(10))
                 .stroke(Stroke::new(1.0, BORDER_PANEL))
                 .inner_margin(Margin::same(4))
@@ -4014,9 +4042,9 @@ impl ControlPanelApp {
                     if engine_paused {
                         Color32::from_rgb(24, 20, 14)
                     } else {
-                        Color32::from_rgb(13, 19, 31)
+                        Color32::from_rgb(14, 14, 16)
                     },
-                    Color32::from_rgb(20, 29, 46),
+                    Color32::from_rgb(22, 22, 25),
                     st_hov,
                 );
                 let st_stroke = lerp_color(
@@ -4026,7 +4054,7 @@ impl ControlPanelApp {
                         BORDER_PANEL
                     },
                     Color32::from_rgba_unmultiplied(dot_col.r(), dot_col.g(), dot_col.b(), 165),
-                    st_hov.max(0.35),
+                    st_hov * 0.42,
                 );
                 ui.painter().rect_filled(st_rect, CornerRadius::same(8), st_bg);
                 ui.painter().rect_stroke(
@@ -4105,7 +4133,7 @@ impl ControlPanelApp {
                     ck_rect,
                     CornerRadius::same(8),
                     lerp_color(
-                        Color32::from_rgb(13, 19, 31),
+                        Color32::from_rgb(14, 14, 16),
                         Color32::from_rgba_unmultiplied(56, 189, 248, 30),
                         ck_hov,
                     ),
@@ -4113,7 +4141,7 @@ impl ControlPanelApp {
                 ui.painter().rect_stroke(
                     ck_rect,
                     CornerRadius::same(8),
-                    Stroke::new(1.0, lerp_color(BORDER_PANEL, ACCENT_CYAN, ck_hov)),
+                    Stroke::new(1.0, lerp_color(BORDER_PANEL, BORDER_HOVER, ck_hov)),
                     StrokeKind::Inside,
                 );
                 ui.painter().text(
@@ -4121,7 +4149,7 @@ impl ControlPanelApp {
                     Align2::CENTER_CENTER,
                     "Ctrl+K",
                     font_tabular(9.6),
-                    lerp_color(TEXT_MUTED, ACCENT_CYAN, ck_hov),
+                    lerp_color(TEXT_SECONDARY, TEXT_PRIMARY, ck_hov),
                 );
                 if ck_resp
                     .on_hover_text("Open Command Palette (Ctrl+K)")
@@ -4199,7 +4227,7 @@ impl ControlPanelApp {
             {
                 ui.add_space(if compact { 5.0 } else { 10.0 });
                 Frame::new()
-                    .fill(Color32::from_rgb(14, 21, 35))
+                    .fill(Color32::from_rgb(15, 15, 17))
                     .corner_radius(CornerRadius::same(10))
                     .stroke(Stroke::new(
                         1.0,
@@ -4273,7 +4301,7 @@ impl ControlPanelApp {
                             ui.painter().rect_filled(
                                 bar_rect,
                                 CornerRadius::same(2),
-                                Color32::from_rgb(24, 34, 54),
+                                Color32::from_rgb(26, 26, 30),
                             );
                             let fill_w = (bar_w * dl_frac).max(4.0);
                             let fill_rect = Rect::from_min_size(bar_rect.min, Vec2::new(fill_w, 4.0));
@@ -4422,7 +4450,7 @@ impl ControlPanelApp {
                 ui.set_max_width((ui.available_width() - 8.).max(220.));
                 // Keep the image unobstructed. Show the media type and resolution above it.
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new("Active wallpaper").font(font_semibold(14.0)).color(TEXT_PRIMARY));
+                    ui.label(RichText::new("Active wallpaper").font(font_semibold(15.0)).color(TEXT_PRIMARY));
                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                         ui.label(RichText::new(&active_tag).font(font_semibold(11.0)).color(active_tag_col));
                     });
@@ -4443,11 +4471,11 @@ impl ControlPanelApp {
                     g1,
                     g2,
                     "Loading preview...",
-                    CornerRadius::same(10),
+                    CornerRadius::same(12),
                 );
                 ui.painter().rect_stroke(
                     preview_rect,
-                    CornerRadius::same(10),
+                    CornerRadius::same(12),
                     Stroke::new(1.0, BORDER_PANEL),
                     StrokeKind::Inside,
                 );
@@ -4535,13 +4563,15 @@ impl ControlPanelApp {
                                 ui.horizontal(|ui| {
                                     ui.spinner();
                                     ui.label(
-                                        RichText::new("Moving to Recycle Bin...")
+                                        RichText::new("Removing wallpaper...")
                                             .font(font_semibold(11.5))
                                             .color(TEXT_SECONDARY),
                                     );
                                 });
                             });
                     } else if is_confirming {
+                        let managed = Path::new(&cw.path)
+                            .starts_with(self.local_config.resolved_wallpapers_dir());
                         let del_ctx = format_delete_confirm_context(
                             cw,
                             Some(active_display_note_for_del.as_str()),
@@ -4554,7 +4584,7 @@ impl ControlPanelApp {
                             .show(ui, |ui| {
                                 ui.set_min_width(ui.available_width().max(200.0));
                                 ui.label(
-                                    RichText::new("Move to Recycle Bin?")
+                                    RichText::new(removal_prompt(managed).0)
                                         .font(font_semibold(11.6))
                                         .color(TEXT_PRIMARY),
                                 );
@@ -4571,7 +4601,7 @@ impl ControlPanelApp {
                                 ui.horizontal(|ui| {
                                     ui.spacing_mut().item_spacing.x = 6.0;
                                     let confirm_btn = egui::Button::new(
-                                        RichText::new("Confirm Delete")
+                                        RichText::new(removal_prompt(managed).1)
                                             .font(font_semibold(11.2))
                                             .color(Color32::WHITE),
                                     )
@@ -4586,7 +4616,7 @@ impl ControlPanelApp {
                                     let cancel_btn = egui::Button::new(
                                         RichText::new("Cancel").size(11.2).color(TEXT_PRIMARY),
                                     )
-                                    .fill(Color32::from_rgb(30, 38, 56))
+                                    .fill(Color32::from_rgb(32, 32, 37))
                                     .corner_radius(CornerRadius::same(7))
                                     .min_size(Vec2::new(half_w, 28.0));
                                     if ui.add(cancel_btn).clicked() {
@@ -4596,7 +4626,7 @@ impl ControlPanelApp {
                             });
                     } else {
                         Frame::new()
-                            .fill(Color32::from_rgb(14, 19, 31))
+                            .fill(BG_CARD)
                             .corner_radius(CornerRadius::same(8))
                             .stroke(Stroke::new(1.0, BORDER_PANEL))
                             .inner_margin(Margin::symmetric(6, 4))
@@ -4657,7 +4687,7 @@ impl ControlPanelApp {
                                             TEXT_MUTED,
                                             ACCENT_ROSE,
                                             Color32::from_rgba_unmultiplied(244, 63, 94, 30),
-                                            "Move wallpaper to Recycle Bin",
+                                            "Remove from library. Managed files go to the Recycle Bin.",
                                         )
                                         .clicked()
                                         {
@@ -4744,7 +4774,7 @@ impl ControlPanelApp {
                 ui.painter().rect_filled(
                     canvas_rect,
                     CornerRadius::same(10),
-                    Color32::from_rgb(13, 18, 30),
+                    Color32::from_rgb(14, 14, 16),
                 );
                 ui.painter().rect_stroke(
                     canvas_rect,
@@ -4816,7 +4846,7 @@ impl ControlPanelApp {
                     ui.painter().rect_filled(
                         m_rect,
                         bezel_round,
-                        Color32::from_rgb(10, 14, 24),
+                        Color32::from_rgb(11, 11, 13),
                     );
 
                     // Miniature live wallpaper thumbnail inside bezel
@@ -4970,7 +5000,7 @@ impl ControlPanelApp {
                 ui.horizontal(|ui| {
                     ui.label(
                         RichText::new("Wallpaper settings")
-                            .font(font_semibold(13.0))
+                            .font(font_semibold(14.0))
                             .color(TEXT_PRIMARY),
                     );
                     if has_custom_tuning {
@@ -5537,7 +5567,7 @@ impl ControlPanelApp {
             let box_inner_w = desired_w + if search_query.is_empty() { 26.0 } else { 52.0 };
             Frame::new()
                 .fill(BG_INPUT)
-                .corner_radius(CornerRadius::same(18))
+                .corner_radius(CornerRadius::same(10))
                 .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                 .inner_margin(Margin::symmetric(12, 6))
                 .show(ui, |ui| {
@@ -5552,10 +5582,11 @@ impl ControlPanelApp {
                             let resp = ui.add(
                                 egui::TextEdit::singleline(search_query)
                                     .id_salt("studio_library_search")
-                                    .hint_text("Search wallpapers... (Ctrl+F)")
+                                    .hint_text("Search wallpapers    Ctrl+F")
                                     .frame(Frame::NONE)
                                     .desired_width(desired_w),
                             );
+                            field_focus(ui, &resp);
                             if resp.changed() {
                                 lib_search_changed = true;
                             }
@@ -5679,6 +5710,8 @@ impl ControlPanelApp {
                             is_active,
                             is_fav,
                             is_confirming,
+                            is_confirming && Path::new(&cw.path)
+                                .starts_with(self.local_config.resolved_wallpapers_dir()),
                             is_deleting,
                             hover_active,
                             hover_tex.is_some(),
@@ -5756,7 +5789,7 @@ impl ControlPanelApp {
                         let all_btn = egui::Button::new(
                             RichText::new("Browse All Wallpapers")
                                 .font(font_semibold(12.0))
-                                .color(Color32::from_rgb(8, 12, 20)),
+                                .color(Color32::from_rgb(9, 9, 11)),
                         )
                         .fill(STUDIO_AMBER)
                         .corner_radius(CornerRadius::same(8))
@@ -5793,7 +5826,7 @@ impl ControlPanelApp {
                             let discover_btn = egui::Button::new(
                                 RichText::new("Browse Discover")
                                     .strong()
-                                    .color(Color32::from_rgb(8, 12, 20)),
+                                    .color(Color32::from_rgb(9, 9, 11)),
                             )
                             .fill(ACCENT_CYAN)
                             .corner_radius(CornerRadius::same(8))
@@ -5842,7 +5875,7 @@ impl ControlPanelApp {
                         let import_3d_btn = egui::Button::new(
                             RichText::new("Import 3D Scene")
                                 .strong()
-                                .color(Color32::from_rgb(8, 12, 20)),
+                                .color(Color32::from_rgb(9, 9, 11)),
                         )
                         .fill(ACCENT_VIOLET)
                         .corner_radius(CornerRadius::same(8))
@@ -5992,7 +6025,7 @@ impl ControlPanelApp {
                 let sw = (ui.available_width() - 102.0 - extra).max(110.0);
                 Frame::new()
                     .fill(BG_INPUT)
-                    .corner_radius(CornerRadius::same(18))
+                    .corner_radius(CornerRadius::same(10))
                     .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                     .inner_margin(Margin::symmetric(12, 5))
                     .show(ui, |ui| {
@@ -6011,6 +6044,7 @@ impl ControlPanelApp {
                                         .frame(Frame::NONE)
                                         .desired_width(sw),
                                 );
+                                field_focus(ui, &resp);
                                 if focus_disc_search {
                                     resp.request_focus();
                                     focus_disc_search = false;
@@ -6041,7 +6075,7 @@ impl ControlPanelApp {
                 let search_btn = egui::Button::new(
                     RichText::new("Search")
                         .font(font_semibold(11.5))
-                        .color(Color32::from_rgb(8, 12, 20)),
+                        .color(Color32::from_rgb(9, 9, 11)),
                 )
                 .fill(ACCENT_CYAN)
                 .corner_radius(CornerRadius::same(16))
@@ -6062,7 +6096,7 @@ impl ControlPanelApp {
                     let search_btn = egui::Button::new(
                         RichText::new("Search")
                             .font(font_semibold(11.5))
-                            .color(Color32::from_rgb(8, 12, 20)),
+                            .color(Color32::from_rgb(9, 9, 11)),
                     )
                     .fill(ACCENT_CYAN)
                     .corner_radius(CornerRadius::same(16))
@@ -6079,7 +6113,7 @@ impl ControlPanelApp {
                     let discover_search_w = (ui.available_width() * 0.48).clamp(160.0, 240.0);
                     Frame::new()
                         .fill(BG_INPUT)
-                        .corner_radius(CornerRadius::same(18))
+                        .corner_radius(CornerRadius::same(10))
                         .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                         .inner_margin(Margin::symmetric(12, 5))
                         .show(ui, |ui| {
@@ -6098,6 +6132,7 @@ impl ControlPanelApp {
                                             .frame(Frame::NONE)
                                             .desired_width(discover_search_w),
                                     );
+                                    field_focus(ui, &resp);
                                     if focus_disc_search {
                                         resp.request_focus();
                                         focus_disc_search = false;
@@ -6346,7 +6381,7 @@ impl ControlPanelApp {
                                 ui.label(
                                     RichText::new("Clear")
                                         .font(font_semibold(11.2))
-                                        .color(Color32::from_rgb(160, 175, 200)),
+                                        .color(Color32::from_rgb(165, 165, 176)),
                                 );
                             }
                         });
@@ -6544,7 +6579,7 @@ impl ControlPanelApp {
                                     egui::Button::new(
                                         RichText::new("Retry")
                                             .font(font_semibold(11.5))
-                                            .color(Color32::from_rgb(8, 12, 20)),
+                                            .color(Color32::from_rgb(9, 9, 11)),
                                     )
                                     .fill(ACCENT_CYAN)
                                     .corner_radius(CornerRadius::same(7)),
@@ -6604,7 +6639,7 @@ impl ControlPanelApp {
                     for _ in 0..cols {
                         let (rect, _) =
                             ui.allocate_exact_size(Vec2::new(card_w, card_h), Sense::hover());
-                        paint_skeleton_placeholder(ui.painter(), rect, CornerRadius::same(10), time);
+                        paint_skeleton_placeholder(ui.painter(), rect, CornerRadius::same(12), time);
                     }
                 });
                 ui.add_space(spacing);
@@ -6693,6 +6728,9 @@ impl ControlPanelApp {
                             is_active,
                             is_fav,
                             is_confirming_del,
+                            is_confirming_del && installed.as_ref().is_some_and(|cw| {
+                                Path::new(&cw.path).starts_with(self.local_config.resolved_wallpapers_dir())
+                            }),
                             is_deleting,
                             hover_active,
                             hover_tex.is_some(),
@@ -7025,6 +7063,7 @@ impl ControlPanelApp {
                                         .frame(Frame::NONE)
                                         .desired_width(edit_w),
                                 );
+                                field_focus(ui, &resp);
                                 if resp.changed() {
                                     *edited = true;
                                 }
@@ -7062,7 +7101,7 @@ impl ControlPanelApp {
                             .color(if is_busy { TEXT_MUTED } else { TEXT_PRIMARY }),
                     )
                     .fill(if is_busy {
-                        Color32::from_rgb(18, 24, 38)
+                        BG_CARD
                     } else {
                         BG_CARD_HOVER
                     })
@@ -7086,11 +7125,11 @@ impl ControlPanelApp {
                             .color(if is_busy {
                                 TEXT_MUTED
                             } else {
-                                Color32::from_rgb(8, 12, 20)
+                                Color32::from_rgb(9, 9, 11)
                             }),
                     )
                     .fill(if is_busy {
-                        Color32::from_rgb(24, 32, 50)
+                        Color32::from_rgb(26, 26, 30)
                     } else {
                         ACCENT_CYAN
                     })
@@ -7595,7 +7634,7 @@ impl ControlPanelApp {
                         let dl_btn = egui::Button::new(
                             RichText::new(dl_btn_label)
                                 .strong()
-                                .color(Color32::from_rgb(8, 12, 20)),
+                                .color(Color32::from_rgb(9, 9, 11)),
                         )
                         .fill(ACCENT_CYAN)
                         .corner_radius(CornerRadius::same(8))
@@ -7739,7 +7778,7 @@ impl ControlPanelApp {
                                                 RichText::new("Open in Steam")
                                                     .size(11.5)
                                                     .strong()
-                                                    .color(Color32::from_rgb(8, 12, 20)),
+                                                    .color(Color32::from_rgb(9, 9, 11)),
                                             )
                                             .fill(ACCENT_INDIGO)
                                             .corner_radius(CornerRadius::same(6)),
@@ -7930,7 +7969,7 @@ impl ControlPanelApp {
                             TEXT_PRIMARY
                         }),
                     )
-                    .fill(Color32::from_rgb(24, 32, 52))
+                    .fill(Color32::from_rgb(26, 26, 30))
                     .stroke(Stroke::new(1.0, ACCENT_INDIGO.linear_multiply(0.8)))
                     .corner_radius(CornerRadius::same(8))
                     .min_size(Vec2::new(210.0, 36.0));
@@ -8072,7 +8111,7 @@ impl ControlPanelApp {
                                                     RichText::new("Import & Apply")
                                                         .strong()
                                                         .size(11.5)
-                                                        .color(Color32::from_rgb(8, 12, 20)),
+                                                        .color(Color32::from_rgb(9, 9, 11)),
                                                 )
                                                 .fill(ACCENT_CYAN)
                                                 .corner_radius(CornerRadius::same(7))
@@ -8122,7 +8161,7 @@ impl ControlPanelApp {
             drop_rect,
             CornerRadius::same(12),
             lerp_color(
-                Color32::from_rgb(13, 18, 29),
+                Color32::from_rgb(14, 14, 16),
                 Color32::from_rgba_unmultiplied(56, 189, 248, 16),
                 drop_hov,
             ),
@@ -8284,7 +8323,7 @@ impl ControlPanelApp {
                                     .font(font_semibold(12.0))
                                     .color(TEXT_MUTED),
                             )
-                            .fill(Color32::from_rgb(16, 22, 35))
+                            .fill(Color32::from_rgb(17, 17, 19))
                             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(8))
                             .min_size(Vec2::new(146.0, 32.0));
@@ -8312,7 +8351,7 @@ impl ControlPanelApp {
                             let btn = egui::Button::new(
                                 RichText::new(format!("Update to v{}", release.version))
                                     .font(font_semibold(12.0))
-                                    .color(Color32::from_rgb(8, 12, 20)),
+                                    .color(Color32::from_rgb(9, 9, 11)),
                             )
                             .fill(ACCENT_CYAN)
                             .stroke(Stroke::new(1.0, Color32::from_rgb(125, 224, 255)))
@@ -8358,7 +8397,7 @@ impl ControlPanelApp {
                                     .font(font_semibold(12.0))
                                     .color(TEXT_MUTED),
                             )
-                            .fill(Color32::from_rgb(16, 22, 35))
+                            .fill(Color32::from_rgb(17, 17, 19))
                             .stroke(Stroke::new(1.0, BORDER_SUBTLE))
                             .corner_radius(CornerRadius::same(8))
                             .min_size(Vec2::new(146.0, 32.0));
@@ -8383,7 +8422,7 @@ impl ControlPanelApp {
                             let btn = egui::Button::new(
                                 RichText::new(format!("Restart Now (v{})", staged.version))
                                     .font(font_semibold(12.0))
-                                    .color(Color32::from_rgb(8, 12, 20)),
+                                    .color(Color32::from_rgb(9, 9, 11)),
                             )
                             .fill(ACCENT_EMERALD)
                             .stroke(Stroke::new(1.0, Color32::from_rgb(110, 231, 183)))
@@ -8420,7 +8459,7 @@ impl ControlPanelApp {
                             let btn = egui::Button::new(
                                 RichText::new("Restarting...")
                                     .font(font_semibold(12.0))
-                                    .color(Color32::from_rgb(8, 12, 20)),
+                                    .color(Color32::from_rgb(9, 9, 11)),
                             )
                             .fill(ACCENT_EMERALD.linear_multiply(0.8))
                             .corner_radius(CornerRadius::same(8))
@@ -8442,7 +8481,7 @@ impl ControlPanelApp {
                             let btn = egui::Button::new(
                                 RichText::new("Updating...")
                                     .font(font_semibold(12.0))
-                                    .color(Color32::from_rgb(8, 12, 20)),
+                                    .color(Color32::from_rgb(9, 9, 11)),
                             )
                             .fill(ACCENT_CYAN.linear_multiply(0.8))
                             .corner_radius(CornerRadius::same(8))
@@ -9679,7 +9718,7 @@ impl ControlPanelApp {
                 ui.painter().rect_filled(
                     r,
                     CornerRadius::ZERO,
-                    Color32::from_rgba_unmultiplied(4, 7, 14, 178),
+                    Color32::from_rgba_unmultiplied(9, 9, 11, 178),
                 );
                 if resp.clicked() {
                     close_palette = true;
@@ -9692,11 +9731,11 @@ impl ControlPanelApp {
             .interactable(true)
             .show(ctx, |ui| {
                 Frame::new()
-                    .fill(Color32::from_rgb(13, 18, 31))
+                    .fill(BG_CARD)
                     .corner_radius(CornerRadius::same(14))
                     .stroke(Stroke::new(
                         1.2,
-                        Color32::from_rgba_unmultiplied(56, 189, 248, 150),
+                        control_edge(ACCENT_INDIGO),
                     ))
                     .inner_margin(Margin::same(12))
                     .show(ui, |ui| {
@@ -9734,7 +9773,7 @@ impl ControlPanelApp {
                                     }
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         Frame::new()
-                                            .fill(Color32::from_rgb(22, 30, 48))
+                                            .fill(Color32::from_rgb(24, 24, 28))
                                             .corner_radius(CornerRadius::same(5))
                                             .inner_margin(Margin::symmetric(6, 2))
                                             .show(ui, |ui| {
@@ -9820,7 +9859,7 @@ impl ControlPanelApp {
                                             }
                                         }
                                         let fill = if is_sel {
-                                            Color32::from_rgba_unmultiplied(56, 189, 248, 28)
+                                            selected_surface(ACCENT_CYAN)
                                         } else {
                                             Color32::TRANSPARENT
                                         };
@@ -9836,7 +9875,7 @@ impl ControlPanelApp {
                                                 Stroke::new(
                                                     1.0,
                                                     Color32::from_rgba_unmultiplied(
-                                                        56, 189, 248, 120,
+                                                        125, 177, 242, 55,
                                                     ),
                                                 ),
                                                 StrokeKind::Inside,
@@ -9871,7 +9910,7 @@ impl ControlPanelApp {
                                         ui.painter().rect_filled(
                                             cat_rect,
                                             CornerRadius::same(5),
-                                            Color32::from_rgb(20, 27, 44),
+                                            Color32::from_rgb(21, 21, 24),
                                         );
                                         ui.painter().text(
                                             cat_rect.center(),
@@ -10174,7 +10213,8 @@ fn studio_shortcut(events: &[egui::Event], target: egui::Key, editing: bool) -> 
 }
 
 impl eframe::App for ControlPanelApp {
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.chrome.attach(frame, ui.ctx());
         if !self.focused_once {
             self.focused_once = true;
             apply_dark_titlebar_to_window(panel_title(self.test_mode));
@@ -10342,7 +10382,13 @@ impl eframe::App for ControlPanelApp {
         ui.ctx()
             .request_repaint_after(Duration::from_millis(repaint_ms));
 
-        // 1. Left Navigation Sidebar (210px, #080B11)
+        let emblem = self.brand_icon_tex.get_or_insert_with(|| {
+            let (rgba, w, h) = load_app_icon_rgba();
+            let icon = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
+            ui.ctx().load_texture("studio_emblem", icon, TextureOptions::LINEAR)
+        });
+        chrome::draw(ui, emblem);
+
         let left_resp = egui::Panel::left("ourwallpaper_left_rail")
             .exact_size(LEFT_RAIL_W)
             .resizable(false)
@@ -10358,6 +10404,12 @@ impl eframe::App for ControlPanelApp {
             });
         self.last_left_rect = left_resp.response.rect;
 
+        let current = self.selected_monitor.as_deref()
+            .map(|monitor| self.local_config.wallpaper_for_monitor(monitor))
+            .unwrap_or(&self.local_config.active_wallpaper);
+        let art = self.thumbnails.get(current).filter(|_| find_builtin(current).is_none());
+        self.ambient.update(ui.ctx(), art);
+
         // 2. Right inspector scales with the available workspace.
         let right_resp = egui::Panel::right("ourwallpaper_right_inspector")
             .exact_size(inspector_width(ui.ctx().content_rect().width()))
@@ -10370,11 +10422,12 @@ impl eframe::App for ControlPanelApp {
                     .stroke(Stroke::NONE),
             )
             .show(ui, |ui| {
+                self.ambient.paint(ui, true);
                 self.render_right_inspector(ui);
             });
         self.last_right_rect = right_resp.response.rect;
 
-        // 3. Center Main Stage (#0D111B) — Always added last
+        // Add the center stage after the docked inspector.
         let center_resp = egui::CentralPanel::default()
             .frame(
                 Frame::new()
@@ -10382,13 +10435,14 @@ impl eframe::App for ControlPanelApp {
                     .inner_margin(Margin::symmetric(20, 16)),
             )
             .show(ui, |ui| {
+                self.ambient.paint(ui, false);
                 let mut restart_staged_now: Option<StagedUpdate> = None;
                 let mut dismiss_staged_banner = false;
                 if !self.updater_banner_dismissed
                     && let Some(staged) = self.updater_state.staged_update().cloned()
                 {
                     Frame::new()
-                        .fill(Color32::from_rgb(10, 28, 30))
+                        .fill(Color32::from_rgb(14, 14, 16))
                         .corner_radius(CornerRadius::same(8))
                         .stroke(Stroke::new(1.0, ACCENT_EMERALD))
                         .inner_margin(Margin::symmetric(12, 8))
@@ -10422,7 +10476,7 @@ impl eframe::App for ControlPanelApp {
                                     let restart_btn = egui::Button::new(
                                         RichText::new("Restart Now")
                                             .font(font_semibold(11.3))
-                                            .color(Color32::from_rgb(8, 12, 20)),
+                                            .color(Color32::from_rgb(9, 9, 11)),
                                     )
                                     .fill(ACCENT_EMERALD)
                                     .corner_radius(CornerRadius::same(6))
@@ -10549,7 +10603,7 @@ impl eframe::App for ControlPanelApp {
                     ui.painter().rect_filled(
                         r,
                         CornerRadius::ZERO,
-                        Color32::from_rgba_unmultiplied(5, 8, 15, 165),
+                        Color32::from_rgba_unmultiplied(9, 9, 11, 165),
                     );
                     if resp.clicked() {
                         keep_open = false;
@@ -10562,7 +10616,7 @@ impl eframe::App for ControlPanelApp {
                 .interactable(true)
                 .show(ui.ctx(), |ui| {
                     Frame::new()
-                        .fill(Color32::from_rgb(15, 21, 35))
+                        .fill(Color32::from_rgb(16, 16, 18))
                         .corner_radius(CornerRadius::same(12))
                         .stroke(Stroke::new(1.2, ACCENT_CYAN.linear_multiply(0.85)))
                         .inner_margin(Margin::same(18))
@@ -10604,7 +10658,7 @@ impl eframe::App for ControlPanelApp {
                                 let save_btn = egui::Button::new(
                                     RichText::new("Save Name")
                                         .font(font_semibold(12.0))
-                                        .color(Color32::from_rgb(8, 12, 20)),
+                                        .color(Color32::from_rgb(9, 9, 11)),
                                 )
                                 .fill(ACCENT_CYAN)
                                 .corner_radius(CornerRadius::same(8))
@@ -10615,7 +10669,7 @@ impl eframe::App for ControlPanelApp {
                                 let cancel_btn = egui::Button::new(
                                     RichText::new("Cancel").size(12.0).color(TEXT_PRIMARY),
                                 )
-                                .fill(Color32::from_rgb(28, 36, 54))
+                                .fill(Color32::from_rgb(30, 30, 35))
                                 .corner_radius(CornerRadius::same(8))
                                 .min_size(Vec2::new(76.0, 30.0));
                                 if ui.add(cancel_btn).clicked() {
@@ -10876,14 +10930,14 @@ fn sidebar_nav_item(
 
     let base_fill = lerp_color(
         Color32::TRANSPARENT,
-        Color32::from_rgb(18, 24, 38),
+        BG_CARD,
         hov_t,
     );
-    let active_fill = Color32::from_rgba_unmultiplied(56, 189, 248, 24);
+    let active_fill = Color32::from_rgb(39, 39, 45);
     let fill = lerp_color(base_fill, active_fill, sel_t);
     let border = lerp_color(
         Color32::TRANSPARENT,
-        Color32::from_rgba_unmultiplied(56, 189, 248, 110),
+        Color32::from_white_alpha(12),
         sel_t,
     );
     let fg = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), ACCENT_CYAN, sel_t);
@@ -10948,7 +11002,7 @@ fn sidebar_filter_row(
     }
 
     let fill = lerp_color(
-        lerp_color(Color32::TRANSPARENT, Color32::from_rgb(17, 23, 36), hov_t),
+        lerp_color(Color32::TRANSPARENT, BG_INPUT, hov_t),
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 20),
         sel_t,
     );
@@ -10972,7 +11026,7 @@ fn sidebar_filter_row(
         Vec2::new(26.0, 18.0),
     );
     let badge_fill = lerp_color(
-        Color32::from_rgb(16, 22, 34),
+        Color32::from_rgb(17, 17, 19),
         Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 36),
         sel_t,
     );
@@ -11009,12 +11063,12 @@ fn sidebar_mode_segment(
     }
 
     let fill = lerp_color(
-        lerp_color(Color32::TRANSPARENT, Color32::from_rgb(22, 30, 46), hov_t),
-        Color32::from_rgba_unmultiplied(56, 189, 248, 36),
+        lerp_color(Color32::TRANSPARENT, Color32::from_rgb(24, 24, 28), hov_t),
+        Color32::from_rgb(47, 47, 55),
         sel_t,
     );
-    let border = lerp_color(Color32::TRANSPARENT, ACCENT_CYAN, sel_t);
-    let text_col = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), ACCENT_CYAN, sel_t);
+    let border = lerp_color(Color32::TRANSPARENT, BORDER_HOVER, sel_t);
+    let text_col = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), TEXT_PRIMARY, sel_t);
 
     ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
     if border.a() > 2 {
@@ -11029,7 +11083,7 @@ fn sidebar_mode_segment(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(11.0),
+        font_semibold(11.0),
         text_col,
     );
     resp.clicked()
@@ -11105,7 +11159,7 @@ fn discover_quality_bar(
     // 1. Segmented `[ 4K ] [ 1080p ]` capsule
     let seg_rect = Rect::from_min_size(bar_rect.min, Vec2::new(m.seg_w, 28.0));
     ui.painter()
-        .rect_filled(seg_rect, CornerRadius::same(14), Color32::from_rgb(13, 18, 29));
+        .rect_filled(seg_rect, CornerRadius::same(14), Color32::from_rgb(14, 14, 16));
     ui.painter().rect_stroke(
         seg_rect,
         CornerRadius::same(14),
@@ -11142,10 +11196,10 @@ fn discover_quality_bar(
 
         let fill = lerp_color(
             lerp_color(Color32::TRANSPARENT, BG_CARD_HOVER, hov_t),
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 38),
+            selected_surface(accent),
             sel_t,
         );
-        let stroke = lerp_color(Color32::TRANSPARENT, accent, sel_t);
+        let stroke = lerp_color(Color32::TRANSPARENT, control_edge(accent), sel_t);
         let text = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), accent, sel_t);
 
         ui.painter().rect_filled(rect, CornerRadius::same(11), fill);
@@ -11197,13 +11251,13 @@ fn discover_quality_bar(
 
     let accent = ACCENT_INDIGO;
     let fill = lerp_color(
-        lerp_color(Color32::from_rgb(21, 27, 42), BG_CARD_HOVER, hov_t),
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+        lerp_color(BG_INPUT, BG_CARD_HOVER, hov_t),
+        selected_surface(accent),
         sel_t,
     );
     let stroke = lerp_color(
-        lerp_color(BORDER_SUBTLE, Color32::from_rgb(60, 74, 102), hov_t),
-        accent,
+        lerp_color(BORDER_SUBTLE, BORDER_HOVER, hov_t),
+        control_edge(accent),
         sel_t,
     );
     let text = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), accent, sel_t);
@@ -11213,7 +11267,7 @@ fn discover_quality_bar(
     ui.painter().rect_stroke(
         best_rect,
         CornerRadius::same(14),
-        Stroke::new(if quality.best_quality { 1.3 } else { 1.0 }, stroke),
+        Stroke::new(1.0, stroke),
         StrokeKind::Inside,
     );
     if sel_t > 0.1 {
@@ -11270,25 +11324,25 @@ fn fixed_width_pill(
     }
 
     let fill = lerp_color(
-        lerp_color(Color32::from_rgb(17, 23, 36), BG_CARD_HOVER, hov_t),
-        Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34),
+        lerp_color(BG_INPUT, BG_CARD_HOVER, hov_t),
+        Color32::from_rgb(47, 47, 55),
         sel_t,
     );
-    let border = lerp_color(BORDER_SUBTLE, accent, sel_t);
-    let text_col = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), accent, sel_t);
+    let border = lerp_color(Color32::TRANSPARENT, BORDER_HOVER, sel_t.max(hov_t));
+    let text_col = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), TEXT_PRIMARY, sel_t);
 
     ui.painter().rect_filled(rect, CornerRadius::same(7), fill);
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(7),
-        Stroke::new(if selected { 1.2 } else { 1.0 }, border),
+        Stroke::new(1.0, if resp.has_focus() { accent } else { border }),
         StrokeKind::Inside,
     );
     ui.painter().text(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(11.0),
+        font_semibold(11.0),
         text_col,
     );
     resp.clicked()
@@ -11329,17 +11383,17 @@ fn animated_pill(
 
     let (fill, stroke_col, text_col) = if !enabled {
         (
-            Color32::from_rgb(13, 16, 25),
-            Color32::from_rgb(26, 32, 46),
-            Color32::from_rgb(72, 82, 104),
+            Color32::from_rgb(14, 14, 16),
+            Color32::from_rgb(27, 27, 31),
+            Color32::from_rgb(74, 74, 81),
         )
     } else {
-        let idle_fill = lerp_color(Color32::from_rgb(21, 27, 42), BG_CARD_HOVER, hov_t);
-        let sel_fill = Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 34);
+        let idle_fill = lerp_color(BG_INPUT, BG_CARD_HOVER, hov_t);
+        let sel_fill = selected_surface(accent);
         let fill = lerp_color(idle_fill, sel_fill, sel_t);
 
-        let idle_stroke = lerp_color(BORDER_SUBTLE, Color32::from_rgb(60, 74, 102), hov_t);
-        let stroke = lerp_color(idle_stroke, accent, sel_t);
+        let idle_stroke = lerp_color(BORDER_SUBTLE, BORDER_HOVER, hov_t);
+        let stroke = lerp_color(idle_stroke, control_edge(accent), sel_t);
 
         let text = lerp_color(lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t), accent, sel_t);
         (fill, stroke, text)
@@ -11349,7 +11403,7 @@ fn animated_pill(
     ui.painter().rect_stroke(
         rect,
         CornerRadius::same(14),
-        Stroke::new(if selected && enabled { 1.3 } else { 1.0 }, stroke_col),
+        Stroke::new(1.0, if resp.has_focus() { accent } else { stroke_col }),
         StrokeKind::Inside,
     );
     ui.painter().text(
@@ -11389,10 +11443,10 @@ fn compact_segment_pill(
 
     let fill = lerp_color(
         lerp_color(BG_INPUT, BG_CARD_HOVER, hov_t),
-        Color32::from_rgba_unmultiplied(56, 189, 248, 34),
+        selected_surface(ACCENT_CYAN),
         sel_t,
     );
-    let border = lerp_color(BORDER_SUBTLE, ACCENT_CYAN, sel_t);
+    let border = lerp_color(BORDER_SUBTLE, control_edge(ACCENT_CYAN), sel_t);
     let text = lerp_color(
         lerp_color(TEXT_MUTED, TEXT_PRIMARY, hov_t),
         ACCENT_CYAN,
@@ -11410,7 +11464,7 @@ fn compact_segment_pill(
         rect.center(),
         Align2::CENTER_CENTER,
         label,
-        FontId::proportional(10.8),
+        font_semibold(10.8),
         text,
     );
     resp
@@ -11433,10 +11487,10 @@ fn animated_switch(
         resp.mark_changed();
     }
 
-    let track_off = Color32::from_rgb(30, 38, 56);
-    let track_on = lerp_color(ACCENT_INDIGO, ACCENT_CYAN, 0.65);
+    let track_off = Color32::from_rgb(61, 61, 70);
+    let track_on = Color32::from_rgb(100, 112, 232);
     let track_col = lerp_color(track_off, track_on, anim);
-    let border_col = lerp_color(BORDER_SUBTLE, ACCENT_CYAN, anim);
+    let border_col = if resp.has_focus() || resp.hovered() { ACCENT_CYAN } else { track_col };
 
     ui.painter()
         .rect_filled(rect, CornerRadius::same(9), track_col);
@@ -11451,7 +11505,7 @@ fn animated_switch(
     let x_off = rect.left() + radius + 2.5;
     let x_on = rect.right() - radius - 2.5;
     let knob_x = x_off + (x_on - x_off) * anim;
-    let knob_col = lerp_color(Color32::from_rgb(180, 192, 215), Color32::WHITE, anim);
+    let knob_col = lerp_color(Color32::from_rgb(194, 194, 203), Color32::WHITE, anim);
     ui.painter()
         .circle_filled(pos2(knob_x, rect.center().y), radius, knob_col);
     resp
@@ -11471,15 +11525,15 @@ fn inspector_collapsible_card(
         .data_mut(|d| d.get_temp::<bool>(mem_id).unwrap_or(false));
 
     let border_col = if active {
-        ACCENT_CYAN.linear_multiply(0.60)
+        control_edge(ACCENT_CYAN)
     } else if is_open {
-        Color32::from_rgb(56, 72, 102)
+        Color32::from_rgb(59, 59, 66)
     } else {
         BORDER_SUBTLE
     };
 
     Frame::new()
-        .fill(Color32::from_rgb(14, 19, 31))
+        .fill(BG_CARD)
         .corner_radius(CornerRadius::same(9))
         .stroke(Stroke::new(1.0, border_col))
         .inner_margin(Margin::symmetric(10, 5))
@@ -11607,10 +11661,10 @@ fn animated_toggle_row(
             changed = true;
         }
 
-        let track_off = Color32::from_rgb(30, 38, 56);
-        let track_on = lerp_color(ACCENT_INDIGO, ACCENT_CYAN, 0.65);
+        let track_off = Color32::from_rgb(61, 61, 70);
+        let track_on = Color32::from_rgb(100, 112, 232);
         let track_col = lerp_color(track_off, track_on, anim);
-        let border_col = lerp_color(BORDER_SUBTLE, ACCENT_CYAN, anim);
+        let border_col = if resp.has_focus() || resp.hovered() { ACCENT_CYAN } else { track_col };
 
         ui.painter()
             .rect_filled(rect, CornerRadius::same(11), track_col);
@@ -11625,7 +11679,7 @@ fn animated_toggle_row(
         let x_off = rect.left() + radius + 3.0;
         let x_on = rect.right() - radius - 3.0;
         let knob_x = x_off + (x_on - x_off) * anim;
-        let knob_col = lerp_color(Color32::from_rgb(180, 192, 215), Color32::WHITE, anim);
+        let knob_col = lerp_color(Color32::from_rgb(194, 194, 203), Color32::WHITE, anim);
         ui.painter()
             .circle_filled(pos2(knob_x, rect.center().y), radius, knob_col);
 
@@ -11774,8 +11828,8 @@ fn responsive_grid_columns(avail_width: f32) -> usize {
 
 fn placeholder_gradient_colors(id: &str) -> (Color32, Color32) {
     match id {
-        "starfield_nebula" => (Color32::from_rgb(14, 24, 52), Color32::from_rgb(56, 20, 48)),
-        _ => (Color32::from_rgb(16, 22, 36), Color32::from_rgb(24, 34, 54)),
+        "starfield_nebula" => (Color32::from_rgb(16, 16, 18), Color32::from_rgb(56, 20, 48)),
+        _ => (Color32::from_rgb(17, 17, 19), Color32::from_rgb(26, 26, 30)),
     }
 }
 
@@ -11812,71 +11866,41 @@ fn paint_fullbleed_thumbnail(
 
 /// Smooth vertex-colored GPU gradient scrim clipped to card's bottom corners (zero banding).
 fn paint_bottom_scrim(painter: &egui::Painter, rect: Rect) {
-    paint_smooth_bottom_scrim(painter, rect, CornerRadius::same(10));
+    paint_smooth_bottom_scrim(painter, rect, CornerRadius::same(12));
+}
+
+fn status_chip(painter: &egui::Painter, rect: Rect, label: &str, dot: Color32) {
+    let text = painter.layout_no_wrap(label.to_owned(), font_semibold(9.5), Color32::WHITE);
+    let chip = Rect::from_min_size(rect.min + Vec2::splat(9.), Vec2::new(text.size().x + 26., 20.));
+    painter.rect_filled(chip, 10., Color32::from_black_alpha(180));
+    painter.rect_stroke(chip, 10., Stroke::new(1., Color32::from_white_alpha(53)), StrokeKind::Inside);
+    painter.circle_filled(pos2(chip.left() + 9., chip.center().y), 2.6, dot);
+    painter.galley(pos2(chip.left() + 16., chip.center().y - text.size().y / 2.), text, Color32::WHITE);
 }
 
 fn paint_active_badge(painter: &egui::Painter, rect: Rect) {
-    let badge_rect = Rect::from_min_size(
-        pos2(rect.left() + 8.0, rect.top() + 8.0),
-        Vec2::new(56.0, 19.0),
-    );
-    painter.rect_filled(
-        badge_rect.expand(1.0),
-        CornerRadius::same(6),
-        Color32::from_rgba_unmultiplied(56, 189, 248, 48),
-    );
-    painter.rect_filled(
-        badge_rect,
-        CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(8, 16, 30, 232),
-    );
-    painter.rect_stroke(
-        badge_rect,
-        CornerRadius::same(5),
-        Stroke::new(1.1, ACCENT_CYAN),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        "ACTIVE",
-        FontId::proportional(9.5),
-        ACCENT_CYAN,
-    );
+    status_chip(painter, rect, "ACTIVE", ACCENT_EMERALD);
 }
 
-fn paint_kind_pill_bottom_right(
-    painter: &egui::Painter,
-    rect: Rect,
-    label: &str,
-    accent: Color32,
-) {
-    let tag_w = (label.chars().count() as f32 * 6.4 + 12.0).max(44.0);
-    let tag_rect = Rect::from_min_size(
-        pos2(rect.right() - tag_w - 8.0, rect.bottom() - 25.0),
-        Vec2::new(tag_w, 17.0),
-    );
-    painter.rect_filled(
-        tag_rect,
-        CornerRadius::same(4),
-        Color32::from_rgba_unmultiplied(8, 11, 19, 215),
-    );
-    painter.rect_stroke(
-        tag_rect,
-        CornerRadius::same(4),
-        Stroke::new(
-            0.8,
-            Color32::from_rgba_unmultiplied(accent.r(), accent.g(), accent.b(), 125),
-        ),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        tag_rect.center(),
-        Align2::CENTER_CENTER,
-        label,
-        FontId::proportional(9.0),
-        accent,
-    );
+fn poster_edge(painter: &egui::Painter, rect: Rect, hover: f32, active: f32, accent: Color32) {
+    let edge = lerp_color(BORDER_SUBTLE, Color32::from_white_alpha(108), hover);
+    painter.rect_stroke(rect, 12., Stroke::new(1., lerp_color(edge, accent, active * 0.72)), StrokeKind::Inside);
+    if hover > 0.01 {
+        painter.rect_stroke(rect.shrink(1.), 11., Stroke::new(1., Color32::from_white_alpha((hover * 34.) as u8)), StrokeKind::Inside);
+    }
+}
+
+fn poster_meta(ui: &mut egui::Ui, tier: &str, detail: &str, accent: Color32) {
+    ui.horizontal(|ui| {
+        ui.spacing_mut().item_spacing.x = 6.;
+        ui.label(RichText::new(tier).font(font_semibold(10.)).color(lerp_color(accent, Color32::WHITE, 0.6)));
+        if !detail.is_empty() {
+            ui.add(egui::Label::new(
+                RichText::new(format!("·  {detail}")).font(FontId::proportional(10.8))
+                    .color(Color32::from_gray(224))
+            ).truncate().selectable(false)).on_hover_text(detail);
+        }
+    });
 }
 
 enum ShaderCardAction {
@@ -11900,7 +11924,7 @@ fn draw_studio_shader_card(
 ) -> ShaderCardAction {
     let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
     let (g1, g2) = placeholder_gradient_colors(shader.id);
-    let rounding = CornerRadius::same(10);
+    let rounding = CornerRadius::same(12);
 
     let mut action = ShaderCardAction::None;
 
@@ -11979,18 +12003,19 @@ fn draw_studio_shader_card(
                 .ctx()
                 .animate_bool_with_time(anim_id.with("fav"), fav_hovered, 0.12);
 
-            let glow = (hov_t * 0.72).max(act_t);
+            let card_rect = card_rect.translate(Vec2::new(0., -1.5 * hov_t));
+            let glow = (hov_t * 0.60).max(act_t);
             if glow > 0.02 {
                 let glow_col = Color32::from_rgba_unmultiplied(
                     ACCENT_CYAN.r(),
                     ACCENT_CYAN.g(),
                     ACCENT_CYAN.b(),
-                    (glow * 52.0) as u8,
+                    (glow * 32.0) as u8,
                 );
                 ui.painter().rect_stroke(
                     card_rect.expand(1.5),
-                    CornerRadius::same(11),
-                    Stroke::new(2.2, glow_col),
+                    CornerRadius::same(13),
+                    Stroke::new(1.4, glow_col),
                     StrokeKind::Outside,
                 );
             }
@@ -12006,22 +12031,11 @@ fn draw_studio_shader_card(
             );
             paint_bottom_scrim(ui.painter(), card_rect);
 
-            let border = lerp_color(
-                lerp_color(BORDER_SUBTLE, ACCENT_INDIGO, hov_t),
-                ACCENT_CYAN,
-                act_t.max(hov_t * 0.65),
-            );
-            ui.painter().rect_stroke(
-                card_rect,
-                rounding,
-                Stroke::new(1.0 + act_t * 0.9 + hov_t * 0.35, border),
-                StrokeKind::Inside,
-            );
+            poster_edge(ui.painter(), card_rect, hov_t, act_t, ACCENT_CYAN);
 
             if is_active {
                 paint_active_badge(ui.painter(), card_rect);
             }
-            paint_kind_pill_bottom_right(ui.painter(), card_rect, "SHADER", ACCENT_INDIGO);
 
             // Top-right Favorite Star button (always visible if favorited, smooth fade on hover)
             let fav_vis = if is_favorite {
@@ -12034,7 +12048,7 @@ fn draw_studio_shader_card(
                 let fav_bg = if is_favorite {
                     Color32::from_rgba_unmultiplied(36, 26, 10, bg_alpha)
                 } else {
-                    Color32::from_rgba_unmultiplied(8, 11, 18, bg_alpha)
+                    Color32::from_rgba_unmultiplied(9, 9, 11, bg_alpha)
                 };
                 let fav_stroke = if is_favorite || fav_hovered {
                     Color32::from_rgba_unmultiplied(
@@ -12083,8 +12097,8 @@ fn draw_studio_shader_card(
 
             // Overlay title + concise subtitle cleanly over bottom-left scrim
             let text_rect = Rect::from_min_max(
-                pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
-                pos2(card_rect.right() - 62.0, card_rect.bottom() - 6.0),
+                pos2(card_rect.left() + 12.0, card_rect.bottom() - 44.0),
+                pos2(card_rect.right() - 12., card_rect.bottom() - 5.),
             );
             let mut text_ui = ui.new_child(
                 egui::UiBuilder::new()
@@ -12095,21 +12109,13 @@ fn draw_studio_shader_card(
             text_ui.add(
                 egui::Label::new(
                     RichText::new(shader.name)
-                        .font(font_semibold(13.5))
+                        .font(font_semibold(14.0))
                         .color(Color32::WHITE),
                 )
                 .truncate()
                 .selectable(false),
             );
-            text_ui.add(
-                egui::Label::new(
-                    RichText::new(shader.subtitle)
-                        .font(FontId::proportional(10.5))
-                        .color(TEXT_SECONDARY),
-                )
-                .truncate()
-                .selectable(false),
-            );
+            poster_meta(&mut text_ui, "SHADER", shader.subtitle, ACCENT_INDIGO);
         },
     );
 
@@ -12141,6 +12147,7 @@ fn draw_studio_video_card(
     is_active: bool,
     is_favorite: bool,
     is_confirming_delete: bool,
+    managed: bool,
     is_deleting: bool,
     hover_preview_active: bool,
     hover_preview_playing: bool,
@@ -12149,7 +12156,7 @@ fn draw_studio_video_card(
 ) -> (VideoCardAction, bool) {
     let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
     let (g1, g2) = placeholder_gradient_colors(&cw.id);
-    let rounding = CornerRadius::same(10);
+    let rounding = CornerRadius::same(12);
 
     let mut action = VideoCardAction::None;
     let mut wants_preview = false;
@@ -12265,7 +12272,7 @@ fn draw_studio_video_card(
                     if context_menu_item(
                         ui,
                         StudioIcon::Trash,
-                        "Move to Recycle Bin",
+                        "Remove from library…",
                         ACCENT_ROSE,
                     ) {
                         action = VideoCardAction::RequestDelete;
@@ -12289,18 +12296,19 @@ fn draw_studio_video_card(
                 .ctx()
                 .animate_bool_with_time(anim_id.with("fav"), fav_hovered, 0.12);
 
-            let glow = (hov_t * 0.72).max(act_t);
+            let card_rect = card_rect.translate(Vec2::new(0., -1.5 * hov_t));
+            let glow = (hov_t * 0.60).max(act_t);
             if glow > 0.02 && !blocked {
                 let glow_col = Color32::from_rgba_unmultiplied(
                     ACCENT_CYAN.r(),
                     ACCENT_CYAN.g(),
                     ACCENT_CYAN.b(),
-                    (glow * 52.0) as u8,
+                    (glow * 32.0) as u8,
                 );
                 ui.painter().rect_stroke(
                     card_rect.expand(1.5),
-                    CornerRadius::same(11),
-                    Stroke::new(2.2, glow_col),
+                    CornerRadius::same(13),
+                    Stroke::new(1.4, glow_col),
                     StrokeKind::Outside,
                 );
             }
@@ -12327,7 +12335,7 @@ fn draw_studio_video_card(
                 ui.painter().rect_filled(
                     card_rect,
                     rounding,
-                    Color32::from_rgba_unmultiplied(8, 11, 18, 228),
+                    Color32::from_rgba_unmultiplied(9, 9, 11, 228),
                 );
                 ui.painter().rect_stroke(
                     card_rect,
@@ -12346,7 +12354,7 @@ fn draw_studio_video_card(
                 ov.spinner();
                 ov.add_space(6.0);
                 ov.label(
-                    RichText::new("Moving to Recycle Bin...")
+                    RichText::new("Removing wallpaper...")
                         .font(font_semibold(11.8))
                         .color(TEXT_SECONDARY),
                 );
@@ -12354,7 +12362,7 @@ fn draw_studio_video_card(
                 ui.painter().rect_filled(
                     card_rect,
                     rounding,
-                    Color32::from_rgba_unmultiplied(8, 11, 18, 238),
+                    Color32::from_rgba_unmultiplied(9, 9, 11, 238),
                 );
                 ui.painter().rect_stroke(
                     card_rect,
@@ -12374,11 +12382,7 @@ fn draw_studio_video_card(
                     .max(4.0);
                 overlay_ui.add_space(top_pad);
                 overlay_ui.label(
-                    RichText::new(if cw.kind.is_3d() {
-                        "Move 3D scene to Recycle Bin?"
-                    } else {
-                        "Move wallpaper to Recycle Bin?"
-                    })
+                    RichText::new(removal_prompt(managed).0)
                     .font(font_semibold(if compact_ov { 11.2 } else { 12.2 }))
                     .color(TEXT_PRIMARY),
                 );
@@ -12403,11 +12407,7 @@ fn draw_studio_video_card(
                     ui.add_space(left_pad);
                     ui.spacing_mut().item_spacing.x = spacing;
 
-                    let confirm_lbl = if confirm_w < 96.0 {
-                        "Delete"
-                    } else {
-                        "Confirm Delete"
-                    };
+                    let confirm_lbl = removal_prompt(managed).1;
                     let confirm_btn = egui::Button::new(
                         RichText::new(confirm_lbl)
                             .font(font_semibold(11.0))
@@ -12425,7 +12425,7 @@ fn draw_studio_video_card(
                     let cancel_btn = egui::Button::new(
                         RichText::new("Cancel").size(11.0).color(TEXT_PRIMARY),
                     )
-                    .fill(Color32::from_rgb(30, 38, 56))
+                    .fill(Color32::from_rgb(32, 32, 37))
                     .corner_radius(CornerRadius::same(7))
                     .min_size(Vec2::new(cancel_w, 26.0));
 
@@ -12436,13 +12436,7 @@ fn draw_studio_video_card(
             } else {
                 paint_bottom_scrim(ui.painter(), card_rect);
 
-                let border = lerp_color(BORDER_SUBTLE, ACCENT_CYAN, act_t.max(hov_t * 0.85));
-                ui.painter().rect_stroke(
-                    card_rect,
-                    rounding,
-                    Stroke::new(1.0 + act_t * 0.9 + hov_t * 0.35, border),
-                    StrokeKind::Inside,
-                );
+                poster_edge(ui.painter(), card_rect, hov_t, act_t, ACCENT_CYAN);
 
                 if is_active {
                     paint_active_badge(ui.painter(), card_rect);
@@ -12464,7 +12458,6 @@ fn draw_studio_video_card(
                         CustomWallpaperKind::Web3D => ACCENT_CYAN,
                     },
                 };
-                paint_kind_pill_bottom_right(ui.painter(), card_rect, &badge_lbl, kind_col);
 
                 // Crisp top-right Favorite Star button (just left of the Close/Delete button)
                 let fav_vis = if is_favorite {
@@ -12478,7 +12471,7 @@ fn draw_studio_video_card(
                         let fav_bg = if is_favorite {
                             Color32::from_rgba_unmultiplied(36, 26, 10, bg_alpha)
                         } else {
-                            Color32::from_rgba_unmultiplied(8, 11, 18, bg_alpha)
+                            Color32::from_rgba_unmultiplied(9, 9, 11, bg_alpha)
                         };
                         let fav_stroke = if is_favorite || fav_hovered {
                             Color32::from_rgba_unmultiplied(
@@ -12530,7 +12523,7 @@ fn draw_studio_video_card(
                 let del_vis = hov_t.max(del_hov_t).max(fav_hov_t * 0.85);
                 if del_vis > 0.04 {
                     let del_bg = lerp_color(
-                        Color32::from_rgba_unmultiplied(8, 11, 18, (del_vis * 205.0) as u8),
+                        Color32::from_rgba_unmultiplied(9, 9, 11, (del_vis * 205.0) as u8),
                         Color32::from_rgba_unmultiplied(244, 63, 94, (del_vis * 240.0) as u8),
                         del_hov_t,
                     );
@@ -12566,18 +12559,13 @@ fn draw_studio_video_card(
                     );
                 }
                 if let Some(r) = del_resp {
-                    r.on_hover_text(if cw.kind.is_3d() {
-                        "Move 3D wallpaper to Recycle Bin"
-                    } else {
-                        "Move wallpaper to Recycle Bin"
-                    });
+                    r.on_hover_text("Remove from library. Managed files go to the Recycle Bin.");
                 }
 
                 // Overlay title (+ subtle 6px breathing cyan preview dot) + verified specs over bottom-left scrim
-                let right_pad = (badge_lbl.chars().count() as f32 * 6.4 + 26.0).max(58.0);
                 let text_rect = Rect::from_min_max(
-                    pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
-                    pos2(card_rect.right() - right_pad, card_rect.bottom() - 6.0),
+                    pos2(card_rect.left() + 12.0, card_rect.bottom() - 44.0),
+                    pos2(card_rect.right() - 12., card_rect.bottom() - 5.),
                 );
                 let mut text_ui = ui.new_child(
                     egui::UiBuilder::new()
@@ -12600,7 +12588,7 @@ fn draw_studio_video_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(&cw.name)
-                                .font(font_semibold(13.2))
+                                .font(font_semibold(14.0))
                                 .color(Color32::WHITE),
                         )
                         .truncate()
@@ -12608,18 +12596,17 @@ fn draw_studio_video_card(
                     )
                     .on_hover_text(&cw.name);
                 });
-                let verified_sub = cw
-                    .verified_specs_badge()
-                    .unwrap_or_else(|| cw.description.clone());
-                text_ui.add(
-                    egui::Label::new(
-                        RichText::new(&verified_sub)
-                            .font(FontId::proportional(10.5))
-                            .color(TEXT_SECONDARY),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
+                let mut details = Vec::new();
+                if let Some(fps) = cw.video_fps.filter(|&n| n > 0) {
+                    details.push(format!("{fps} FPS"));
+                }
+                if let Some(size) = cw.file_size_bytes.filter(|&n| n > 0) {
+                    details.push(format_storage_bytes(size));
+                }
+                if details.is_empty() {
+                    details.push(cw.description.clone());
+                }
+                poster_meta(&mut text_ui, &badge_lbl, &details.join(" · "), kind_col);
             }
         },
     );
@@ -12628,28 +12615,7 @@ fn draw_studio_video_card(
 }
 
 fn paint_installed_badge(painter: &egui::Painter, rect: Rect) {
-    let badge_rect = Rect::from_min_size(
-        pos2(rect.left() + 8.0, rect.top() + 8.0),
-        Vec2::new(72.0, 19.0),
-    );
-    painter.rect_filled(
-        badge_rect,
-        CornerRadius::same(5),
-        Color32::from_rgba_unmultiplied(8, 22, 18, 230),
-    );
-    painter.rect_stroke(
-        badge_rect,
-        CornerRadius::same(5),
-        Stroke::new(1.0, ACCENT_EMERALD),
-        StrokeKind::Inside,
-    );
-    painter.text(
-        badge_rect.center(),
-        Align2::CENTER_CENTER,
-        "INSTALLED",
-        FontId::proportional(9.2),
-        ACCENT_EMERALD,
-    );
+    status_chip(painter, rect, "SAVED", ACCENT_CYAN);
 }
 
 fn paint_skeleton_placeholder(
@@ -12660,8 +12626,8 @@ fn paint_skeleton_placeholder(
 ) {
     let pulse = ((time_secs * 2.4).sin() as f32 * 0.5 + 0.5).clamp(0.0, 1.0);
     let bg = lerp_color(
-        Color32::from_rgb(16, 21, 34),
-        Color32::from_rgb(24, 32, 50),
+        Color32::from_rgb(17, 17, 19),
+        Color32::from_rgb(26, 26, 30),
         pulse,
     );
     painter.rect_filled(rect, rounding, bg);
@@ -12671,18 +12637,7 @@ fn paint_skeleton_placeholder(
         Stroke::new(1.0, BORDER_PANEL),
         StrokeKind::Inside,
     );
-    // Subtle shimmer bar near bottom-left where the title sits
-    let bar_w = (rect.width() * 0.52).max(60.0);
-    let title_bar = Rect::from_min_size(
-        pos2(rect.left() + 12.0, rect.bottom() - 28.0),
-        Vec2::new(bar_w, 10.0),
-    );
-    let bar_col = lerp_color(
-        Color32::from_rgb(26, 34, 52),
-        Color32::from_rgb(38, 50, 74),
-        pulse,
-    );
-    painter.rect_filled(title_bar, CornerRadius::same(4), bar_col);
+
 }
 
 enum DiscoverCardAction {
@@ -12710,6 +12665,7 @@ fn draw_discover_card(
     is_active: bool,
     is_favorite: bool,
     is_confirming_delete: bool,
+    managed: bool,
     is_deleting: bool,
     hover_preview_active: bool,
     hover_preview_playing: bool,
@@ -12720,7 +12676,7 @@ fn draw_discover_card(
 ) -> (DiscoverCardAction, bool) {
     let is_installed = installed.is_some();
     let card_h = (card_w * (THUMB_HEIGHT as f32 / THUMB_WIDTH as f32)).round();
-    let rounding = CornerRadius::same(10);
+    let rounding = CornerRadius::same(12);
     let mut action = DiscoverCardAction::None;
     let mut wants_preview = false;
 
@@ -12844,7 +12800,7 @@ fn draw_discover_card(
                     if context_menu_item(
                         ui,
                         StudioIcon::Trash,
-                        "Move to Recycle Bin",
+                        "Remove from library…",
                         ACCENT_ROSE,
                     ) {
                         action = DiscoverCardAction::RequestDelete;
@@ -12864,7 +12820,8 @@ fn draw_discover_card(
                 .ctx()
                 .animate_bool_with_time(anim_id.with("fav"), fav_hovered, 0.12);
 
-            let glow = (hov_t * 0.72).max(act_t);
+            let card_rect = card_rect.translate(Vec2::new(0., -1.5 * hov_t));
+            let glow = (hov_t * 0.60).max(act_t);
             if glow > 0.02 && !blocked {
                 let glow_base = if is_installed && !is_active {
                     ACCENT_EMERALD
@@ -12879,8 +12836,8 @@ fn draw_discover_card(
                 );
                 ui.painter().rect_stroke(
                     card_rect.expand(1.5),
-                    CornerRadius::same(11),
-                    Stroke::new(2.2, glow_col),
+                    CornerRadius::same(13),
+                    Stroke::new(1.4, glow_col),
                     StrokeKind::Outside,
                 );
             }
@@ -12897,7 +12854,7 @@ fn draw_discover_card(
                 ui.painter().rect_filled(
                     card_rect,
                     rounding,
-                    Color32::from_rgba_unmultiplied(8, 11, 18, 228),
+                    Color32::from_rgba_unmultiplied(9, 9, 11, 228),
                 );
                 ui.painter().rect_stroke(
                     card_rect,
@@ -12916,7 +12873,7 @@ fn draw_discover_card(
                 ov.spinner();
                 ov.add_space(6.0);
                 ov.label(
-                    RichText::new("Moving to Recycle Bin...")
+                    RichText::new("Removing wallpaper...")
                         .font(font_semibold(11.8))
                         .color(TEXT_SECONDARY),
                 );
@@ -12924,7 +12881,7 @@ fn draw_discover_card(
                 ui.painter().rect_filled(
                     card_rect,
                     rounding,
-                    Color32::from_rgba_unmultiplied(8, 11, 18, 238),
+                    Color32::from_rgba_unmultiplied(9, 9, 11, 238),
                 );
                 ui.painter().rect_stroke(
                     card_rect,
@@ -12944,7 +12901,7 @@ fn draw_discover_card(
                     .max(4.0);
                 overlay_ui.add_space(top_pad);
                 overlay_ui.label(
-                    RichText::new("Move wallpaper to Recycle Bin?")
+                    RichText::new(removal_prompt(managed).0)
                         .font(font_semibold(if compact_ov { 11.2 } else { 12.2 }))
                         .color(TEXT_PRIMARY),
                 );
@@ -12971,11 +12928,7 @@ fn draw_discover_card(
                     ui.add_space(left_pad);
                     ui.spacing_mut().item_spacing.x = spacing;
 
-                    let confirm_lbl = if confirm_w < 96.0 {
-                        "Delete"
-                    } else {
-                        "Confirm Delete"
-                    };
+                    let confirm_lbl = removal_prompt(managed).1;
                     let confirm_btn = egui::Button::new(
                         RichText::new(confirm_lbl)
                             .font(font_semibold(11.0))
@@ -12993,7 +12946,7 @@ fn draw_discover_card(
                     let cancel_btn = egui::Button::new(
                         RichText::new("Cancel").size(11.0).color(TEXT_PRIMARY),
                     )
-                    .fill(Color32::from_rgb(30, 38, 56))
+                    .fill(Color32::from_rgb(32, 32, 37))
                     .corner_radius(CornerRadius::same(7))
                     .min_size(Vec2::new(cancel_w, 26.0));
 
@@ -13072,13 +13025,7 @@ fn draw_discover_card(
                 } else {
                     ACCENT_CYAN
                 };
-                let border = lerp_color(BORDER_SUBTLE, border_target, act_t.max(hov_t * 0.9));
-                ui.painter().rect_stroke(
-                    card_rect,
-                    rounding,
-                    Stroke::new(1.0 + act_t * 0.9 + hov_t * 0.35, border),
-                    StrokeKind::Inside,
-                );
+                poster_edge(ui.painter(), card_rect, hov_t, act_t, border_target);
 
                 // Single top-left status pill only (`ACTIVE` or `INSTALLED`) — zero stacked pills!
                 if is_active {
@@ -13099,7 +13046,7 @@ fn draw_discover_card(
                         let fav_bg = if is_favorite {
                             Color32::from_rgba_unmultiplied(36, 26, 10, bg_alpha)
                         } else {
-                            Color32::from_rgba_unmultiplied(8, 11, 18, bg_alpha)
+                            Color32::from_rgba_unmultiplied(9, 9, 11, bg_alpha)
                         };
                         let fav_stroke = if is_favorite || fav_hovered {
                             Color32::from_rgba_unmultiplied(
@@ -13152,7 +13099,7 @@ fn draw_discover_card(
                     let del_vis = hov_t.max(del_hov_t).max(fav_hov_t * 0.85);
                     if del_vis > 0.04 {
                         let del_bg = lerp_color(
-                            Color32::from_rgba_unmultiplied(8, 11, 18, (del_vis * 205.0) as u8),
+                            Color32::from_rgba_unmultiplied(9, 9, 11, (del_vis * 205.0) as u8),
                             Color32::from_rgba_unmultiplied(244, 63, 94, (del_vis * 240.0) as u8),
                             del_hov_t,
                         );
@@ -13187,7 +13134,7 @@ fn draw_discover_card(
                             ),
                         );
                     }
-                    r.on_hover_text("Move wallpaper to Recycle Bin");
+                    r.on_hover_text("Remove from library. Managed files go to the Recycle Bin.");
                 }
 
                 // Installed cards display real verified ground-truth specs (`TRUE 4K` / `2K` / `{h}p`);
@@ -13211,7 +13158,6 @@ fn draw_discover_card(
                 } else {
                     ("1080p".to_string(), ACCENT_EMERALD)
                 };
-                paint_kind_pill_bottom_right(ui.painter(), card_rect, &card_badge, card_badge_col);
 
                 // Smooth hover pill (`Download & Apply` with vector icon, or `Apply Now`).
                 // When a live motion preview is actively playing, soften opacity slightly so
@@ -13231,8 +13177,10 @@ fn draw_discover_card(
                     } else {
                         150.0
                     };
-                    let pill_y = if hover_preview_playing {
-                        card_rect.bottom() - 56.0
+                    let pill_y = if card_rect.height() < 128. {
+                        card_rect.center().y - 7.
+                    } else if hover_preview_playing {
+                        card_rect.bottom() - 63.0
                     } else {
                         card_rect.center().y - 8.0
                     };
@@ -13285,7 +13233,7 @@ fn draw_discover_card(
                                 a,
                             ),
                         );
-                        let dark_fg = Color32::from_rgba_unmultiplied(8, 12, 20, a);
+                        let dark_fg = Color32::from_rgba_unmultiplied(9, 9, 11, a);
                         let cta_galley = ui.painter().layout_no_wrap(
                             pill_label.to_string(),
                             font_semibold(11.4),
@@ -13312,10 +13260,9 @@ fn draw_discover_card(
                 }
 
                 // Bottom-left title (+ subtle 6px breathing cyan preview dot) + honest specs over scrim
-                let right_pad = (card_badge.chars().count() as f32 * 6.4 + 26.0).max(58.0);
                 let text_rect = Rect::from_min_max(
-                    pos2(card_rect.left() + 10.0, card_rect.bottom() - 40.0),
-                    pos2(card_rect.right() - right_pad, card_rect.bottom() - 6.0),
+                    pos2(card_rect.left() + 12.0, card_rect.bottom() - 44.0),
+                    pos2(card_rect.right() - 12., card_rect.bottom() - 5.),
                 );
                 let mut text_ui = ui.new_child(
                     egui::UiBuilder::new()
@@ -13338,7 +13285,7 @@ fn draw_discover_card(
                     ui.add(
                         egui::Label::new(
                             RichText::new(&item.title)
-                                .font(font_semibold(13.2))
+                                .font(font_semibold(14.0))
                                 .color(Color32::WHITE),
                         )
                         .truncate()
@@ -13370,15 +13317,10 @@ fn draw_discover_card(
                 } else {
                     format!("1080p · {} FPS · {}", item.fps, item.category)
                 };
-                text_ui.add(
-                    egui::Label::new(
-                        RichText::new(&sub)
-                            .font(FontId::proportional(10.5))
-                            .color(TEXT_SECONDARY),
-                    )
-                    .truncate()
-                    .selectable(false),
-                );
+                let specs = sub.split_once(" · ").map_or(sub.as_str(), |(_, tail)| tail);
+                let compact = discover_specs(&sub, text_rect.width());
+                let visible = if installed.is_none() && compact != sub { compact } else { specs };
+                poster_meta(&mut text_ui, &card_badge, visible, card_badge_col);
             }
         },
     );
@@ -13826,6 +13768,20 @@ mod tests {
     }
 
     #[test]
+    fn narrow_discover_cards_keep_size_and_fps() {
+        let specs = "4K UHD · 60 FPS · 68.4 MB · Landscape";
+        assert_eq!(discover_specs(specs, 126.0), "60 FPS · 68.4 MB");
+        assert_eq!(discover_specs(specs, 240.0), specs);
+        assert_eq!(discover_specs("1080p · Nature", 130.0), "1080p · Nature");
+    }
+
+    #[test]
+    fn removal_wording_distinguishes_external_files() {
+        assert_eq!(removal_prompt(false), ("Remove and keep file?", "Remove"));
+        assert_eq!(removal_prompt(true), ("Move to Recycle Bin?", "Recycle"));
+    }
+
+    #[test]
     fn pause_badge_and_delete_context_helpers_format_cleanly() {
         assert_eq!(
             compact_pause_badge_line("Exclusive D3D fullscreen (VALORANT)"),
@@ -13862,7 +13818,7 @@ mod tests {
 
         let idle_ctx = format_delete_confirm_context(&cw, None);
         assert!(idle_ctx.contains("541.9 MB"));
-        assert!(idle_ctx.contains("Recycle Bin"));
+        assert!(idle_ctx.contains("Remove from library"));
     }
 }
 
@@ -13883,4 +13839,13 @@ mod rule_editor_tests {
         assert_eq!(move_app_rule(&mut b, &mut a, name), Ok(false));
         assert_eq!(b, [name]);
     }
+}
+
+#[test]
+fn surface_fades_keep_the_original_alpha_and_pill_contrast() {
+    let tint = Color32::from_rgba_unmultiplied(105, 165, 245, 55);
+    assert_eq!(lerp_color(Color32::TRANSPARENT, tint, 1.), tint);
+    let fill = selected_surface(ACCENT_CYAN);
+    assert!(fill.b() > BG_CARD.b());
+    assert!(control_edge(ACCENT_CYAN).b() < ACCENT_CYAN.b());
 }

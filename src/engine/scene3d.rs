@@ -646,102 +646,8 @@ fn append_torus(
 // Pure-Rust `.glb` / `.gltf` Model Loader (with Auto-Center & Normalization)
 // =========================================================================
 
-fn convert_gltf_image_to_rgba8(img: &gltf::image::Data) -> CpuTexture {
-    if img.width == 0 || img.height == 0 {
-        return CpuTexture {
-            width: 1,
-            height: 1,
-            rgba: vec![255, 255, 255, 255],
-        };
-    }
-    let Some(byte_len) = (img.width as usize)
-        .checked_mul(img.height as usize)
-        .and_then(|n| n.checked_mul(4))
-    else {
-        return CpuTexture {
-            width: 1,
-            height: 1,
-            rgba: vec![255, 255, 255, 255],
-        };
-    };
-    let mut rgba = Vec::with_capacity(byte_len.min(64 * 1024 * 1024));
-
-    match img.format {
-        gltf::image::Format::R8G8B8A8 => rgba.extend_from_slice(&img.pixels),
-        gltf::image::Format::R8G8B8 => {
-            for rgb in img.pixels.as_chunks::<3>().0 {
-                rgba.extend_from_slice(&[rgb[0], rgb[1], rgb[2], 255]);
-            }
-        }
-        gltf::image::Format::R8 => {
-            for &g in &img.pixels {
-                rgba.extend_from_slice(&[g, g, g, 255]);
-            }
-        }
-        gltf::image::Format::R8G8 => {
-            for rg in img.pixels.as_chunks::<2>().0 {
-                rgba.extend_from_slice(&[rg[0], rg[0], rg[0], rg[1]]);
-            }
-        }
-        gltf::image::Format::R16G16B16A16 => {
-            for px in img.pixels.as_chunks::<8>().0 {
-                rgba.extend_from_slice(&[px[1], px[3], px[5], px[7]]);
-            }
-        }
-        gltf::image::Format::R16G16B16 => {
-            for px in img.pixels.as_chunks::<6>().0 {
-                rgba.extend_from_slice(&[px[1], px[3], px[5], 255]);
-            }
-        }
-        gltf::image::Format::R16 => {
-            for px in img.pixels.as_chunks::<2>().0 {
-                rgba.extend_from_slice(&[px[1], px[1], px[1], 255]);
-            }
-        }
-        gltf::image::Format::R16G16 => {
-            for px in img.pixels.as_chunks::<4>().0 {
-                rgba.extend_from_slice(&[px[1], px[1], px[1], px[3]]);
-            }
-        }
-        gltf::image::Format::R32G32B32FLOAT => {
-            for px in img.pixels.as_chunks::<12>().0 {
-                let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
-                let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
-                rgba.extend_from_slice(&[
-                    (r.clamp(0.0, 1.0) * 255.0) as u8,
-                    (g.clamp(0.0, 1.0) * 255.0) as u8,
-                    (b.clamp(0.0, 1.0) * 255.0) as u8,
-                    255,
-                ]);
-            }
-        }
-        gltf::image::Format::R32G32B32A32FLOAT => {
-            for px in img.pixels.as_chunks::<16>().0 {
-                let r = f32::from_le_bytes([px[0], px[1], px[2], px[3]]);
-                let g = f32::from_le_bytes([px[4], px[5], px[6], px[7]]);
-                let b = f32::from_le_bytes([px[8], px[9], px[10], px[11]]);
-                let a = f32::from_le_bytes([px[12], px[13], px[14], px[15]]);
-                rgba.extend_from_slice(&[
-                    (r.clamp(0.0, 1.0) * 255.0) as u8,
-                    (g.clamp(0.0, 1.0) * 255.0) as u8,
-                    (b.clamp(0.0, 1.0) * 255.0) as u8,
-                    (a.clamp(0.0, 1.0) * 255.0) as u8,
-                ]);
-            }
-        }
-    }
-
-    if rgba.len() != byte_len {
-        rgba.resize(byte_len, 255);
-    }
-
-    CpuTexture {
-        width: img.width,
-        height: img.height,
-        rgba,
-    }
-}
+#[path = "scene_assets.rs"]
+mod scene_assets;
 
 const MAX_GLTF_NODE_DEPTH: usize = 64;
 
@@ -751,10 +657,9 @@ fn visit_gltf_node(
     buffers: &[gltf::buffer::Data],
     primitives: &mut Vec<CpuPrimitive>,
     depth: usize,
-) {
-    if depth >= MAX_GLTF_NODE_DEPTH {
-        return;
-    }
+    budget: &mut scene_assets::Budget,
+) -> Result<()> {
+    budget.visit(depth)?;
     let raw_local = node.transform().matrix();
     let local = if raw_local
         .iter()
@@ -771,6 +676,11 @@ fn visit_gltf_node(
             if prim.mode() != gltf::mesh::Mode::Triangles {
                 continue;
             }
+            let Some(position) = prim.get(&gltf::Semantic::Positions) else { continue };
+            if prim.attributes().any(|(_, a)| a.count() != position.count()) {
+                bail!("Mismatched vertex attribute counts");
+            }
+            budget.charge(position.count(), prim.indices().map_or(position.count(), |a| a.count()))?;
             let reader = prim.reader(|buf| buffers.get(buf.index()).map(|d| d.0.as_slice()));
             let Some(pos_iter) = reader.read_positions() else {
                 continue;
@@ -924,26 +834,26 @@ fn visit_gltf_node(
     }
 
     for child in node.children() {
-        visit_gltf_node(&child, world, buffers, primitives, depth + 1);
+        visit_gltf_node(&child, world, buffers, primitives, depth + 1, budget)?;
     }
+    Ok(())
 }
 
 /// Load any `.glb` or `.gltf` 3D model file, baking node transforms, decoding embedded/external
 /// base-color textures, and auto-centering/normalizing bounding box scale for clean framing.
 pub fn load_gltf_scene(path: &Path) -> Result<CpuScene3D> {
-    let (doc, buffers, images) = gltf::import(path)
+    let (doc, buffers, textures) = scene_assets::load(path)
         .with_context(|| format!("Failed to load 3D model '{}'", path.display()))?;
-
-    let textures: Vec<CpuTexture> = images.iter().map(convert_gltf_image_to_rgba8).collect();
+    let mut budget = scene_assets::Budget::default();
     let mut primitives = Vec::new();
 
     if let Some(scene) = doc.default_scene().or_else(|| doc.scenes().next()) {
         for node in scene.nodes() {
-            visit_gltf_node(&node, mat4_identity(), &buffers, &mut primitives, 0);
+            visit_gltf_node(&node, mat4_identity(), &buffers, &mut primitives, 0, &mut budget)?;
         }
     } else {
         for node in doc.nodes() {
-            visit_gltf_node(&node, mat4_identity(), &buffers, &mut primitives, 0);
+            visit_gltf_node(&node, mat4_identity(), &buffers, &mut primitives, 0, &mut budget)?;
         }
     }
 
@@ -1757,25 +1667,23 @@ impl GpuParallaxSceneState {
         pipelines: &ParallaxPipelines,
         manifest_path: &Path,
     ) -> Result<Self> {
-        let raw = std::fs::read_to_string(manifest_path)
+        let raw = crate::engine::local_files::read_small(manifest_path, 1024 * 1024)
             .with_context(|| format!("Failed to read parallax manifest {}", manifest_path.display()))?;
         let manifest: ParallaxManifest =
-            serde_json::from_str(&raw).context("Invalid parallax scene manifest JSON")?;
+            serde_json::from_slice(&raw).context("Invalid parallax scene manifest JSON")?;
         let base_dir = manifest_path.parent().unwrap_or_else(|| Path::new("."));
 
         let max_dim = device.limits().max_texture_dimension_2d.max(256);
         let mut layers = Vec::new();
+        let mut remaining = 48 * 1024 * 1024_u64;
         for spec in manifest.layers.iter().take(6) {
-            let img_path = if Path::new(&spec.path).is_absolute() {
-                PathBuf::from(&spec.path)
-            } else {
-                base_dir.join(&spec.path)
-            };
-            let Ok(dyn_img) = image::open(&img_path) else {
-                log::warn!("Skipping unreadable parallax layer {}", img_path.display());
-                continue;
-            };
-            let mut rgba = dyn_img.to_rgba8();
+            let img_path = base_dir.join(&spec.path);
+            if !crate::engine::local_files::inside(base_dir, &img_path) {
+                bail!("Parallax layer must stay inside its scene folder");
+            }
+            let raw = crate::engine::local_files::read_small(&img_path, 64 * 1024 * 1024)?;
+            let mut rgba = crate::engine::thumbnail::decode_limited(&raw, remaining)?.into_rgba8();
+            remaining -= u64::from(rgba.width()) * u64::from(rgba.height());
             let (mut w, mut h) = rgba.dimensions();
             if w == 0 || h == 0 {
                 continue;

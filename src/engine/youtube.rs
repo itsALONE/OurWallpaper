@@ -480,6 +480,9 @@ pub fn validate_video_url(raw: &str) -> Result<String> {
     if trimmed.chars().any(|c| c.is_whitespace()) {
         bail!("URL cannot contain spaces.");
     }
+    if !crate::engine::egress::valid_link(trimmed) {
+        bail!("Use a public HTTP or HTTPS link without embedded credentials.");
+    }
     Ok(trimmed.to_string())
 }
 
@@ -1469,20 +1472,22 @@ fn fetch_latest_yt_dlp_tag() -> Option<String> {
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
-    let agent = ureq::Agent::config_builder()
+    let agent = crate::engine::egress::agent(ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(4)))
         .timeout_recv_response(Some(Duration::from_secs(5)))
         .timeout_per_read(Some(Duration::from_secs(4)))
-        .build()
-        .new_agent();
+        .proxy(None)
+        .timeout_resolve(Some(Duration::from_secs(8)))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build(), false);
     let body = agent
         .get(YT_DLP_RELEASES_API)
         .header("User-Agent", APP_USER_AGENT)
         .header("Accept", "application/vnd.github+json")
         .call()
         .ok()?
-        .body_mut()
+        .body_mut().with_config().limit(4 * 1024 * 1024)
         .read_to_string()
         .ok()?;
     let val: serde_json::Value = serde_json::from_str(&body).ok()?;
@@ -1601,14 +1606,16 @@ where
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
 
-    let agent = ureq::Agent::config_builder()
+    let agent = crate::engine::egress::agent(ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
         .timeout_per_read(Some(Duration::from_secs(1)))
         .max_redirects(10)
-        .build()
-        .new_agent();
+        .proxy(None)
+        .timeout_resolve(Some(Duration::from_secs(8)))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build(), false);
 
     let mut response = agent
         .get(YT_DLP_DOWNLOAD_URL)
@@ -1674,6 +1681,9 @@ where
         };
         if n == 0 {
             break;
+        }
+        if downloaded + n as u64 > 128 * 1024 * 1024 {
+            bail!("Video engine download exceeded the size limit");
         }
         file.write_all(&buf[..n])?;
         downloaded += n as u64;
@@ -4381,13 +4391,15 @@ fn build_web_probe_agent(timeout_secs: u64) -> ureq::Agent {
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
-    ureq::Agent::config_builder()
+    crate::engine::egress::agent(ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(timeout_secs.min(8))))
         .timeout_recv_response(Some(Duration::from_secs(timeout_secs)))
         .timeout_recv_body(Some(Duration::from_secs(timeout_secs)))
-        .build()
-        .into()
+        .proxy(None)
+        .timeout_resolve(Some(Duration::from_secs(8)))
+        .timeout_global(Some(Duration::from_secs(300)))
+        .build(), false)
 }
 
 fn extract_stream_response_headers(resp: &ureq::http::Response<ureq::Body>) -> (String, String, u64, bool) {
@@ -4651,8 +4663,11 @@ pub fn probe_html_webpage_videos(
     let mut html_buf = Vec::new();
     resp.body_mut()
         .as_reader()
-        .take(2 * 1024 * 1024)
+        .take(2 * 1024 * 1024 + 1)
         .read_to_end(&mut html_buf)?;
+    if html_buf.len() > 2 * 1024 * 1024 {
+        bail!("Wallpaper page exceeded 2 MB");
+    }
     let html = String::from_utf8_lossy(&html_buf);
 
     let (title, candidates) = extract_html_video_candidates(&html, page_url);

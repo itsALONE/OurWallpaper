@@ -129,14 +129,16 @@ fn build_http_agent(read_timeout_secs: u64) -> ureq::Agent {
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
 
-    ureq::Agent::config_builder()
+    crate::engine::egress::agent(ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
         .timeout_per_read(Some(Duration::from_secs(read_timeout_secs)))
         .max_redirects(10)
-        .build()
-        .new_agent()
+        .proxy(None)
+        .timeout_resolve(Some(Duration::from_secs(8)))
+        .timeout_global(Some(Duration::from_secs(120)))
+        .build(), false)
 }
 
 fn json_value_to_u64(v: &serde_json::Value) -> Option<u64> {
@@ -340,7 +342,7 @@ pub fn fetch_workshop_details(
     }
 
     let json_text = resp
-        .body_mut()
+        .body_mut().with_config().limit(4 * 1024 * 1024)
         .read_to_string()
         .context("Failed to read Steam Workshop metadata response.")?;
 
@@ -422,9 +424,8 @@ where
         .filter(|&n| n > 0)
         .unwrap_or(hint_total_bytes);
 
-    if let Some(limit_bytes) = max_bytes
-        && total_bytes > limit_bytes
-    {
+    let limit_bytes = crate::engine::net_accel::download_limit(max_bytes);
+    if total_bytes > limit_bytes {
         let actual_mb = total_bytes as f64 / (1024.0 * 1024.0);
         let limit_mb = limit_bytes / (1024 * 1024);
         bail!(
@@ -486,9 +487,8 @@ where
             break;
         }
         downloaded += n as u64;
-        if let Some(limit_bytes) = max_bytes
-            && downloaded > limit_bytes
-        {
+        let limit_bytes = crate::engine::net_accel::download_limit(max_bytes);
+        if downloaded > limit_bytes {
             drop(file);
             let _ = std::fs::remove_file(dest);
             let limit_mb = limit_bytes / (1024 * 1024);

@@ -285,19 +285,39 @@ pub fn evaluate_github_release_json(json_str: &str, current_version: &str) -> Re
     }))
 }
 
+fn expected_asset(url: &str, tag: &str, asset: &str) -> bool {
+    crate::engine::local_files::valid_leaf(asset)
+        && tag.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-'))
+        && url == format!("https://github.com/{}/releases/download/{tag}/{asset}", github_repo_slug())
+}
+
+fn validate_download(release: &ReleaseInfo) -> Result<()> {
+    if !expected_asset(&release.download_url, &release.tag_name, &release.asset_name)
+        || !is_newer_version(CURRENT_VERSION, &release.version)
+        || parse_semver(&release.tag_name).is_none_or(|v| !v.is_stable || v.to_string() != release.version)
+        || !release.digest.as_deref().and_then(|d| d.strip_prefix("sha256:"))
+            .is_some_and(|s| s.len() == 64 && s.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        bail!("Expected a newer release from the configured repository with a SHA-256 digest");
+    }
+    Ok(())
+}
+
 fn build_updater_agent(per_read_timeout_secs: u64) -> ureq::Agent {
     let tls = ureq::tls::TlsConfig::builder()
         .provider(ureq::tls::TlsProvider::NativeTls)
         .root_certs(ureq::tls::RootCerts::PlatformVerifier)
         .build();
-    ureq::Agent::config_builder()
+    crate::engine::egress::agent(ureq::Agent::config_builder()
         .tls_config(tls)
         .timeout_connect(Some(Duration::from_secs(15)))
         .timeout_recv_response(Some(Duration::from_secs(20)))
         .timeout_per_read(Some(Duration::from_secs(per_read_timeout_secs.max(5))))
         .max_redirects(8)
-        .build()
-        .into()
+        .proxy(None)
+        .timeout_resolve(Some(Duration::from_secs(8)))
+        .timeout_global(Some(Duration::from_secs(900)))
+        .build(), true)
 }
 
 /// Query GitHub Releases for the latest stable OurWallpaper release.
@@ -337,7 +357,7 @@ pub fn check_for_updates() -> Result<UpdateCheckResult> {
     };
 
     let body = resp
-        .body_mut()
+        .body_mut().with_config().limit(4 * 1024 * 1024)
         .read_to_string()
         .context("Connection interrupted while checking for updates")?;
     evaluate_github_release_json(&body, CURRENT_VERSION)
@@ -417,7 +437,7 @@ pub fn extract_exe_from_zip(zip_path: &Path, out_exe: &Path) -> Result<()> {
     if entry.size() > MAX_UPDATE_ARCHIVE_BYTES {
         bail!("Release binary exceeds maximum allowed size");
     }
-    let mut out = std::fs::File::create(out_exe)?;
+    let mut out = std::fs::File::create_new(out_exe)?;
     let written = std::io::copy(&mut entry.take(MAX_UPDATE_ARCHIVE_BYTES + 1), &mut out)?;
     if written > MAX_UPDATE_ARCHIVE_BYTES {
         drop(out);
@@ -575,6 +595,10 @@ pub fn staged_version_satisfies_release(staged_version: &str, target_release_ver
 // The daemon and panel may inspect, publish or apply the same pair of files.
 // Hold the edition lock only during local file operations, never during a download.
 fn lock_staging(dir: &Path) -> Result<std::fs::File> {
+    let (exe, meta) = staged_paths_in(dir);
+    if ![exe, meta, dir.join("staging.lock")].iter().all(|p| crate::engine::local_files::ordinary(p)) {
+        bail!("Update staging requires a local directory without links or junctions");
+    }
     let lock = std::fs::OpenOptions::new().create(true).truncate(false).read(true).write(true)
         .open(dir.join("staging.lock"))?;
     lock.try_lock().context("Another updater is accessing the staged build")?;
@@ -594,12 +618,14 @@ pub fn find_pending_staged_update_in(
 
 fn inspect_staged_pair(dir: &Path, current_version: &str, min_bytes: u64) -> Option<StagedUpdate> {
     let (exe_path, ver_path) = staged_paths_in(dir);
-    let Ok(raw_ver) = std::fs::read_to_string(&ver_path) else {
+    let Ok(raw_ver) = crate::engine::local_files::read_small(&ver_path, 1024) else {
         if exe_path.is_file() {
             let _ = std::fs::remove_file(&exe_path);
         }
         return None;
     };
+    let version_text = String::from_utf8(raw_ver).ok()?;
+    let raw_ver = version_text.as_str();
     let version = raw_ver.lines().next()?.trim().to_string();
     if !is_newer_version(current_version, &version) {
         let _ = std::fs::remove_file(&exe_path);
@@ -631,11 +657,12 @@ pub fn download_and_stage_update<F>(release: &ReleaseInfo, mut on_event: F) -> R
 where
     F: FnMut(UpdateInstallEvent),
 {
-    if !release.download_url.starts_with("https://") {
-        bail!("Refusing non-HTTPS update URL");
-    }
+    validate_download(release)?;
 
     let dir = staged_updates_dir();
+    if !crate::engine::local_files::ordinary(&dir) {
+        bail!("Invalid staging directory");
+    }
     std::fs::create_dir_all(&dir)
         .with_context(|| format!("Failed to create staging directory {}", dir.display()))?;
 
@@ -690,7 +717,7 @@ where
     }
 
     let mut reader = resp.body_mut().as_reader();
-    let mut file = std::fs::File::create(&part_path)
+    let mut file = std::fs::File::create_new(&part_path)
         .with_context(|| format!("Failed to create {}", part_path.display()))?;
     let mut buf = [0u8; 32 * 1024];
     let mut done = 0u64;
@@ -779,8 +806,7 @@ fn check_package(path: &Path, received: u64, announced: u64, expected: u64, dige
     if received == 0 || [announced, expected].into_iter().any(|n| n != 0 && n != received) {
         bail!("Incomplete update or unexpected package size ({received} bytes)");
     }
-    if let Some(expected) = digest
-        && !file_digest(path)?.eq_ignore_ascii_case(expected)
+    if !digest.context("Missing SHA-256 digest")?.eq_ignore_ascii_case(&file_digest(path)?)
     {
         bail!("Downloaded update does not match the published SHA-256 digest");
     }
@@ -790,6 +816,9 @@ fn check_package(path: &Path, received: u64, announced: u64, expected: u64, dige
 fn file_digest(path: &Path) -> Result<String> {
     use sha2::{Digest, Sha256};
     let mut reader = std::fs::File::open(path)?;
+    if reader.metadata()?.len() > MAX_UPDATE_ARCHIVE_BYTES {
+        bail!("Update exceeds the size limit");
+    }
     let mut hash = Sha256::new();
     let mut block = [0; 32768];
     loop {
@@ -823,8 +852,22 @@ fn launch_after_swap(
     bail!("The update could not start ({err}). Restored and restarted the previous version.")
 }
 
-fn start_updated_process(current: &Path, arg: &str, first_launch: bool) -> Result<()> {
+// Keep the installed image read-only and non-replaceable through CreateProcess.
+// Release this handle before the rollback branch needs to rename the backup.
+fn checked_image(path: &Path, expected: &str) -> std::io::Result<std::fs::File> {
+    use std::os::windows::fs::OpenOptionsExt;
+    let file = std::fs::OpenOptions::new().read(true).share_mode(1).open(path)?;
+    if !crate::engine::local_files::ordinary(path)
+        || file_digest(path).map_err(std::io::Error::other)? != expected
+    {
+        return Err(std::io::Error::other("Installed image differs from the verified update"));
+    }
+    Ok(file)
+}
+
+fn start_updated_process(current: &Path, arg: &str, first_launch: bool, digest: &str) -> Result<()> {
     launch_after_swap(current, first_launch, || {
+        let _guard = checked_image(current, digest)?;
         Command::new(current)
             .arg(arg)
             .stdin(Stdio::null())
@@ -846,7 +889,7 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
     let dir = staged_updates_dir();
     let lock = lock_staging(&dir)?;
     let (exe, metadata) = staged_paths_in(&dir);
-    let manifest = std::fs::read_to_string(metadata)?;
+    let manifest = String::from_utf8(crate::engine::local_files::read_small(&metadata, 1024)?)?;
     if staged.staged_exe != exe || !is_newer_version(CURRENT_VERSION, &staged.version)
         || manifest != format!("{}\n{}", staged.version, file_digest(&exe)?)
     {
@@ -858,7 +901,7 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
         .parent()
         .context("Executable has no parent directory")?;
     let probe = exe_dir.join(format!(".ourwallpaper_upd_{}.tmp", std::process::id()));
-    if std::fs::write(&probe, b"ok").is_err() {
+    if std::fs::File::create_new(&probe).is_err() {
         bail!(
             "Cannot write to {} — move OurWallpaper to a user-writable folder or run as Administrator to apply the update.",
             exe_dir.display()
@@ -866,7 +909,12 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
     }
     let _ = std::fs::remove_file(&probe);
 
+    let digest = manifest.lines().nth(1).context("Missing staged SHA-256")?;
     swap_executable_files(&current_exe, &staged.staged_exe)?;
+    if let Err(err) = checked_image(&current_exe, digest) {
+        std::fs::rename(old_binary_path_for(&current_exe), &current_exe)?;
+        return Err(err.into());
+    }
     let _ = std::fs::remove_file(dir.join("staged_version.txt"));
     drop(lock);
 
@@ -885,11 +933,11 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
                 }
                 std::thread::sleep(Duration::from_millis(60));
             }
-            start_updated_process(&current_exe, "--daemon", true)?;
+            start_updated_process(&current_exe, "--daemon", true, digest)?;
             std::thread::sleep(Duration::from_millis(250));
         }
         if reopen_ui {
-            start_updated_process(&current_exe, "--ui", !daemon_was_running)?;
+            start_updated_process(&current_exe, "--ui", !daemon_was_running, digest)?;
         }
     }
     log::info!(
@@ -924,9 +972,7 @@ pub fn download_and_install_update<F>(
 where
     F: FnMut(UpdateInstallEvent),
 {
-    if !release.download_url.starts_with("https://") {
-        bail!("Refusing non-HTTPS update URL");
-    }
+    validate_download(release)?;
 
     let current_exe = std::env::current_exe().context("Could not locate running executable")?;
     let exe_dir = current_exe
@@ -934,7 +980,7 @@ where
         .context("Executable has no parent directory")?;
     // Verify directory is writable before downloading (e.g. Program Files without elevation).
     let probe = exe_dir.join(format!(".ourwallpaper_upd_{}.tmp", std::process::id()));
-    if std::fs::write(&probe, b"ok").is_err() {
+    if std::fs::File::create_new(&probe).is_err() {
         bail!(
             "Cannot write to {} — move OurWallpaper to a user-writable folder or run as Administrator to auto-update.",
             exe_dir.display()
@@ -985,7 +1031,7 @@ where
     }
 
     let mut reader = resp.body_mut().as_reader();
-    let mut file = std::fs::File::create(&part_path)
+    let mut file = std::fs::File::create_new(&part_path)
         .with_context(|| format!("Failed to create {}", part_path.display()))?;
     let mut buf = [0u8; 32 * 1024];
     let mut done = 0u64;
@@ -1044,7 +1090,16 @@ where
     validate_windows_pe_binary(&staged_exe, MIN_RELEASE_EXE_BYTES)?;
 
     // Safely replace the running executable (`ourwallpaper.exe` -> `ourwallpaper.exe.old`).
+    let verified = file_digest(&staged_exe)?;
+    let digest = verified.as_str();
+    if !release.is_zip && !release.digest.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(digest)) {
+        bail!("Installer changed after download");
+    }
     swap_executable_files(&current_exe, &staged_exe)?;
+    if let Err(err) = checked_image(&current_exe, digest) {
+        std::fs::rename(old_binary_path_for(&current_exe), &current_exe)?;
+        return Err(err.into());
+    }
 
     // Gracefully shut down any running daemon and wait for its PID to exit before relaunching
     // so the updated daemon never races the old process's single-instance lock.
@@ -1066,11 +1121,11 @@ where
 
     // Launch the updated daemon + Control Panel UI cleanly.
     if daemon_was_running {
-        start_updated_process(&current_exe, "--daemon", true)?;
+        start_updated_process(&current_exe, "--daemon", true, digest)?;
         std::thread::sleep(Duration::from_millis(250));
     }
     if reopen_ui {
-        start_updated_process(&current_exe, "--ui", !daemon_was_running)?;
+        start_updated_process(&current_exe, "--ui", !daemon_was_running, digest)?;
     }
 
     on_event(UpdateInstallEvent::ReadyToRelaunch);
@@ -1080,6 +1135,24 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn update_source_and_launch_image_are_bound_to_the_verified_release() {
+        let url = format!("https://github.com/{}/releases/download/v2.0.0/app.exe", github_repo_slug());
+        assert!(expected_asset(&url, "v2.0.0", "app.exe"));
+        assert!(!expected_asset(&url, "v2.0.1", "app.exe"));
+        assert!(!expected_asset(&url.replace("github.com/", "example.com/"), "v2.0.0", "app.exe"));
+        let path = std::env::temp_dir().join(format!("update-guard-{}.bin", std::process::id()));
+        std::fs::write(&path, b"original").unwrap();
+        assert!(check_package(&path, 8, 8, 8, None).is_err());
+        let digest = file_digest(&path).unwrap();
+        let lock = checked_image(&path, &digest).unwrap();
+        assert!(std::fs::write(&path, b"changed").is_err());
+        drop(lock);
+        std::fs::write(&path, b"changed").unwrap();
+        assert!(checked_image(&path, &digest).is_err());
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn staging_is_edition_local_and_rejects_bad_lengths_and_digests() {
@@ -1143,25 +1216,25 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.2.0");
+        assert_eq!(CURRENT_VERSION, "1.2.1");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{
-            "tag_name": "v1.2.0",
-            "name": "OurWallpaper v1.2.0",
+            "tag_name": "v1.2.1",
+            "name": "OurWallpaper v1.2.1",
             "body": "- Added Discover quality bar\n- Added built-in updater",
-            "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.0",
+            "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.1",
             "draft": false,
             "prerelease": false,
             "assets": [
-                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.0/SHA256SUMS.txt", "size": 512},
-                {"name": "OurWallpaper-v1.2.0-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.0/OurWallpaper-v1.2.0-win-x64.zip", "size": 14000000},
-                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.0/ourwallpaper.exe", "size": 15950000}
+                {"name": "SHA256SUMS.txt", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.1/SHA256SUMS.txt", "size": 512},
+                {"name": "OurWallpaper-v1.2.1-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.1/OurWallpaper-v1.2.1-win-x64.zip", "size": 14000000},
+                {"name": "ourwallpaper.exe", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.1/ourwallpaper.exe", "size": 15950000}
             ]
         }"#;
-        match evaluate_github_release_json(json_exe, "1.0.0").unwrap() {
+        match evaluate_github_release_json(json_exe, "1.2.0").unwrap() {
             UpdateCheckResult::UpdateAvailable(info) => {
-                assert_eq!(info.version, "1.2.0");
+                assert_eq!(info.version, "1.2.1");
                 assert_eq!(info.asset_name, "ourwallpaper.exe");
                 assert!(!info.is_zip);
                 assert_eq!(info.asset_size, 15_950_000);
@@ -1171,22 +1244,22 @@ mod tests {
 
         // Same version -> UpToDate
         assert!(matches!(
-            evaluate_github_release_json(json_exe, "1.2.0").unwrap(),
+            evaluate_github_release_json(json_exe, "1.2.1").unwrap(),
             UpdateCheckResult::UpToDate { .. }
         ));
 
         // ZIP-only Windows release -> picks .zip cleanly
         let json_zip = r#"{
-            "tag_name": "v1.2.0",
+            "tag_name": "v1.2.1",
             "draft": false,
             "prerelease": false,
             "assets": [
-                {"name": "OurWallpaper-v1.2.0-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.0/OurWallpaper-v1.2.0-win-x64.zip", "size": 12000000}
+                {"name": "OurWallpaper-v1.2.1-win-x64.zip", "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.1/OurWallpaper-v1.2.1-win-x64.zip", "size": 12000000}
             ]
         }"#;
         match evaluate_github_release_json(json_zip, "1.0.0").unwrap() {
             UpdateCheckResult::UpdateAvailable(info) => {
-                assert_eq!(info.version, "1.2.0");
+                assert_eq!(info.version, "1.2.1");
                 assert!(info.is_zip);
             }
             other => panic!("Expected ZIP UpdateAvailable, got {other:?}"),

@@ -1370,7 +1370,7 @@ pub fn count_windows_by_title(title: &str) -> usize {
             }
             let mut buf = [0u16; 256];
             let len = GetWindowTextW(hwnd, &mut buf);
-            if len > 0 && &buf[..len as usize] == ctx.target.as_slice() {
+            if len > 0 && buf.get(..len as usize) == Some(ctx.target.as_slice()) {
                 ctx.count += 1;
             }
             BOOL(1)
