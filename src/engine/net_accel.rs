@@ -1,3 +1,4 @@
+use crate::engine::egress::{MediaRequest, VIDEO_ACCEPT};
 use crate::engine::youtube::DownloadUpdate;
 use anyhow::{Result, bail};
 use std::io::{Read, Seek, SeekFrom, Write};
@@ -380,6 +381,7 @@ pub fn probe_auto_bandwidth_cap(cancel: &Arc<AtomicBool>) -> Result<BandwidthPro
 }
 
 pub struct AccelDownloadOptions<'a> {
+    pub wallpaper_id: &'a str,
     pub url: &'a str,
     pub dest_part: &'a Path,
     pub headers: &'a [(String, String)],
@@ -431,13 +433,14 @@ fn range_matches(header: &str, start: u64, end: u64, total: u64) -> bool {
 /// Probe remote URL for total byte size and HTTP `Range` support.
 /// Uses `HEAD` first, then a tiny 1-byte `GET Range: bytes=0-0` fallback so servers/CDNs
 /// (including YouTube `googlevideo.com`) that reject `HEAD` or omit `Accept-Ranges` are still accelerated.
-pub fn probe_range_support(
+fn probe_range_support(
+    id: &str,
     url: &str,
     headers: &[(String, String)],
     known_total_bytes: u64,
 ) -> (u64, bool) {
     let agent = build_accel_agent(6);
-    if let Ok(resp) = apply_headers(agent.head(url), headers).call() {
+    if let Ok(resp) = apply_headers(agent.head(url), headers).media_call(id, VIDEO_ACCEPT) {
         let len = resp
             .headers()
             .get("content-length")
@@ -460,7 +463,7 @@ pub fn probe_range_support(
     // 1-byte Range probe (`bytes=0-0`) confirms real `206 Partial Content` + `Content-Range` total.
     if let Ok(resp) = apply_headers(agent.get(url), headers)
         .header("Range", "bytes=0-0")
-        .call()
+        .media_call(id, VIDEO_ACCEPT)
     {
         if resp.status().as_u16() == 206 {
             let total = resp
@@ -481,6 +484,15 @@ pub fn probe_range_support(
     }
 
     (known_total_bytes, false)
+}
+
+// ureq wraps its own per-read timer in io::ErrorKind::Other. An HTTP
+// refusal, a failed policy check and a global deadline are never retryable.
+pub(crate) fn per_read_timeout(err: &std::io::Error) -> bool {
+    matches!(
+        err.get_ref().and_then(|e| e.downcast_ref::<ureq::Error>()),
+        Some(ureq::Error::Timeout(ureq::Timeout::PerRead))
+    )
 }
 
 fn read_chunk_cancellable<R: Read>(
@@ -541,7 +553,7 @@ where
         anyhow::bail!("Expected a public web address");
     }
     let (probed_total, supports_ranges) =
-        probe_range_support(opts.url, opts.headers, opts.known_total_bytes);
+        probe_range_support(opts.wallpaper_id, opts.url, opts.headers, opts.known_total_bytes);
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
@@ -577,7 +589,16 @@ where
         }
     }
 
-    let result = download_single_stream(opts, total_bytes, limiter, cancel, on_update);
+    let mut result = download_single_stream(opts, total_bytes, limiter.clone(), cancel, on_update);
+    // A timed out ureq body cannot always be resumed. Start a clean GET
+    // once, retaining cancellation, rate and size limits on the same URL.
+    if let Err(error) = &result
+        && error.downcast_ref::<std::io::Error>().is_some_and(per_read_timeout)
+        && !cancel.load(Ordering::Relaxed)
+    {
+        let _ = std::fs::remove_file(opts.dest_part);
+        result = download_single_stream(opts, total_bytes, limiter, cancel, on_update);
+    }
     if result.is_err() {
         let _ = std::fs::remove_file(opts.dest_part);
     }
@@ -620,6 +641,7 @@ where
 
     for _ in 0..worker_count {
         let url_s = opts.url.to_string();
+        let id = opts.wallpaper_id.to_owned();
         let path_s = opts.dest_part.to_path_buf();
         let headers_c = Arc::clone(&headers_arc);
         let cursor_c = Arc::clone(&next_offset);
@@ -677,9 +699,12 @@ where
                         }
                         let call_res = apply_headers(agent.get(&url_s), &headers_c)
                             .header("Range", &format!("bytes={range_start}-{range_end}"))
-                            .call();
+                            .media_call(&id, VIDEO_ACCEPT);
                         let mut resp = match call_res {
                             Ok(r) => r,
+                            // Do not repeat rejected ranges. Let the outer downloader
+                            // try one ordinary GET before moving on to the next tier.
+                            Err(e @ ureq::Error::StatusCode(403 | 404 | 416)) => return Err(e.into()),
                             Err(e) => {
                                 last_chunk_err = Some(e.into());
                                 continue;
@@ -841,13 +866,10 @@ fn download_single_stream<F>(
 where
     F: FnMut(DownloadUpdate),
 {
-    let agent = build_accel_agent(1);
+    let agent = build_accel_agent(4);
     let mut resp = apply_headers(agent.get(opts.url), opts.headers)
-        .call()
-        .map_err(|err| {
-            log::warn!("Stream request failed ({}): {err}", opts.url);
-            anyhow::anyhow!("{}", crate::engine::discover::friendly_network_error(&err))
-        })?;
+        .media_call(opts.wallpaper_id, VIDEO_ACCEPT)
+        .map_err(|err| anyhow::anyhow!("{}", crate::engine::discover::friendly_network_error(&err)))?;
 
     let declared_length = resp
         .headers()
@@ -879,7 +901,14 @@ where
             let _ = std::fs::remove_file(opts.dest_part);
             return Ok(false);
         }
-        let n = read_chunk_cancellable(&mut reader, &mut buf, cancel, None, 45)?;
+        let n = read_chunk_cancellable(&mut reader, &mut buf, cancel, None, 12)
+            .map_err(|err| {
+                if err.downcast_ref::<std::io::Error>().is_some_and(per_read_timeout) {
+                    err.context("The video transfer timed out. Check your connection and retry.")
+                } else {
+                    err
+                }
+            })?;
         if cancel.load(Ordering::Relaxed) {
             drop(out);
             let _ = std::fs::remove_file(opts.dest_part);
@@ -956,6 +985,18 @@ pub(crate) fn download_limit(requested: Option<u64>) -> u64 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn wrapped_body_timeout_is_distinct_from_permanent_http_failures() {
+        let err = ureq::Error::Timeout(ureq::Timeout::PerRead).into_io();
+        assert!(per_read_timeout(&err));
+        let contextual = anyhow::Error::new(err).context("transfer timed out");
+        assert!(contextual.downcast_ref::<std::io::Error>().is_some_and(per_read_timeout));
+        for code in [403, 404, 429] {
+            assert!(!per_read_timeout(&ureq::Error::StatusCode(code).into_io()));
+        }
+        assert!(!per_read_timeout(&std::io::Error::other("disk")));
+    }
 
     #[test]
     fn download_budget_keeps_stricter_limit() {

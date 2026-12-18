@@ -1,3 +1,4 @@
+use crate::engine::egress::{HTML_ACCEPT, MediaRequest, VIDEO_ACCEPT};
 use crate::config::{CustomWallpaperKind, bin_dir};
 use crate::engine::net_accel::{
     AccelDownloadOptions, download_url_accelerated, format_bytes_human, format_mb_human,
@@ -1761,6 +1762,18 @@ pub(crate) fn is_fatal_non_format_error(msg: &str) -> bool {
         || low.contains("max download size limit")
 }
 
+// Subprocess stderr can include signed URLs and cookies. The engine only
+// reports the source reliably, so never infer a final CDN host from stderr.
+fn log_engine_failure(url: &str, stderr: &str) {
+    let uri = url.parse::<ureq::http::Uri>().ok();
+    let host = uri.as_ref().and_then(|u| u.host()).unwrap_or("unknown");
+    let code = stderr.to_ascii_lowercase().split("http ").skip(1).find_map(|tail| {
+        tail.strip_prefix("error ").unwrap_or(tail).get(..3)?.parse::<u16>().ok()
+            .filter(|n| (400..600).contains(n))
+    });
+    log::warn!("Video engine failure: source_host={host} status={code:?}");
+}
+
 /// Sanitize raw video-engine stderr lines so end users see crisp, actionable reasons instead of
 /// raw CLI flags, paths, stack traces, or generic masked errors.
 fn friendly_video_engine_error(raw: &str, fallback: &str) -> String {
@@ -1930,17 +1943,14 @@ where
                     on_update(ProbeUpdate::Cancelled);
                     return Ok(());
                 }
-                log::info!(
-                    "No direct high-res HTML video streams found on '{}'; falling back to video engine",
-                    url
-                );
+                log::info!("No direct high-res stream found, trying the video engine");
             }
-            Err(err) => {
+            Err(_) => {
                 if cancel.load(Ordering::Relaxed) {
                     on_update(ProbeUpdate::Cancelled);
                     return Ok(());
                 }
-                log::info!("Direct HTML scan skipped for '{}': {err}", url);
+                log::info!("Direct HTML scan unavailable, trying the video engine");
             }
         }
     }
@@ -2043,7 +2053,7 @@ where
         Ok(text) => Ok(text),
         Err(ref e) if e == "__CANCELLED__" => Err(e.clone()),
         Err(err_text) if is_ipv4_connectivity_error(&err_text) && !cancel.load(Ordering::Relaxed) => {
-            log::info!("IPv4 probe connectivity failure for '{url}'; retrying with dual-stack/IPv6");
+            log::info!("IPv4 probe connectivity failure; retrying with dual-stack/IPv6");
             run_probe_once(&engine_path, false)?
         }
         Err(err_text) => Err(err_text),
@@ -2056,7 +2066,7 @@ where
             return Ok(());
         }
         Err(err_text) => {
-            log::warn!("Video quality check stderr for '{url}': {err_text}");
+            log_engine_failure(&url, &err_text);
             bail!(
                 "{}",
                 friendly_video_engine_error(
@@ -2240,9 +2250,9 @@ where
     if !exit_status.success() {
         cleanup_partial_downloads(out_dir, started_at);
         let full_err = stderr_lines.join("\n");
-        log::warn!("Video download process exited non-zero: {full_err}");
+        log_engine_failure(url, &full_err);
         if force_ipv4 && is_ipv4_connectivity_error(&full_err) && !cancel.load(Ordering::Relaxed) {
-            log::info!("IPv4 download connectivity failure for '{url}'; retrying dual-stack/IPv6");
+            log::info!("IPv4 download connectivity failure; retrying dual-stack/IPv6");
             return execute_single_download(
                 engine_path,
                 url,
@@ -2489,6 +2499,7 @@ where
     let (part_path, final_path) = staging.stream_paths(title, &stream.extension);
 
     let opts = AccelDownloadOptions {
+        wallpaper_id: "youtube",
         url: &stream.url,
         dest_part: &part_path,
         headers: &stream.headers,
@@ -2858,7 +2869,7 @@ where
     )
 }
 
-fn new_download_folder(parent: &Path) -> Result<TempDirGuard> {
+pub(crate) fn new_download_folder(parent: &Path) -> Result<TempDirGuard> {
     loop {
         let seq = BACKEND_PART_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = parent.join(format!(".ourwallpaper-{}-{seq}", std::process::id()));
@@ -2902,7 +2913,7 @@ fn publish_video(path: &Path, library: &Path) -> Result<PathBuf> {
     bail!("No unused filename available for {stem}")
 }
 
-struct TempDirGuard(PathBuf);
+pub(crate) struct TempDirGuard(pub(crate) PathBuf);
 
 impl TempDirGuard {
     // Keep both download and decoder repair outputs private until verification succeeds.
@@ -4227,7 +4238,7 @@ fn sniff_remote_mp4_dimensions(
             .header("User-Agent", BROWSER_USER_AGENT)
             .header("Referer", referer)
             .header("Range", range_header)
-            .call()
+            .media_call("url-import", VIDEO_ACCEPT)
             .ok()?;
         let mut buf = Vec::with_capacity(65_536);
         let _ = resp
@@ -4338,7 +4349,7 @@ fn verify_candidate_stream_head(
             .header("User-Agent", BROWSER_USER_AGENT)
             .header("Referer", referer)
             .header("Range", "bytes=0-0")
-            .call()
+            .media_call("url-import", VIDEO_ACCEPT)
             .ok()
     };
 
@@ -4346,7 +4357,7 @@ fn verify_candidate_stream_head(
         .head(&cand.url)
         .header("User-Agent", BROWSER_USER_AGENT)
         .header("Referer", referer)
-        .call()
+        .media_call("url-import", VIDEO_ACCEPT)
     {
         Ok(r) => {
             let parsed = extract_stream_response_headers(&r);
@@ -4361,7 +4372,7 @@ fn verify_candidate_stream_head(
                 }
             }
         }
-        Err(ureq::Error::StatusCode(400 | 403 | 405 | 501)) => match range_fallback() {
+        Err(ureq::Error::StatusCode(400 | 403 | 404 | 405 | 501)) => match range_fallback() {
             Some(r2) => extract_stream_response_headers(&r2),
             None => return false,
         },
@@ -4496,7 +4507,7 @@ pub fn probe_html_webpage_videos(
     let mut resp = agent
         .get(page_url)
         .header("User-Agent", BROWSER_USER_AGENT)
-        .call()?;
+        .media_call("url-import", HTML_ACCEPT)?;
 
     let ct = resp
         .headers()
@@ -4594,12 +4605,7 @@ pub fn probe_html_webpage_videos(
     }
 
     let ranked = rank_html_video_candidates(verified, page_url);
-    log::info!(
-        "Extracted {} verified direct video tier(s) from '{}' (title='{}')",
-        ranked.len(),
-        page_url,
-        title
-    );
+    log::info!("Extracted {} verified direct video tiers", ranked.len());
     Ok(build_probe_info_from_direct_streams(page_url, title, ranked))
 }
 
@@ -4654,6 +4660,7 @@ where
         ("Referer".to_string(), stream.referer.clone()),
     ];
     let opts = AccelDownloadOptions {
+        wallpaper_id: "url-import",
         url: &stream.url,
         dest_part: &part_path,
         headers: &headers,

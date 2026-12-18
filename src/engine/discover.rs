@@ -1,3 +1,4 @@
+use crate::engine::egress::{IMAGE_ACCEPT, MediaRequest, VIDEO_ACCEPT};
 use crate::config::{CustomWallpaperKind, app_data_dir};
 use crate::engine::net_accel::{AccelDownloadOptions, download_url_accelerated};
 use crate::engine::thumbnail::{THUMB_HEIGHT, THUMB_WIDTH, resize_rgba_cover};
@@ -470,6 +471,17 @@ struct CatalogEntry {
     is_4k: bool,
 }
 
+fn has_mp4_header(path: &Path) -> bool {
+    let mut prefix = [0; 12];
+    std::fs::File::open(path).and_then(|mut file| file.read_exact(&mut prefix)).is_ok()
+        && &prefix[4..8] == b"ftyp"
+}
+
+fn verify_mp4(path: &Path) -> Result<crate::engine::video::VideoSpecs> {
+    anyhow::ensure!(has_mp4_header(path), "Invalid MP4 response");
+    probe_staged_video(path)
+}
+
 fn default_fps() -> u32 {
     30
 }
@@ -516,7 +528,13 @@ impl DiscoverItem {
         let title = entry.title.trim().to_string();
         let thumb_url = entry.thumbnail_url.trim().to_string();
         let hd_url = entry.video_url_1080p.trim().to_string();
-        if id.is_empty() || title.is_empty() || thumb_url.is_empty() || hd_url.is_empty() {
+        let valid = |url: &str| url.starts_with("https://") && crate::engine::egress::valid_link(url);
+        if id.is_empty() || id.len() > 128
+            || !id.bytes().all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
+            || title.is_empty() || !valid(&thumb_url) || !valid(&hd_url)
+            || [&entry.preview_url, &entry.video_url_4k, &entry.video_url_4k_light, &entry.video_url_1080p_light]
+                .into_iter().flatten().any(|u| !u.trim().is_empty() && !valid(u.trim()))
+        {
             return None;
         }
         let dl_4k = entry
@@ -575,6 +593,22 @@ pub fn previews_cache_dir() -> PathBuf {
     app_data_dir().join("cache").join("previews")
 }
 
+// Never charge in-flight transfers to the completed cache. Windows can
+// retain the creation timestamp until the writer closes its handle. Allow
+// more than the full 180 s request deadline before cleaning abandoned parts.
+fn is_cache_transfer(path: &Path) -> bool {
+    if !matches!(path.extension().and_then(|e| e.to_str()), Some("part" | "tmp")) {
+        return false;
+    }
+    if std::fs::symlink_metadata(path).is_ok_and(|m| {
+        m.is_file() && m.modified().ok().and_then(|t| t.elapsed().ok())
+            .is_some_and(|age| age > Duration::from_secs(3600))
+    }) {
+        let _ = std::fs::remove_file(path);
+    }
+    true
+}
+
 /// Evict oldest cached preview clips whenever the preview cache exceeds file or byte limits.
 pub fn evict_preview_cache(dir: &Path, max_files: usize, max_bytes: u64) {
     let Ok(entries) = std::fs::read_dir(dir) else {
@@ -584,7 +618,7 @@ pub fn evict_preview_cache(dir: &Path, max_files: usize, max_bytes: u64) {
     let mut total_bytes: u64 = 0;
     for entry in entries.flatten() {
         let p = entry.path();
-        if !p.is_file() {
+        if !p.is_file() || is_cache_transfer(&p) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -640,13 +674,13 @@ pub fn fetch_or_cached_preview_clip(
     let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
     let part = cache_dir.join(format!("p_{safe_id}_{}_{seq}.part", std::process::id()));
     let _part_guard = PartFileCleanupGuard(&part);
-    let agent = build_http_agent(1);
+    let agent = build_http_agent(4);
 
     let resp = agent
         .get(preview_url)
         .header("User-Agent", USER_AGENT)
         .header("Referer", "https://motionbgs.com/")
-        .call()
+        .media_call(id, VIDEO_ACCEPT)
         .map_err(|err| anyhow::anyhow!("{}", friendly_network_error(&err)))?;
     let ct = resp
         .headers()
@@ -674,7 +708,7 @@ pub fn fetch_or_cached_preview_clip(
             drop(file);
             bail!("Preview cancelled");
         }
-        let n = read_chunk_cancellable(&mut reader, &mut buf, cancel, None, 15)?;
+        let n = read_chunk_cancellable(&mut reader, &mut buf, cancel, None, 4)?;
         if cancel.load(Ordering::Relaxed) {
             drop(file);
             bail!("Preview cancelled");
@@ -696,7 +730,7 @@ pub fn fetch_or_cached_preview_clip(
     file.flush()?;
     drop(file);
     let has_mp4_magic = header_probe.windows(4).any(|w| w == b"ftyp");
-    if written < 8192 || (!ct_looks_video && !has_mp4_magic) {
+    if written < 8192 || !ct_looks_video || !has_mp4_magic {
         bail!("Preview clip was not a valid video");
     }
 
@@ -744,19 +778,16 @@ pub fn friendly_network_error(err: &ureq::Error) -> String {
         ureq::Error::Timeout(_) => {
             "Wallpaper server timed out. Please check your connection and try again.".to_string()
         }
-        ureq::Error::StatusCode(404) => {
-            "Wallpaper stream was not found on the server (HTTP 404).".to_string()
-        }
-        ureq::Error::StatusCode(429) => {
-            "Wallpaper server is temporarily rate-limiting requests. Please retry in a moment."
-                .to_string()
-        }
-        ureq::Error::StatusCode(code) if *code >= 500 => {
-            format!("Wallpaper server is temporarily unavailable (HTTP {code}). Please retry shortly.")
-        }
-        ureq::Error::StatusCode(code) => {
-            format!("Wallpaper server returned HTTP {code}. Please try again.")
-        }
+        ureq::Error::StatusCode(403) =>
+            "The host denied this download (HTTP 403). Refresh Discover or try another quality.".into(),
+        ureq::Error::StatusCode(code @ (404 | 410)) =>
+            format!("This file is no longer available (HTTP {code}). Refresh Discover or choose another wallpaper."),
+        ureq::Error::StatusCode(429) =>
+            "The host is rate-limited (HTTP 429). Wait a few minutes before retrying.".into(),
+        ureq::Error::StatusCode(code @ 500..=599) =>
+            format!("Wallpaper server error (HTTP {code}). Please retry in a few minutes."),
+        ureq::Error::StatusCode(code) =>
+            format!("The host returned HTTP {code}. Refresh the listing and retry."),
         ureq::Error::Io(io_err) => match io_err.kind() {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
                 "Connection timed out while transferring data. Please try again.".to_string()
@@ -954,7 +985,7 @@ pub fn load_curated_catalog() -> Vec<DiscoverItem> {
     let remote = agent
         .get(REMOTE_CATALOG_URL)
         .header("User-Agent", USER_AGENT)
-        .call()
+        .media_call("catalog", "application/json")
         .ok()
         .and_then(|mut resp| resp.body_mut().with_config().limit(4 * 1024 * 1024).read_to_string().ok())
         .and_then(|body| parse_catalog_document(&body).ok());
@@ -1046,9 +1077,9 @@ pub fn fetch_discover_page(url: &str) -> Result<DiscoverPage> {
     let mut resp = agent
         .get(url)
         .header("User-Agent", USER_AGENT)
-        .call()
+        .media_call("catalog", "application/json")
         .map_err(|err| {
-            log::warn!("Discover catalog request failed ({url}): {err}");
+            log::warn!("Discover catalog request failed: {}", friendly_network_error(&err));
             anyhow::anyhow!("{}", friendly_network_error(&err))
         })?;
     let body = resp
@@ -1147,7 +1178,7 @@ fn evict_discover_cache_if_needed(
     let mut total_bytes: u64 = 0;
     for entry in entries.flatten() {
         let p = entry.path();
-        if !p.is_file() {
+        if !p.is_file() || is_cache_transfer(&p) {
             continue;
         }
         let Ok(meta) = entry.metadata() else {
@@ -1210,7 +1241,7 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
         .get(thumb_url)
         .header("User-Agent", USER_AGENT)
         .header("Referer", "https://motionbgs.com/")
-        .call()
+        .media_call(id, IMAGE_ACCEPT)
         .map_err(|err| anyhow::anyhow!("{}", friendly_network_error(&err)))?;
     let mut buf = Vec::new();
     resp.body_mut()
@@ -1257,6 +1288,84 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
     ))
 }
 
+// Some single-track DASH exports (e.g. mbgs_2858) have a full-duration
+// edit with a tiny composition offset. MF immediately signals end-of-stream.
+// Only consider a single video track, no cuts, no rate change, no audio.
+// Return the type field of the edit box, never a byte pattern inside mdat.
+fn dash_edit_offset(bytes: &[u8]) -> Option<usize> {
+    fn u32_at(b: &[u8], i: usize) -> Option<u32> {
+        Some(u32::from_be_bytes(b.get(i..i + 4)?.try_into().ok()?))
+    }
+    fn atom(b: &[u8]) -> Option<&[u8]> {
+        b.get(..u32_at(b, 0)? as usize).filter(|a| a.len() >= 8)
+    }
+    fn child<'a>(parent: &'a [u8], name: &[u8; 4]) -> Option<&'a [u8]> {
+        let mut rest = parent.get(8..)?;
+        let mut found = None;
+        while !rest.is_empty() {
+            let entry = atom(rest)?;
+            if &entry[4..8] == name && found.replace(entry).is_some() {
+                return None;
+            }
+            rest = &rest[entry.len()..];
+        }
+        found
+    }
+    let brand = atom(bytes)?;
+    if brand.get(4..12)? != b"ftypdash" {
+        return None;
+    }
+    let movie = atom(&bytes[brand.len()..])?;
+    if &movie[4..8] != b"moov" {
+        return None;
+    }
+    child(movie, b"mvex")?;
+    let clock = child(movie, b"mvhd")?;
+    let track = child(movie, b"trak")?;
+    let media = child(track, b"mdia")?;
+    let times = child(media, b"mdhd")?;
+    let edit = child(track, b"edts")?;
+    let list = child(edit, b"elst")?;
+    let duration = u32_at(list, 16)?;
+    let offset = u32_at(list, 20)?;
+    if child(media, b"hdlr")?.get(16..20)? != b"vide"
+        || edit.len() != 36 || list.len() != 28
+        || u32_at(list, 8)? != 0 || u32_at(list, 12)? != 1
+        || u32_at(list, 24)? != 65536 || *times.get(8)? != 0 || *clock.get(8)? != 0
+        || u32_at(clock, 20)? != u32_at(times, 20)? || duration != u32_at(clock, 24)?
+        || duration == 0 || duration != u32_at(times, 24)?
+        || offset == 0 || offset > u32_at(times, 20)? / 15
+    {
+        return None;
+    }
+    Some(edit.as_ptr() as usize - bytes.as_ptr() as usize + 4)
+}
+
+// Only called for a private, unpublished staging file. Neutralizing the
+// optional edit in place keeps every fragment offset and encoded frame intact.
+fn probe_staged_video(path: &Path) -> Result<crate::engine::video::VideoSpecs> {
+    use std::io::{Seek, SeekFrom};
+    let original = probe_video_specs(&path.to_string_lossy());
+    if original.is_ok() {
+        return original;
+    }
+    let mut header = Vec::new();
+    std::fs::File::open(path)?.take(64 * 1024).read_to_end(&mut header)?;
+    let Some(offset) = dash_edit_offset(&header) else { return original };
+    let set_type = |kind: &[u8; 4]| -> Result<()> {
+        let mut file = std::fs::OpenOptions::new().write(true).open(path)?;
+        file.seek(SeekFrom::Start(offset as u64))?;
+        file.write_all(kind)?;
+        Ok(())
+    };
+    set_type(b"free")?;
+    let result = probe_video_specs(&path.to_string_lossy());
+    if result.is_err() {
+        set_type(b"edts")?;
+    }
+    result
+}
+
 fn sanitize_filename_stem(raw: &str, fallback: &str) -> String {
     crate::config::sanitize_windows_filename(raw, fallback, 56)
 }
@@ -1282,8 +1391,7 @@ fn unique_sibling_path(path: &Path) -> PathBuf {
     parent.join(format!("{stem} ({nanos:x}).{ext}"))
 }
 
-/// Cancel-responsive read helper using short 1s per-read socket timeouts so mid-stream
-/// cancellation exits promptly (< 1s) even on stalled TCP servers.
+/// Check cancellation between bounded reads, including on stalled connections.
 fn read_chunk_cancellable<R: Read>(
     reader: &mut R,
     buf: &mut [u8],
@@ -1370,15 +1478,10 @@ where
 
     let stem = sanitize_filename_stem(&item.title, "Wallpaper");
     let tag = item.file_id_tag();
-    let final_path = dest_dir.join(format!("{stem} {tag}.mp4"));
-    let seq = CACHE_WRITE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let part_path = dest_dir.join(format!(
-        "{stem} {tag}.{}.{seq}.part",
-        std::process::id()
-    ));
-    let _part_guard = PartFileCleanupGuard(&part_path);
-
-    let mut chosen_tier = String::new();
+    let staging = crate::engine::youtube::new_download_folder(dest_dir)?;
+    let part_path = staging.0.join("stream.part");
+    let media = staging.0.join("stream.mp4");
+    let mut selected = None;
     let mut last_err: Option<anyhow::Error> = None;
     let headers = vec![
         ("User-Agent".to_string(), USER_AGENT.to_string()),
@@ -1394,6 +1497,7 @@ where
             "Downloading {tier_lbl}..."
         )));
         let opts = AccelDownloadOptions {
+            wallpaper_id: &item.id,
             url: dl_url,
             dest_part: &part_path,
             headers: &headers,
@@ -1404,9 +1508,36 @@ where
         };
         match download_url_accelerated(&opts, &cancel, &mut on_update) {
             Ok(true) => {
-                chosen_tier = tier_lbl.clone();
-                last_err = None;
-                break;
+                if cancel.load(Ordering::Relaxed) {
+                    on_update(DownloadUpdate::Cancelled);
+                    return Ok(());
+                }
+                // A 200 response can still contain an error page or a codec the
+                // portable install cannot decode. Verify before replacing any file.
+                std::fs::rename(&part_path, &media)?;
+                on_update(DownloadUpdate::Status("Verifying video playback...".into()));
+                let mut usable = media.clone();
+                let mut checked = verify_mp4(&media);
+                if checked.is_err() && has_mp4_header(&media)
+                    && !cancel.load(Ordering::Relaxed) && find_ffmpeg_on_path().is_some()
+                {
+                    on_update(DownloadUpdate::Status("Optimizing video compatibility...".into()));
+                    if let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&media, &cancel) {
+                        checked = verify_mp4(&fixed);
+                        usable = fixed;
+                    }
+                }
+                match checked {
+                    Ok(specs) => {
+                        selected = Some((usable, specs));
+                        break;
+                    }
+                    Err(_) => {
+                        log::warn!("Discover wallpaper={} tier={tier_lbl} failed media validation", item.id);
+                        last_err = Some(anyhow::anyhow!("Windows could not play this file. Try another quality or wallpaper."));
+                        std::fs::remove_file(&media)?;
+                    }
+                }
             }
             Ok(false) => {
                 on_update(DownloadUpdate::Cancelled);
@@ -1417,97 +1548,24 @@ where
                 if msg.contains("Max Download Size limit") {
                     return Err(err);
                 }
-                log::warn!("Curated Discover {tier_lbl} stream failed ({dl_url}): {err}");
+                log::warn!("Discover wallpaper={} tier={tier_lbl} failed: {err}", item.id);
                 last_err = Some(err);
             }
         }
     }
 
-    if let Some(err) = last_err {
-        return Err(err);
-    }
     if cancel.load(Ordering::Relaxed) {
         on_update(DownloadUpdate::Cancelled);
         return Ok(());
     }
-
-    // Rename `.part` into final `.mp4` (falling back to a unique sibling if existing file is locked)
-    let mut target_path = final_path.clone();
-    if let Err(rename_err) = std::fs::rename(&part_path, &target_path) {
-        if target_path.exists() {
-            if std::fs::remove_file(&target_path).is_ok()
-                && std::fs::rename(&part_path, &target_path).is_ok()
-            {
-                // Replaced cleanly
-            } else {
-                let alt = unique_sibling_path(&target_path);
-                std::fs::rename(&part_path, &alt).with_context(|| {
-                    format!(
-                        "Failed to finalize downloaded wallpaper ({rename_err})"
-                    )
-                })?;
-                target_path = alt;
-            }
-        } else {
-            return Err(rename_err.into());
-        }
-    }
-
-    on_update(DownloadUpdate::Status(
-        "Verifying video playback...".to_string(),
-    ));
-    let specs = match probe_video_specs(&target_path.to_string_lossy()) {
-        Ok(s) => s,
-        Err(first_err) => {
-            log::warn!(
-                "Discover video '{}' failed initial decode check: {first_err}",
-                target_path.display()
-            );
-            if cancel.load(Ordering::Relaxed) {
-                let _ = std::fs::remove_file(&target_path);
-                on_update(DownloadUpdate::Cancelled);
-                return Ok(());
-            }
-            if find_ffmpeg_on_path().is_some() {
-                on_update(DownloadUpdate::Status(
-                    "Optimizing video compatibility...".to_string(),
-                ));
-                if let Some(fixed) = try_remux_or_transcode_with_ffmpeg(&target_path, &cancel) {
-                    if let Ok(s) = probe_video_specs(&fixed.to_string_lossy()) {
-                        let _ = std::fs::remove_file(&target_path);
-                        if std::fs::rename(&fixed, &target_path).is_err() {
-                            target_path = fixed;
-                        }
-                        s
-                    } else {
-                        let _ = std::fs::remove_file(&fixed);
-                        let _ = std::fs::remove_file(&target_path);
-                        bail!(
-                            "This video could not be played on this PC. Try 1080p quality or another wallpaper."
-                        );
-                    }
-                } else {
-                    let _ = std::fs::remove_file(&target_path);
-                    if cancel.load(Ordering::Relaxed) {
-                        on_update(DownloadUpdate::Cancelled);
-                        return Ok(());
-                    }
-                    bail!(
-                        "This video could not be played on this PC. Try 1080p quality or another wallpaper."
-                    );
-                }
-            } else {
-                let _ = std::fs::remove_file(&target_path);
-                bail!(
-                    "This video could not be played on this PC. Try 1080p quality or another wallpaper."
-                );
-            }
-        }
+    let Some((verified, specs)) = selected else {
+        return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No playable stream available.")));
     };
-    if cancel.load(Ordering::Relaxed) {
-        let _ = std::fs::remove_file(&target_path);
-        on_update(DownloadUpdate::Cancelled);
-        return Ok(());
+    let mut target_path = dest_dir.join(format!("{stem} {tag}.mp4"));
+    if let Err(err) = std::fs::rename(&verified, &target_path) {
+        if !target_path.exists() { return Err(err.into()); }
+        target_path = unique_sibling_path(&target_path);
+        std::fs::rename(verified, &target_path)?;
     }
 
     let badge = specs.formatted_badge_with_size();
@@ -1520,7 +1578,6 @@ where
         target_path.display()
     );
 
-    let _ = chosen_tier;
     on_update(DownloadUpdate::Completed(DownloadedVideo {
         title: item.title.clone(),
         path: target_path,
@@ -1659,6 +1716,185 @@ pub fn run_discover_live_test() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn rejects_invalid_catalog_ids_and_non_public_media_endpoints() {
+        let doc: serde_json::Value = serde_json::from_str(EMBEDDED_CATALOG_JSON).unwrap();
+        let mut entry = doc["wallpapers"][0].clone();
+        for field in ["thumbnail_url", "preview_url", "video_url_1080p",
+                      "video_url_1080p_light", "video_url_4k", "video_url_4k_light"] {
+            for bad in ["http://cdn.example.org/file", "https://127.0.0.1/file",
+                        "file:///video.mp4", "https://user@cdn.example.org/file"] {
+                let mut row = entry.clone();
+                row[field] = bad.into();
+                assert!(DiscoverItem::from_catalog_entry(serde_json::from_value(row).unwrap()).is_none());
+            }
+        }
+        entry["id"] = "../outside".into();
+        assert!(DiscoverItem::from_catalog_entry(serde_json::from_value(entry).unwrap()).is_none());
+    }
+
+    #[test]
+    fn success_status_with_error_page_or_truncated_video_is_not_playable() {
+        let root = crate::engine::youtube::new_download_folder(&std::env::temp_dir()).unwrap();
+        let path = root.0.join("stream.mp4");
+        for body in [b"<html>access denied</html>".as_slice(), b"\0\0\0\x18ftypisom"] {
+            std::fs::write(&path, body).unwrap();
+            assert!(verify_mp4(&path).is_err());
+        }
+    }
+
+    #[test]
+    fn fragmented_video_recovery_preserves_offsets_and_rejects_edits_or_audio() {
+        fn atom(kind: &[u8; 4], data: &[u8]) -> Vec<u8> {
+            [((data.len() + 8) as u32).to_be_bytes().as_slice(), kind, data].concat()
+        }
+        let words = |values: &[u32]| values.iter().flat_map(|v| v.to_be_bytes()).collect::<Vec<_>>();
+        let edit = atom(b"edts", &atom(b"elst", &words(&[0, 1, 325120, 512, 65536])));
+        let times = atom(b"mdhd", &words(&[0, 0, 0, 15360, 325120]));
+        let handler = atom(b"hdlr", b"12345678vide");
+        let media = atom(b"mdia", &[times, handler].concat());
+        let track = atom(b"trak", &[edit, media].concat());
+        let file = |tracks: Vec<u8>| {
+            let clock = atom(b"mvhd", &words(&[0, 0, 0, 15360, 325120]));
+            let movie = atom(b"moov", &[clock, atom(b"mvex", &[]), tracks].concat());
+            [atom(b"ftyp", b"dash"), movie, atom(b"mdat", b"edts")].concat()
+        };
+        let mut bytes = file(track.clone());
+        let pos = dash_edit_offset(&bytes).unwrap();
+        assert_eq!(&bytes[pos..pos+4], b"edts");
+        assert!(dash_edit_offset(&file(track.repeat(2))).is_none());
+        assert!(dash_edit_offset(&bytes[..pos+3]).is_none());
+        bytes[pos+19] = 2;
+        assert!(dash_edit_offset(&bytes).is_none());
+        bytes[pos+19] = 1;
+        bytes[pos+23] = 1;
+        assert!(dash_edit_offset(&bytes).is_none());
+        bytes[pos+23] = 0;
+        let h = bytes.windows(4).position(|v| v == b"vide").unwrap();
+        bytes[h..h+4].copy_from_slice(b"soun");
+        assert!(dash_edit_offset(&bytes).is_none());
+    }
+
+    #[test]
+    fn eviction_cannot_unlink_a_slow_preview_during_its_request_deadline() {
+        use std::time::SystemTime;
+        let cache = crate::engine::youtube::new_download_folder(&std::env::temp_dir()).unwrap();
+        let active = cache.0.join("p_active.part");
+        let old = cache.0.join("p_abandoned.part");
+        let finished = cache.0.join("finished.mp4");
+        let set_age = |path: &Path, age| {
+            std::fs::File::create(path).unwrap()
+                .set_modified(SystemTime::now() - Duration::from_secs(age)).unwrap();
+        };
+        set_age(&active, 90);
+        set_age(&old, 7200);
+        set_age(&finished, 5);
+        evict_preview_cache(&cache.0, 0, 0);
+        assert!(!old.exists() && !finished.exists());
+        std::fs::rename(active, finished).expect("in-flight preview must still be publishable");
+    }
+
+    #[test]
+    fn denied_and_missing_downloads_have_distinct_recovery_advice() {
+        for (status, hint) in [(403, "denied"), (404, "no longer"), (503, "retry")] {
+            let message = friendly_network_error(&ureq::Error::StatusCode(status));
+            assert!(message.contains(&status.to_string()) && message.contains(hint), "{message}");
+        }
+    }
+
+    // Use an isolated APPDATA/LOCALAPPDATA and a clean cache. This transfers
+    // full videos (several GB). For portable coverage omit FFmpeg from PATH.
+    #[test]
+    #[ignore = "live CDN and Windows decoder; Personal requires OW_CATALOG pointing to Public catalog.json"]
+    fn live_catalog_health() -> Result<()> {
+        let items = parse_catalog_json(EMBEDDED_CATALOG_JSON)?;
+        let doc: CatalogDocument = serde_json::from_str(EMBEDDED_CATALOG_JSON)?;
+        assert_eq!(items.len(), doc.wallpapers.len(), "Catalog entry rejected");
+        // Optional comma-separated list for rechecking just failed IDs.
+        let items = if let Ok(filter) = std::env::var("OW_LIVE_IDS") {
+            let ids: Vec<_> = filter.split(',').collect();
+            let subset: Vec<_> = items.into_iter().filter(|it| ids.contains(&it.id.as_str())).collect();
+            assert_eq!(subset.len(), ids.len());
+            subset
+        } else {
+            items
+        };
+        assert!(!items.is_empty());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+        let failures = std::sync::Mutex::new(Vec::new());
+        std::thread::scope(|scope| {
+            for _ in 0..3 {
+                scope.spawn(|| {
+                    let mut gpu = crate::engine::renderer::HeadlessVideoUploader::new().unwrap();
+                    while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        match check_download(item, &mut gpu) {
+                            Ok(results) => println!("CHECK {} OK {results:?}", item.id),
+                            Err(e) => {
+                                println!("CHECK {} FAILED {e:#}", item.id);
+                                failures.lock().unwrap().push(item.id.clone());
+                            }
+                        }
+                    }
+                });
+            }
+        });
+        let failures = failures.into_inner().unwrap();
+        assert!(failures.is_empty(), "{failures:?}");
+        Ok(())
+    }
+
+    fn check_download(
+        item: &DiscoverItem,
+        gpu: &mut crate::engine::renderer::HeadlessVideoUploader,
+    ) -> Result<Vec<String>> {
+        let cancel = Arc::new(AtomicBool::new(false));
+        let root = crate::engine::youtube::new_download_folder(&std::env::temp_dir())?;
+        let valid = |s: &str| s.starts_with("https://") && crate::engine::egress::valid_link(s);
+        assert!(valid(&item.thumb_url) && valid(&item.download_url_hd));
+        assert!(item.download_url_4k.as_deref().is_none_or(valid));
+        assert!(!load_or_fetch_discover_thumbnail_rgba(&item.id, &item.thumb_url)?.is_empty());
+        if let Some(url) = &item.preview_url {
+            assert!(valid(url));
+            let clip = fetch_or_cached_preview_clip(&item.id, url, &item.page_url, &cancel)?;
+            probe_video_specs(&clip.to_string_lossy())?;
+        }
+        let mut results = Vec::new();
+        for quality in [DiscoverQuality::BEST_4K, DiscoverQuality::BEST_1080P] {
+            if quality.resolution.is_4k() && !item.has_4k {
+                continue;
+            }
+            let mut completed = None;
+            download_discover_wallpaper(item, &root.0, quality, None, 0, cancel.clone(), |event| {
+                if let DownloadUpdate::Completed(video) = event {
+                    completed = Some(video);
+                }
+            })?;
+            let video = completed.context("No verified file delivered")?;
+            let path = video.path;
+            crate::daemon::validate_wallpaper_asset(&path, &video.kind)
+                .map_err(anyhow::Error::msg)?;
+            let mut prefix = [0; 12];
+            std::fs::File::open(&path)?.read_exact(&mut prefix)?;
+            anyhow::ensure!(&prefix[4..8] == b"ftyp", "Expected ISO media");
+            let decoder = crate::engine::video::VideoDecoder::start(path.to_string_lossy().into_owned());
+            let mut frame = crate::engine::video::VideoFrameBuffer::default();
+            let deadline = Instant::now() + Duration::from_secs(15);
+            let mut seq = 0;
+            while !decoder.take_if_newer(&mut seq, &mut frame) {
+                if let Some(error) = decoder.last_error() { bail!("{error}"); }
+                anyhow::ensure!(Instant::now() < deadline, "First frame timed out");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+            gpu.upload(&frame);
+            gpu.clear_textures();
+            results.push(format!("{}x{}", frame.width, frame.height));
+            drop(decoder);
+            std::fs::remove_file(path)?;
+        }
+        Ok(results)
+    }
+
 
     #[test]
     fn embedded_curated_catalog_covers_all_categories_with_valid_urls_and_strict_4k_filter() {
