@@ -36,6 +36,9 @@ pub struct Stats {
     pub ram: bool,
     pub battery: bool,
     pub placement: Placement,
+    pub offset_x: i16,
+    pub offset_y: i16,
+    pub shadow: bool,
     pub scale: i16,
     pub opacity: i16,
     pub sync_color: bool,
@@ -50,6 +53,9 @@ impl Default for Stats {
             ram: true,
             battery: false,
             placement: Placement::UnderClock,
+            offset_x: 0,
+            offset_y: 0,
+            shadow: true,
             scale: 100,
             opacity: 90,
             sync_color: true,
@@ -58,6 +64,23 @@ impl Default for Stats {
     }
 }
 impl Stats {
+    pub(crate) fn sanitize(&mut self) -> bool {
+        let before = *self;
+        self.scale = self.scale.clamp(50, 200);
+        self.opacity = self.opacity.clamp(10, 100);
+        self.offset_x = self.offset_x.clamp(-1000, 1000);
+        self.offset_y = self.offset_y.clamp(-1000, 1000);
+        before != *self
+    }
+    pub(crate) fn include_metrics(&mut self, other: Self) {
+        if other.visible() {
+            self.enabled = true;
+            self.cpu |= other.cpu;
+            self.gpu |= other.gpu;
+            self.ram |= other.ram;
+            self.battery |= other.battery;
+        }
+    }
     fn metrics(self) -> [bool; 4] {
         [self.cpu, self.gpu, self.ram, self.battery]
     }
@@ -407,6 +430,16 @@ impl Sampler {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn only_enabled_displays_contribute_to_shared_sampling() {
+        let mut combined = Stats { cpu: false, gpu: false, ram: false, battery: false, ..Default::default() };
+        combined.include_metrics(Stats { gpu: true, ..Default::default() });
+        assert!(!combined.visible());
+        combined.include_metrics(Stats { enabled: true, cpu: true, ..combined });
+        combined.include_metrics(Stats { enabled: true, cpu: false, ram: true, ..combined });
+        assert_eq!(combined.metrics(), [true, false, true, false]);
+    }
+
     #[test]
     fn metrics_hide_missing_battery_and_do_not_invent_gpu() {
         let c = Stats {

@@ -495,6 +495,9 @@ pub(crate) fn merge_ui_settings(config: &mut AppConfig, new_cfg: AppConfig) {
     config.playlist_source = new_cfg.playlist_source;
     config.clock = new_cfg.clock;
     config.stats = new_cfg.stats;
+    config.stats_all_displays = new_cfg.stats_all_displays;
+    config.display_clocks = new_cfg.display_clocks;
+    config.display_stats = new_cfg.display_stats;
     config.schedule = new_cfg.schedule;
     config.transition = new_cfg.transition;
     config.shortcuts = new_cfg.shortcuts;
@@ -1094,17 +1097,13 @@ pub fn run_daemon() -> Result<()> {
                         effective_can_release_vram,
                         &last_auto_reason,
                     );
-                    let mut paused_mons_list: Vec<String> = if pause_sm.is_auto_suppressed() {
-                        Vec::new()
-                    } else {
-                        last_paused_monitors.iter().cloned().collect()
-                    };
-                    paused_mons_list.sort();
                     let telemetry = DaemonTelemetry {
                         shortcut_issues: shortcuts.issues,
                         widgets_hidden,
                         schedule_status: schedule_status.clone(),
                         hud_text: renderer.hud_text(),
+                        displayed_wallpapers: renderer.surfaces.iter()
+                            .map(|s| (s.monitor_name.clone(), s.wallpaper_id.clone())).collect(),
                         ram_mb: current_process_ram_mb(),
                         fps: if reported_paused { 0.0 } else { smoothed_fps },
                         state: if reported_paused {
@@ -1117,7 +1116,7 @@ pub fn run_daemon() -> Result<()> {
                         vram_mode: renderer.vram_mode_label_for(reported_paused).to_string(),
                         attach_mode: renderer.attach_mode,
                         monitors: renderer.monitors.clone(),
-                        paused_monitors: paused_mons_list,
+                        paused_monitors: activity.covered_monitors(pause_sm.is_auto_suppressed()),
                         video_frames_rendered: renderer.video_frames_rendered,
                         shader_frames_rendered: renderer.shader_frames_rendered,
                         build_id: build_id.clone(),
@@ -1436,7 +1435,11 @@ pub fn run_daemon() -> Result<()> {
                     if new_cfg.shortcuts != config.shortcuts {
                         shortcuts.install(new_cfg.shortcuts);
                     }
-                    if new_cfg.clock.enabled != config.clock.enabled || new_cfg.stats.enabled != config.stats.enabled {
+                    if renderer.monitors.iter().any(|m| {
+                        let before = config.widgets_for(m.widget_id(), m.is_primary);
+                        let after = new_cfg.widgets_for(m.widget_id(), m.is_primary);
+                        before.0.enabled != after.0.enabled || before.1.enabled != after.1.enabled
+                    }) {
                         widgets_hidden = false;
                     }
                     if playlist_changed(&config, &new_cfg)
@@ -2174,6 +2177,15 @@ pub fn run_daemon() -> Result<()> {
         }
 
         renderer.widgets_hidden = widgets_hidden;
+        // A partially covered span still presents its shared wallpaper.
+        // Suppress only the overlay tiles behind each fullscreen window.
+        if config.monitor_layout == crate::config::MonitorLayout::SpanAll {
+            renderer.mask_span_widgets(if pause_sm.is_auto_suppressed() {
+                &empty_mask
+            } else {
+                &decision.paused_monitors
+            });
+        }
         renderer.night = night;
         // 6. True 0% GPU / 0% CPU / 0 MB/s Disk idle sleep when globally paused.
         if effective_paused {
@@ -2681,6 +2693,45 @@ mod tests {
     }
 
     #[test]
+    fn legacy_scope_and_per_screen_widgets_survive_ipc_reconnect_and_primary_change() {
+        let id = r"\\?\display#panel#2&abc";
+        let mut panel: AppConfig = toml::from_str("[clock]\nenabled=true\n[stats]\nenabled=true").unwrap();
+        let secondary = panel.widgets_for(id, false);
+        assert!(!secondary.0.enabled && !secondary.1.enabled);
+        assert!(panel.widgets_for(id, true).1.enabled);
+        panel.apply_clock_to_all(panel.clock);
+        assert!(!panel.widgets_for(id, false).1.enabled);
+        panel.display_clocks.insert("first".into(), secondary.0);
+        let mut clock = panel.clock;
+        clock.scale = 165;
+        clock.color = [17, 80, 128];
+        panel.display_clocks.insert(id.into(), clock);
+        let mut stats = panel.stats;
+        stats.offset_x = 1234;
+        stats.shadow = false;
+        panel.display_stats.insert("first".into(), stats);
+        panel.display_stats.insert(id.into(), secondary.1);
+        let bytes = serde_json::to_vec(&IpcRequest::UpdateConfig { config: Box::new(panel) }).unwrap();
+        let IpcRequest::UpdateConfig { config } = serde_json::from_slice(&bytes).unwrap() else { unreachable!() };
+        let mut daemon = AppConfig::default();
+        merge_ui_settings(&mut daemon, *config);
+        let mut saved: AppConfig = toml::from_str(&toml::to_string(&daemon).unwrap()).unwrap();
+        for primary in [false, true] {
+            assert_eq!(saved.widgets_for(id, primary), (clock, secondary.1));
+            let (c, s) = saved.widgets_for("first", !primary);
+            assert!(!c.enabled && s.enabled && !s.shadow);
+            assert_eq!(s.offset_x, 1000);
+        }
+        saved.apply_stats_to_all(saved.stats);
+        assert!(saved.widgets_for(id, false).1.enabled);
+        assert!(!saved.widgets_for("first", true).0.enabled);
+        saved.display_clocks.remove("first");
+        assert!(saved.widgets_for("first", false).0.enabled);
+        saved.apply_clock_to_all(clock);
+        assert_eq!(saved.widgets_for("new", false), (clock, saved.stats));
+    }
+
+    #[test]
     fn pending_removal_blocks_reimport_and_overlapping_bundle_only() {
         let clip = RemovalScope::new(r"\\?\C:\Library\Scene\clip.mp4", false);
         let bundle = RemovalScope::new("c:/library/scene/", true);
@@ -2876,6 +2927,7 @@ mod tests {
     fn spanned_surface_requires_all_current_displays_to_be_occluded() {
         let monitors: Vec<_> = (0..2)
             .map(|index| crate::platform::win32_desktop::MonitorDesc {
+                interface_id: String::new(),
                 index,
                 device_name: format!("display{index}"),
                 is_primary: index == 0,

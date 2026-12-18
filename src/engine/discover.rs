@@ -1370,27 +1370,6 @@ fn sanitize_filename_stem(raw: &str, fallback: &str) -> String {
     crate::config::sanitize_windows_filename(raw, fallback, 56)
 }
 
-/// Return the first non-existing ` (N)` sibling of `path` (e.g. `Name [discover_id] (2).mp4`).
-fn unique_sibling_path(path: &Path) -> PathBuf {
-    let parent = path.parent().unwrap_or(Path::new("."));
-    let stem = path
-        .file_stem()
-        .and_then(|s| s.to_str())
-        .unwrap_or("wallpaper");
-    let ext = path.extension().and_then(|e| e.to_str()).unwrap_or("mp4");
-    for n in 2..1000u32 {
-        let cand = parent.join(format!("{stem} ({n}).{ext}"));
-        if !cand.exists() {
-            return cand;
-        }
-    }
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_nanos())
-        .unwrap_or(0);
-    parent.join(format!("{stem} ({nanos:x}).{ext}"))
-}
-
 /// Check cancellation between bounded reads, including on stalled connections.
 fn read_chunk_cancellable<R: Read>(
     reader: &mut R,
@@ -1561,12 +1540,8 @@ where
     let Some((verified, specs)) = selected else {
         return Err(last_err.unwrap_or_else(|| anyhow::anyhow!("No playable stream available.")));
     };
-    let mut target_path = dest_dir.join(format!("{stem} {tag}.mp4"));
-    if let Err(err) = std::fs::rename(&verified, &target_path) {
-        if !target_path.exists() { return Err(err.into()); }
-        target_path = unique_sibling_path(&target_path);
-        std::fs::rename(verified, &target_path)?;
-    }
+    let name = format!("{stem} {tag}.mp4");
+    let target_path = super::youtube::publish_video_as(&verified, dest_dir, Path::new(&name))?;
 
     let badge = specs.formatted_badge_with_size();
     log::info!(
@@ -1774,6 +1749,26 @@ mod tests {
         let h = bytes.windows(4).position(|v| v == b"vide").unwrap();
         bytes[h..h+4].copy_from_slice(b"soun");
         assert!(dash_edit_offset(&bytes).is_none());
+    }
+
+    #[test]
+    fn simultaneous_discover_publications_preserve_the_existing_wallpaper() {
+        let work = super::super::youtube::new_download_folder(&std::env::temp_dir()).unwrap();
+        let library = &work.0;
+        let name = Path::new("Sky [discover_42].mp4");
+        std::fs::write(library.join(name), b"original").unwrap();
+        std::thread::scope(|scope| {
+            for asset in ["a", "b"] {
+                scope.spawn(move || {
+                    let staged = library.join(asset);
+                    std::fs::write(&staged, asset).unwrap();
+                    let path = super::super::youtube::publish_video_as(&staged, library, name).unwrap();
+                    assert_eq!(std::fs::read_to_string(path).unwrap(), asset);
+                });
+            }
+        });
+        assert_eq!(std::fs::read(library.join(name)).unwrap(), b"original");
+        assert_eq!(std::fs::read_dir(library).unwrap().count(), 3);
     }
 
     #[test]

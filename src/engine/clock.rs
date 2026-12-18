@@ -307,7 +307,7 @@ pub(crate) fn stats_bitmap(
         } else {
             stats.color
         },
-        shadow: true,
+        shadow: stats.shadow,
         ..cfg
     };
     raster_lines(
@@ -748,7 +748,15 @@ fn hud_position(target: Target, key: HudKey, size: [u32; 2], clock_size: [u32; 2
             (x.min(dx), y.min(dy))
         }
     };
-    [b.x + x, b.y + y]
+    let shift = |p: u32, offset: i16, axis: u32, limit: u32| {
+        (p as f32 + offset as f32 * axis as f32 / 1000.).round().clamp(0., limit as f32) as u32
+    };
+    [b.x + shift(x, key.1.offset_x, b.w, dx), b.y + shift(y, key.1.offset_y, b.h, dy)]
+}
+
+pub(crate) fn hud_preview_position(cfg: ClockConfig, stats: Stats, [w, h]: [u32; 2], size: [u32; 2]) -> [u32; 2] {
+    let target = Target { bounds: Bounds { x: 0, y: 0, w, h }, dpi: (h / 7).clamp(8, 96) };
+    hud_position(target, (cfg, stats, Reading::default()), size, [0; 2])
 }
 
 impl Hud {
@@ -918,6 +926,16 @@ impl Active {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hud_offsets_cannot_escape_a_span_viewport() {
+        let target = Target { bounds: Bounds { x: 480, y: 150, w: 1440, h: 750 }, dpi: 144 };
+        for (offset, expected) in [(-1000, [480, 150]), (1000, [1620, 840])] {
+            let stats = Stats { offset_x: offset, offset_y: offset, ..Default::default() };
+            let key = (ClockConfig::default(), stats, Reading::default());
+            assert_eq!(hud_position(target, key, [300, 60], [600, 150]), expected);
+        }
+    }
     use crate::config::AppConfig;
     use crate::engine::thumbnail::with_test_device;
 
@@ -1010,6 +1028,7 @@ mod tests {
 
     fn display(name: &str, x: i32, width: u32, height: u32) -> MonitorDesc {
         MonitorDesc {
+            interface_id: String::new(),
             device_name: name.into(),
             index: 0,
             is_primary: x == 0,

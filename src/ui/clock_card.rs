@@ -196,12 +196,6 @@ fn typography(ui: &mut egui::Ui, c: &mut ClockConfig) {
 fn placement(ui: &mut egui::Ui, c: &mut ClockConfig) {
     choice(
         ui,
-        "Display Target",
-        &mut c.all_displays,
-        &[(false, "Primary Display"), (true, "All Displays")],
-    );
-    choice(
-        ui,
         "Position",
         &mut c.position,
         &[
@@ -243,14 +237,13 @@ fn card(ui: &mut egui::Ui, title: &str, min_height: f32, content: impl FnOnce(&m
 }
 
 impl ControlPanelApp {
-    fn clock_preview(&mut self, ui: &mut egui::Ui, height: f32) {
+    fn clock_preview(&mut self, ui: &mut egui::Ui, height: f32, current: ClockConfig,
+                     stats: Option<crate::engine::stats::Stats>) {
         let (rect, _) =
             ui.allocate_exact_size(Vec2::new(ui.available_width(), height), Sense::hover());
         if !ui.is_rect_visible(rect) {
             return;
         }
-        let current = self.local_config.clock;
-        let stats = self.stats_tab.then_some(self.local_config.stats);
         // Keep preview glyphs sharp on large / high-DPI panels.
         let dpi = (height * ui.ctx().pixels_per_point() * 144. / 330.)
             .ceil()
@@ -262,7 +255,7 @@ impl ControlPanelApp {
             offset_x: 0,
             offset_y: 0,
             scale: 100,
-            ..self.local_config.clock
+            ..current
         };
         // Reuse normal panel repaints. A paused engine needs no ticking preview.
         let paused = self
@@ -340,10 +333,13 @@ impl ControlPanelApp {
             .min(area.width() / s.x)
             .min(area.height() / s.y);
             let size = s * factor;
-            let [x, y] = if stats.is_some() { cfg } else { current }.placement(
-                [area.width() as u32, area.height() as u32],
-                [size.x.ceil() as u32, size.y.ceil() as u32],
-            );
+            let viewport = [area.width() as u32, area.height() as u32];
+            let tile = [size.x.ceil() as u32, size.y.ceil() as u32];
+            let [x, y] = if let Some(s) = stats {
+                crate::engine::clock::hud_preview_position(current, s, viewport, tile)
+            } else {
+                current.placement(viewport, tile)
+            };
             p.image(
                 tex.id(),
                 Rect::from_min_size(area.min + Vec2::new(x as f32, y as f32), size),
@@ -359,11 +355,10 @@ impl ControlPanelApp {
         );
     }
 
-    fn stats_stage(&mut self, ui: &mut egui::Ui, width: f32) {
+    fn stats_stage(&mut self, ui: &mut egui::Ui, width: f32, clock: ClockConfig,
+                   s: &mut crate::engine::stats::Stats) {
         use crate::engine::stats::Placement::*;
-        self.clock_preview(ui, (width * 0.24).clamp(120., 270.));
-        let s = &mut self.local_config.stats;
-        let before = *s;
+        self.clock_preview(ui, (width * 0.24).clamp(110., 250.), clock, Some(*s));
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(12)
@@ -376,7 +371,7 @@ impl ControlPanelApp {
                     "stats_enabled",
                     &mut s.enabled,
                     "Enable System Monitor",
-                    "Updates every two seconds on clock displays. Sleeps with the wallpaper.",
+                    "Updates every two seconds. Sleeps with the wallpaper.",
                 );
                 ui.add_space(6.);
                 ui.horizontal_wrapped(|ui| {
@@ -406,7 +401,15 @@ impl ControlPanelApp {
                         (TopRight, "Top Right"),
                     ],
                 );
-                ui.add_space(4.);
+                slider(ui, "Horizontal Offset", &mut s.offset_x, [-1000, 1000], 0);
+                slider(ui, "Vertical Offset", &mut s.offset_y, [-1000, 1000], 0);
+            });
+        };
+        let appearance = |ui: &mut egui::Ui, s: &mut crate::engine::stats::Stats, h| {
+            card(ui, "Appearance", h, |ui| {
+                slider(ui, "Scale", &mut s.scale, [50, 200], 100);
+                slider(ui, "Opacity", &mut s.opacity, [10, 100], 90);
+                ui.checkbox(&mut s.shadow, "Drop Shadow");
                 ui.checkbox(&mut s.sync_color, "Sync with clock color");
                 if !s.sync_color {
                     ui.horizontal(|ui| {
@@ -414,19 +417,6 @@ impl ControlPanelApp {
                         ui.color_edit_button_srgb(&mut s.color);
                     });
                 }
-                ui.label(
-                    RichText::new(
-                        "Battery appears on supported devices. GPU shows the busiest engine.",
-                    )
-                    .size(12.)
-                    .color(TEXT_MUTED),
-                );
-            });
-        };
-        let appearance = |ui: &mut egui::Ui, s: &mut crate::engine::stats::Stats, h| {
-            card(ui, "Appearance", h, |ui| {
-                slider(ui, "Scale", &mut s.scale, [50, 200], 100);
-                slider(ui, "Opacity", &mut s.opacity, [10, 100], 90);
             });
         };
         if width >= 590. {
@@ -438,18 +428,32 @@ impl ControlPanelApp {
             placement(ui, s, 0.);
             appearance(ui, s, 0.);
         }
-        if before != *s {
-            self.schedule_live_config_push(!ui.input(|i| i.pointer.primary_down()));
-        }
     }
 
     fn reset_clock(&mut self) {
-        self.local_config.clock = ClockConfig::default();
-        self.clock_hex.restore(self.local_config.clock.color);
+        let cfg = &mut self.local_config;
+        if cfg.clock.all_displays {
+            cfg.stats_all_displays.get_or_insert(true);
+        }
+        cfg.clock = ClockConfig::default();
+        cfg.display_clocks.clear();
+        self.clock_hex.restore(cfg.clock.color);
+    }
+
+    fn widget_summary(&self, stats: bool) -> String {
+        let on: Vec<_> = self.known_monitors.iter().filter(|m| {
+            let (c, s) = self.local_config.widgets_for(m.widget_id(), m.is_primary);
+            if stats { s.visible() } else { c.enabled }
+        }).map(|m| (m.index + 1).to_string()).collect();
+        match on.len() {
+            0 => "Off".into(),
+            1 => format!("Display {}", on[0]),
+            n if n == self.known_monitors.len() => "All displays".into(),
+            _ => format!("Displays {}", on.join(", ")),
+        }
     }
 
     pub(super) fn clock_inspector(&self, ui: &mut egui::Ui) {
-        let c = self.local_config.clock;
         ui.label(
             RichText::new("DESKTOP WIDGETS")
                 .font(font_semibold(10.))
@@ -457,26 +461,10 @@ impl ControlPanelApp {
         );
         ui.add_space(8.);
         for (key, value) in [
-            ("Clock", if c.enabled { "Enabled" } else { "Off" }),
-            (
-                "System monitor",
-                if self.local_config.stats.visible() {
-                    "Enabled"
-                } else {
-                    "Off"
-                },
-            ),
-            (
-                "Display",
-                if c.all_displays {
-                    "All Displays"
-                } else {
-                    "Primary Display"
-                },
-            ),
-            ("Time source", "Windows local time"),
+            ("Clock", self.widget_summary(false)),
+            ("System monitor", self.widget_summary(true)),
         ] {
-            ui.horizontal(|ui| {
+            ui.horizontal_wrapped(|ui| {
                 caption(ui, key);
                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                     ui.label(RichText::new(value).size(12.).color(TEXT_PRIMARY));
@@ -499,7 +487,7 @@ impl ControlPanelApp {
     }
 
     pub(super) fn render_clock_stage(&mut self, ui: &mut egui::Ui) {
-        let before = self.local_config.clock;
+        let mut reset = false;
         let width = (ui.available_width() - 4.).max(0.);
         ui.set_width(width);
         ui.spacing_mut().item_spacing = Vec2::new(14., 10.);
@@ -525,12 +513,7 @@ impl ControlPanelApp {
                     .on_hover_text("Restore defaults for this widget")
                     .clicked()
                 {
-                    if self.stats_tab {
-                        self.local_config.stats = Default::default();
-                        self.schedule_live_config_push(true);
-                    } else {
-                        self.reset_clock();
-                    }
+                    reset = true;
                 }
             });
         });
@@ -540,13 +523,113 @@ impl ControlPanelApp {
                 "Widgets hidden · Use Toggle Widgets to show them.",
             );
         }
-        if self.stats_tab {
-            self.stats_stage(ui, width);
-            return;
+        let tab = usize::from(self.stats_tab);
+        let previous = self.widget_targets[tab].clone();
+        let mut target = previous.clone();
+        if target.as_ref().is_some_and(|id| !self.known_monitors.iter().any(|m| m.widget_id() == id)) {
+            target = self.known_monitors.iter().find(|m| m.is_primary).map(|m| m.widget_id().to_owned());
         }
+        let label = |m: &MonitorDesc| {
+            let (c, s) = self.local_config.widgets_for(m.widget_id(), m.is_primary);
+            let on = if self.stats_tab { s.enabled } else { c.enabled };
+            let primary = if m.is_primary { " (Primary)" } else { "" };
+            format!("Display {}{primary} · {}", m.index + 1, if on { "On" } else { "Off" })
+        };
+        let selected = self.known_monitors.iter().find(|m| Some(m.widget_id()) == target.as_deref());
+        let enabled = self.known_monitors.iter().filter(|m| {
+            let (c, s) = self.local_config.widgets_for(m.widget_id(), m.is_primary);
+            if self.stats_tab { s.enabled } else { c.enabled }
+        }).count();
+        let all = format!("All Displays · {enabled}/{} on", self.known_monitors.len());
+        let mut copy = false;
+        ui.horizontal_wrapped(|ui| {
+            ui.spacing_mut().item_spacing.x = 8.;
+            egui::ComboBox::from_id_salt(("widget-display", tab))
+                .width(208.)
+                .selected_text(selected.map_or_else(|| all.clone(), label))
+                .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut target, None, &all);
+                    for m in &self.known_monitors {
+                        ui.selectable_value(&mut target, Some(m.widget_id().to_owned()), label(m));
+                    }
+                });
+            if target.is_some() {
+                copy = ui.small_button("Copy to all")
+                    .on_hover_text("Replace settings for this widget on every display").clicked();
+            } else {
+                ui.label(RichText::new("Edits apply to every display").size(11.).color(TEXT_MUTED));
+            }
+        });
+        self.widget_targets[tab].clone_from(&target);
+        if reset && !self.stats_tab && target.is_none() {
+            self.reset_clock();
+        }
+        let config = &mut self.local_config;
+        if reset {
+            match (&target, self.stats_tab) {
+                (Some(id), true) => { config.display_stats.remove(id); }
+                (Some(id), false) => { config.display_clocks.remove(id); }
+                (None, true) => config.apply_stats_to_all(Default::default()),
+                (None, false) => {}
+            }
+        }
+        let (mut clock, mut stats) = if let Some(id) = &target {
+            let primary = self.known_monitors.iter().any(|m| m.widget_id() == id && m.is_primary);
+            config.widgets_for(id, primary)
+        } else {
+            let mut c = config.clock;
+            let mut s = config.stats;
+            // An indeterminate scope starts off so the next click means "enable everywhere".
+            if !self.known_monitors.is_empty() {
+                c.enabled = self.known_monitors.iter().all(|m| config.widgets_for(m.widget_id(), m.is_primary).0.enabled);
+                s.enabled = self.known_monitors.iter().all(|m| config.widgets_for(m.widget_id(), m.is_primary).1.enabled);
+            }
+            (c, s)
+        };
+        if previous != target || reset {
+            self.clock_hex.restore(clock.color);
+            self.clock_preview = None;
+        }
+        let before = (clock, stats);
+        ui.push_id(("widget-editor", tab, &target), |ui| {
+            if self.stats_tab {
+                self.stats_stage(ui, width, clock, &mut stats);
+            } else {
+                self.clock_stage(ui, width, &mut clock);
+            }
+        });
+        if copy || before != (clock, stats) {
+            let cfg = &mut self.local_config;
+            match (target.filter(|_| !copy), self.stats_tab) {
+                (Some(id), true) => { cfg.display_stats.insert(id, stats); }
+                (Some(id), false) => { cfg.display_clocks.insert(id, clock); }
+                (None, true) => {
+                    if !reset && !copy && stats.enabled == before.1.enabled {
+                        cfg.stats = crate::engine::stats::Stats { enabled: cfg.stats.enabled, ..stats };
+                        for v in cfg.display_stats.values_mut() {
+                            *v = crate::engine::stats::Stats { enabled: v.enabled, ..stats };
+                        }
+                    } else { cfg.apply_stats_to_all(stats); }
+                }
+                (None, false) => {
+                    if !reset && !copy && clock.enabled == before.0.enabled {
+                        cfg.clock = ClockConfig { enabled: cfg.clock.enabled, ..clock };
+                        for v in cfg.display_clocks.values_mut() {
+                            *v = ClockConfig { enabled: v.enabled, ..clock };
+                        }
+                    } else { cfg.apply_clock_to_all(clock); }
+                }
+            }
+        }
+        if reset || copy || before != (clock, stats) {
+            self.schedule_live_config_push(reset || copy || !ui.input(|i| i.pointer.primary_down()));
+        }
+    }
+
+    fn clock_stage(&mut self, ui: &mut egui::Ui, width: f32, c: &mut ClockConfig) {
         // Keep the last Appearance control clear of the scroll fade on laptop screens.
-        let height_cap = (ui.ctx().content_rect().height() - 598.).clamp(136., 390.);
-        self.clock_preview(ui, (width * 0.29).clamp(136., height_cap));
+        let height_cap = (ui.ctx().content_rect().height() - 630.).clamp(106., 390.);
+        self.clock_preview(ui, (width * 0.29).clamp(106., height_cap), *c, None);
         Frame::new()
             .fill(BG_CARD)
             .corner_radius(12)
@@ -558,12 +641,11 @@ impl ControlPanelApp {
                 animated_toggle_row(
                     ui,
                     "clock_enabled",
-                    &mut self.local_config.clock.enabled,
+                    &mut c.enabled,
                     "Enable Desktop Clock",
                     "Show local time and date over your wallpaper.",
                 );
             });
-        let c = &mut self.local_config.clock;
         let draft = &mut self.clock_hex;
         if width >= 1000. {
             ui.columns(3, |cols| {
@@ -603,9 +685,6 @@ impl ControlPanelApp {
                 "clock controls clipped: {:?}",
                 ui.min_rect()
             );
-        }
-        if before != *c {
-            self.schedule_live_config_push(!ui.input(|i| i.pointer.primary_down()));
         }
     }
 }
@@ -795,6 +874,14 @@ mod tests {
                 (ActiveView::Library, true, false, None),
             ] {
                 app.stats_tab = stats;
+                if capture && tab == ActiveView::Clock && app.known_monitors.len() > 1 {
+                    let secondary = app.known_monitors[1].widget_id().to_owned();
+                    app.widget_targets = [Some(secondary.clone()), Some(app.known_monitors[0].widget_id().to_owned())];
+                    app.local_config.display_clocks.insert(secondary, ClockConfig {
+                        enabled: true, color: [164, 228, 255], ..Default::default()
+                    });
+                    app.local_config.clock.enabled = false;
+                }
                 app.local_config.stats.enabled = true;
                 app.local_config.stats.sync_color = false;
                 app.local_config.stats.color = [164, 228, 255];

@@ -249,6 +249,15 @@ impl ActivityMonitor {
         &self.last_decision
     }
 
+    /// Report confirmed physical coverage even when global pause has released the
+    /// renderer resources, or Span All is still presenting one shared surface.
+    pub(crate) fn covered_monitors(&self, suppressed: bool) -> Vec<String> {
+        if suppressed { return Vec::new(); }
+        let mut names: Vec<_> = self.last_decision.paused_monitors.iter().cloned().collect();
+        names.sort();
+        names
+    }
+
     /// Sample new shell geometry immediately without restarting the confirmation
     /// timer for a still-covered display. The next scan drops uncovered IDs.
     pub fn refresh_shell(&mut self) {
@@ -1069,6 +1078,20 @@ mod tests {
             assert!(window_text(&text, invalid).is_none());
         }
         assert_eq!(window_text(&[0xd800], 1).as_deref(), Some("�"));
+    }
+
+    #[test]
+    fn ipc_coverage_survives_global_pause_and_partial_span_until_resume() {
+        let mut monitor = ActivityMonitor::new();
+        monitor.last_decision.pause_all = true;
+        monitor.last_decision.paused_monitors = HashSet::from(["B".into(), "A".into()]);
+        assert_eq!(monitor.covered_monitors(false), ["A", "B"]);
+        assert!(monitor.covered_monitors(true).is_empty());
+        monitor.last_decision.pause_all = false;
+        monitor.last_decision.paused_monitors.remove("A");
+        assert_eq!(monitor.covered_monitors(false), ["B"]);
+        monitor.last_decision = ActivityDecision::active();
+        assert!(monitor.covered_monitors(false).is_empty());
     }
 
     #[test]

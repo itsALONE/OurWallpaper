@@ -94,6 +94,9 @@ impl DesktopAttachMode {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct MonitorDesc {
+    /// Monitor interface path, independent of enumeration order and primary status.
+    #[serde(default)]
+    pub interface_id: String,
     pub device_name: String,
     pub index: usize,
     pub is_primary: bool,
@@ -183,7 +186,7 @@ pub fn needs_desktop_reattach(
 pub fn monitor_topology_signature(monitors: &[MonitorDesc]) -> Vec<(String, i32, i32, u32, u32, bool)> {
     monitors
         .iter()
-        .map(|m| (m.device_name.clone(), m.x, m.y, m.width, m.height, m.is_primary))
+        .map(|m| (format!("{}|{}", m.device_name, m.widget_id()), m.x, m.y, m.width, m.height, m.is_primary))
         .collect()
 }
 
@@ -620,6 +623,29 @@ pub fn virtual_desktop_rect() -> VirtualDesktopRect {
     }
 }
 
+impl MonitorDesc {
+    pub fn widget_id(&self) -> &str {
+        if self.interface_id.is_empty() { &self.device_name } else { &self.interface_id }
+    }
+}
+
+fn monitor_interface(name: &[u16]) -> String {
+    use windows::Win32::Graphics::Gdi::{DISPLAY_DEVICEW, EnumDisplayDevicesW};
+    const EDD_GET_DEVICE_INTERFACE_NAME: u32 = 1;
+    let mut d = DISPLAY_DEVICEW {
+        cb: std::mem::size_of::<DISPLAY_DEVICEW>() as u32,
+        ..Default::default()
+    };
+    // MONITORINFOEXW.szDevice is a NUL-terminated GDI adapter name.
+    if name.contains(&0) && unsafe {
+        EnumDisplayDevicesW(windows::core::PCWSTR(name.as_ptr()), 0, &mut d, EDD_GET_DEVICE_INTERFACE_NAME)
+    }.as_bool() {
+        let end = d.DeviceID.iter().position(|&c| c == 0).unwrap_or(d.DeviceID.len());
+        return String::from_utf16_lossy(&d.DeviceID[..end]).to_ascii_lowercase();
+    }
+    String::new()
+}
+
 /// Enumerate all active physical monitors using `EnumDisplayMonitors`.
 pub fn enumerate_monitors() -> Vec<MonitorDesc> {
     struct EnumState {
@@ -650,6 +676,7 @@ pub fn enumerate_monitors() -> Vec<MonitorDesc> {
                 let is_primary = (info.monitorInfo.dwFlags & 1) != 0; // MONITORINFOF_PRIMARY
                 let index = state.monitors.len();
                 state.monitors.push(MonitorDesc {
+                    interface_id: monitor_interface(&info.szDevice),
                     device_name,
                     index,
                     is_primary,
@@ -678,6 +705,7 @@ pub fn enumerate_monitors() -> Vec<MonitorDesc> {
     if state.monitors.is_empty() {
         let vd = virtual_desktop_rect();
         state.monitors.push(MonitorDesc {
+            interface_id: String::new(),
             device_name: r"\\.\DISPLAY1".to_string(),
             index: 0,
             is_primary: true,
@@ -1430,6 +1458,7 @@ mod tests {
         assert!(needs_desktop_reattach(true, true, true, true, true, true, true));
 
         let m1 = vec![MonitorDesc {
+            interface_id: String::new(),
             device_name: r"\\.\DISPLAY1".to_string(),
             index: 0,
             is_primary: true,
@@ -1439,6 +1468,7 @@ mod tests {
             height: 1440,
         }];
         let m2 = vec![MonitorDesc {
+            interface_id: String::new(),
             device_name: r"\\.\DISPLAY1".to_string(),
             index: 0,
             is_primary: true,

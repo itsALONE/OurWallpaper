@@ -2884,11 +2884,16 @@ pub(crate) fn new_download_folder(parent: &Path) -> Result<TempDirGuard> {
 // Reserve a destination before renaming so simultaneous imports of the same
 // video cannot overwrite one another. Both paths are on the library volume.
 fn publish_video(path: &Path, library: &Path) -> Result<PathBuf> {
-    let stem = path
+    publish_video_as(path, library, path)
+}
+
+/// Reserve a name before rename, which may otherwise replace an existing library file.
+pub(crate) fn publish_video_as(path: &Path, library: &Path, desired: &Path) -> Result<PathBuf> {
+    let stem = desired
         .file_stem()
         .context("missing video filename")?
         .to_string_lossy();
-    let ext = path
+    let ext = desired
         .extension()
         .context("missing video extension")?
         .to_string_lossy();

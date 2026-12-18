@@ -606,6 +606,13 @@ pub struct AppConfig {
     pub schedule: crate::automation::Schedule,
     #[serde(default)]
     pub stats: crate::engine::stats::Stats,
+    // Before per-display widgets the HUD followed clock.all_displays.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stats_all_displays: Option<bool>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub display_clocks: HashMap<String, crate::engine::clock::ClockConfig>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub display_stats: HashMap<String, crate::engine::stats::Stats>,
     #[serde(default)]
     pub shortcuts: crate::automation::Shortcuts,
     /// Internal schema version used for one-time safe defaults migration (e.g. legacy 30 -> 60 FPS).
@@ -672,6 +679,9 @@ impl Default for AppConfig {
             transition: Default::default(),
             schedule: Default::default(),
             stats: Default::default(),
+            stats_all_displays: None,
+            display_clocks: HashMap::new(),
+            display_stats: HashMap::new(),
             shortcuts: Default::default(),
             config_version: CURRENT_CONFIG_VERSION,
             active_wallpaper: DEFAULT_WALLPAPER_ID.to_string(),
@@ -844,12 +854,41 @@ impl FolderScan {
 }
 
 impl AppConfig {
+    pub(crate) fn widgets_for(&self, id: &str, primary: bool)
+        -> (crate::engine::clock::ClockConfig, crate::engine::stats::Stats)
+    {
+        let mut clock = self.clock;
+        clock.enabled &= primary || self.clock.all_displays;
+        let mut stats = self.stats;
+        stats.enabled &= primary || self.stats_all_displays.unwrap_or(self.clock.all_displays);
+        (self.display_clocks.get(id).copied().unwrap_or(clock),
+         self.display_stats.get(id).copied().unwrap_or(stats))
+    }
+
+    pub(crate) fn apply_clock_to_all(&mut self, mut clock: crate::engine::clock::ClockConfig) {
+        self.stats_all_displays.get_or_insert(self.clock.all_displays);
+        clock.all_displays = true;
+        self.clock = clock;
+        self.display_clocks.clear();
+    }
+
+    pub(crate) fn apply_stats_to_all(&mut self, stats: crate::engine::stats::Stats) {
+        self.stats_all_displays = Some(true);
+        self.stats = stats;
+        self.display_stats.clear();
+    }
+
     /// Clamp numeric tuning knobs to safe bounds and migrate legacy v0/v1 configs cleanly.
     pub fn sanitize_and_migrate(&mut self) -> bool {
         let mut migrated = self.clock.sanitize();
         let old = (self.stats, self.schedule.dim_percent, self.schedule.day.start, self.schedule.night.start);
-        self.stats.scale = self.stats.scale.clamp(50, 200);
-        self.stats.opacity = self.stats.opacity.clamp(10, 100);
+        self.stats.sanitize();
+        for clock in self.display_clocks.values_mut() {
+            migrated |= clock.sanitize();
+        }
+        for stats in self.display_stats.values_mut() {
+            migrated |= stats.sanitize();
+        }
         self.schedule.dim_percent = self.schedule.dim_percent.min(50);
         self.schedule.day.start = self.schedule.day.start.min(1439);
         self.schedule.night.start = self.schedule.night.start.min(1439);
@@ -1156,6 +1195,12 @@ impl AppConfig {
 
     /// Remove stale per-wallpaper tuning overrides and favorites when a wallpaper is deleted.
     pub fn prune_wallpaper_metadata(&mut self, wallpaper_id: &str) {
+        // Only after an explicit removal succeeds, never for a disconnected library.
+        for phase in [&mut self.schedule.day, &mut self.schedule.night] {
+            if phase.wallpaper == wallpaper_id {
+                phase.wallpaper = DEFAULT_WALLPAPER_ID.to_owned();
+            }
+        }
         self.wallpaper_overrides.remove(wallpaper_id);
         self.favorites.retain(|id| id != wallpaper_id);
     }
@@ -1934,6 +1979,20 @@ fn friendly_io_error_hint(err: &std::io::Error) -> &'static str {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn deleting_a_scheduled_wallpaper_preserves_the_other_phase() {
+        let mut config = AppConfig::default();
+        config.schedule.enabled = true;
+        config.schedule.day.wallpaper = "morning".into();
+        config.schedule.night.wallpaper = "moon".into();
+        config.prune_wallpaper_metadata("moon");
+        assert_eq!(config.schedule.day.wallpaper, "morning");
+        assert_eq!(config.schedule.night.wallpaper, DEFAULT_WALLPAPER_ID);
+        assert!(config.schedule.enabled);
+        config.prune_wallpaper_metadata("morning");
+        assert_eq!(config.schedule.day.wallpaper, DEFAULT_WALLPAPER_ID);
+    }
 
     #[test]
     fn read_and_replace_failures_leave_existing_settings_intact() {

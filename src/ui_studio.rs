@@ -1437,6 +1437,7 @@ mod tests {
     fn monitor_topology_preserves_proportions_negative_offsets_and_portrait() {
         let monitors = vec![
             MonitorDesc {
+                interface_id: String::new(),
                 index: 0,
                 device_name: r"\\.\DISPLAY1".to_string(),
                 x: 0,
@@ -1446,6 +1447,7 @@ mod tests {
                 is_primary: true,
             },
             MonitorDesc {
+                interface_id: String::new(),
                 index: 1,
                 device_name: r"\\.\DISPLAY2".to_string(),
                 x: -1080,

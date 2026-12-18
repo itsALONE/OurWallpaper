@@ -253,6 +253,17 @@ fn surface_extent(width: u32, height: u32, limit: u32) -> (u32, u32) {
     (width.clamp(1, limit), height.clamp(1, limit))
 }
 
+// Surface topology is immutable until the next layout rebuild. Each physical
+// viewport owns only its two optional tile caches, even on one shared span.
+#[derive(Default)]
+struct DisplayWidgets {
+    monitor: usize,
+    occluded: bool,
+    clock: super::clock::Layer,
+    hud: super::clock::Hud,
+    settings: (super::clock::ClockConfig, super::stats::Stats),
+}
+
 pub struct RenderSurface {
     failures: SurfaceFailures,
     pub window: Arc<WallpaperWindow>,
@@ -263,8 +274,7 @@ pub struct RenderSurface {
     content: SurfaceContent,
     restore_failures: u8,
     last_scene_failure: Option<Instant>,
-    clock: super::clock::Layer,
-    hud: super::clock::Hud,
+    widgets: Vec<DisplayWidgets>,
     presented: bool,
     presented_hud: String,
     fade: super::fade::Fade,
@@ -282,19 +292,22 @@ impl RenderSurface {
     }
 
     fn update_clock(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-                    monitors: &[MonitorDesc], clock: super::clock::ClockConfig,
-                    stats: super::stats::Stats, reading: super::stats::Reading) {
-        let canvas = super::clock::Canvas {
-            size: [self.config.width, self.config.height],
-            origin: [self.window.screen_x, self.window.screen_y],
-            name: &self.monitor_name,
-            monitors,
-        };
-        // Remain dirty through transient swapchain timeouts, including on disable.
-        let changed = self.clock.update(device, queue, self.config.format, canvas, clock);
-        let hud_changed = self.hud.update(device, queue, self.config.format, canvas,
-            (clock, stats, reading), &self.clock);
-        if (changed || hud_changed)
+                    monitors: &[MonitorDesc], reading: super::stats::Reading) {
+        let mut changed = false;
+        for widget in &mut self.widgets {
+            let canvas = super::clock::Canvas {
+                size: [self.config.width, self.config.height],
+                origin: [self.window.screen_x, self.window.screen_y],
+                name: &self.monitor_name,
+                monitors: std::slice::from_ref(&monitors[widget.monitor]),
+            };
+            let (clock, stats) = widget.settings;
+            changed |= widget.clock.update(device, queue, self.config.format, canvas, clock);
+            changed |= widget.hud.update(device, queue, self.config.format, canvas,
+                (clock, stats, reading), &widget.clock);
+        }
+        // Redraw held video frames when a tile is changed or removed.
+        if changed
             && let SurfaceContent::Video(video) = &mut self.content
         {
             video.dirty = true;
@@ -304,7 +317,10 @@ impl RenderSurface {
     fn release_clock(&mut self) -> bool {
         self.presented = false;
         self.presented_hud.clear();
-        let released = self.clock.clear() | self.hud.clear() | self.fade.clear();
+        let mut released = self.fade.clear();
+        for widget in &mut self.widgets {
+            released |= widget.clock.clear() | widget.hud.clear();
+        }
         if released && let SurfaceContent::Video(video) = &mut self.content {
             video.dirty = true;
         }
@@ -676,6 +692,10 @@ impl Renderer {
             renderer.surfaces.push(RenderSurface {
                 failures: Default::default(),
                 window: win,
+                widgets: renderer.monitors.iter().enumerate()
+                    .filter(|(_, m)| name == "SpanAll" || name == m.device_name)
+                    .map(|(monitor, _)| DisplayWidgets { monitor, ..Default::default() })
+                    .collect(),
                 monitor_name: name,
                 wallpaper_id: final_id,
                 surface,
@@ -683,8 +703,6 @@ impl Renderer {
                 content,
                 restore_failures: 0,
                 last_scene_failure: None,
-                clock: Default::default(),
-                hud: Default::default(),
                 presented: false,
                 presented_hud: String::new(),
                 fade: Default::default(),
@@ -693,6 +711,14 @@ impl Renderer {
         }
 
         Ok(renderer)
+    }
+
+    pub(crate) fn mask_span_widgets(&mut self, covered: &HashSet<String>) {
+        for surface in &mut self.surfaces {
+            for widget in &mut surface.widgets {
+                widget.occluded = covered.contains(&self.monitors[widget.monitor].device_name);
+            }
+        }
     }
 
     pub fn sync_present_mode(&mut self, fps_cap: u32) {
@@ -1415,13 +1441,35 @@ impl Renderer {
         if self.framing_preview.as_ref().is_some_and(|(_, _, sent)| sent.elapsed().as_secs() >= 30) {
             self.framing_preview = None;
         }
-        let visible = !self.widgets_hidden && config.stats.visible() && self.surfaces.iter().any(|s| {
-            !matches!(s.content, SurfaceContent::Web3D(_)) && !matches!(&s.content, SurfaceContent::Video(v) if !v.has_frame) && s.last_scene_failure.is_none()
-                && if s.monitor_name == "SpanAll" { paused_monitors.is_empty() }
-                else { !paused_monitors.contains(&s.monitor_name) && (config.clock.all_displays ||
-                    self.monitors.iter().any(|m| m.is_primary && m.device_name == s.monitor_name)) }
-        });
-        let reading = self.sampler.update(config.stats, visible, now);
+        let mut requested = super::stats::Stats {
+            cpu: false, gpu: false, ram: false, battery: false, ..Default::default()
+        };
+        for surface in &mut self.surfaces {
+            let hidden = self.widgets_hidden || paused_monitors.contains(&surface.monitor_name)
+                || (surface.monitor_name == "SpanAll" && !paused_monitors.is_empty())
+                || matches!(surface.content, SurfaceContent::Web3D(_));
+            for widget in &mut surface.widgets {
+                let m = &self.monitors[widget.monitor];
+                let (mut clock, mut stats) = config.widgets_for(m.widget_id(), m.is_primary);
+                // Targeting is already resolved. The canvas is a single physical viewport.
+                clock.all_displays = true;
+                if hidden || widget.occluded {
+                    clock.enabled = false;
+                    stats.enabled = false;
+                }
+                if let Some(night) = self.night.filter(|_| config.schedule.applies(&surface.monitor_name)) {
+                    let period = config.schedule.period(night);
+                    if period.override_color { clock.color = period.color; }
+                }
+                if surface.last_scene_failure.is_none()
+                    && !matches!(&surface.content, SurfaceContent::Video(v) if !v.has_frame)
+                {
+                    requested.include_metrics(stats);
+                }
+                widget.settings = (clock, stats);
+            }
+        }
+        let reading = self.sampler.update(requested, requested.enabled, now);
         let mut drew_shader = false;
         let mut drew_video = false;
         self.cancel_unused_still(paused_monitors);
@@ -1433,16 +1481,8 @@ impl Renderer {
                 paused_monitors.contains(&surf.monitor_name)
             };
             let mut tuning = config.effective_tuning_for(&surf.wallpaper_id);
-            let mut clock = config.clock;
-            let mut stats = config.stats;
-            if self.widgets_hidden {
-                clock.enabled = false;
-                stats.enabled = false;
-            }
-            if let Some(night) = self.night.filter(|_| config.schedule.applies(&surf.monitor_name)) {
-                if night { tuning.brightness *= 1.0 - config.schedule.dim_percent as f32 / 100.0; }
-                let period = config.schedule.period(night);
-                if period.override_color { clock.color = period.color; }
+            if self.night == Some(true) && config.schedule.applies(&surf.monitor_name) {
+                tuning.brightness *= 1.0 - config.schedule.dim_percent as f32 / 100.0;
             }
             let finished = if is_mon_paused || config.transition.millis() == 0 {
                 surf.fade.clear()
@@ -1520,7 +1560,7 @@ impl Renderer {
             }
             surf.restore_failures = 0;
             surf.last_scene_failure = None;
-            surf.update_clock(&self.device, &self.queue, &self.monitors, clock, stats, reading);
+            surf.update_clock(&self.device, &self.queue, &self.monitors, reading);
             // Skip redundant video GPU blits/presents when neither a new decoded frame nor a
             // visual tuning/size change occurred since the last presented frame (cuts 30 FPS video
             // GPU usage by ~50% at 60 FPS cap).
@@ -1565,7 +1605,7 @@ impl Renderer {
                     surf.config.height = ch.clamp(1, max_tex_dim);
                     surf.fade.clear();
                     surf.surface.configure(&self.device, &surf.config);
-                    surf.update_clock(&self.device, &self.queue, &self.monitors, clock, stats, reading);
+                    surf.update_clock(&self.device, &self.queue, &self.monitors, reading);
                     // Immediately re-acquire and draw on the same frame so DXGI reconfiguration
                     // never drops a visible frame or exposes background pixels.
                     match surf.surface.get_current_texture() {
@@ -1785,12 +1825,14 @@ impl Renderer {
             if let Some(pipeline) = &self.fade_pipeline {
                 surf.fade.composite(&self.queue, pipeline, &mut encoder, &view, Instant::now());
             }
-            surf.clock.draw(&mut encoder, &view);
-            surf.hud.draw(&mut encoder, &view);
+            for widget in &surf.widgets {
+                widget.clock.draw(&mut encoder, &view);
+                widget.hud.draw(&mut encoder, &view);
+            }
             surf.presented = true;
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
-            let text = surf.hud.text().unwrap_or_default();
+            let text = surf.widgets.iter().find_map(|w| w.hud.text()).unwrap_or_default();
             if surf.presented_hud != text {
                 surf.presented_hud.clear();
                 surf.presented_hud.push_str(text);
@@ -2368,6 +2410,95 @@ mod tests {
         }
     }
 
+    // Read the actual display tiles on an isolated backdrop, without capturing the user's desktop.
+    fn check_split_widgets(renderer: &mut Renderer, config: &mut AppConfig) -> Result<()> {
+        let visible = HashSet::new();
+        let layout = config.monitor_layout;
+        for m in &renderer.monitors {
+            let mut clock = config.clock;
+            clock.enabled = m.index == 1;
+            clock.style = crate::engine::clock::Style::Digital;
+            clock.color = [107, 209, 255];
+            let mut stats = config.stats;
+            stats.enabled = m.is_primary;
+            stats.sync_color = false;
+            stats.color = [255, 203, 123];
+            config.display_clocks.insert(m.widget_id().to_owned(), clock);
+            config.display_stats.insert(m.widget_id().to_owned(), stats);
+        }
+        let start = Instant::now();
+        loop {
+            crate::platform::win32_desktop::pump_win32_messages();
+            renderer.render_frame(config, &visible)?;
+            if renderer.surfaces.iter().flat_map(|s| &s.widgets).any(|w| w.hud.text().is_some()) {
+                break;
+            }
+            assert!(start.elapsed().as_secs() < 8, "no HUD sample");
+            std::thread::sleep(std::time::Duration::from_millis(30));
+        }
+        for (index, surface) in renderer.surfaces.iter().enumerate() {
+            for w in &surface.widgets {
+                let m = &renderer.monitors[w.monitor];
+                assert_eq!(w.clock.tile_count().unwrap_or(0), usize::from(m.index == 1));
+                assert_eq!(w.hud.text().is_some(), m.is_primary);
+            }
+            let Some(folder) = std::env::var_os("OURWALLPAPER_WIDGET_SHOTS") else { continue };
+            let (width, height) = (surface.config.width, surface.config.height);
+            let device = &renderer.device;
+            let tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width, height, depth_or_array_layers: 1 },
+                mip_level_count: 1, sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: surface.config.format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let view = tex.create_view(&Default::default());
+            let mut encoder = device.create_command_encoder(&Default::default());
+            drop(encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: &view, resolve_target: None, depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                ..Default::default()
+            }));
+            for w in &surface.widgets {
+                w.clock.draw(&mut encoder, &view);
+                w.hud.draw(&mut encoder, &view);
+            }
+            let row = width * 4;
+            let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
+            let buf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None, size: u64::from(padded) * u64::from(height),
+                usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
+                mapped_at_creation: false,
+            });
+            let mut pixels = crate::engine::thumbnail::readback_texture_rgba(
+                device, &renderer.queue, encoder, &tex, &buf, row, padded,
+            )?;
+            if matches!(tex.format(), wgpu::TextureFormat::Bgra8Unorm | wgpu::TextureFormat::Bgra8UnormSrgb) {
+                for px in pixels.as_chunks_mut::<4>().0 { px.swap(0, 2); }
+            }
+            let path = std::path::PathBuf::from(folder).join(format!("{layout:?}-{index}.png"));
+            image::save_buffer(path, &pixels, width, height, image::ColorType::Rgba8)?;
+        }
+        if layout == MonitorLayout::SpanAll {
+            renderer.mask_span_widgets(&HashSet::from([renderer.monitors[1].device_name.clone()]));
+            renderer.render_frame(config, &visible)?;
+            assert!(renderer.surfaces[0].widgets.iter().all(|w| w.clock.tile_count().is_none()));
+            assert!(renderer.surfaces[0].widgets.iter().any(|w| w.hud.text().is_some()));
+            renderer.mask_span_widgets(&visible);
+        }
+        config.display_clocks.clear();
+        config.display_stats.clear();
+        renderer.render_frame(config, &visible)?;
+        Ok(())
+    }
+
     #[test]
     #[ignore = "requires an interactive Windows desktop and creates temporary wallpaper surfaces"]
     fn desktop_clock_pause_resume_on_real_displays() -> Result<()> {
@@ -2386,8 +2517,8 @@ mod tests {
             let mut renderer = Renderer::new(&host, &config)?;
             let visible = HashSet::new();
             let count = |r: &Renderer| r.surfaces.iter()
-                .filter_map(|s| s.clock.tile_count()).sum::<usize>();
-            let empty = |r: &Renderer| r.surfaces.iter().all(|s| s.clock.tile_count().is_none());
+                .flat_map(|s| &s.widgets).filter_map(|w| w.clock.tile_count()).sum::<usize>();
+            let empty = |r: &Renderer| r.surfaces.iter().flat_map(|s| &s.widgets).all(|w| w.clock.tile_count().is_none());
             let displays = renderer.monitors.len();
             println!("{monitor_layout:?} on {displays} displays");
             renderer.render_frame(&config, &visible)?;
@@ -2401,6 +2532,10 @@ mod tests {
                 renderer.render_frame(&config, &hidden)?;
                 assert_eq!(count(&renderer), displays - 1);
                 renderer.render_frame(&config, &visible)?;
+                assert_eq!(count(&renderer), displays);
+            }
+            if displays > 1 {
+                check_split_widgets(&mut renderer, &mut config)?;
                 assert_eq!(count(&renderer), displays);
             }
             // Exercise the real schedule path rather than a manual switch.

@@ -4,10 +4,10 @@
 
 <p align="center">
   <a href="https://itsalone.github.io/OurWallpaper/"><img src="https://img.shields.io/badge/Official%20Website-3B82F6?style=flat-square" alt="Official website" /></a>
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.5"><img src="https://img.shields.io/badge/release-v1.2.5-2842E2?style=flat-square" alt="Release v1.2.5" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.6"><img src="https://img.shields.io/badge/release-v1.2.6-2842E2?style=flat-square" alt="Release v1.2.6" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
-  <img src="https://img.shields.io/badge/size-~17.91%20MB%20Portable-10B981?style=flat-square" alt="~17.91 MB Portable" />
+  <img src="https://img.shields.io/badge/size-~18.01%20MB%20Portable-10B981?style=flat-square" alt="~18.01 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -18,28 +18,28 @@
 
 ---
 
-## New in v1.2.5
+## New in v1.2.6
 
-**Download Resilience & Diagnostics Hotfix**
+**Per-Display Widgets & Reliability Release**
 
-- **More reliable downloads.** Media requests use browser-compatible headers. If a host rejects byte ranges, the downloader switches to a single stream. Timeouts and retries are bounded.
-- **Playable files.** Discover validates each download before adding it to the library. If Windows cannot decode a 4K stream, Discover can select a verified HD alternative. A compatibility fix restores playback of affected fragmented MP4s without FFmpeg or re-encoding.
-- **Safer previews and clearer errors.** Cache cleanup protects active transfers. Studio suggests what to try next, and `ourwallpaper.log` records the wallpaper ID, HTTP status and final host without logging signed URLs.
+- **Independent widgets.** Choose a display for Desktop Clock and System Monitor separately. Adjust placement, color and scale on each screen. **Copy to all** shares one widget’s settings across displays. **Reset** restores inheritance on the selected screen.
+- **Library and schedule.** Concurrent downloads reserve unique filenames to avoid overwriting existing files. Deleting a scheduled wallpaper resets only the affected Day/Night selection.
+- **Accurate display status.** The Inspector follows the wallpaper actually rendered, including fallbacks. IPC reports covered monitors during auto-pause. When only part of a Span All desktop is covered, the renderer hides just the affected widget tiles.
 
-The local Windows x64 executable is **17,914,368 bytes**. Verification passed **244 unit tests** and **2 interactive GPU tests** on two displays.
+The local Windows x64 executable is **18,008,064 bytes**. Verification passed **251 unit tests** and **2 interactive GPU tests** on two displays.
 
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.5-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.6-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer, no runtime dependencies, zero Electron or Chromium bloat. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ### Verify the download
 
-The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.5/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
+The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.6/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
 
 ```powershell
 Get-FileHash .\ourwallpaper.exe -Algorithm SHA256
-gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.5
+gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.6
 ```
 
 ## Key Features
@@ -52,7 +52,7 @@ gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-r
 - **Reproducible multi-DPI checks** cover 54 Studio screenshots and four HUD positions. Run [`pwsh -File .\scripts\verify-studio.ps1`](scripts/verify-studio.ps1) from the repository root on Windows.
 - **[Smart Crop & Focal Point](#smart-crop--focal-point)** — Keep a subject in view across portrait and ultrawide displays. The GPU applies your focal point and 1.00×–2.50× zoom to videos and static JPG, PNG and WebP images without changing the source file.
 - **Responsive Active Wallpaper inspector** — See the preview, target display and framing controls together. Drag the focal pad or type precise X and Y percentages. On smaller windows, scroll the inspector independently of the library.
-- **[Native GPU Desktop Clock](#native-gpu-desktop-clock)** — Preview **Mond**, **Minimal**, or **Digital** in the Clock tab. The wallpaper renderer draws the time and date directly with `wgpu` on the primary display or on every display.
+- **[Native GPU Desktop Clock](#native-gpu-desktop-clock)** — Preview **Mond**, **Minimal**, or **Digital** in the Widgets tab. The wallpaper renderer draws the time and date directly with `wgpu` on your chosen displays.
 - **4K 60 FPS Hardware Video Engine:** Decodes `.mp4`, `.mkv`, `.webm`, and `.mov` (H.264, VP9, AV1) natively via Windows Media Foundation (`IMFSourceReader`), uploading native `NV12` (`Y` + `UV`) planes directly to the GPU with BT.709 shader conversion and wall-clock PTS pacing locked to `1.00×`.
 - **Native 3D & Interactive WebGL Scenes:** Render `.glb` / `.gltf` 3D models and 2.5D/3D parallax scenes natively in `wgpu` (`Depth32Float`, ACES tone mapping, cursor parallax), or host local interactive Three.js / WebGL `index.html` scenes via on-demand Windows 11 WebView2 (auto-suspended at `0%` GPU on fullscreen apps).
 - **Curated `Discover` Gallery (90 Iconic Live Wallpapers):** Browse 90 visually audited, 100% family-friendly live wallpapers (**88 True 4K** + 2 HD, 15 per category) across **All, Nature, Cars, Movies & TV, Space & Sci-Fi, Gaming, and Abstract** (powered by [`catalog.json`](catalog.json) with instant offline fallback and zero hosted video files), featuring the **`[ 4K ] [ 1080p ] | [ Best Quality ]`** quality bar, custom **`Sort`** popover (**Largest ↔ Smallest**), custom **`Min – Max MB`** size range filter popover with quick presets, live hover motion previews (`> 350 ms`), crisp `640×360` thumbnails, 8-connection accelerated downloads, and honest Media Foundation ground-truth badges (`TRUE 4K · 3840×2160`).
@@ -86,14 +86,14 @@ Native web requests use direct connections. If your network requires a proxy or 
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.2.5** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.2.6** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | **~16–33 MB** working set | ~60–180 MB | ~150–400+ MB |
 | **Daemon RAM (Paused)** | **< 1 MB** working set *(VRAM freed)* | ~40–90 MB | ~120–250 MB |
 | **GPU Usage When Gaming** | **0.0%** *(per-monitor auto-pause)* | ~0% | ~0–2% |
 | **Resume Latency** | **~3–4 ms** | ~50–200 ms | ~100–500 ms |
-| **Package Size** | **Single portable ~17.91 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
+| **Package Size** | **Single portable ~18.01 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
 | **Win11 24H2+ Raised Desktop** | Native auto-detection | Supported | Supported |
 | **License** | **MIT (Open Source)** | Proprietary | GPL-3.0 |
 
@@ -109,11 +109,11 @@ Apply a video or an image (JPG, PNG or WebP). In **Active wallpaper**, scroll be
 
 ## Native GPU Desktop Clock
 
-Open **Clock** with **Ctrl+4** or search for **Clock** in the **Ctrl+K** command palette. **Ctrl+5** opens Settings. The clock starts off. Preview a style, then turn on **Enable Desktop Clock** to show it on the desktop.
+Open **Widgets** with **Ctrl+4** or search for **Clock** in the **Ctrl+K** command palette. **Ctrl+5** opens Settings. The clock starts off. Preview a style, then turn on **Enable Desktop Clock** to show it on the desktop.
 
 - **Mond** puts a wide geometric weekday above the date and time. **Minimal** keeps the date subtle. **Digital** emphasizes the time in bold.
 - Choose 12- or 24-hour time and optional seconds. Pick a swatch or paste a `#RRGGBB` color. Incomplete edits leave your last valid color in place.
-- Choose a position, then drag a percentage or click to type. Scale, opacity, shadow and offsets update live. **Reset Clock Defaults** restores Mond, turns off the clock and leaves other preferences alone.
+- Choose a position, then drag a percentage or click to type. Scale, opacity, shadow and offsets update live. On a single display, **Reset** restores the shared settings. With **All Displays** selected, **Reset** restores Mond and turns off the clock.
 
 The overlay follows Windows local time and uses English day and month names. It draws on native video, image, shader, model and parallax wallpapers. Each targeted display gets its own clock, including in Span All. WebView wallpapers use a separate window. The clock freezes with playback, releases its GPU resources during pause and refreshes on resume. The static boot wallpaper stays free of timestamps.
 
@@ -130,7 +130,7 @@ The app code uses the MIT license. The unmodified [Orbitron](assets/fonts/Orbitr
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run 244 unit tests and check all targets
+# Run 251 unit tests and check all targets
 cargo clippy --all-targets -- -D warnings
 cargo test
 

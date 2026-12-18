@@ -39,6 +39,9 @@ pub struct DaemonTelemetry {
     pub vram_mode: String,
     pub attach_mode: DesktopAttachMode,
     pub monitors: Vec<MonitorDesc>,
+    /// Actual renderer choices, including runtime fallbacks. Never persisted.
+    #[serde(default)]
+    pub displayed_wallpapers: Vec<(String, String)>,
     /// Per-monitor device names (e.g. `\\.\DISPLAY1`) currently occluded/paused by an app or game.
     #[serde(default)]
     pub paused_monitors: Vec<String>,

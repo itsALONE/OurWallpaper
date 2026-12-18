@@ -1658,6 +1658,7 @@ struct ControlPanelApp {
     clock_preview: Option<clock_card::Preview>,
     clock_hex: clock_card::HexDraft,
     stats_tab: bool,
+    widget_targets: [Option<String>; 2],
     settings_jump_target: Option<SettingsSection>,
     /// Kept separate from the one-shot scroll request.
     settings_jump_highlight: SettingsSection,
@@ -1774,6 +1775,15 @@ impl ControlPanelApp {
         };
         set_active_youtube_cookies_browser(&local_config.youtube_cookies_browser);
         let known_monitors = enumerate_monitors();
+        // Start on the only enabled screen for a split setup or legacy primary-only scope.
+        let widget_targets = [false, true].map(|stats| {
+            let mut on = known_monitors.iter().filter(|m| {
+                let (c, s) = local_config.widgets_for(m.widget_id(), m.is_primary);
+                if stats { s.enabled } else { c.enabled }
+            });
+            let first = on.next()?;
+            (known_monitors.len() > 1 && on.next().is_none()).then(|| first.widget_id().to_owned())
+        });
         let start_with_windows = crate::platform::startup::is_start_with_windows_enabled();
 
         let mut app = Self {
@@ -1853,6 +1863,7 @@ impl ControlPanelApp {
             clock_preview: None,
             clock_hex: Default::default(),
             stats_tab: false,
+            widget_targets,
             settings_jump_target: None,
             settings_jump_highlight: SettingsSection::General,
             settings_bento_inner_h: 0.0,
@@ -2007,10 +2018,8 @@ impl ControlPanelApp {
     }
 
     fn current_active_wallpaper_id(&self) -> String {
-        self.selected_monitor
-            .as_deref()
-            .map(|m| self.local_config.wallpaper_for_monitor(m).to_owned())
-            .unwrap_or_else(|| self.local_config.active_wallpaper.clone())
+        let live = self.telemetry.as_ref().map(|t| (&t.config, t.displayed_wallpapers.as_slice()));
+        inspector_wallpaper(&self.local_config, self.selected_monitor.as_deref(), live).to_owned()
     }
 
     fn request_async_poll(&mut self, sync_folder: bool) {
@@ -4081,6 +4090,8 @@ impl ControlPanelApp {
             .unwrap_or(0);
         let pause_sub_line: Option<String> = if engine_paused {
             Some(compact_pause_badge_line(pause_reason_str))
+        } else if occluded_mon_count > 0 && self.local_config.monitor_layout == MonitorLayout::SpanAll {
+            Some(format!("{} covered · Span active", occluded_mon_count))
         } else if occluded_mon_count > 0 {
             Some(format!(
                 "{occluded_mon_count} {} paused · 0% GPU",
@@ -4100,6 +4111,8 @@ impl ControlPanelApp {
                 } else {
                     format!("State: Paused ({})", t.pause_reason)
                 }
+            } else if !t.paused_monitors.is_empty() && t.config.monitor_layout == MonitorLayout::SpanAll {
+                format!("Span active · {} covered", t.paused_monitors.len())
             } else if !t.paused_monitors.is_empty() {
                 format!(
                     "State: Active ({} occluded display paused)",
@@ -4977,10 +4990,8 @@ impl ControlPanelApp {
                     );
 
                     // Resolve the live wallpaper assigned to THIS physical monitor
-                    let assigned_id = self
-                        .local_config
-                        .wallpaper_for_monitor(&m.device_name)
-                        .to_string();
+                    let live = self.telemetry.as_ref().map(|t| (&t.config, t.displayed_wallpapers.as_slice()));
+                    let assigned_id = inspector_wallpaper(&self.local_config, Some(&m.device_name), live).to_owned();
                     let assigned_name = self.wallpaper_display_name(&assigned_id);
                     let assigned_thumb = self.thumbnails.get(&assigned_id);
                     let (mg1, mg2) = placeholder_gradient_colors(&assigned_id);
@@ -5123,7 +5134,9 @@ impl ControlPanelApp {
                         m.width,
                         m.height,
                         assigned_name,
-                        if mon_is_paused {
+                        if mon_is_paused && is_span && !global_paused {
+                            "\nStatus: Covered (shared wallpaper still running)"
+                        } else if mon_is_paused {
                             "\nStatus: Paused (0% GPU)"
                         } else {
                             ""
@@ -13651,6 +13664,36 @@ fn clear_stale_delete_confirmations(
     *discover_confirm = None;
 }
 
+fn inspector_wallpaper<'a>(
+    config: &'a AppConfig,
+    selected: Option<&str>,
+    live: Option<(&AppConfig, &'a [(String, String)])>,
+) -> &'a str {
+    let target = match config.monitor_layout {
+        MonitorLayout::SpanAll => Some("SpanAll"),
+        MonitorLayout::PerMonitor => selected,
+    };
+    let requested = target.map_or(config.active_wallpaper.as_str(), |m| config.wallpaper_for_monitor(m));
+    let Some((reported, surfaces)) = live else { return requested };
+    if config.monitor_layout != reported.monitor_layout {
+        return requested;
+    }
+    // Keep a newer local choice visible until the daemon acknowledges it.
+    if let Some(name) = target {
+        if reported.wallpaper_for_monitor(name) == requested
+            && let Some((_, id)) = surfaces.iter().find(|(m, _)| m == name)
+        {
+            return id;
+        }
+    } else if let Some((_, first)) = surfaces.first()
+        && surfaces.iter().all(|(m, id)| id == first
+            && config.wallpaper_for_monitor(m) == reported.wallpaper_for_monitor(m))
+    {
+        return first;
+    }
+    requested
+}
+
 fn prune_stale_selected_monitor(selected: &mut Option<String>, monitors: &[MonitorDesc]) {
     if let Some(ref sel) = *selected
         && !monitors.iter().any(|m| m.device_name == *sel)
@@ -14165,8 +14208,25 @@ mod tests {
     }
 
     #[test]
+    fn inspector_tracks_fallback_without_rolling_back_newer_local_edits() {
+        let mut config = AppConfig { monitor_layout: MonitorLayout::PerMonitor, ..Default::default() };
+        config.per_monitor_wallpapers.insert("secondary".into(), "missing".into());
+        let reported = config.clone();
+        let screens = [("primary".into(), "studio".into()), ("secondary".into(), "safe".into())];
+        let live = Some((&reported, screens.as_slice()));
+        assert_eq!(inspector_wallpaper(&config, Some("secondary"), live), "safe");
+        assert_eq!(inspector_wallpaper(&config, None, live), config.active_wallpaper);
+        assert_eq!(inspector_wallpaper(&config, None, Some((&reported, &screens[1..]))), "safe");
+        config.per_monitor_wallpapers.insert("secondary".into(), "new".into());
+        assert_eq!(inspector_wallpaper(&config, Some("secondary"), live), "new");
+        config.monitor_layout = MonitorLayout::SpanAll;
+        assert_eq!(inspector_wallpaper(&config, Some("secondary"), live), config.active_wallpaper);
+    }
+
+    #[test]
     fn stale_selected_monitor_resets_when_unplugged() {
         let monitors = vec![MonitorDesc {
+            interface_id: String::new(),
             device_name: r"\\.\DISPLAY1".to_string(),
             index: 0,
             is_primary: true,
