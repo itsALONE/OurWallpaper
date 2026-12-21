@@ -7,7 +7,7 @@ use crate::engine::renderer::Renderer;
 use crate::engine::scene3d::{ParallaxManifest, verify_gltf_loads};
 use crate::engine::shaders::{builtin_ids, find_builtin};
 use crate::engine::video::{
-    HighResSleeper, VideoDecoder, VideoFrameBuffer, VideoSpecs, probe_video_specs,
+    HighResSleeper, VideoDecoder, VideoSpecs, probe_video_specs,
     verify_video_decodes,
 };
 use crate::ipc::{
@@ -131,7 +131,6 @@ fn queue_static_frame(job: StaticJob) {
 struct VideoSlot {
     decoder: VideoDecoder,
     last_seq: u64,
-    frame_buf: VideoFrameBuffer,
     /// All render surface indices sharing this decoded video stream (1 decoder per unique video file).
     surface_indices: Vec<usize>,
 }
@@ -484,6 +483,8 @@ pub(crate) fn merge_ui_settings(config: &mut AppConfig, new_cfg: AppConfig) {
     config.fps_cap = new_cfg.fps_cap;
     config.pause_mode = new_cfg.pause_mode;
     config.pause_on_battery = new_cfg.pause_on_battery;
+    config.gpu_preference = new_cfg.gpu_preference;
+    config.oled_pixel_shift = new_cfg.oled_pixel_shift;
     config.mouse_reactive = new_cfg.mouse_reactive;
     config.video_scaling = new_cfg.video_scaling;
     config.brightness = new_cfg.brightness;
@@ -537,6 +538,7 @@ fn failed_selection(config: &mut AppConfig, name: &str, failed: &str) -> String 
 fn queue_missing_specs(
     library: &[CustomWallpaper],
     pending: &Mutex<HashSet<String>>,
+    cooldown: &HashMap<String, Instant>,
     tx: &mpsc::Sender<MediaProbe>,
     limit: usize,
 ) {
@@ -545,7 +547,7 @@ fn queue_missing_specs(
     for item in library {
         if queued >= limit { break; }
         if !item.kind.is_video() || (item.video_width.is_some() && item.video_height.is_some())
-            || !ids.insert(item.id.clone())
+            || cooldown.contains_key(&item.id) || !ids.insert(item.id.clone())
         {
             continue;
         }
@@ -666,7 +668,7 @@ pub fn run_daemon() -> Result<()> {
     };
 
     let mut next_tray_retry = Instant::now() + Duration::from_secs(5);
-    let _shell_listener = match ShellEventListener::new() {
+    let mut shell_listener = match ShellEventListener::new() {
         Ok(l) => Some(l),
         Err(err) => {
             log::warn!("Shell event listener unavailable ({err}); relying on periodic health checks");
@@ -680,6 +682,7 @@ pub fn run_daemon() -> Result<()> {
     sync_video_decoders(&renderer, &mut video_slots, &config, false);
 
     let mut ui_child: Option<Child> = None;
+    let mut next_ui_check = Instant::now();
     let mut pause_sm = PauseStateMachine::new();
     let mut playlist_cycler = PlaylistCycler::new();
     let mut shortcuts = crate::automation::Registrations::default();
@@ -711,7 +714,7 @@ pub fn run_daemon() -> Result<()> {
     let mut next_file_check = Some(Instant::now() + Duration::from_secs(10));
     let (probe_res_tx, probe_res_rx) = mpsc::channel::<(String, String, Option<VideoSpecs>)>();
     let probed_ids_inflight: Arc<Mutex<HashSet<String>>> = Arc::new(Mutex::new(HashSet::new()));
-    let probe_inflight_bg = Arc::clone(&probed_ids_inflight);
+    let mut failed_probes = HashMap::<String, Instant>::new();
     let probe_worker = std::thread::Builder::new()
         .name("ourwallpaper-meta-probe".to_string())
         .spawn(move || {
@@ -724,16 +727,8 @@ pub fn run_daemon() -> Result<()> {
                         continue;
                     }
                 };
-                if shutdown_requested() {
-                    if let Ok(mut set) = probe_inflight_bg.lock() {
-                        set.remove(&id);
-                    }
-                    break;
-                }
+                if shutdown_requested() { break; }
                 let specs = probe_video_specs(&path).ok();
-                if let Ok(mut set) = probe_inflight_bg.lock() {
-                    set.remove(&id);
-                }
                 let _ = probe_res_tx.send((id, path, specs));
             }
         })
@@ -786,6 +781,17 @@ pub fn run_daemon() -> Result<()> {
 
         // 2. Real-time shell event (`WM_DISPLAYCHANGE`, `WM_DPICHANGED`, `TaskbarCreated`)
         // plus periodic lightweight Explorer-restart, display hot-plug & Z-order check (every 1s).
+        // Release the child process handle promptly, even if Studio is never reopened.
+        if frame_start >= next_ui_check && let Some(listener) = &mut shell_listener {
+            listener.refresh_session();
+        }
+        if frame_start >= next_ui_check {
+            next_ui_check = frame_start + Duration::from_secs(1);
+            if ui_child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_)))) {
+                ui_child = None;
+            }
+        }
+        pause_sm.set_visibility(crate::platform::win32_desktop::desktop_visibility());
         let shell_changed = take_desktop_reattach_signal();
         let power_changed = crate::platform::win32_desktop::take_power_change();
         if shell_changed || power_changed {
@@ -823,6 +829,12 @@ pub fn run_daemon() -> Result<()> {
         // Drain any completed background video spec probes non-blockingly (zero render-thread I/O stall).
         let mut specs_updated = false;
         while let Ok((wp_id, path, maybe_specs)) = probe_res_rx.try_recv() {
+            // Hold the reservation until the daemon has consumed the result.
+            // Otherwise a concurrent library refresh can queue the same clip again.
+            probed_ids_inflight.lock().unwrap_or_else(|e| e.into_inner()).remove(&wp_id);
+            if maybe_specs.is_none() {
+                failed_probes.insert(wp_id.clone(), Instant::now() + Duration::from_secs(60));
+            }
             if let Some(specs) = maybe_specs
                 && let Some(cw) = config
                     .custom_wallpapers
@@ -997,7 +1009,8 @@ pub fn run_daemon() -> Result<()> {
                     let prev_active = config.active_wallpaper.clone();
                     let prev_per_mon = config.per_monitor_wallpapers.clone();
                     let synced = scan.merge(&mut config);
-                    queue_missing_specs(&config.custom_wallpapers, &probed_ids_inflight, &probe_req_tx, 16);
+                    failed_probes.retain(|_, deadline| *deadline > frame_start);
+                    queue_missing_specs(&config.custom_wallpapers, &probed_ids_inflight, &failed_probes, &probe_req_tx, 16);
                     if synced {
                         let _ = config.save();
                         if config.active_wallpaper != prev_active
@@ -1424,7 +1437,9 @@ pub fn run_daemon() -> Result<()> {
                         || config.never_pause_apps != new_cfg.never_pause_apps;
                     let prev_layout = config.monitor_layout;
                     let cap_changed = (config.fps_cap == 0) != (new_cfg.fps_cap == 0);
-                    let layout_changed = new_cfg.monitor_layout != config.monitor_layout;
+                    let prev_gpu = config.gpu_preference;
+                    let layout_changed = new_cfg.monitor_layout != config.monitor_layout
+                        || new_cfg.gpu_preference != prev_gpu;
                     let old_dir = config.resolved_wallpapers_dir();
                     let new_dir = new_cfg.resolved_wallpapers_dir();
                     let folder_changed = new_cfg.wallpapers_dir != config.wallpapers_dir;
@@ -1519,6 +1534,7 @@ pub fn run_daemon() -> Result<()> {
                             }
                             Err(err) => {
                                 config.monitor_layout = prev_layout;
+                                config.gpu_preference = prev_gpu;
                                 layout_error =
                                     Some(format!("Failed to rebuild monitor layout: {err}"));
                             }
@@ -1995,7 +2011,6 @@ pub fn run_daemon() -> Result<()> {
                 }
                 for slot in video_slots.values_mut() {
                     slot.decoder.set_paused(true);
-                    slot.frame_buf.clear_and_shrink();
                 }
                 // Wait briefly for Media Foundation readers & DXVA pools to finish dropping
                 // before trimming working set so RAM drops immediately upon entering a game!
@@ -2013,7 +2028,6 @@ pub fn run_daemon() -> Result<()> {
                     // fullscreen game onto Battery), restore pipelines first!
                     if renderer.is_vram_released() {
                         let _ = renderer.resume_from_pause();
-                        reupload_cached_video_frames(&mut renderer, &video_slots, &config);
                         let _ = renderer.render_frame(&config, &HashSet::new());
                     }
                     // Free GPU textures on occluded gaming monitors while leaving visible secondary
@@ -2045,9 +2059,6 @@ pub fn run_daemon() -> Result<()> {
                         log::error!("Failed to resume renderer: {err}");
                         last_error = Some(err.to_string());
                     }
-                    // Immediately re-upload the cached last video frame BEFORE the first resumed
-                    // render_frame so resuming from occluded pause NEVER flashes a black frame.
-                    reupload_cached_video_frames(&mut renderer, &video_slots, &config);
                 } else {
                     renderer.resume_from_visible_freeze();
                 }
@@ -2107,9 +2118,6 @@ pub fn run_daemon() -> Result<()> {
                         })
                     });
                 slot.decoder.set_paused(all_occluded);
-                if all_occluded && slot.frame_buf.width != 0 {
-                    slot.frame_buf.clear_and_shrink();
-                }
             }
         } else if !last_paused_monitors.is_empty() {
             last_paused_monitors.clear();
@@ -2202,7 +2210,7 @@ pub fn run_daemon() -> Result<()> {
         // Defer startup probes until the tray, IPC and pause decision are ready.
         if startup_probe_pending {
             startup_probe_pending = false;
-            queue_missing_specs(&config.custom_wallpapers, &probed_ids_inflight, &probe_req_tx, 8);
+            queue_missing_specs(&config.custom_wallpapers, &probed_ids_inflight, &failed_probes, &probe_req_tx, 8);
         }
 
         // 6B. Auto-Cycle Playlist rotation (strictly skipped while paused or any monitor occluded).
@@ -2271,14 +2279,11 @@ pub fn run_daemon() -> Result<()> {
             if slot.decoder.is_paused() {
                 continue;
             }
-            if slot.decoder.take_if_newer(&mut slot.last_seq, &mut slot.frame_buf) {
+            if slot.decoder.visit_newer(&mut slot.last_seq, |frame| {
                 renderer.upload_shared_video_frame(
-                    key,
-                    &slot.surface_indices,
-                    &slot.frame_buf,
-                    &config,
-                    active_paused_mons,
+                    key, &slot.surface_indices, frame, &config, active_paused_mons,
                 );
+            }) {
                 if !trimmed_after_first_video {
                     trimmed_after_first_video = true;
                     trim_working_set();
@@ -2475,27 +2480,6 @@ fn pick_next_valid_playlist_wallpaper(config: &AppConfig) -> Option<String> {
     pick_valid_playlist_candidate(config, &next)
 }
 
-/// Re-upload the last cached decoded video frame into all video surfaces immediately upon
-/// resuming from VRAM release so frame 0 draws cleanly without waiting for a new decode.
-fn reupload_cached_video_frames(
-    renderer: &mut Renderer,
-    video_slots: &HashMap<String, VideoSlot>,
-    config: &AppConfig,
-) {
-    for slot in video_slots.values() {
-        if slot.last_seq > 0 && slot.frame_buf.width > 0 && slot.frame_buf.height > 0 {
-            for &surf_idx in &slot.surface_indices {
-                let tuning = renderer
-                    .surfaces
-                    .get(surf_idx)
-                    .map(|s| config.effective_tuning_for(&s.wallpaper_id))
-                    .unwrap_or_default();
-                renderer.upload_video_frame(surf_idx, &slot.frame_buf, &tuning);
-            }
-        }
-    }
-}
-
 // A spanned desktop is one shared surface. Releasing it for one covered
 // display would also blank or freeze every visible part of the canvas.
 fn span_fully_covered(
@@ -2529,7 +2513,8 @@ fn sync_video_decoders(
         }
     }
 
-    video_slots.retain(|key, _| desired.contains_key(key));
+    let gpu = renderer.playback_gpu();
+    video_slots.retain(|key, slot| desired.contains_key(key) && slot.decoder.uses_device(&gpu));
 
     for (key, (path, tuning, indices)) in desired {
         if let Some(slot) = video_slots.get_mut(&key) {
@@ -2544,20 +2529,20 @@ fn sync_video_decoders(
                 slot.decoder.set_paused(true);
             }
         } else {
-            let decoder = VideoDecoder::start_with_options_paused(
+            let decoder = VideoDecoder::start_playback(
                 path,
                 tuning.playback_speed,
                 tuning.trim_start_pct,
                 tuning.trim_end_pct,
                 tuning.smooth_loop,
                 initially_paused,
+                Some(gpu.clone()),
             );
             video_slots.insert(
                 key,
                 VideoSlot {
                     decoder,
                     last_seq: 0,
-                    frame_buf: VideoFrameBuffer::default(),
                     surface_indices: indices,
                 },
             );
@@ -2649,6 +2634,92 @@ mod tests {
     }
 
     #[test]
+    fn power_and_oled_settings_round_trip_and_merge() {
+        use crate::config::GpuPreference;
+        let mut current: AppConfig = toml::from_str("pause_on_battery = false").unwrap();
+        assert_eq!(current.gpu_preference, GpuPreference::Auto);
+        assert!(!current.oled_pixel_shift);
+        assert!(!current.pause_on_battery);
+        for mode in [GpuPreference::LowPower, GpuPreference::HighPerformance, GpuPreference::Auto] {
+            let panel = AppConfig { gpu_preference: mode, oled_pixel_shift: true, ..Default::default() };
+            merge_ui_settings(&mut current, toml::from_str(&toml::to_string(&panel).unwrap()).unwrap());
+            assert_eq!(current.gpu_preference, mode);
+            assert!(current.oled_pixel_shift && current.pause_on_battery);
+        }
+    }
+
+    #[test]
+    #[ignore = "interactive playback profile, set OURWALLPAPER_TEST_MP4 and optionally OURWALLPAPER_TEST_STUDIO"]
+    fn shared_playback_profile() -> Result<()> {
+        use crate::engine::video::tests::sample_proc_metrics;
+        let path = std::env::var("OURWALLPAPER_TEST_MP4")?;
+        let host = discover_desktop_host()?;
+        let mut cfg = AppConfig { active_wallpaper: "clip".into(), oled_pixel_shift: true, ..Default::default() };
+        cfg.custom_wallpapers.push(serde_json::from_value(serde_json::json!({
+            "id":"clip", "name":"clip", "kind":CustomWallpaperKind::Video, "path":path,
+        }))?);
+        cfg.clock.enabled = true;
+        cfg.clock.all_displays = true;
+        cfg.stats.enabled = true;
+        let mut renderer = Renderer::new(&host, &cfg)?;
+        renderer.apply_wallpaper(None, "clip", &cfg)?;
+        let mut slots = HashMap::new();
+        sync_video_decoders(&renderer, &mut slots, &cfg, false);
+        sync_video_decoders(&renderer, &mut slots, &cfg, false);
+        assert_eq!(slots.len(), 1);
+        let (key, slot) = slots.iter_mut().next().unwrap();
+        assert_eq!(slot.surface_indices.len(), renderer.surfaces.len());
+        println!("Monitors: {:?}", renderer.monitors.iter().map(|m| (m.width, m.height)).collect::<Vec<_>>());
+        let visible = HashSet::new();
+        let timer = HighResSleeper::new();
+        let mut child = None;
+        let mut buffers = Vec::new();
+        let mut first = true;
+        for phase in 0..6 {
+            if phase == 2 && let Ok(exe) = std::env::var("OURWALLPAPER_TEST_STUDIO") {
+                child = Some(Command::new(exe).arg("--ui-smoke-test").spawn()?);
+            }
+            let start = Instant::now();
+            let cpu = sample_proc_metrics().3;
+            let mut uploaded = 0;
+            for i in 1..=180 {
+                pump_win32_messages();
+                if slot.decoder.visit_newer(&mut slot.last_seq, |frame| {
+                    assert!(frame.primary.is_empty() && frame.uv.is_empty());
+                    let buffer = frame.upload.as_ref().unwrap().identity();
+                    if !buffers.contains(&buffer) { buffers.push(buffer); }
+                    renderer.upload_shared_video_frame(key, &slot.surface_indices, frame, &cfg, &visible);
+                }) {
+                    if first {
+                        trim_working_set();
+                        first = false;
+                    }
+                    uploaded += 1;
+                }
+                if let Some(err) = slot.decoder.last_error() { anyhow::bail!("{err}"); }
+                renderer.render_frame(&cfg, &visible)?;
+                let target = Duration::from_secs_f64(i as f64 / 60.);
+                timer.sleep(target.saturating_sub(start.elapsed()));
+            }
+            let (ws, private, _, ticks) = sample_proc_metrics();
+            let secs = start.elapsed().as_secs_f64();
+            let cores = (ticks - cpu) as f64 / 1e7 / secs;
+            println!("phase={phase} WS={ws:.1} private={private:.1} cores={cores:.3} uploads={uploaded} seq={} buffers={} decoder={}",
+                slot.last_seq, buffers.len(), slot.decoder.decoder_label());
+            assert!(uploaded > 0 && buffers.len() <= 2);
+            if phase == 2 && let Some(mut ui) = child.take() { assert!(ui.wait()?.success()); }
+        }
+        assert_eq!(buffers.len(), 2);
+        drop(buffers);
+        slot.decoder.set_paused(true);
+        assert!(slot.decoder.wait_until_unloaded(Duration::from_secs(3)));
+        renderer.release_vram_for_pause();
+        let (ws, private, _, _) = sample_proc_metrics();
+        println!("Paused WS={ws:.1}, private={private:.1}");
+        Ok(())
+    }
+
+    #[test]
     fn startup_probes_are_bounded_and_skip_pending_jobs() {
         let library: Vec<_> = (0..3).map(|i| CustomWallpaper {
             id: i.to_string(), name: i.to_string(), path: format!("{i}.mp4"),
@@ -2657,13 +2728,16 @@ mod tests {
         }).collect();
         let (tx, rx) = mpsc::channel();
         let pending = Mutex::new(HashSet::new());
-        queue_missing_specs(&library, &pending, &tx, 1);
+        let cooldown = HashMap::from([("0".to_string(), Instant::now() + Duration::from_secs(60))]);
+        queue_missing_specs(&library[..1], &pending, &cooldown, &tx, 1);
+        assert!(rx.try_recv().is_err() && pending.lock().unwrap().is_empty());
+        queue_missing_specs(&library, &pending, &HashMap::new(), &tx, 1);
         assert_eq!(rx.try_iter().count(), 1);
-        queue_missing_specs(&library, &pending, &tx, 8);
+        queue_missing_specs(&library, &pending, &HashMap::new(), &tx, 8);
         assert_eq!(rx.try_iter().count(), 2);
         drop(rx);
         pending.lock().unwrap().clear();
-        queue_missing_specs(&library, &pending, &tx, 1);
+        queue_missing_specs(&library, &pending, &HashMap::new(), &tx, 1);
         assert!(pending.lock().unwrap().is_empty());
     }
 

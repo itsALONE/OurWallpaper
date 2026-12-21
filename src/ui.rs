@@ -9128,6 +9128,32 @@ impl ControlPanelApp {
                     dirty = true;
                 }
 
+                ui.add_space(10.0);
+                ui.horizontal_wrapped(|ui| {
+                    use crate::config::GpuPreference;
+                    ui.label("GPU mode");
+                    for (mode, label) in [
+                        (GpuPreference::Auto, "Auto"),
+                        (GpuPreference::LowPower, "Low power"),
+                        (GpuPreference::HighPerformance, "High performance"),
+                    ] {
+                        if animated_pill(ui, ("gpu_mode", label), label,
+                            self.local_config.gpu_preference == mode, true, ACCENT_CYAN).clicked()
+                        {
+                            self.local_config.gpu_preference = mode;
+                            dirty = true;
+                        }
+                    }
+                });
+                ui.add_space(10.0);
+                dirty |= animated_toggle_row(
+                    ui, "oled_pixel_shift", &mut self.local_config.oled_pixel_shift,
+                    "OLED pixel shift",
+                    "Move the clock and system monitor one pixel every three minutes",
+                );
+                ui.add_space(8.0);
+                ui.weak("Playback always pauses when Windows locks or the display turns off.");
+
                 // Per-App Rules (`pause_apps` / `never_pause_apps`) — previously persisted in
                 // config.toml and honored by the daemon, but had no UI to manage them.
                 ui.add_space(14.0);
@@ -10630,12 +10656,19 @@ impl eframe::App for ControlPanelApp {
         ui.ctx()
             .request_repaint_after(Duration::from_millis(repaint_ms));
 
+        // Minimize to tray by exiting the disposable Studio process. Active jobs
+        // and staged updates must survive a normal minimize.
+        let exit_to_tray = self.test_mode == UiTestMode::Normal
+            && !self.is_url_busy() && self.discover_downloads.is_empty()
+            && self.deleting_wallpapers.is_empty() && self.steam_import_rx.is_none()
+            && self.updater_state.staged_update().is_none()
+            && !self.updater_state.is_busy() && !self.updater_relaunching;
         let emblem = self.brand_icon_tex.get_or_insert_with(|| {
             let (rgba, w, h) = load_app_icon_rgba();
             let icon = ColorImage::from_rgba_unmultiplied([w as usize, h as usize], &rgba);
             ui.ctx().load_texture("studio_emblem", icon, TextureOptions::LINEAR)
         });
-        chrome::draw(ui, emblem);
+        chrome::draw(ui, emblem, exit_to_tray);
 
         let left_resp = egui::Panel::left("ourwallpaper_left_rail")
             .exact_size(LEFT_RAIL_W)

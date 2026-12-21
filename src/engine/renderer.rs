@@ -1,5 +1,5 @@
 use crate::config::{
-    AppConfig, CustomWallpaperKind, MonitorLayout, WallpaperTuning,
+    AppConfig, CustomWallpaperKind, MonitorLayout,
 };
 use crate::engine::scene3d::{
     GpuParallaxSceneState, GpuScene3DState, ParallaxPipelines, Scene3DPipelines, Scene3DSource,
@@ -277,6 +277,7 @@ pub struct RenderSurface {
     widgets: Vec<DisplayWidgets>,
     presented: bool,
     presented_hud: String,
+    widget_shift: [i32; 2],
     fade: super::fade::Fade,
     shader_time: f64,
 }
@@ -329,6 +330,7 @@ impl RenderSurface {
 }
 
 pub struct Renderer {
+    preference: crate::config::GpuPreference,
     instance: wgpu::Instance,
     adapter: wgpu::Adapter,
     device: wgpu::Device,
@@ -376,6 +378,11 @@ fn report_device_error(lost: &AtomicBool, error: wgpu::Error) {
 }
 
 impl Renderer {
+    pub fn playback_gpu(&self) -> super::video::PlaybackGpu {
+        let info = self.adapter.get_info();
+        super::video::PlaybackGpu { device: self.device.clone(), adapter: (info.vendor, info.device) }
+    }
+
     /// Initialize `wgpu` and create desktop-attached render surfaces for all monitors
     /// (either spanning one canvas or per-monitor canvases according to `config.monitor_layout`).
     ///
@@ -432,7 +439,7 @@ impl Renderer {
             bail!("No desktop monitors available to attach OurWallpaper surfaces");
         }
 
-        let reuse = previous.filter(|r| !r.needs_device_rebuild()).and_then(|r| {
+        let reuse = previous.filter(|r| !r.needs_device_rebuild() && r.preference == config.gpu_preference).and_then(|r| {
             let mut surfaces = Vec::with_capacity(windows.len());
             for (window, name) in &windows {
                 let surface = r.instance.create_surface(Arc::clone(window)).ok()?;
@@ -447,7 +454,7 @@ impl Renderer {
             (r.instance.clone(), surfaces, r.adapter.clone(), r.device.clone(),
              r.queue.clone(), Arc::clone(&r.device_lost))
         } else {
-            let (instance, raw_surfaces, adapter) = init_instance_and_adapter(&windows)?;
+            let (instance, raw_surfaces, adapter) = init_instance_and_adapter(config.gpu_preference, &windows)?;
 
             let info = adapter.get_info();
             log::info!(
@@ -618,6 +625,7 @@ impl Renderer {
 
         let monitor_sig = monitor_topology_signature(&monitors);
         let mut renderer = Self {
+            preference: config.gpu_preference,
             instance,
             adapter,
             device,
@@ -705,6 +713,7 @@ impl Renderer {
                 last_scene_failure: None,
                 presented: false,
                 presented_hud: String::new(),
+                widget_shift: [0; 2],
                 fade: Default::default(),
                 shader_time: 0.0,
             });
@@ -1111,7 +1120,11 @@ impl Renderer {
         let tex_gen = entry.generation;
 
         // Single GPU upload per decoded frame regardless of how many monitors display it!
-        write_video_frame_to_textures(&self.queue, &primary_tex, &uv_tex, frame);
+        if let Some(slot) = &frame.upload {
+            slot.submit(&self.device, &self.queue, &primary_tex, &uv_tex, frame);
+        } else {
+            write_video_frame_to_textures(&self.queue, &primary_tex, &uv_tex, frame);
+        }
 
         let loop_fade = if frame.loop_fade.is_finite() {
             frame.loop_fade.clamp(0.05, 1.0)
@@ -1140,122 +1153,6 @@ impl Renderer {
                     tuning.saturation,
                     tuning.blur,
                 );
-            vs.last_loop_fade = loop_fade;
-            vs.last_tuning_bits = [
-                brightness.to_bits(),
-                contrast.to_bits(),
-                saturation.to_bits(),
-                blur_radius.to_bits(),
-                tuning.fit_mode.as_u32(),
-                tuning.framing.x.to_bits(),
-                tuning.framing.y.to_bits(),
-                tuning.framing.zoom.to_bits(),
-                surf.config.width,
-                surf.config.height,
-            ];
-            vs.color = frame.color.0;
-            let vu = VideoUniforms {
-                color: vs.color,
-                screen_size: [surf.config.width as f32, surf.config.height as f32],
-                video_size: [frame.width as f32, frame.height as f32],
-                scaling_mode: tuning.fit_mode.as_u32(),
-                framing: tuning.framing.uniform(),
-                pixel_format: frame.format.uniform_code(),
-                brightness,
-                contrast,
-                saturation,
-                blur_radius,
-                loop_fade,
-                _pad: 0.0,
-            };
-            self.queue
-                .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
-            vs.has_frame = true;
-            vs.dirty = true;
-        }
-    }
-
-    /// Upload a freshly decoded 256-byte row-aligned video frame (`NV12` Y+UV planes or `BGRA`)
-    /// directly into reusable `wgpu::Texture`s with zero per-frame staging copies or allocations.
-    pub fn upload_video_frame(
-        &mut self,
-        surface_idx: usize,
-        frame: &VideoFrameBuffer,
-        tuning: &WallpaperTuning,
-    ) {
-        let max_dim = self.device.limits().max_texture_dimension_2d.max(256);
-        if self.vram_released
-            || frame.width == 0
-            || frame.height == 0
-            || frame.width > max_dim
-            || frame.height > max_dim
-        {
-            return;
-        }
-        let Some(surf) = self.surfaces.get_mut(surface_idx) else {
-            return;
-        };
-        let SurfaceContent::Video(vs) = &mut surf.content else {
-            return;
-        };
-
-        let need_alloc = vs.primary_texture.is_none()
-            || vs.uv_texture.is_none()
-            || vs.video_width != frame.width
-            || vs.video_height != frame.height
-            || vs.pixel_format != frame.format;
-
-        if need_alloc {
-            let (primary_tex, uv_tex) = create_video_textures(&self.device, frame);
-            let primary_tex = Arc::new(primary_tex);
-            let uv_tex = Arc::new(uv_tex);
-            let y_view = primary_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let uv_view = uv_tex.create_view(&wgpu::TextureViewDescriptor::default());
-            let bind_group = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
-                label: Some("Video Frame BindGroup"),
-                layout: &self.video_bgl,
-                entries: &[
-                    wgpu::BindGroupEntry {
-                        binding: 0,
-                        resource: vs.uniform_buffer.as_entire_binding(),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 1,
-                        resource: wgpu::BindingResource::TextureView(&y_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 2,
-                        resource: wgpu::BindingResource::TextureView(&uv_view),
-                    },
-                    wgpu::BindGroupEntry {
-                        binding: 3,
-                        resource: wgpu::BindingResource::Sampler(&self.video_sampler),
-                    },
-                ],
-            });
-            vs.primary_texture = Some(primary_tex);
-            vs.uv_texture = Some(uv_tex);
-            vs.tex_generation = 0;
-            vs.bind_group = Some(bind_group);
-            vs.video_width = frame.width;
-            vs.video_height = frame.height;
-            vs.pixel_format = frame.format;
-        }
-
-        if let (Some(primary_tex), Some(uv_tex)) = (&vs.primary_texture, &vs.uv_texture) {
-            write_video_frame_to_textures(&self.queue, primary_tex, uv_tex, frame);
-            let (brightness, contrast, saturation, blur_radius) =
-                crate::engine::uniforms::clamp_visual_params(
-                    tuning.brightness,
-                    tuning.contrast,
-                    tuning.saturation,
-                    tuning.blur,
-                );
-            let loop_fade = if frame.loop_fade.is_finite() {
-                frame.loop_fade.clamp(0.05, 1.0)
-            } else {
-                1.0
-            };
             vs.last_loop_fade = loop_fade;
             vs.last_tuning_bits = [
                 brightness.to_bits(),
@@ -1444,7 +1341,17 @@ impl Renderer {
         let mut requested = super::stats::Stats {
             cpu: false, gpu: false, ram: false, battery: false, ..Default::default()
         };
+        let shift = if config.oled_pixel_shift {
+            let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
+            super::clock::pixel_shift(elapsed.as_secs())
+        } else { [0; 2] };
         for surface in &mut self.surfaces {
+            if surface.widget_shift != shift {
+                surface.widget_shift = shift;
+                if let SurfaceContent::Video(v) = &mut surface.content {
+                    v.dirty = true;
+                }
+            }
             let hidden = self.widgets_hidden || paused_monitors.contains(&surface.monitor_name)
                 || (surface.monitor_name == "SpanAll" && !paused_monitors.is_empty())
                 || matches!(surface.content, SurfaceContent::Web3D(_));
@@ -1826,8 +1733,8 @@ impl Renderer {
                 surf.fade.composite(&self.queue, pipeline, &mut encoder, &view, Instant::now());
             }
             for widget in &surf.widgets {
-                widget.clock.draw(&mut encoder, &view);
-                widget.hud.draw(&mut encoder, &view);
+                widget.clock.draw(&mut encoder, &view, surf.widget_shift);
+                widget.hud.draw(&mut encoder, &view, surf.widget_shift);
             }
             surf.presented = true;
             self.queue.submit(Some(encoder.finish()));
@@ -2018,6 +1925,7 @@ type RawSurfaceEntry = (Arc<WallpaperWindow>, String, wgpu::Surface<'static>);
 type SurfaceInitResult = (wgpu::Instance, Vec<RawSurfaceEntry>, wgpu::Adapter);
 
 fn init_instance_and_adapter(
+    preference: crate::config::GpuPreference,
     windows: &[(Arc<WallpaperWindow>, String)],
 ) -> Result<SurfaceInitResult> {
     let mut last_err = None;
@@ -2048,7 +1956,11 @@ fn init_instance_and_adapter(
         }
 
         let adapter_res = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
+            power_preference: match preference {
+                crate::config::GpuPreference::Auto => wgpu::PowerPreference::None,
+                crate::config::GpuPreference::LowPower => wgpu::PowerPreference::LowPower,
+                crate::config::GpuPreference::HighPerformance => wgpu::PowerPreference::HighPerformance,
+            },
             compatible_surface: Some(&surfaces[0].2),
             force_fallback_adapter: false,
             ..Default::default()
@@ -2467,8 +2379,8 @@ mod tests {
                 ..Default::default()
             }));
             for w in &surface.widgets {
-                w.clock.draw(&mut encoder, &view);
-                w.hud.draw(&mut encoder, &view);
+                w.clock.draw(&mut encoder, &view, [0; 2]);
+                w.hud.draw(&mut encoder, &view, [0; 2]);
             }
             let row = width * 4;
             let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);

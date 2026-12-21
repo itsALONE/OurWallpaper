@@ -126,7 +126,7 @@ impl Chrome {
     }
 }
 
-pub(super) fn draw(ui: &mut egui::Ui, emblem: &TextureHandle) {
+pub(super) fn draw(ui: &mut egui::Ui, emblem: &TextureHandle, exit_to_tray: bool) {
     egui::Panel::top("studio_chrome")
         .resizable(false)
         .exact_size(HEIGHT)
@@ -175,7 +175,11 @@ pub(super) fn draw(ui: &mut egui::Ui, emblem: &TextureHandle) {
 
             let max = ui.input(|i| i.viewport().maximized.unwrap_or(false));
             for (index, label, cmd) in [
-                (3, "Minimize", ViewportCommand::Minimized(true)),
+                if exit_to_tray {
+                    (3, "Minimize to tray", ViewportCommand::Close)
+                } else {
+                    (3, "Minimize", ViewportCommand::Minimized(true))
+                },
                 (
                     2,
                     if max { "Restore" } else { "Maximize" },

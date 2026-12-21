@@ -423,22 +423,20 @@ fn run_hover_preview_worker(
     }
 
     let decoder = VideoDecoder::start_with_speed(video_path, 1.0);
-    let mut frame_buf = VideoFrameBuffer::default();
     let mut last_seq = 0u64;
     let mut last_emit: Option<Instant> = None;
     let start_t = Instant::now();
 
     while !cancel.load(Ordering::Relaxed) {
-        if last_emit.is_none_or(|t| t.elapsed() >= HOVER_FRAME_INTERVAL)
-            && decoder.take_if_newer(&mut last_seq, &mut frame_buf)
-        {
-            let mut rgba = vec![0u8; (HOVER_PREVIEW_W * HOVER_PREVIEW_H * 4) as usize];
-            if scale_video_frame_to_preview_rgba(
-                &frame_buf,
-                HOVER_PREVIEW_W,
-                HOVER_PREVIEW_H,
-                &mut rgba,
-            ) {
+        if last_emit.is_none_or(|t| t.elapsed() >= HOVER_FRAME_INTERVAL) {
+            let mut preview = None;
+            decoder.visit_newer(&mut last_seq, |frame| {
+                let mut rgba = vec![0u8; (HOVER_PREVIEW_W * HOVER_PREVIEW_H * 4) as usize];
+                if scale_video_frame_to_preview_rgba(frame, HOVER_PREVIEW_W, HOVER_PREVIEW_H, &mut rgba) {
+                    preview = Some(rgba);
+                }
+            });
+            if let Some(rgba) = preview {
                 last_emit = Some(Instant::now());
                 if let Err(mpsc::TrySendError::Disconnected(_)) = tx.try_send(HoverWorkerEvent::Frame {
                     width: HOVER_PREVIEW_W,
@@ -451,7 +449,8 @@ fn run_hover_preview_worker(
                     ctx.request_repaint();
                 }
             }
-        } else if last_seq == 0
+        }
+        if last_seq == 0
             && (decoder.last_error().is_some() || start_t.elapsed() > Duration::from_secs(6))
         {
             let _ = tx.try_send(HoverWorkerEvent::Failed);
@@ -598,6 +597,7 @@ mod tests {
     fn direct_nv12_and_bgra_preview_scaler_handles_colors_and_odd_dims() {
         // Odd-dimension NV12 white (Y=235, U=128, V=128) with 256-byte row stride padding
         let nv12 = VideoFrameBuffer {
+            upload: None,
             color: Default::default(),
             width: 19,
             height: 11,
@@ -625,6 +625,7 @@ mod tests {
             }
         }
         let bgra = VideoFrameBuffer {
+            upload: None,
             color: Default::default(),
             width: 4,
             height: 4,
@@ -659,6 +660,7 @@ mod tests {
             }
         }
         let portrait_fb = VideoFrameBuffer {
+            upload: None,
             color: Default::default(),
             width: sw as u32,
             height: sh as u32,

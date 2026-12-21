@@ -929,6 +929,8 @@ fn taskbar_created_msg() -> u32 {
 /// Child windows parented under `WorkerW` do not reliably receive top-level broadcasts.
 pub struct ShellEventListener {
     hwnd: HWND,
+    session_events: bool,
+    display_events: Option<windows::Win32::System::Power::HPOWERNOTIFY>,
 }
 
 impl ShellEventListener {
@@ -964,15 +966,65 @@ impl ShellEventListener {
                 None,
             )
             .context("CreateWindowExW failed for shell event listener")?;
-            Ok(Self { hwnd })
+            use windows::Win32::System::{RemoteDesktop::*, Power::RegisterPowerSettingNotification,
+                SystemServices::GUID_SESSION_DISPLAY_STATUS};
+            let session_events = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();
+            if !session_events { log::warn!("Session notifications unavailable, polling WTS"); }
+            LOCKED.store(session_locked().unwrap_or(false), Ordering::Release);
+            let display_events = RegisterPowerSettingNotification(
+                windows::Win32::Foundation::HANDLE(hwnd.0), &GUID_SESSION_DISPLAY_STATUS,
+                windows::Win32::UI::WindowsAndMessaging::DEVICE_NOTIFY_WINDOW_HANDLE,
+            ).map_err(|err| log::warn!("Display power notification unavailable: {err}")).ok();
+            Ok(Self { hwnd, session_events, display_events })
         }
     }
+
+    pub fn refresh_session(&mut self) {
+        if !self.session_events {
+            use windows::Win32::System::RemoteDesktop::*;
+            self.session_events = unsafe { WTSRegisterSessionNotification(self.hwnd, NOTIFY_FOR_THIS_SESSION) }.is_ok();
+            if let Some(locked) = session_locked() {
+                LOCKED.store(locked, Ordering::Release);
+            }
+        }
+    }
+}
+
+fn session_locked() -> Option<bool> {
+    use windows::Win32::System::RemoteDesktop::*;
+    unsafe {
+        let mut data = windows::core::PWSTR::null();
+        let mut size = 0;
+        WTSQuerySessionInformationW(None, WTS_CURRENT_SESSION, WTSSessionInfoEx, &mut data, &mut size).ok()?;
+        if data.is_null() { return None; }
+        let result = if size as usize >= std::mem::size_of::<WTSINFOEXW>() {
+            let info = data.0.cast::<WTSINFOEXW>().read_unaligned();
+            if info.Level == 1 {
+                Some(info.Data.WTSInfoExLevel1.SessionFlags as u32 == WTS_SESSIONSTATE_LOCK)
+            } else { None }
+        } else { None };
+        WTSFreeMemory(data.0.cast());
+        result
+    }
+}
+
+static LOCKED: AtomicBool = AtomicBool::new(false);
+static DISPLAY_OFF: AtomicBool = AtomicBool::new(false);
+
+pub fn desktop_visibility() -> (bool, bool) {
+    (LOCKED.load(Ordering::Acquire), DISPLAY_OFF.load(Ordering::Acquire))
 }
 
 impl Drop for ShellEventListener {
     fn drop(&mut self) {
         if !self.hwnd.is_invalid() {
             unsafe {
+                if self.session_events {
+                    let _ = windows::Win32::System::RemoteDesktop::WTSUnRegisterSessionNotification(self.hwnd);
+                }
+                if let Some(handle) = self.display_events.take() {
+                    let _ = windows::Win32::System::Power::UnregisterPowerSettingNotification(handle);
+                }
                 if IsWindow(Some(self.hwnd)).as_bool() {
                     let _ = DestroyWindow(self.hwnd);
                 }
@@ -1001,7 +1053,31 @@ unsafe extern "system" fn shell_listener_wnd_proc(
     if tb_msg != 0 && msg == tb_msg {
         DESKTOP_REATTACH_SIGNAL.store(true, Ordering::Release);
     }
+    use windows::Win32::UI::WindowsAndMessaging::{
+        WM_WTSSESSION_CHANGE, WTS_SESSION_LOCK, WTS_SESSION_UNLOCK, PBT_POWERSETTINGCHANGE,
+    };
+    if msg == WM_WTSSESSION_CHANGE {
+        match wparam.0 as u32 {
+            WTS_SESSION_LOCK => LOCKED.store(true, Ordering::Release),
+            WTS_SESSION_UNLOCK => LOCKED.store(false, Ordering::Release),
+            _ => {}
+        }
+        POWER_CHANGED.store(true, Ordering::Release);
+    }
     if msg == WM_POWERBROADCAST_MSG {
+        if wparam.0 == PBT_POWERSETTINGCHANGE as usize && lparam.0 != 0 {
+            use windows::Win32::System::{Power::POWERBROADCAST_SETTING, SystemServices::GUID_SESSION_DISPLAY_STATUS};
+            // Windows owns this variable-length structure only for this callback.
+            let p = lparam.0 as *const POWERBROADCAST_SETTING;
+            unsafe {
+                if std::ptr::addr_of!((*p).PowerSetting).read_unaligned() == GUID_SESSION_DISPLAY_STATUS
+                    && std::ptr::addr_of!((*p).DataLength).read_unaligned() == 4 {
+                    let state = std::ptr::addr_of!((*p).Data).cast::<u32>().read_unaligned();
+                    // Dimmed (2) is still visible.
+                    DISPLAY_OFF.store(state == 0, Ordering::Release);
+                }
+            }
+        }
         POWER_CHANGED.store(true, Ordering::Release);
     }
     if matches!(msg, WM_DISPLAYCHANGE | WM_DPICHANGED)

@@ -590,6 +590,14 @@ impl CustomWallpaper {
     }
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum GpuPreference {
+    #[default]
+    Auto,
+    LowPower,
+    HighPerformance,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppConfig {
@@ -626,6 +634,10 @@ pub struct AppConfig {
     pub pause_mode: PauseMode,
     /// Pause rendering & free VRAM automatically when running on laptop Battery or Windows Power Saver.
     pub pause_on_battery: bool,
+    #[serde(default)]
+    pub gpu_preference: GpuPreference,
+    #[serde(default)]
+    pub oled_pixel_shift: bool,
     pub mouse_reactive: bool,
     pub video_scaling: VideoScaling,
     /// Global wallpaper brightness multiplier (`0.30`..=`1.00`, default `1.00`).
@@ -690,6 +702,8 @@ impl Default for AppConfig {
             fps_cap: 60,
             pause_mode: PauseMode::Fullscreen,
             pause_on_battery: true,
+            gpu_preference: GpuPreference::Auto,
+            oled_pixel_shift: false,
             mouse_reactive: true,
             video_scaling: VideoScaling::Fill,
             brightness: 1.0,

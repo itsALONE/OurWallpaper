@@ -127,12 +127,18 @@ impl AutoPauseDebouncer {
 #[derive(Debug, Default, Clone)]
 pub struct PauseStateMachine {
     manual_paused: bool,
+    hidden: Option<&'static str>,
     suppressed_auto_reason: Option<String>,
 }
 
 impl PauseStateMachine {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    pub fn set_visibility(&mut self, (locked, off): (bool, bool)) {
+        self.hidden = if locked { Some("Session locked") }
+            else if off { Some("Display off") } else { None };
     }
 
     /// Clear manual pause (e.g., when the user actively applies a new wallpaper).
@@ -145,6 +151,7 @@ impl PauseStateMachine {
     ///   active auto-pause condition until it clears and triggers fresh).
     /// - If currently active, enter manual pause.
     pub fn toggle(&mut self, auto_pause_all: bool, auto_reason: &str) -> bool {
+        if self.hidden.is_some() { return true; }
         let (currently_paused, _, _) = self.evaluate(auto_pause_all, false, auto_reason);
         if currently_paused {
             self.manual_paused = false;
@@ -185,6 +192,9 @@ impl PauseStateMachine {
         auto_can_release_vram: bool,
         auto_reason: &str,
     ) -> (bool, bool, String) {
+        if let Some(reason) = self.hidden {
+            return (true, true, reason.to_owned());
+        }
         if !auto_pause_all || self.suppressed_auto_reason.as_deref() != Some(auto_reason) {
             self.suppressed_auto_reason = None;
         }
@@ -1416,4 +1426,22 @@ mod tests {
             AppRuleMatch::Normal
         );
     }
+}
+
+#[test]
+fn session_and_display_pause_are_independent_and_preserve_manual_pause() {
+    let mut sm = PauseStateMachine::new();
+    for pair in [(true, false), (true, true), (false, true)] {
+        sm.set_visibility(pair);
+        assert!(sm.toggle(false, ""));
+        let (paused, unload, _) = sm.evaluate(false, false, "");
+        assert!(paused && unload);
+    }
+    sm.set_visibility((false, false));
+    assert!(!sm.evaluate(false, false, "").0);
+    sm.set_manual(true, false, "");
+    sm.set_visibility((true, false));
+    assert!(sm.evaluate(false, false, "").1);
+    sm.set_visibility((false, false));
+    assert_eq!(sm.evaluate(false, false, ""), (true, false, "Manually paused".into()));
 }

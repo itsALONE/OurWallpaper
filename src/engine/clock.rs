@@ -167,7 +167,22 @@ struct Bounds {
     h: u32,
 }
 
+// One physical pixel per step. No clock repaint timer or texture invalidation.
+pub(super) fn pixel_shift(seconds: u64) -> [i32; 2] {
+    const PATH: [[i32; 2]; 8] = [
+        [-1,-1], [0,-1], [1,-1], [1,0], [1,1], [0,1], [-1,1], [-1,0],
+    ];
+    PATH[((seconds / 180) % 8) as usize]
+}
+
 impl Bounds {
+    fn shifted(self, [x, y]: [u32; 2], [w, h]: [u32; 2], [dx, dy]: [i32; 2]) -> [u32; 2] {
+        [
+            x.saturating_add_signed(dx).clamp(self.x, self.x.saturating_add(self.w.saturating_sub(w))),
+            y.saturating_add_signed(dy).clamp(self.y, self.y.saturating_add(self.h.saturating_sub(h))),
+        ]
+    }
+
     fn place(self, size: [u32; 2], cfg: ClockConfig) -> [u32; 2] {
         let dx = self.w.saturating_sub(size[0]);
         let dy = self.h.saturating_sub(size[1]);
@@ -665,10 +680,10 @@ impl Layer {
         )
     }
 
-    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, shift: [i32; 2]) {
         let Some(a) = &self.active else { return };
         draw_tiles(encoder, view, &a.pipeline, &a.tiles, |tile, size| {
-            tile.target.bounds.place(size, a.settings)
+            tile.target.bounds.shifted(tile.target.bounds.place(size, a.settings), size, shift)
         });
     }
 }
@@ -859,11 +874,11 @@ impl Hud {
         c.tiles.truncate(c.positions.len());
         true
     }
-    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView) {
+    pub fn draw(&self, encoder: &mut wgpu::CommandEncoder, view: &wgpu::TextureView, shift: [i32; 2]) {
         if let Some(c) = &self.0 {
             let mut positions = c.positions.iter().copied();
-            draw_tiles(encoder, view, &c.pipeline, &c.tiles, |_, _| {
-                positions.next().unwrap_or_default()
+            draw_tiles(encoder, view, &c.pipeline, &c.tiles, |tile, size| {
+                tile.target.bounds.shifted(positions.next().unwrap_or_default(), size, shift)
             });
         }
     }
@@ -1427,7 +1442,7 @@ mod tests {
                         ..Default::default()
                     });
                 }
-                layer.draw(&mut encoder, &view);
+                layer.draw(&mut encoder, &view, [0; 2]);
                 let buf = device.create_buffer(&wgpu::BufferDescriptor {
                     label: None,
                     size: 1920 * 900 * 4,
@@ -1466,5 +1481,19 @@ mod tests {
                 }
             }
         });
+    }
+}
+
+#[test]
+fn oled_motion_is_slow_bounded_and_clamped_per_display() {
+    let b = Bounds { x: 2560, y: 240, w: 1920, h: 1080 };
+    assert_eq!(pixel_shift(0), pixel_shift(179));
+    assert_eq!(b.shifted([2560, 240], [100, 24], [-1, -1]), [2560, 240]);
+    assert_eq!(b.shifted([4380, 1296], [100, 24], [1, 1]), [4380, 1296]);
+    for i in 0..8 {
+        let [x, y] = pixel_shift(i * 180);
+        let [u, v] = pixel_shift((i + 1) * 180);
+        assert!(x.abs() <= 1 && y.abs() <= 1);
+        assert_eq!((x - u).abs() + (y - v).abs(), 1);
     }
 }

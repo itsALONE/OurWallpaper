@@ -9,7 +9,7 @@ use windows::Win32::Graphics::Direct3D::{
 };
 use windows::Win32::Graphics::Direct3D11::{
     D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_SDK_VERSION,
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Multithread,
+    D3D11CreateDevice, ID3D11Device, ID3D11Multithread,
 };
 use windows::Win32::Graphics::Dxgi::IDXGIDevice3;
 use windows::Win32::Media::MediaFoundation::{
@@ -124,7 +124,7 @@ impl VideoPixelFormat {
     pub fn label(self) -> &'static str {
         match self {
             Self::Bgra => "RGB32/BGRA",
-            Self::Nv12 => "NV12 (GPU)",
+            Self::Nv12 => "NV12",
         }
     }
 }
@@ -178,6 +178,7 @@ impl VideoColor {
 /// Pre-allocated, 256-byte row-aligned frame plane container swapped directly between the
 /// Media Foundation worker thread and the GPU upload thread with zero per-frame heap allocations.
 pub struct VideoFrameBuffer {
+    pub(crate) upload: Option<PlaneUpload>,
     pub color: VideoColor,
     pub width: u32,
     pub height: u32,
@@ -201,6 +202,7 @@ pub struct VideoFrameBuffer {
 impl Default for VideoFrameBuffer {
     fn default() -> Self {
         Self {
+            upload: None,
             color: VideoColor::default(),
             width: 0,
             height: 0,
@@ -218,10 +220,91 @@ impl Default for VideoFrameBuffer {
     }
 }
 
+// Both slots cycle mapped -> submitted -> mapping -> mapped. Only the worker
+// writes mapped memory. Callbacks never own a device, decoder or frame.
+pub(crate) struct PlaneUpload {
+    buffer: wgpu::Buffer,
+    state: Arc<std::sync::atomic::AtomicU8>,
+}
+
+impl PlaneUpload {
+    const MAPPED: u8 = 0;
+    const PENDING: u8 = 1;
+    const FAILED: u8 = 2;
+
+    #[cfg(test)]
+    pub(crate) fn identity(&self) -> wgpu::Buffer { self.buffer.clone() }
+
+    pub fn submit(&self, device: &wgpu::Device, queue: &wgpu::Queue,
+                  y: &wgpu::Texture, uv: &wgpu::Texture, frame: &VideoFrameBuffer) {
+        self.buffer.unmap();
+        let mut encoder = device.create_command_encoder(&Default::default());
+        let uv_offset = u64::from(frame.primary_stride) * u64::from(frame.height);
+        for (texture, offset, stride) in [(y, 0, frame.primary_stride), (uv, uv_offset, frame.uv_stride)] {
+            encoder.copy_buffer_to_texture(
+                wgpu::TexelCopyBufferInfo {
+                    buffer: &self.buffer,
+                    layout: wgpu::TexelCopyBufferLayout {
+                        offset, bytes_per_row: Some(stride), rows_per_image: None,
+                    },
+                },
+                texture.as_image_copy(), texture.size(),
+            );
+        }
+        queue.submit([encoder.finish()]);
+        self.state.store(Self::PENDING, Ordering::Release);
+        let state = self.state.clone();
+        self.buffer.map_async(wgpu::MapMode::Write, .., move |result| {
+            state.store(if result.is_ok() { Self::MAPPED } else { Self::FAILED }, Ordering::Release);
+        });
+    }
+}
+
 impl VideoFrameBuffer {
+    fn prepare_upload(&mut self, gpu: Option<&PlaybackGpu>, opened: &OpenedReader) -> bool {
+        let Some(gpu) = gpu.filter(|_| opened.pixel_format == VideoPixelFormat::Nv12) else {
+            self.upload = None;
+            return true;
+        };
+        let stride = align_up_256(opened.width as usize) as u64;
+        let size = stride * (u64::from(opened.height) + u64::from(opened.height.div_ceil(2)));
+        if size == 0 || size > gpu.device.limits().max_buffer_size {
+            self.upload = None;
+            return true;
+        }
+        if let Some(slot) = &self.upload {
+            if slot.state.load(Ordering::Acquire) == PlaneUpload::PENDING {
+                let _ = gpu.device.poll(wgpu::PollType::Poll);
+            }
+            match slot.state.load(Ordering::Acquire) {
+                PlaneUpload::PENDING => return false,
+                PlaneUpload::FAILED => {
+                    // A failed map must never wedge the decoder or expose unmapped memory.
+                    self.upload = None;
+                    return true;
+                }
+                _ => {}
+            }
+            if slot.buffer.size() == size { return true; }
+        }
+        self.primary = Vec::new();
+        self.uv = Vec::new();
+        self.upload = Some(PlaneUpload {
+            buffer: gpu.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("NV12 upload"),
+                size,
+                usage: wgpu::BufferUsages::MAP_WRITE | wgpu::BufferUsages::COPY_SRC,
+                mapped_at_creation: true,
+            }),
+            state: Arc::new(std::sync::atomic::AtomicU8::new(PlaneUpload::MAPPED)),
+        });
+        true
+    }
+
     /// Release all heap-allocated frame plane buffers immediately (used when pausing for games
     /// or battery so 4K NV12/BGRA CPU buffers return ~12–33 MB each to the OS immediately).
     pub fn clear_and_shrink(&mut self) {
+        self.upload = None;
         self.width = 0;
         self.height = 0;
         self.primary = Vec::new();
@@ -477,7 +560,14 @@ fn skip_seek_preroll(timestamp: i64, target: i64, frame_ticks: i64) -> bool {
     target > 0 && timestamp.saturating_add(frame_ticks) < target
 }
 
+#[derive(Clone)]
+pub struct PlaybackGpu {
+    pub device: wgpu::Device,
+    pub adapter: (u32, u32),
+}
+
 struct SharedVideoState {
+    gpu: Option<PlaybackGpu>,
     latest_frame: Mutex<VideoFrameBuffer>,
     last_error: Mutex<Option<String>>,
     decoder_label: Mutex<String>,
@@ -541,6 +631,18 @@ impl VideoDecoder {
         smooth_loop: bool,
         initially_paused: bool,
     ) -> Self {
+        Self::start_playback(path, speed, trim_start_pct, trim_end_pct, smooth_loop, initially_paused, None)
+    }
+
+    pub fn start_playback(
+        path: String,
+        speed: f32,
+        trim_start_pct: f32,
+        trim_end_pct: f32,
+        smooth_loop: bool,
+        initially_paused: bool,
+        gpu: Option<PlaybackGpu>,
+    ) -> Self {
         let safe_speed = if speed.is_finite() {
             speed.clamp(0.25, 2.0)
         } else {
@@ -548,6 +650,7 @@ impl VideoDecoder {
         };
         let clamped_x1000 = ((safe_speed * 1000.0).round() as u32).clamp(250, 2000);
         let shared = Arc::new(SharedVideoState {
+            gpu,
             latest_frame: Mutex::new(VideoFrameBuffer::default()),
             last_error: Mutex::new(None),
             decoder_label: Mutex::new(String::new()),
@@ -655,6 +758,22 @@ impl VideoDecoder {
         self.shared.dropped_frames.load(Ordering::Relaxed)
     }
 
+    pub fn uses_device(&self, gpu: &PlaybackGpu) -> bool {
+        self.shared.gpu.as_ref().is_some_and(|g| g.device == gpu.device)
+    }
+
+    // Only the worker's next frame and this mailbox own storage. The render
+    // thread submits the planes by reference and never retains a third frame.
+    pub fn visit_newer(&self, last: &mut u64, upload: impl FnOnce(&VideoFrameBuffer)) -> bool {
+        let Ok(frame) = self.shared.latest_frame.lock() else { return false };
+        if frame.seq <= *last || frame.width == 0 || frame.height == 0 {
+            return false;
+        }
+        upload(&frame);
+        *last = frame.seq;
+        true
+    }
+
     /// Zero-copy swap of the newest decoded frame into caller's reusable `VideoFrameBuffer`
     /// if a newer frame (`seq > *last_seen_seq`) has arrived.
     pub fn take_if_newer(&self, last_seen_seq: &mut u64, out: &mut VideoFrameBuffer) -> bool {
@@ -727,21 +846,17 @@ impl Drop for ComMfGuard {
 }
 
 /// Lightweight D3D11 video-enabled device + `IMFDXGIDeviceManager` bound to Media Foundation via
-/// `MF_SOURCE_READER_D3D_MANAGER` so H.264/HEVC/VP9/AV1 codecs use real hardware DXVA instead of
-/// falling back to 300–600 MB CPU software decoding pools.
+/// `MF_SOURCE_READER_D3D_MANAGER`. Actual acceleration depends on the codec and driver.
 struct D3D11VideoContext {
     device: ID3D11Device,
-    context: Option<ID3D11DeviceContext>,
     manager: IMFDXGIDeviceManager,
 }
 
 impl Drop for D3D11VideoContext {
     fn drop(&mut self) {
         unsafe {
-            if let Some(ref ctx) = self.context {
-                ctx.ClearState();
-                ctx.Flush();
-            }
+            // An unrelated reader may be using the same device. Do not reset
+            // its immediate context when releasing our own Media Foundation pool.
             if let Ok(dxgi3) = self.device.cast::<IDXGIDevice3>() {
                 dxgi3.Trim();
             }
@@ -749,38 +864,73 @@ impl Drop for D3D11VideoContext {
     }
 }
 
-fn create_d3d11_video_context() -> Option<D3D11VideoContext> {
+type VideoAdapter = Option<(u32, u32)>;
+
+// Recreating a D3D11 device on every lock/unlock accumulates driver handles.
+// Cache at most one healthy, multithread-protected device, never an MF reader,
+// manager or sample. A changed power preference or removed GPU retires it.
+fn video_device(adapter_id: VideoAdapter) -> Option<ID3D11Device> {
+    static DEVICE: Mutex<Option<(VideoAdapter, ID3D11Device)>> = Mutex::new(None);
+    let mut cached = DEVICE.lock().ok()?;
+    if let Some((id, device)) = cached.as_ref()
+        && *id == adapter_id && unsafe { device.GetDeviceRemovedReason() }.is_ok()
+    {
+        return Some(device.clone());
+    }
+    *cached = None;
+    let device = new_video_device(adapter_id)?;
+    *cached = Some((adapter_id, device.clone()));
+    Some(device)
+}
+
+fn new_video_device(adapter_id: VideoAdapter) -> Option<ID3D11Device> {
+    use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory1, IDXGIFactory1, IDXGIAdapter};
     unsafe {
         let levels = [D3D_FEATURE_LEVEL_11_1, D3D_FEATURE_LEVEL_11_0];
         let mut device: Option<ID3D11Device> = None;
-        let mut context: Option<ID3D11DeviceContext> = None;
         let flags = D3D11_CREATE_DEVICE_BGRA_SUPPORT | D3D11_CREATE_DEVICE_VIDEO_SUPPORT;
+        // Keep decode and presentation on the same GPU on hybrid systems.
+        let adapter: Option<IDXGIAdapter> = if let Some(id) = adapter_id {
+            let factory: IDXGIFactory1 = CreateDXGIFactory1().ok()?;
+            let mut index = 0;
+            loop {
+                let candidate = factory.EnumAdapters1(index).ok()?;
+                let desc = candidate.GetDesc1().ok()?;
+                if (desc.VendorId, desc.DeviceId) == id {
+                    break Some(candidate.cast().ok()?);
+                }
+                index += 1;
+            }
+        } else { None };
         D3D11CreateDevice(
-            None,
-            D3D_DRIVER_TYPE_HARDWARE,
+            adapter.as_ref(),
+            if adapter.is_some() { windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_UNKNOWN }
+            else { D3D_DRIVER_TYPE_HARDWARE },
             windows::Win32::Foundation::HMODULE::default(),
             flags,
             Some(&levels),
             D3D11_SDK_VERSION,
             Some(&mut device),
             None,
-            Some(&mut context),
+            None,
         )
         .ok()?;
         let device = device?;
-        if let Ok(mt) = device.cast::<ID3D11Multithread>() {
-            let _ = mt.SetMultithreadProtected(true);
-        }
+        let mt = device.cast::<ID3D11Multithread>().ok()?;
+        let _ = mt.SetMultithreadProtected(true);
+        Some(device)
+    }
+}
+
+fn create_d3d11_video_context(adapter_id: VideoAdapter) -> Option<D3D11VideoContext> {
+    let device = video_device(adapter_id)?;
+    unsafe {
         let mut reset_token: u32 = 0;
         let mut manager: Option<IMFDXGIDeviceManager> = None;
         MFCreateDXGIDeviceManager(&mut reset_token, &mut manager).ok()?;
         let manager = manager?;
         manager.ResetDevice(&device, reset_token).ok()?;
-        Some(D3D11VideoContext {
-            device,
-            context,
-            manager,
-        })
+        Some(D3D11VideoContext { device, manager })
     }
 }
 
@@ -858,6 +1008,9 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
     let mut pacer = PtsPacer::new(Duration::from_secs_f64(1.0 / 30.0), Instant::now());
     let mut resume_pts_100ns: i64 = 0;
     let mut has_logged_open = false;
+    let mut allow_dxva = true;
+    let mut first_sample = true;
+    let adapter = shared.gpu.as_ref().map(|gpu| gpu.adapter);
     let mut consecutive_eos = 0u32;
     let mut consecutive_trim_wraps = 0u32;
     let mut recovery = ReadRecovery::default();
@@ -872,7 +1025,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
         //    wakeups on `Condvar::wait` (`0% CPU`, `0 MB/s Disk`, minimal RAM) until resumed!
         if shared.paused.load(Ordering::Relaxed) {
             let had_reader = opened_opt.take().is_some();
-            if had_reader {
+            {
                 work_buf.clear_and_shrink();
                 if let Ok(mut slot) = shared.latest_frame.lock() {
                     slot.clear_and_shrink();
@@ -912,7 +1065,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
         }
         if opened_opt.is_none() {
             shared.reader_unloaded.store(false, Ordering::Release);
-            let reopened = match open_mf_reader(path) {
+            let reopened = match open_reader(path, allow_dxva, adapter) {
                 Ok(o) => o,
                 Err(err) => {
                     set_video_error(
@@ -975,6 +1128,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
             consecutive_eos = 0;
             consecutive_trim_wraps = 0;
             recovery = ReadRecovery::default();
+            first_sample = true;
             opened_opt = Some(reopened);
         }
 
@@ -1028,10 +1182,11 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                 }
             };
             if reopen {
+                allow_dxva &= opened._dxgi_ctx.is_none();
                 // Attempt seamless off-thread reader reopen (e.g. GPU reset or transient VFR glitch)
                 // while keeping the last valid GPU texture frozen cleanly on screen.
                 drop(opened_opt.take());
-                if let Ok(reopened) = open_mf_reader(path) {
+                if let Ok(reopened) = open_reader(path, allow_dxva, adapter) {
                     preroll_target = trim_start_100ns;
                     if trim_start_100ns > 0 {
                         let seek_pos = make_i64_propvariant(trim_start_100ns);
@@ -1039,6 +1194,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                             let _ = reopened.reader.SetCurrentPosition(&GUID::zeroed(), &seek_pos);
                         }
                     }
+                    first_sample = true;
                     opened_opt = Some(reopened);
                     pacer.reset_for_loop(Instant::now());
                     log::info!("Recovered video decoder cleanly after transient ReadSample error on '{path}'");
@@ -1090,13 +1246,14 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                     return;
                 }
                 drop(opened_opt.take());
-                if let Ok(reopened) = open_mf_reader(path) {
+                if let Ok(reopened) = open_reader(path, allow_dxva, adapter) {
                     if trim_start_100ns > 0 && consecutive_trim_wraps < 4 {
                         let seek_pos = make_i64_propvariant(trim_start_100ns);
                         unsafe {
                             let _ = reopened.reader.SetCurrentPosition(&GUID::zeroed(), &seek_pos);
                         }
                     }
+                    first_sample = true;
                     opened_opt = Some(reopened);
                 } else {
                     set_video_error(shared, format!("Failed to loop video '{}'", path));
@@ -1128,7 +1285,28 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                     effective_pts_100ns,
                     mut wall_offset,
                 } => {
+                    if first_sample {
+                        first_sample = false;
+                        let dxgi = unsafe { sample.GetBufferByIndex(0) }
+                            .and_then(|b| b.cast::<windows::Win32::Media::MediaFoundation::IMFDXGIBuffer>()).is_ok();
+                        let memory = if dxgi { "DXGI surface" } else { "system buffer" };
+                        let desc = format!("{} [{} / {memory}]", opened.pixel_format.label(), opened.mode_label);
+                        log::info!("First video sample: {desc}");
+                        if let Ok(mut label) = shared.decoder_label.lock() { *label = desc; }
+                    }
+                    if !work_buf.prepare_upload(shared.gpu.as_ref(), opened) {
+                        // The GPU is behind. Pace this frame without queuing more allocations.
+                        sleep_until_or_interrupt(&sleeper, target_instant, shared, gen_before_sleep, seen_trim);
+                        shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
+                        continue;
+                    }
                     let converted = extract_sample_to_aligned_planes(&sample, opened, &mut work_buf);
+                    if converted.is_err() && opened._dxgi_ctx.is_some() {
+                        log::warn!("DXVA transfer unavailable, retrying with system memory");
+                        allow_dxva = false;
+                        drop(opened_opt.take());
+                        continue;
+                    }
                     if let Err(err) = track_conversion(&mut conversion_failures, converted) {
                         set_video_error(shared, format!("Video frame conversion failed for '{path}': {err}"));
                         drop(opened_opt.take());
@@ -1207,23 +1385,28 @@ fn make_i64_propvariant(val: i64) -> PROPVARIANT {
 /// (eliminating CPU/XVP color conversion and cutting 4K PCIe upload bandwidth by 62.5%),
 /// with progressive fallbacks to `HW+XVP NV12`, `SW-DMO NV12`, and `RGB32`.
 fn open_mf_reader(path: &str) -> Result<OpenedReader> {
+    // Metadata probes and thumbnails do not need a dedicated DXVA decoder pool.
+    open_reader(path, false, None)
+}
+
+fn open_reader(path: &str, allow_dxva: bool, adapter: Option<(u32, u32)>) -> Result<OpenedReader> {
     if !std::path::Path::new(path).exists() {
         bail!("Video file does not exist");
     }
 
     let strategies: &[(bool, bool, bool, VideoPixelFormat, &'static str)] = &[
-        (true, false, false, VideoPixelFormat::Nv12, "HW-Direct"),
-        (true, true, false, VideoPixelFormat::Nv12, "DXVA-HW"),
-        (false, false, false, VideoPixelFormat::Nv12, "SW-DMO"),
-        (true, true, true, VideoPixelFormat::Nv12, "DXVA+XVP"),
-        (true, false, true, VideoPixelFormat::Bgra, "HW+XVP"),
+        (true, true, false, VideoPixelFormat::Nv12, "DXVA"),
+        (false, false, false, VideoPixelFormat::Nv12, "System"),
+        (true, false, false, VideoPixelFormat::Nv12, "Direct"),
+        (true, false, true, VideoPixelFormat::Bgra, "XVP"),
         (false, false, true, VideoPixelFormat::Bgra, "SW-XVP"),
     ];
 
     let mut last_err: Option<anyhow::Error> = None;
 
     for &(enable_hw, use_dxgi_mgr, enable_xvp, fmt, mode_label) in strategies {
-        match try_open_mf_reader(path, enable_hw, use_dxgi_mgr, enable_xvp, fmt, mode_label) {
+        if use_dxgi_mgr && !allow_dxva { continue; }
+        match try_open_mf_reader(path, enable_hw, use_dxgi_mgr, enable_xvp, fmt, mode_label, adapter) {
             Ok(opened) => return Ok(opened),
             Err(err) => {
                 log::debug!(
@@ -1247,6 +1430,7 @@ fn try_open_mf_reader(
     enable_xvp: bool,
     pixel_format: VideoPixelFormat,
     mode_label: &'static str,
+    adapter: Option<(u32, u32)>,
 ) -> Result<OpenedReader> {
     unsafe {
         let mut attrs: Option<IMFAttributes> = None;
@@ -1257,11 +1441,9 @@ fn try_open_mf_reader(
             let _ = attrs.SetUINT32(&MF_READWRITE_ENABLE_HARDWARE_TRANSFORMS, 1);
         }
         let dxgi_ctx = if use_dxgi_mgr {
-            create_d3d11_video_context().filter(|ctx| {
-                attrs
-                    .SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &ctx.manager)
-                    .is_ok()
-            })
+            let ctx = create_d3d11_video_context(adapter).context("D3D11 video device unavailable")?;
+            attrs.SetUnknown(&MF_SOURCE_READER_D3D_MANAGER, &ctx.manager)?;
+            Some(ctx)
         } else {
             None
         };
@@ -1416,12 +1598,35 @@ fn extract_sample_to_aligned_planes(
     dst: &mut VideoFrameBuffer,
 ) -> Result<()> {
     unsafe {
-        let buffer: IMFMediaBuffer = sample
-            .ConvertToContiguousBuffer()
-            .context("ConvertToContiguousBuffer failed")?;
+        use windows::Win32::Media::MediaFoundation::{IMF2DBuffer2, MF2DBuffer_LockFlags_Read};
+        let buffer = if sample.GetBufferCount()? == 1 {
+            sample.GetBufferByIndex(0)?
+        } else {
+            sample.ConvertToContiguousBuffer()?
+        };
+        dst.color = opened.color;
+        if opened.pixel_format == VideoPixelFormat::Nv12
+            && let Ok(plane) = buffer.cast::<IMF2DBuffer2>()
+        {
+            let (mut row, mut base) = (std::ptr::null_mut(), std::ptr::null_mut());
+            let (mut pitch, mut len) = (0, 0);
+            if plane.Lock2DSize(MF2DBuffer_LockFlags_Read, &mut row, &mut pitch, &mut base, &mut len).is_ok() {
+                struct Unlock(IMF2DBuffer2);
+                impl Drop for Unlock {
+                    fn drop(&mut self) { unsafe { let _ = self.0.Unlock2D(); } }
+                }
+                let _guard = Unlock(plane);
+                // Lock2DSize bounds the entire backing store including row padding.
+                // A read-only lock avoids copying modifications back to the GPU.
+                if !base.is_null() && row == base && pitch >= opened.width as i32
+                    && len > 0 && len as usize <= isize::MAX as usize {
+                    let bytes = std::slice::from_raw_parts(base, len as usize);
+                    return copy_nv12_to_aligned_planes(bytes, opened.width, opened.height, opened.surface_height, pitch, dst);
+                }
+            }
+        }
         let lock = MediaBufferLockGuard::lock(&buffer)?;
         let src = lock.as_slice()?;
-        dst.color = opened.color;
         match opened.pixel_format {
             VideoPixelFormat::Nv12 => copy_nv12_to_aligned_planes(
                 src,
@@ -1504,43 +1709,65 @@ fn copy_nv12_to_aligned_planes(
 
     let y_dst_stride = align_up_256(w);
     let y_needed = y_dst_stride * h;
-    if dst.primary.len() != y_needed {
-        dst.primary.resize(y_needed, 0);
-    }
-
-    // Fast path: 4K (3840), 2K (2560), 720p (1280) are already 256-byte aligned -> single bulk memcpy!
-    if src_stride == y_dst_stride {
-        dst.primary[..y_needed].copy_from_slice(&y_plane[..y_needed]);
-    } else {
-        for y in 0..h {
-            let s0 = y * src_stride;
-            let d0 = y * y_dst_stride;
-            dst.primary[d0..d0 + w].copy_from_slice(&y_plane[s0..s0 + w]);
-        }
-    }
-
     let uv_w = w.div_ceil(2).max(1);
     let uv_row_bytes = (uv_w * 2).min(src_stride);
     let uv_dst_stride = align_up_256(uv_w * 2);
     let uv_needed = uv_dst_stride * uv_h;
-    if dst.uv.len() != uv_needed {
-        dst.uv.resize(uv_needed, 128);
-    }
-
-    if src_stride == uv_dst_stride && avail_uv_rows >= uv_h && uv_plane.len() >= uv_needed {
-        dst.uv[..uv_needed].copy_from_slice(&uv_plane[..uv_needed]);
-    } else {
-        for r in 0..uv_h {
-            let src_r = r.min(avail_uv_rows - 1);
-            let s0 = src_r * src_stride;
-            let d0 = r * uv_dst_stride;
-            let avail = uv_plane.len().saturating_sub(s0).min(uv_row_bytes);
-            if avail > 0 {
-                dst.uv[d0..d0 + avail].copy_from_slice(&uv_plane[s0..s0 + avail]);
+    if let Some(slot) = &dst.upload {
+        // One CPU transfer, directly from the MF read lock into reusable GPU
+        // upload memory. Preserve actual pitch and skip any macroblock padding.
+        let mut mapped = slot.buffer.get_mapped_range_mut(..)?;
+        for (plane, offset, stride, rows, visible) in [
+            (y_plane, 0, y_dst_stride, h, w),
+            (uv_plane, y_needed, uv_dst_stride, uv_h, uv_row_bytes),
+        ] {
+            let bytes = stride * rows;
+            if src_stride == stride && plane.len() >= bytes {
+                mapped.slice(offset..offset + bytes).copy_from_slice(&plane[..bytes]);
+            } else {
+                let available = plane.len() / src_stride;
+                for r in 0..rows {
+                    let from = r.min(available - 1) * src_stride;
+                    let to = offset + r * stride;
+                    mapped.slice(to..to + visible).copy_from_slice(&plane[from..from + visible]);
+                }
             }
         }
-    }
+    } else {
+        if dst.primary.len() != y_needed {
+            dst.primary.resize(y_needed, 0);
+        }
 
+        // Fast path: 4K (3840), 2K (2560), 720p (1280) are already 256-byte aligned -> single bulk memcpy!
+        if src_stride == y_dst_stride {
+            dst.primary[..y_needed].copy_from_slice(&y_plane[..y_needed]);
+        } else {
+            for y in 0..h {
+                let s0 = y * src_stride;
+                let d0 = y * y_dst_stride;
+                dst.primary[d0..d0 + w].copy_from_slice(&y_plane[s0..s0 + w]);
+            }
+        }
+
+        if dst.uv.len() != uv_needed {
+            dst.uv.resize(uv_needed, 128);
+        }
+
+        if src_stride == uv_dst_stride && avail_uv_rows >= uv_h && uv_plane.len() >= uv_needed {
+            dst.uv[..uv_needed].copy_from_slice(&uv_plane[..uv_needed]);
+        } else {
+            for r in 0..uv_h {
+                let src_r = r.min(avail_uv_rows - 1);
+                let s0 = src_r * src_stride;
+                let d0 = r * uv_dst_stride;
+                let avail = uv_plane.len().saturating_sub(s0).min(uv_row_bytes);
+                if avail > 0 {
+                    dst.uv[d0..d0 + avail].copy_from_slice(&uv_plane[s0..s0 + avail]);
+                }
+            }
+        }
+
+    }
     dst.width = width;
     dst.height = height;
     dst.format = VideoPixelFormat::Nv12;
@@ -2155,7 +2382,7 @@ fn extract_frame_bgra_with_seek(
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
 
     #[test]
@@ -2658,7 +2885,7 @@ mod tests {
         ) -> i32;
     }
 
-    fn sample_proc_metrics() -> (f64, f64, u64, u64) {
+    pub(crate) fn sample_proc_metrics() -> (f64, f64, u64, u64) {
         unsafe {
             let hp = GetCurrentProcess();
             let mut mem = ProcessMemoryCountersExWin {

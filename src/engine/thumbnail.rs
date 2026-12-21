@@ -1126,9 +1126,9 @@ pub(super) fn render_builtin_shader_frame_sized(
     }
     #[cfg(test)]
     if let Some((layer, hud)) = overlay {
-        layer.draw(&mut encoder, &target_view);
+        layer.draw(&mut encoder, &target_view, [0; 2]);
         if let Some(hud) = hud {
-            hud.draw(&mut encoder, &target_view);
+            hud.draw(&mut encoder, &target_view, [0; 2]);
         }
     }
     encoder.copy_texture_to_buffer(
