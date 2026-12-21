@@ -838,9 +838,16 @@ fn file_digest(path: &Path) -> Result<String> {
 fn launch_after_swap(
     current: &Path,
     first_launch: bool,
+    digest: &str,
+    previous_digest: &str,
     mut launch: impl FnMut() -> std::io::Result<()>,
 ) -> Result<()> {
-    let Err(err) = launch() else { return Ok(()) };
+    // Keep the matching image locked through each process creation.
+    let mut start = |expected: &str| {
+        let _guard = checked_image(current, expected)?;
+        launch()
+    };
+    let Err(err) = start(digest) else { return Ok(()) };
     if !first_launch {
         bail!("Updated engine started, but the Control Panel could not open: {err}");
     }
@@ -848,7 +855,7 @@ fn launch_after_swap(
     std::fs::rename(&backup, current).with_context(|| {
         format!("Launch failed ({err}). Could not restore {}", backup.display())
     })?;
-    launch().context("Restored the previous executable, but could not restart it")?;
+    start(previous_digest).context("Restored the previous executable, but could not restart it")?;
     bail!("The update could not start ({err}). Restored and restarted the previous version.")
 }
 
@@ -865,9 +872,9 @@ fn checked_image(path: &Path, expected: &str) -> std::io::Result<std::fs::File> 
     Ok(file)
 }
 
-fn start_updated_process(current: &Path, arg: &str, first_launch: bool, digest: &str) -> Result<()> {
-    launch_after_swap(current, first_launch, || {
-        let _guard = checked_image(current, digest)?;
+fn start_updated_process(current: &Path, arg: &str, first_launch: bool,
+                         digest: &str, previous_digest: &str) -> Result<()> {
+    launch_after_swap(current, first_launch, digest, previous_digest, || {
         Command::new(current)
             .arg(arg)
             .stdin(Stdio::null())
@@ -910,9 +917,11 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
     let _ = std::fs::remove_file(&probe);
 
     let digest = manifest.lines().nth(1).context("Missing staged SHA-256")?;
+    let previous_digest = file_digest(&current_exe)?;
     swap_executable_files(&current_exe, &staged.staged_exe)?;
     if let Err(err) = checked_image(&current_exe, digest) {
         std::fs::rename(old_binary_path_for(&current_exe), &current_exe)?;
+        checked_image(&current_exe, &previous_digest).context("Rollback verification failed")?;
         return Err(err.into());
     }
     let _ = std::fs::remove_file(dir.join("staged_version.txt"));
@@ -933,11 +942,11 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
                 }
                 std::thread::sleep(Duration::from_millis(60));
             }
-            start_updated_process(&current_exe, "--daemon", true, digest)?;
+            start_updated_process(&current_exe, "--daemon", true, digest, &previous_digest)?;
             std::thread::sleep(Duration::from_millis(250));
         }
         if reopen_ui {
-            start_updated_process(&current_exe, "--ui", !daemon_was_running, digest)?;
+            start_updated_process(&current_exe, "--ui", !daemon_was_running, digest, &previous_digest)?;
         }
     }
     log::info!(
@@ -1095,9 +1104,11 @@ where
     if !release.is_zip && !release.digest.as_deref().is_some_and(|d| d.eq_ignore_ascii_case(digest)) {
         bail!("Installer changed after download");
     }
+    let previous_digest = file_digest(&current_exe)?;
     swap_executable_files(&current_exe, &staged_exe)?;
     if let Err(err) = checked_image(&current_exe, digest) {
         std::fs::rename(old_binary_path_for(&current_exe), &current_exe)?;
+        checked_image(&current_exe, &previous_digest).context("Rollback verification failed")?;
         return Err(err.into());
     }
 
@@ -1121,11 +1132,11 @@ where
 
     // Launch the updated daemon + Control Panel UI cleanly.
     if daemon_was_running {
-        start_updated_process(&current_exe, "--daemon", true, digest)?;
+        start_updated_process(&current_exe, "--daemon", true, digest, &previous_digest)?;
         std::thread::sleep(Duration::from_millis(250));
     }
     if reopen_ui {
-        start_updated_process(&current_exe, "--ui", !daemon_was_running, digest)?;
+        start_updated_process(&current_exe, "--ui", !daemon_was_running, digest, &previous_digest)?;
     }
 
     on_event(UpdateInstallEvent::ReadyToRelaunch);
@@ -1216,7 +1227,7 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.2.7");
+        assert_eq!(CURRENT_VERSION, "1.2.8");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{
@@ -1275,10 +1286,13 @@ mod tests {
         std::fs::write(&old, b"previous").unwrap();
         std::fs::write(&current, b"new").unwrap();
         let failure = || Err(std::io::Error::other("simulated launch failure"));
-        assert!(launch_after_swap(&current, false, failure).is_err());
+        let previous = file_digest(&old).unwrap();
+        let update = file_digest(&current).unwrap();
+        assert_ne!(update, previous);
+        assert!(launch_after_swap(&current, false, &update, &previous, failure).is_err());
         assert_eq!(std::fs::read(&current).unwrap(), b"new");
         let mut calls = 0;
-        let result = launch_after_swap(&current, true, || {
+        let result = launch_after_swap(&current, true, &update, &previous, || {
             calls += 1;
             if calls == 1 { return failure() }
             assert_eq!(std::fs::read(&current).unwrap(), b"previous");
@@ -1286,6 +1300,7 @@ mod tests {
         });
         assert!(result.is_err());
         assert_eq!(calls, 2);
+        assert!(checked_image(&current, &update).is_err());
         assert!(!old.exists());
         std::fs::remove_file(current).unwrap();
         std::fs::remove_dir(root).unwrap();

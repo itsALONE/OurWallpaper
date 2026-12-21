@@ -50,8 +50,8 @@ use crate::ipc::{
     send_request_with_timeout,
 };
 use crate::platform::win32_desktop::{
-    MonitorDesc, apply_dark_titlebar_to_window, bring_window_to_foreground, enumerate_monitors,
-    inspect_window_by_title, primary_monitor_bounds, virtual_desktop_rect,
+    MonitorDesc, apply_dark_titlebar_to_window, request_studio_activation, enumerate_monitors,
+    inspect_window_by_title, primary_work_area, virtual_desktop_rect,
 };
 use crate::tray::load_app_icon_rgba;
 use crate::ui_studio::{
@@ -320,6 +320,65 @@ fn panel_title(mode: UiTestMode) -> &'static str {
     }
 }
 
+fn adapter_rank(pref: crate::config::GpuPreference, kind: wgpu::DeviceType) -> u8 {
+    use crate::config::GpuPreference::*;
+    use wgpu::DeviceType::*;
+    match (pref, kind) {
+        (_, Cpu) => 3,
+        (LowPower, IntegratedGpu) | (HighPerformance, DiscreteGpu) => 0,
+        (_, IntegratedGpu | DiscreteGpu) => 1,
+        _ => 2,
+    }
+}
+
+fn studio_gpu(pref: crate::config::GpuPreference) -> Result<eframe::egui_wgpu::WgpuSetup> {
+    // Choose a working device before entering the single-use native event loop.
+    let mut desc = wgpu::InstanceDescriptor::new_without_display_handle();
+    desc.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
+    desc.flags = wgpu::InstanceFlags::empty();
+    desc.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
+    let backends = desc.backends;
+    let instance = wgpu::Instance::new(desc);
+    let mut adapters = pollster::block_on(instance.enumerate_adapters(backends));
+    adapters.sort_by_key(|a| {
+        let info = a.get_info();
+        (adapter_rank(pref, info.device_type), info.backend != wgpu::Backend::Dx12)
+    });
+    for adapter in adapters {
+        let info = adapter.get_info();
+        let limits = wgpu::Limits::downlevel_defaults().using_resolution(adapter.limits());
+        log::info!("Studio GPU attempt: {pref:?}, {} {:?}, max 2D {}",
+            info.name, info.backend, limits.max_texture_dimension_2d);
+        let request = wgpu::DeviceDescriptor {
+            label: Some("OurWallpaper Studio"),
+            required_limits: limits,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            ..Default::default()
+        };
+        match pollster::block_on(adapter.request_device(&request)) {
+            Ok((device, queue)) => {
+                return Ok(eframe::egui_wgpu::WgpuSetupExisting {
+                    instance, adapter, device, queue,
+                }.into());
+            }
+            Err(err) => log::warn!("Studio GPU {} {:?} failed: {err:#}", info.name, info.backend),
+        }
+    }
+    bail!("Studio could not acquire a DX12 or Vulkan device (preference {pref:?})")
+}
+
+fn studio_bounds(work: [i32; 4], dpi: u32, desired: [f32; 2]) -> ([f32; 2], [f32; 2]) {
+    let scale = dpi.max(1) as f32 / 96.0;
+    let mut size = desired;
+    let mut pos = [0.0; 2];
+    for i in 0..2 {
+        let available = ((work[i + 2] - work[i]) as f32 / scale).max(1.0);
+        size[i] = desired[i].min(available);
+        pos[i] = work[i] as f32 / scale + (available - size[i]) * 0.5;
+    }
+    (pos, size)
+}
+
 fn build_native_options(test_mode: UiTestMode) -> eframe::NativeOptions {
     let (icon_rgba, icon_w, icon_h) = load_app_icon_rgba();
     let icon = IconData {
@@ -328,35 +387,25 @@ fn build_native_options(test_mode: UiTestMode) -> eframe::NativeOptions {
         height: icon_h,
     };
 
-    let (pm_x, pm_y, pm_w, pm_h) = primary_monitor_bounds();
-    let pos_x = pm_x as f32 + ((pm_w as f32 - DEFAULT_WIN_W) * 0.5).max(20.0);
-    let pos_y = pm_y as f32 + ((pm_h as f32 - DEFAULT_WIN_H) * 0.5).max(20.0);
-
-    let mut wgpu_options = eframe::egui_wgpu::WgpuConfiguration::default();
-    if let eframe::egui_wgpu::WgpuSetup::CreateNew(ref mut setup) = wgpu_options.wgpu_setup {
-        setup.instance_descriptor.backends = wgpu::Backends::DX12 | wgpu::Backends::VULKAN;
-        setup.instance_descriptor.flags = wgpu::InstanceFlags::empty();
-        setup.instance_descriptor.backend_options.dx12.shader_compiler = wgpu::Dx12Compiler::Fxc;
-        setup.power_preference = wgpu::PowerPreference::LowPower;
-    }
+    let (work, dpi) = primary_work_area();
+    let desired = if test_mode == UiTestMode::Stress {
+        [960.0, 640.0]
+    } else {
+        [DEFAULT_WIN_W, DEFAULT_WIN_H]
+    };
+    let (position, size) = studio_bounds(work, dpi, desired);
 
     eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(panel_title(test_mode))
             .with_decorations(false)
             .with_resizable(true)
-            .with_inner_size(if test_mode == UiTestMode::Stress {
-                // The first stress sample must not race a delayed native resize.
-                [960.0, 640.0]
-            } else {
-                [DEFAULT_WIN_W, DEFAULT_WIN_H]
-            })
-            .with_min_inner_size([960.0, 580.0])
-            .with_position([pos_x, pos_y])
+            .with_inner_size(size)
+            .with_min_inner_size([960.0_f32.min(size[0]), 580.0_f32.min(size[1])])
+            .with_position(position)
             .with_active(true)
             .with_visible(true)
             .with_icon(Arc::new(icon)),
-        wgpu_options,
         centered: false,
         ..Default::default()
     }
@@ -389,12 +438,12 @@ fn run_control_panel_inner(test_mode: UiTestMode) -> Result<()> {
             crate::platform::single_instance::InstanceCheck::AlreadyRunning => {
                 let deadline = Instant::now() + Duration::from_secs(2);
                 while Instant::now() < deadline {
-                    if bring_window_to_foreground(CONTROL_PANEL_TITLE) {
-                        break;
+                    if request_studio_activation(CONTROL_PANEL_TITLE) {
+                        return Ok(());
                     }
                     std::thread::sleep(Duration::from_millis(80));
                 }
-                return Ok(());
+                bail!("Studio mutex held but no responsive Studio window was found");
             }
         }
     } else {
@@ -409,14 +458,21 @@ fn run_control_panel_inner(test_mode: UiTestMode) -> Result<()> {
     let smoke_state_app = Arc::clone(&smoke_state);
     let smoke_done_app = Arc::clone(&smoke_done);
 
-    let options = build_native_options(test_mode);
+    let local_config = if test_mode == UiTestMode::Stress {
+        AppConfig::default()
+    } else {
+        AppConfig::load()
+    };
+    let mut options = build_native_options(test_mode);
+    options.wgpu_options.wgpu_setup = studio_gpu(local_config.gpu_preference)?;
 
     let run_res = eframe::run_native(
         panel_title(test_mode),
         options,
         Box::new(move |cc| {
             apply_studio_theme(&cc.egui_ctx);
-            Ok(Box::new(ControlPanelApp::new(
+            Ok(Box::new(ControlPanelApp::with_config(
+                local_config,
                 cc,
                 test_mode,
                 smoke_state_app,
@@ -733,7 +789,7 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
     let (cmd_tx, cmd_rx) = mpsc::channel::<UiIpcCmd>();
     let (ev_tx, ev_rx) = mpsc::channel::<UiIpcEvent>();
 
-    let _ = std::thread::Builder::new()
+    if let Err(err) = std::thread::Builder::new()
         .name("ourwallpaper-ui-ipc".to_string())
         .spawn(move || {
             let emit = |ev: UiIpcEvent| {
@@ -1212,7 +1268,11 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                     }
                 }
             }
-        });
+        })
+    {
+        // Dropping the closure disconnects both endpoints. The UI retries below.
+        log::error!("Could not spawn Studio IPC worker: {err}");
+    }
 
     (cmd_tx, ev_rx)
 }
@@ -1609,6 +1669,8 @@ struct ControlPanelApp {
     ipc_tx: Sender<UiIpcCmd>,
     ipc_rx: Receiver<UiIpcEvent>,
     mutation_seq: u64,
+    ipc_restarts: u8,
+    ipc_retry_after: Instant,
     poll_in_flight: bool,
     last_poll: Instant,
 
@@ -1711,7 +1773,18 @@ struct ControlPanelApp {
 }
 
 impl ControlPanelApp {
+    #[cfg(test)]
     fn new(
+        cc: &eframe::CreationContext<'_>,
+        test_mode: UiTestMode,
+        smoke_state: Arc<std::sync::Mutex<UiSmokeVerification>>,
+        smoke_done: Arc<AtomicBool>,
+    ) -> Self {
+        Self::with_config(AppConfig::default(), cc, test_mode, smoke_state, smoke_done)
+    }
+
+    fn with_config(
+        local_config: AppConfig,
         cc: &eframe::CreationContext<'_>,
         test_mode: UiTestMode,
         smoke_state: Arc<std::sync::Mutex<UiSmokeVerification>>,
@@ -1768,11 +1841,6 @@ impl ControlPanelApp {
                 }
             });
 
-        let local_config = if test_mode == UiTestMode::Stress {
-            AppConfig::default()
-        } else {
-            AppConfig::load()
-        };
         set_active_youtube_cookies_browser(&local_config.youtube_cookies_browser);
         let known_monitors = enumerate_monitors();
         // Start on the only enabled screen for a split setup or legacy primary-only scope.
@@ -1822,6 +1890,8 @@ impl ControlPanelApp {
             ipc_tx,
             ipc_rx,
             mutation_seq: 0,
+            ipc_restarts: 0,
+            ipc_retry_after: Instant::now(),
             poll_in_flight: false,
             last_poll: Instant::now() - Duration::from_secs(5),
             brand_icon_tex: None,
@@ -2026,27 +2096,50 @@ impl ControlPanelApp {
         if self.poll_in_flight {
             return;
         }
-        self.poll_in_flight = true;
         self.last_poll = Instant::now();
-        let _ = self.ipc_tx.send(UiIpcCmd::PollStatus {
+        self.poll_in_flight = self.ipc_tx.send(UiIpcCmd::PollStatus {
             seq: self.mutation_seq,
             sync_folder,
-        });
+        }).is_ok();
     }
 
     fn trigger_static_sync_ipc(&mut self, wallpaper_id: Option<String>, label: String) {
         if self.static_sync_in_flight {
             return;
         }
-        self.static_sync_in_flight = true;
-        let _ = self
-            .ipc_tx
-            .send(UiIpcCmd::SyncStaticFrame { wallpaper_id, label });
+        self.static_sync_in_flight = self.ipc_tx
+            .send(UiIpcCmd::SyncStaticFrame { wallpaper_id, label }).is_ok();
     }
 
-    fn poll_ipc_events(&mut self) {
+    fn poll_ipc_events(&mut self, ctx: &egui::Context) {
         let mut config_updated = false;
-        while let Ok(ev) = self.ipc_rx.try_recv() {
+        loop {
+            let ev = match self.ipc_rx.try_recv() {
+                Ok(ev) => ev,
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => {
+                    self.poll_in_flight = false;
+                    self.static_sync_in_flight = false;
+                    self.telemetry = None;
+                    if self.ipc_restarts >= 3 {
+                        self.error_banner = Some("Studio IPC worker stopped. Reopen Studio to retry.".into());
+                        break;
+                    }
+                    let now = Instant::now();
+                    if now < self.ipc_retry_after {
+                        ctx.request_repaint_after(self.ipc_retry_after - now);
+                        break;
+                    }
+                    self.ipc_restarts += 1;
+                    self.ipc_retry_after = now + Duration::from_secs(self.ipc_restarts.into());
+                    log::warn!("Studio IPC disconnected, restart {}/3", self.ipc_restarts);
+                    (self.ipc_tx, self.ipc_rx) = spawn_ipc_worker(ctx.clone());
+                    // Resync state only. Never replay a potentially committed mutation.
+                    self.request_async_poll(false);
+                    ctx.request_repaint_after(Duration::from_secs(1));
+                    break;
+                }
+            };
             match ev {
                 UiIpcEvent::Telemetry {
                     seq,
@@ -10489,10 +10582,20 @@ impl eframe::App for ControlPanelApp {
     fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
         self.chrome.attach(frame, ui.ctx());
         if !self.focused_once {
-            self.focused_once = true;
-            apply_dark_titlebar_to_window(panel_title(self.test_mode));
-            if self.test_mode == UiTestMode::Normal {
-                bring_window_to_foreground(CONTROL_PANEL_TITLE);
+            // eframe sets cpu_usage after post_rendering, never on a layout-only pass.
+            if frame.info().cpu_usage.is_none() {
+                ui.ctx().request_repaint();
+            } else {
+                self.focused_once = true;
+                apply_dark_titlebar_to_window(panel_title(self.test_mode));
+                if let Err(err) = crate::platform::win32_desktop::signal_studio_ready(frame) {
+                    log::error!("Studio readiness notification failed: {err:#}");
+                    ui.ctx().send_viewport_cmd(egui::ViewportCommand::Close);
+                } else if self.test_mode == UiTestMode::Normal
+                    && !request_studio_activation(CONTROL_PANEL_TITLE)
+                {
+                    log::warn!("Windows deferred initial Studio activation");
+                }
             }
         }
 
@@ -10590,7 +10693,7 @@ impl eframe::App for ControlPanelApp {
             self.last_seen_view = self.view;
         }
 
-        self.poll_ipc_events();
+        self.poll_ipc_events(ui.ctx());
         self.poll_delete_and_dialog_events();
         self.flush_pending_config_push(ui.input(|i| i.pointer.primary_down()));
         self.poll_thumbnails(ui.ctx());
@@ -13984,6 +14087,26 @@ mod tests {
     }
 
     #[test]
+    fn disconnected_studio_worker_clears_busy_flags_and_bounds_retries() {
+        let ctx = egui::Context::default();
+        let mut app = ControlPanelApp::new(
+            &eframe::CreationContext::_new_kittest(ctx.clone()),
+            UiTestMode::Stress, new_smoke_state(), Arc::new(AtomicBool::new(true)),
+        );
+        app.ipc_tx = mpsc::channel().0;
+        app.ipc_rx = mpsc::channel().1;
+        app.request_async_poll(false);
+        assert!(!app.poll_in_flight);
+        app.ipc_restarts = 3;
+        app.poll_in_flight = true;
+        app.static_sync_in_flight = true;
+        app.poll_ipc_events(&ctx);
+        assert!(!app.poll_in_flight && !app.static_sync_in_flight);
+        assert_eq!(app.ipc_restarts, 3);
+        assert!(app.error_banner.is_some());
+    }
+
+    #[test]
     fn audit_offline_and_late_polls_clear_stale_hud_and_shortcut_state() {
         let mut app = ControlPanelApp::new(
             &eframe::CreationContext::_new_kittest(egui::Context::default()),
@@ -14009,7 +14132,7 @@ mod tests {
             seq: 5, folder_stats: (1, 2), config: Box::default(),
         }).unwrap();
         tx.send(stale()).unwrap();
-        app.poll_ipc_events();
+        app.poll_ipc_events(&egui::Context::default());
         assert!(app.telemetry.is_none());
         assert_eq!(app.folder_stats, (1, 2));
     }
@@ -14051,11 +14174,29 @@ mod tests {
     }
 
     #[test]
+    fn studio_prefers_configured_hardware_then_falls_back() {
+        use crate::config::GpuPreference::*;
+        use wgpu::DeviceType::*;
+        assert!(adapter_rank(LowPower, IntegratedGpu) < adapter_rank(LowPower, DiscreteGpu));
+        assert!(adapter_rank(HighPerformance, DiscreteGpu) < adapter_rank(HighPerformance, IntegratedGpu));
+        assert!(adapter_rank(Auto, DiscreteGpu) < adapter_rank(Auto, Cpu));
+    }
+
+    #[test]
+    fn studio_centers_in_logical_work_area_even_with_taskbar_or_small_screen() {
+        let size = [1180., 740.];
+        assert_eq!(studio_bounds([0, 0, 3840, 2080], 192, size), ([370., 150.], size));
+        assert_eq!(studio_bounds([-1500, 60, 0, 900], 144, size), ([-1000., 40.], [1000., 560.]));
+    }
+
+    #[test]
     fn audit_stress_starts_at_first_measured_window_size() {
         let viewport = build_native_options(UiTestMode::Stress).viewport;
         assert_eq!(viewport.inner_size, Some(Vec2::new(960., 640.)));
         let normal = build_native_options(UiTestMode::Normal).viewport;
-        assert_eq!(normal.inner_size, Some(Vec2::new(DEFAULT_WIN_W, DEFAULT_WIN_H)));
+        let (work, dpi) = primary_work_area();
+        let (_, size) = studio_bounds(work, dpi, [DEFAULT_WIN_W, DEFAULT_WIN_H]);
+        assert_eq!(normal.inner_size, Some(size.into()));
     }
 
     #[test]

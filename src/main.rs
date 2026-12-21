@@ -15,7 +15,7 @@ mod ui_studio;
 use anyhow::Result;
 use platform::single_instance::{InstanceCheck, SingleInstanceGuard};
 use platform::win32_desktop::{
-    bring_window_to_foreground, cleanup_desktop_and_restore_wallpaper, detach_console_if_owned,
+    request_studio_activation, cleanup_desktop_and_restore_wallpaper, detach_console_if_owned,
     enable_dpi_awareness, install_safety_hooks, is_process_alive,
 };
 
@@ -47,9 +47,19 @@ fn print_usage() {
 fn install_ui_panic_hook() {
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
-        log::error!("OurWallpaper Control Panel UI panic: {info}");
+        log::error!("Studio panic (PID={}): {info}\n{}", std::process::id(),
+            std::backtrace::Backtrace::force_capture());
         prev(info);
     }));
+}
+
+fn run_logged_daemon() -> Result<()> {
+    let result = daemon::run_daemon();
+    if let Err(err) = &result {
+        log::error!("Daemon startup/runtime failure: {err:#}\n{}",
+            std::backtrace::Backtrace::force_capture());
+    }
+    result
 }
 
 fn main() -> Result<()> {
@@ -214,7 +224,8 @@ fn main() -> Result<()> {
         install_ui_panic_hook();
         let res = ui::run_control_panel();
         if let Err(ref err) = res {
-            log::error!("Control Panel UI exited with error: {err:#}");
+            log::error!("Studio startup/runtime failure (PID={}): {err:#}\n{}",
+                std::process::id(), std::backtrace::Backtrace::force_capture());
         }
         return res;
     }
@@ -243,7 +254,7 @@ fn main() -> Result<()> {
                     std::thread::sleep(std::time::Duration::from_millis(120));
                     if let Ok(InstanceCheck::Primary(_new_guard)) = SingleInstanceGuard::acquire() {
                         install_safety_hooks();
-                        let res = daemon::run_daemon();
+                        let res = run_logged_daemon();
                         cleanup_desktop_and_restore_wallpaper();
                         return res;
                     }
@@ -265,7 +276,7 @@ fn main() -> Result<()> {
                 std::time::Instant::now() + std::time::Duration::from_millis(1800);
             let mut ipc_ok = false;
             loop {
-                if bring_window_to_foreground(ui::CONTROL_PANEL_TITLE) {
+                if request_studio_activation(ui::CONTROL_PANEL_TITLE) {
                     return Ok(());
                 }
                 if matches!(
@@ -280,18 +291,16 @@ fn main() -> Result<()> {
                 }
                 std::thread::sleep(std::time::Duration::from_millis(120));
             }
-            if !ipc_ok && !bring_window_to_foreground(ui::CONTROL_PANEL_TITLE) {
-                let mut child = None;
-                if let Err(err) = daemon::spawn_ui_process(&mut child) {
-                    log::error!("Fallback UI spawn failed: {err:#}");
-                    return Err(err);
-                }
+            if !ipc_ok && !request_studio_activation(ui::CONTROL_PANEL_TITLE) {
+                daemon::open_studio_without_ipc().inspect_err(|err| {
+                    log::error!("Fallback Studio startup failed: {err:#}");
+                })?;
             }
             Ok(())
         }
         InstanceCheck::Primary(_guard) => {
             install_safety_hooks();
-            let res = daemon::run_daemon();
+            let res = run_logged_daemon();
             cleanup_desktop_and_restore_wallpaper();
             res
         }

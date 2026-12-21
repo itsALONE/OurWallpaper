@@ -418,23 +418,116 @@ pub fn detach_console_if_owned() -> bool {
     }
 }
 
-/// Find an existing OurWallpaper Control Panel window and bring it cleanly to the foreground
-/// without un-maximizing a maximized window.
-pub fn bring_window_to_foreground(title: &str) -> bool {
-    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+/// Mark only the frame's own HWND, after eframe has presented its first frame.
+const STUDIO_READY: PCWSTR = w!("OurWallpaper.Studio.FrameReady");
+
+pub fn signal_studio_ready(frame: &eframe::Frame) -> Result<()> {
+    use windows::Win32::UI::WindowsAndMessaging::SetPropW;
+    let RawWindowHandle::Win32(win) = frame.window_handle()?.as_raw() else {
+        bail!("Studio has no Win32 HWND");
+    };
+    let hwnd = HWND(win.hwnd.get() as *mut _);
+    let pid = HANDLE(std::process::id() as usize as *mut _);
+    unsafe { SetPropW(hwnd, STUDIO_READY, Some(pid))? };
+    Ok(())
+}
+
+pub fn primary_work_area() -> ([i32; 4], u32) {
+    use windows::Win32::Graphics::Gdi::{MonitorFromPoint, MONITOR_DEFAULTTOPRIMARY};
+    use windows::Win32::UI::HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI, GetDpiForSystem};
     unsafe {
-        if let Ok(hwnd) = FindWindowW(PCWSTR::null(), PCWSTR(wide.as_ptr()))
-            && !hwnd.is_invalid()
-        {
-            if IsIconic(hwnd).as_bool() {
-                let _ = ShowWindow(hwnd, SW_RESTORE);
-            } else {
-                let _ = ShowWindow(hwnd, SW_SHOW);
-            }
-            let _ = SetForegroundWindow(hwnd);
-            return true;
+        let monitor = MonitorFromPoint(POINT::default(), MONITOR_DEFAULTTOPRIMARY);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32, ..Default::default()
+        };
+        let (mut x, mut y) = (0, 0);
+        if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut x, &mut y).is_err() || x == 0 {
+            x = GetDpiForSystem().max(96);
         }
-        false
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let r = info.rcWork;
+            return ([r.left, r.top, r.right, r.bottom], x);
+        }
+        let (left, top, width, height) = primary_monitor_bounds();
+        ([left, top, left + width as i32, top + height as i32], x)
+    }
+}
+
+pub fn studio_window(title: &str, expected: Option<u32>) -> Option<HWND> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetPropW, GetWindowThreadProcessId};
+    let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+    let mut after = None;
+    unsafe {
+        while let Ok(hwnd) = FindWindowExW(None, after, PCWSTR::null(), PCWSTR(wide.as_ptr())) {
+            let mut owner = 0;
+            GetWindowThreadProcessId(hwnd, Some(&mut owner));
+            if owner != 0 && expected.is_none_or(|pid| owner == pid)
+                && GetPropW(hwnd, STUDIO_READY).0 as usize == owner as usize
+            {
+                return Some(hwnd);
+            }
+            after = Some(hwnd);
+        }
+    }
+    None
+}
+
+#[derive(Debug, PartialEq)]
+pub enum StudioActivation {
+    Focused,
+    Notified,
+    Unavailable,
+}
+
+pub fn request_studio_activation(title: &str) -> bool {
+    studio_window(title, None)
+        .is_some_and(|hwnd| activate_studio(hwnd) != StudioActivation::Unavailable)
+}
+
+pub fn activate_studio(hwnd: HWND) -> StudioActivation {
+    use windows::Win32::Graphics::Gdi::{MonitorFromRect, MONITOR_DEFAULTTONULL};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        GetForegroundWindow, IsHungAppWindow, ShowWindowAsync, SWP_ASYNCWINDOWPOS, SWP_NOZORDER,
+    };
+    unsafe {
+        if IsHungAppWindow(hwnd).as_bool() {
+            return StudioActivation::Unavailable;
+        }
+        if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            let cmd = if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
+            if !ShowWindowAsync(hwnd, cmd).as_bool() {
+                return StudioActivation::Unavailable;
+            }
+        }
+        let mut r = RECT::default();
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
+            || GetWindowRect(hwnd, &mut r).is_err()
+        {
+            return StudioActivation::Unavailable;
+        }
+        if r.right <= r.left || r.bottom <= r.top ||
+            MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid()
+        {
+            let ([l, t, right, bottom], _) = primary_work_area();
+            let width = (r.right - r.left).max(960).min(right - l);
+            let height = (r.bottom - r.top).max(580).min(bottom - t);
+            if SetWindowPos(hwnd, None, l, t, width, height,
+                SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE).is_err() {
+                return StudioActivation::Unavailable;
+            }
+        }
+        if GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd).as_bool() {
+            return StudioActivation::Focused;
+        }
+        // Foreground lock is normal for background callers. Do not start a
+        // second process, misreport focus, or try to bypass Windows policy.
+        use windows::Win32::UI::WindowsAndMessaging::{FLASHWINFO, FLASHW_TRAY, FlashWindowEx};
+        let _ = FlashWindowEx(&FLASHWINFO {
+            cbSize: std::mem::size_of::<FLASHWINFO>() as u32,
+            hwnd, dwFlags: FLASHW_TRAY, uCount: 3, dwTimeout: 0,
+        });
+        log::info!("Windows declined Studio foreground, requested taskbar attention");
+        StudioActivation::Notified
     }
 }
 
@@ -500,6 +593,8 @@ pub fn install_safety_hooks() {
     }
     let prev = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
+        log::error!("Daemon panic (PID={}): {info}\n{}", std::process::id(),
+            std::backtrace::Backtrace::force_capture());
         let cur_tid = unsafe { GetCurrentThreadId() };
         let main_tid = MAIN_THREAD_ID.load(Ordering::SeqCst);
         if main_tid == 0 || cur_tid == main_tid {

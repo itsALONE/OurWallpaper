@@ -16,7 +16,7 @@ use crate::ipc::{
 use crate::monitor::activity::{ActivityMonitor, PauseStateMachine};
 use crate::platform::startup::{is_start_with_windows_enabled, set_start_with_windows};
 use crate::platform::win32_desktop::{
-    DesktopHost, ShellEventListener, bring_window_to_foreground,
+    DesktopHost, ShellEventListener, StudioActivation, activate_studio, studio_window,
     cleanup_desktop_and_restore_wallpaper, current_process_ram_mb, discover_desktop_host,
     pump_win32_messages, request_shutdown, shutdown_requested, take_desktop_reattach_signal,
     trim_working_set,
@@ -135,19 +135,106 @@ struct VideoSlot {
     surface_indices: Vec<usize>,
 }
 
-/// Launch the on-demand `--ui` Control Panel process without opening a console window,
-/// or bring an already-open Control Panel window to the foreground.
-pub fn spawn_ui_process(existing: &mut Option<Child>) -> Result<()> {
-    if bring_window_to_foreground(CONTROL_PANEL_TITLE) {
-        log::info!("Brought existing OurWallpaper Control Panel window to foreground");
+const STUDIO_TIMEOUT: Duration = Duration::from_secs(30);
+
+#[derive(Debug, PartialEq)]
+enum StudioState {
+    Starting(Instant),
+    Ready,
+    Unresponsive(Instant),
+    TimedOut,
+}
+
+impl StudioState {
+    fn observe(&mut self, now: Instant, responsive: bool) {
+        if responsive {
+            *self = Self::Ready;
+        } else {
+            match self {
+                Self::Ready => *self = Self::Unresponsive(now),
+                Self::Starting(since) | Self::Unresponsive(since)
+                    if now.saturating_duration_since(*since) >= STUDIO_TIMEOUT =>
+                {
+                    *self = Self::TimedOut;
+                }
+                _ => {}
+            }
+        }
+    }
+}
+
+struct StudioChild {
+    process: Child,
+    state: StudioState,
+}
+
+// Never wait synchronously on the UI thread from the render/IPC loop.
+fn check_studio(existing: &mut Option<StudioChild>, activate: bool) -> Result<()> {
+    let Some(child) = existing.as_mut() else { return Ok(()) };
+    let pid = child.process.id();
+    if let Some(status) = child.process.try_wait().context("Checking Studio process")? {
+        if status.success() && child.state == StudioState::Ready {
+            log::info!("Studio PID={pid} closed: {status}");
+        } else {
+            log::warn!("Studio PID={pid} exited during {:?}: {status}", child.state);
+        }
+        *existing = None;
         return Ok(());
     }
-
-    if let Some(child) = existing.as_mut() {
-        match child.try_wait() {
-            Ok(None) => return Ok(()),
-            _ => *existing = None,
+    let window = studio_window(CONTROL_PANEL_TITLE, Some(pid)).filter(|hwnd| {
+        !unsafe { windows::Win32::UI::WindowsAndMessaging::IsHungAppWindow(*hwnd) }.as_bool()
+    });
+    let was_ready = child.state == StudioState::Ready;
+    child.state.observe(Instant::now(), window.is_some());
+    if let Some(hwnd) = window {
+        if !was_ready {
+            log::info!("Studio PID={pid} first frame ready");
         }
+        if activate && activate_studio(hwnd) == StudioActivation::Unavailable {
+            anyhow::bail!("Could not restore Studio PID={pid}");
+        }
+    } else if child.state == StudioState::TimedOut {
+        log::error!("Studio PID={pid} unresponsive for {STUDIO_TIMEOUT:?}, terminating owned child");
+        child.process.kill().context("Stopping stuck Studio")?;
+        // Keep the handle until Windows confirms exit, including its exit code.
+        if let Some(status) = child.process.try_wait()? {
+            log::warn!("Studio PID={pid} terminated: {status}");
+            *existing = None;
+        }
+    }
+    Ok(())
+}
+
+// A duplicate launcher can outlive an IPC timeout. Retain its child until
+// the same readiness protocol succeeds or the startup deadline expires.
+pub fn open_studio_without_ipc() -> Result<()> {
+    let mut child = None;
+    spawn_ui_process(&mut child)?;
+    while let Some(studio) = child.as_ref() {
+        match studio.state {
+            StudioState::Ready => break,
+            StudioState::TimedOut => anyhow::bail!("Studio startup timed out"),
+            _ => {}
+        }
+        std::thread::sleep(Duration::from_millis(100));
+        check_studio(&mut child, false)?;
+        if child.is_none() && studio_window(CONTROL_PANEL_TITLE, None).is_none() {
+            anyhow::bail!("Studio exited before signalling readiness");
+        }
+    }
+    Ok(())
+}
+
+fn spawn_ui_process(existing: &mut Option<StudioChild>) -> Result<()> {
+    check_studio(existing, true)?;
+    if existing.is_some() {
+        return Ok(());
+    }
+    if let Some(hwnd) = studio_window(CONTROL_PANEL_TITLE, None) {
+        if activate_studio(hwnd) == StudioActivation::Unavailable {
+            anyhow::bail!("Could not activate existing Studio window");
+        }
+        return Ok(());
     }
 
     let exe = std::env::current_exe().context("Failed to locate ourwallpaper.exe")?;
@@ -164,7 +251,10 @@ pub fn spawn_ui_process(existing: &mut Option<Child>) -> Result<()> {
         "Spawned OurWallpaper Control Panel UI (PID={})",
         child.id()
     );
-    *existing = Some(child);
+    *existing = Some(StudioChild {
+        process: child,
+        state: StudioState::Starting(Instant::now()),
+    });
     Ok(())
 }
 
@@ -681,7 +771,7 @@ pub fn run_daemon() -> Result<()> {
     let mut video_slots: HashMap<String, VideoSlot> = HashMap::new();
     sync_video_decoders(&renderer, &mut video_slots, &config, false);
 
-    let mut ui_child: Option<Child> = None;
+    let mut ui_child = None;
     let mut next_ui_check = Instant::now();
     let mut pause_sm = PauseStateMachine::new();
     let mut playlist_cycler = PlaylistCycler::new();
@@ -787,8 +877,8 @@ pub fn run_daemon() -> Result<()> {
         }
         if frame_start >= next_ui_check {
             next_ui_check = frame_start + Duration::from_secs(1);
-            if ui_child.as_mut().is_some_and(|child| matches!(child.try_wait(), Ok(Some(_)))) {
-                ui_child = None;
+            if let Err(err) = check_studio(&mut ui_child, false) {
+                log::error!("Studio health check failed: {err:#}");
             }
         }
         pause_sm.set_visibility(crate::platform::win32_desktop::desktop_visibility());
@@ -3024,6 +3114,26 @@ mod tests {
         assert_eq!(frame_limit(0, false, true), 0);
         assert_eq!(frame_limit(0, true, true), 60);
         assert_eq!(frame_limit(30, false, false), 30);
+    }
+
+    #[test]
+    fn studio_startup_has_a_deadline_and_recovers_transient_hangs() {
+        let t = Instant::now();
+        let mut state = StudioState::Starting(t);
+        state.observe(t + STUDIO_TIMEOUT / 2, false);
+        assert_eq!(state, StudioState::Starting(t));
+        state.observe(t + STUDIO_TIMEOUT, false);
+        assert_eq!(state, StudioState::TimedOut);
+        let mut state = StudioState::Starting(t);
+        state.observe(t, true);
+        assert_eq!(state, StudioState::Ready);
+        state.observe(t + STUDIO_TIMEOUT, false);
+        assert_eq!(state, StudioState::Unresponsive(t + STUDIO_TIMEOUT));
+        state.observe(t + STUDIO_TIMEOUT * 2, true);
+        assert_eq!(state, StudioState::Ready);
+        state.observe(t + STUDIO_TIMEOUT * 3, false);
+        state.observe(t + STUDIO_TIMEOUT * 4, false);
+        assert_eq!(state, StudioState::TimedOut);
     }
 
     #[test]

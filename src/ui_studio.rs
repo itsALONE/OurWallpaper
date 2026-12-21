@@ -61,11 +61,26 @@ pub fn load_windows_studio_fonts_from_dir(fonts_dir: &Path) -> (FontDefinitions,
         let Ok(bytes) = std::fs::read(&path) else {
             return false;
         };
-        if bytes.len() < 1024 {
+        // Check face zero (including TTCs) before letting egui cache the family.
+        if ab_glyph::FontRef::try_from_slice(&bytes).is_err() {
+            log::warn!("Skipping invalid Studio font {filename}");
+            return false;
+        }
+        let face = Arc::new(FontData::from_owned(bytes));
+        // epaint also uses its own shaper. Exercise its lazy face installation
+        // in isolation so a parser disagreement cannot poison the live context.
+        let mut probe = FontDefinitions::empty();
+        probe.font_data.insert(key.into(), face.clone());
+        probe.families.insert(FontFamily::Proportional, vec![key.into()]);
+        if std::panic::catch_unwind(std::panic::AssertUnwindSafe(move || {
+            let mut fonts = egui::epaint::text::Fonts::new(Default::default(), probe);
+            fonts.has_glyph(&FontId::proportional(14.0), 'A')
+        })).is_err() {
+            log::warn!("Skipping unsupported Studio font {filename}");
             return false;
         }
         defs.font_data
-            .insert(key.to_string(), Arc::new(FontData::from_owned(bytes)));
+            .insert(key.to_string(), face);
         true
     };
 
@@ -1400,6 +1415,20 @@ mod tests {
         let full = rounded_rect_perimeter(panel, CornerRadius::same(12), 7);
         let lower = rounded_rect_perimeter(cap, CornerRadius { nw: 0, ne: 0, sw: 12, se: 12 }, 7);
         assert_eq!(&full[16..], &lower[2..]);
+    }
+
+    #[test]
+    fn malformed_system_fonts_keep_bundled_fallbacks() {
+        let dir = std::env::temp_dir().join(format!("ow-font-test-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("SegUIVar.ttf"), [0u8; 8192]).unwrap();
+        std::fs::write(dir.join("segoeui.ttf"), b"ttcf").unwrap();
+        let (defs, report) = load_windows_studio_fonts_from_dir(&dir);
+        assert!(report.primary_ui.is_none());
+        assert!(!defs.font_data.contains_key("win_ui_primary"));
+        let mut fonts = egui::epaint::text::Fonts::new(Default::default(), defs);
+        assert!(fonts.has_glyph(&FontId::proportional(14.0), 'A'));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://itsalone.github.io/OurWallpaper/"><img src="https://img.shields.io/badge/Official%20Website-3B82F6?style=flat-square" alt="Official website" /></a>
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.7"><img src="https://img.shields.io/badge/release-v1.2.7-2842E2?style=flat-square" alt="Release v1.2.7" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.8"><img src="https://img.shields.io/badge/release-v1.2.8-2842E2?style=flat-square" alt="Release v1.2.8" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml/badge.svg" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
   <img src="https://img.shields.io/badge/size-~18.04%20MB%20Portable-10B981?style=flat-square" alt="~18.04 MB Portable" />
@@ -18,26 +18,26 @@
 
 ---
 
-## New in v1.2.7
+## New in v1.2.8
 
-- **Video playback.** Media Foundation requests DXVA on the selected graphics adapter first. Supported NV12 streams use two reusable upload buffers and GPU color conversion. Displays showing the same file share one decoder and one pair of plane textures. Codec and driver support determine whether hardware decoding is available.
-- **Power and displays.** Choose Auto, Low power or High performance in Settings. Windows lock and display-off events pause playback independently of the battery and Energy Saver toggle. Optional OLED pixel shift moves the clock and system monitor one physical pixel every three minutes.
-- **Studio.** Minimize to the tray to release the Studio process and its previews. Studio stays available during active transfers. Failed library probes back off before retrying.
+- **Studio compatibility.** Studio follows your GPU preference, tries other adapters when device creation fails, skips invalid system fonts and fits the primary display’s work area at startup.
+- **Startup recovery.** The daemon checks for a first frame, records child exits and detects stalled launches. Studio retries failed IPC workers and records startup errors and panic backtraces in ourwallpaper.log.
+- **Update recovery.** If the new executable cannot start, the updater checks the restored executable against its own pre-update SHA-256 before restarting it.
 
-The local Windows x64 executable is **18,039,296 bytes**. Verification passed **254 unit tests** and **2 interactive GPU tests** on two displays.
+The local Windows x64 executable is **18,083,840 bytes**. Verification passed **259 unit tests** and **2 interactive GPU tests** on two displays.
 
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.7-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.8-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer or bundled browser required. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ### Verify the download
 
-The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.7/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
+The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.8/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
 
 ```powershell
 Get-FileHash .\ourwallpaper.exe -Algorithm SHA256
-gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.7
+gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.8
 ```
 
 ## Key Features
@@ -96,7 +96,7 @@ CPU is process time across all 32 threads after warmup. Memory is the final samp
 
 The video row used the interactive Rust playback test with a generated clip and four Studio open/close cycles over 90 seconds. On the same clip, mean CPU fell from **5.19% on v1.2.6 to 0.92% on v1.2.7** with DXVA hardware decoding. Windows reported 25–29% VideoDecode utilization in sampled intervals. Private memory rose from 327.5 to 477.5 MiB. The v1.2.6 run lasted 18 seconds with one Studio cycle. Studio ran in a separate process and is excluded.
 
-**Portable build:** The local x64 executable is 17.2 MiB (18,039,296 bytes). No DLLs ship alongside it. These workloads use Windows graphics and media APIs without WebView2 or Chromium. Optional Web3D scenes use the Windows WebView2 runtime.
+**Portable build:** The local x64 executable is 17.2 MiB (18,083,840 bytes). No DLLs ship alongside it. These workloads use Windows graphics and media APIs without WebView2 or Chromium. Optional Web3D scenes use the Windows WebView2 runtime.
 
 ## Resource Usage Comparison
 
@@ -144,7 +144,7 @@ The app code uses the MIT license. The unmodified [Orbitron](assets/fonts/Orbitr
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run 254 unit tests and check all targets
+# Run 259 unit tests and check all targets
 cargo clippy --all-targets -- -D warnings
 cargo test
 
