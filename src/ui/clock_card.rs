@@ -377,11 +377,11 @@ impl ControlPanelApp {
                 ui.add_space(6.);
                 ui.horizontal_wrapped(|ui| {
                     for (name, metric) in [
+                        ("FPS", &mut s.fps),
                         ("CPU", &mut s.cpu),
                         ("GPU", &mut s.gpu),
                         ("RAM", &mut s.ram),
                         ("Battery", &mut s.battery),
-                        ("Wallpaper FPS", &mut s.fps),
                     ] {
                         ui.checkbox(metric, name);
                     }
