@@ -278,6 +278,7 @@ impl ControlPanelApp {
                 gpu: Some(4),
                 ram: Some((114, 32)),
                 battery: Some(86),
+                fps: Some(60),
             });
             crate::engine::clock::stats_bitmap(cfg, s, text, [4096, 1080], dpi)
         } else {
@@ -371,7 +372,7 @@ impl ControlPanelApp {
                     "stats_enabled",
                     &mut s.enabled,
                     "Enable System Monitor",
-                    "Updates every two seconds. Sleeps with the wallpaper.",
+                    "Updates every two seconds, FPS every second. Sleeps with the wallpaper.",
                 );
                 ui.add_space(6.);
                 ui.horizontal_wrapped(|ui| {
@@ -380,6 +381,7 @@ impl ControlPanelApp {
                         ("GPU", &mut s.gpu),
                         ("RAM", &mut s.ram),
                         ("Battery", &mut s.battery),
+                        ("Wallpaper FPS", &mut s.fps),
                     ] {
                         ui.checkbox(metric, name);
                     }

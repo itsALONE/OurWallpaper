@@ -44,7 +44,7 @@ gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-r
 
 - **GPU crossfade** softens wallpaper changes. Choose Fast (400 ms), Smooth (800 ms), Cinematic (1,400 ms), or Off.
 - **Day/Night Wallpaper Schedule** switches one display or all displays at local times you choose. Settings shows the active phase and next switch. Covered displays catch up when they become visible.
-- **System Monitor HUD** shows CPU, GPU, RAM and battery on the desktop. Place it under the clock or in a corner. Sampling stops when the engine pauses.
+- **System Monitor HUD** shows CPU, GPU, RAM, battery and, if you turn it on, the wallpaper's own frame rate on the desktop. Place it under the clock or in a corner. Sampling stops when the engine pauses.
 - **Global hotkeys and tray actions** let you pause or resume, skip to the next wallpaper and toggle the widgets. Enable shortcuts in Settings to use `Ctrl+Alt+P`, `Ctrl+Alt+N` and `Ctrl+Alt+W`, or choose your own keys.
 - **Verified yt-dlp downloads** pin the app-managed `yt-dlp.exe` to [2026.12.12](https://github.com/yt-dlp/yt-dlp/releases/tag/2026.12.12). OurWallpaper rejects downloads that fail the SHA-256 check before they can run.
 - **Reproducible multi-DPI checks** cover 54 Studio screenshots and four HUD positions. Run [`pwsh -File .\scripts\verify-studio.ps1`](scripts/verify-studio.ps1) from the repository root on Windows.

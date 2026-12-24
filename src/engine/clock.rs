@@ -1225,6 +1225,7 @@ mod tests {
             gpu: Some(4),
             ram: Some((114, 32)),
             battery: Some(83),
+            fps: Some(60),
         };
         with_test_device(|device, queue| {
             let format = wgpu::TextureFormat::Rgba8Unorm;
@@ -1240,6 +1241,7 @@ mod tests {
                 let stats = Stats {
                     enabled: true,
                     battery: true,
+                    fps: true,
                     placement,
                     ..Default::default()
                 };

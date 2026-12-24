@@ -35,6 +35,7 @@ pub struct Stats {
     pub gpu: bool,
     pub ram: bool,
     pub battery: bool,
+    pub fps: bool,
     pub placement: Placement,
     pub offset_x: i16,
     pub offset_y: i16,
@@ -52,6 +53,7 @@ impl Default for Stats {
             gpu: true,
             ram: true,
             battery: false,
+            fps: false,
             placement: Placement::UnderClock,
             offset_x: 0,
             offset_y: 0,
@@ -81,15 +83,19 @@ impl Stats {
             self.battery |= other.battery;
         }
     }
+    /// Metrics sampled by the worker. FPS is counted by each surface instead.
     fn metrics(self) -> [bool; 4] {
         [self.cpu, self.gpu, self.ram, self.battery]
     }
     pub fn visible(self) -> bool {
-        self.enabled && self.metrics().contains(&true)
+        self.enabled && (self.fps || self.metrics().contains(&true))
     }
     pub fn text(self, s: Reading) -> String {
         let mut out = vec![];
         let pct = |v: Option<u8>| v.map_or_else(|| "--%".into(), |n| format!("{n:3}%"));
+        if self.fps {
+            out.push(s.fps.map_or_else(|| "FPS --".into(), |n| format!("FPS {n:3}")))
+        }
         if self.cpu {
             out.push(format!("CPU {}", pct(s.cpu)))
         }
@@ -117,6 +123,31 @@ pub struct Reading {
     pub gpu: Option<u8>,
     pub ram: Option<(u64, u64)>,
     pub battery: Option<u8>,
+    pub fps: Option<u32>,
+}
+
+/// Counts new wallpaper images on one surface, averaged over one second. HUD repaints are not
+/// counted, otherwise the counter would measure itself on videos and still images.
+#[derive(Default)]
+pub(super) struct FpsMeter {
+    frames: u32,
+    since: Option<Instant>,
+    value: Option<u32>,
+}
+impl FpsMeter {
+    pub fn count(&mut self) {
+        self.frames = self.frames.saturating_add(1);
+    }
+    pub fn read(&mut self, now: Instant) -> Option<u32> {
+        let since = *self.since.get_or_insert(now);
+        let elapsed = now.saturating_duration_since(since);
+        if elapsed >= Duration::from_secs(1) {
+            self.value = Some((f64::from(self.frames) / elapsed.as_secs_f64()).round() as u32);
+            self.frames = 0;
+            self.since = Some(now);
+        }
+        self.value
+    }
 }
 
 // Counters belong to a single worker thread. Running Time provides a second
@@ -399,7 +430,7 @@ impl Sampler {
         self.0 = None
     }
     pub fn update(&mut self, c: Stats, visible: bool, now: Instant) -> Reading {
-        if !visible || !c.visible() {
+        if !visible || !c.enabled || !c.metrics().contains(&true) {
             self.stop();
             return Reading::default();
         }
@@ -454,6 +485,44 @@ mod tests {
             }),
             "CPU  12%   ·   GPU --%   ·   RAM 11.4 / 32 GB"
         );
+    }
+    #[test]
+    fn fps_is_opt_in_and_needs_no_sampling_worker() {
+        assert!(!Stats::default().fps);
+        let old: Stats = serde_json::from_str(r#"{"enabled":true,"cpu":true}"#).unwrap();
+        assert!(!old.fps);
+        let c = Stats {
+            enabled: true,
+            cpu: false,
+            gpu: false,
+            ram: false,
+            fps: true,
+            ..Default::default()
+        };
+        assert!(c.visible());
+        assert_eq!(c.text(Reading::default()), "FPS --");
+        assert_eq!(c.text(Reading { fps: Some(60), ..Default::default() }), "FPS  60");
+        let mut s = Sampler::default();
+        s.update(c, true, Instant::now());
+        assert!(s.0.is_none());
+    }
+    #[test]
+    fn fps_meter_averages_whole_seconds() {
+        let t = Instant::now();
+        let mut m = FpsMeter::default();
+        assert_eq!(m.read(t), None);
+        for i in 1..=30u32 {
+            m.count();
+            let now = t + Duration::from_secs(1) * i / 30;
+            assert_eq!(m.read(now), (i == 30).then_some(30));
+        }
+        // No new images: hold the reading until the next window, then report zero.
+        assert_eq!(m.read(t + Duration::from_millis(1500)), Some(30));
+        assert_eq!(m.read(t + Duration::from_secs(2)), Some(0));
+        for _ in 0..90 {
+            m.count();
+        }
+        assert_eq!(m.read(t + Duration::from_millis(3500)), Some(60));
     }
     #[test]
     fn inactive_desktop_drops_worker_and_sample_history() {
