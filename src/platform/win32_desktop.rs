@@ -31,6 +31,7 @@ use windows::Win32::System::ProcessStatus::{
 use windows::Win32::System::Threading::{
     GR_GDIOBJECTS, GR_USEROBJECTS, GetCurrentProcess, GetCurrentThreadId, GetExitCodeProcess,
     GetGuiResources, GetProcessHandleCount, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION,
+    ProcessExtensionPointDisablePolicy, SetProcessMitigationPolicy,
 };
 use windows::Win32::UI::HiDpi::{
     DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext,
@@ -383,6 +384,26 @@ impl Drop for WallpaperWindow {
 pub fn enable_dpi_awareness() {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
+    }
+}
+
+/// Keep third-party overlays (RivaTuner/RTSS and similar) out of the wallpaper and Studio.
+///
+/// RTSS injects through a global `SetWindowsHookEx` hook, which the extension point policy blocks
+/// for this process only. Its Vulkan layer is separate and honours its own opt-out variable.
+/// The policy also blocks legacy (non-TSF) IMEs. It cannot unload a DLL that is already present,
+/// so call this first in `main`, before creating windows or threads. Best effort: a failure only
+/// means overlays can still attach.
+pub fn block_overlay_injection() {
+    // PROCESS_MITIGATION_EXTENSION_POINT_DISABLE_POLICY, bit 0: DisableExtensionPoints.
+    let flags: u32 = 1;
+    unsafe {
+        std::env::set_var("DISABLE_RTSS_LAYER", "1");
+        let _ = SetProcessMitigationPolicy(
+            ProcessExtensionPointDisablePolicy,
+            (&raw const flags).cast(),
+            size_of_val(&flags),
+        );
     }
 }
 

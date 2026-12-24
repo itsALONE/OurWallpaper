@@ -15,6 +15,7 @@ mod ui_studio;
 use anyhow::Result;
 use platform::single_instance::{InstanceCheck, SingleInstanceGuard};
 use platform::win32_desktop::{
+    block_overlay_injection,
     request_studio_activation, cleanup_desktop_and_restore_wallpaper, detach_console_if_owned,
     enable_dpi_awareness, install_safety_hooks, is_process_alive,
 };
@@ -63,6 +64,7 @@ fn run_logged_daemon() -> Result<()> {
 }
 
 fn main() -> Result<()> {
+    block_overlay_injection();
     enable_dpi_awareness();
     // Clean up any leftover `ourwallpaper.exe.old` from a prior built-in self-update.
     engine::updater::cleanup_stale_old_binary();
