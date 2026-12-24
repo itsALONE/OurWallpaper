@@ -493,8 +493,20 @@ pub fn studio_window(title: &str, expected: Option<u32>) -> Option<HWND> {
     None
 }
 
+/// Ask Studio to close as if the user had clicked X. Returns the owning process ID.
+pub fn close_studio(hwnd: HWND) -> Option<u32> {
+    use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
+    let mut pid = 0;
+    unsafe {
+        GetWindowThreadProcessId(hwnd, Some(&mut pid));
+        PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)).ok()?;
+    }
+    (pid != 0).then_some(pid)
+}
+
 #[derive(Debug, PartialEq)]
 pub enum StudioActivation {
+
     Focused,
     Notified,
     Unavailable,
