@@ -277,6 +277,8 @@ pub struct RenderSurface {
     widgets: Vec<DisplayWidgets>,
     presented: bool,
     presented_hud: String,
+    fps: super::stats::FpsMeter,
+    new_video_frame: bool,
     widget_shift: [i32; 2],
     fade: super::fade::Fade,
     shader_time: f64,
@@ -293,8 +295,9 @@ impl RenderSurface {
     }
 
     fn update_clock(&mut self, device: &wgpu::Device, queue: &wgpu::Queue,
-                    monitors: &[MonitorDesc], reading: super::stats::Reading) {
+                    monitors: &[MonitorDesc], reading: super::stats::Reading, now: Instant) {
         let mut changed = false;
+        let fps = self.fps.read(now);
         for widget in &mut self.widgets {
             let canvas = super::clock::Canvas {
                 size: [self.config.width, self.config.height],
@@ -303,6 +306,7 @@ impl RenderSurface {
                 monitors: std::slice::from_ref(&monitors[widget.monitor]),
             };
             let (clock, stats) = widget.settings;
+            let reading = super::stats::Reading { fps: fps.filter(|_| stats.fps), ..reading };
             changed |= widget.clock.update(device, queue, self.config.format, canvas, clock);
             changed |= widget.hud.update(device, queue, self.config.format, canvas,
                 (clock, stats, reading), &widget.clock);
@@ -318,6 +322,7 @@ impl RenderSurface {
     fn release_clock(&mut self) -> bool {
         self.presented = false;
         self.presented_hud.clear();
+        self.fps = Default::default();
         let mut released = self.fade.clear();
         for widget in &mut self.widgets {
             released |= widget.clock.clear() | widget.hud.clear();
@@ -713,6 +718,8 @@ impl Renderer {
                 last_scene_failure: None,
                 presented: false,
                 presented_hud: String::new(),
+                fps: Default::default(),
+                new_video_frame: false,
                 widget_shift: [0; 2],
                 fade: Default::default(),
                 shader_time: 0.0,
@@ -1185,6 +1192,7 @@ impl Renderer {
                 .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
             vs.has_frame = true;
             vs.dirty = true;
+            surf.new_video_frame = true;
         }
     }
 
@@ -1422,6 +1430,7 @@ impl Renderer {
             }
 
             if is_mon_paused {
+                surf.fps = Default::default();
                 continue;
             }
             if surf.last_scene_failure.is_some_and(|last| last.elapsed().as_secs() < 5) {
@@ -1467,7 +1476,7 @@ impl Renderer {
             }
             surf.restore_failures = 0;
             surf.last_scene_failure = None;
-            surf.update_clock(&self.device, &self.queue, &self.monitors, reading);
+            surf.update_clock(&self.device, &self.queue, &self.monitors, reading, now);
             // Skip redundant video GPU blits/presents when neither a new decoded frame nor a
             // visual tuning/size change occurred since the last presented frame (cuts 30 FPS video
             // GPU usage by ~50% at 60 FPS cap).
@@ -1512,7 +1521,7 @@ impl Renderer {
                     surf.config.height = ch.clamp(1, max_tex_dim);
                     surf.fade.clear();
                     surf.surface.configure(&self.device, &surf.config);
-                    surf.update_clock(&self.device, &self.queue, &self.monitors, reading);
+                    surf.update_clock(&self.device, &self.queue, &self.monitors, reading, now);
                     // Immediately re-acquire and draw on the same frame so DXGI reconfiguration
                     // never drops a visible frame or exposes background pixels.
                     match surf.surface.get_current_texture() {
@@ -1739,6 +1748,11 @@ impl Renderer {
             surf.presented = true;
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
+            if std::mem::take(&mut surf.new_video_frame) || surf.fade.running()
+                || !matches!(surf.content, SurfaceContent::Video(_))
+            {
+                surf.fps.count();
+            }
             let text = surf.widgets.iter().find_map(|w| w.hud.text()).unwrap_or_default();
             if surf.presented_hud != text {
                 surf.presented_hud.clear();
@@ -2502,6 +2516,57 @@ mod tests {
                 renderer.render_frame(&config, &visible)?;
                 assert_eq!(count(&renderer), displays);
             }
+        }
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires an interactive Windows desktop and creates temporary wallpaper surfaces"]
+    fn desktop_fps_counts_new_images_only() -> Result<()> {
+        use crate::platform::win32_desktop::{discover_desktop_host, pump_win32_messages};
+        use std::time::Duration;
+        let host = discover_desktop_host()?;
+        let mut config = AppConfig { transition: crate::automation::Transition::Off, ..Default::default() };
+        config.stats = super::super::stats::Stats {
+            enabled: true, cpu: false, gpu: false, ram: false, fps: true, ..Default::default()
+        };
+        for (id, kind, path) in [
+            ("still", "image", concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icon_1024.png")),
+            ("clip", "video", "synthetic.mp4"),
+        ] {
+            config.custom_wallpapers.push(serde_json::from_value(serde_json::json!({
+                "name": id, "id": id, "kind": kind, "path": path
+            }))?);
+        }
+        let frame = VideoFrameBuffer {
+            width: 256, height: 256, format: VideoPixelFormat::Bgra,
+            primary: vec![96; 256 * 256 * 4], primary_stride: 1024, ..Default::default()
+        };
+        let visible = HashSet::new();
+        let mut renderer = Renderer::new(&host, &config)?;
+        let all: Vec<_> = (0..renderer.surfaces.len()).collect();
+        for id in ["starfield_nebula", "clip", "still"] {
+            renderer.apply_wallpaper(None, id, &config)?;
+            for surface in &mut renderer.surfaces { surface.fps = Default::default(); }
+            // The engine loops at about 60 Hz, the clip delivers every third image.
+            let start = Instant::now();
+            let (mut loops, mut images) = (0u32, 0u32);
+            while start.elapsed() < Duration::from_millis(3500) {
+                pump_win32_messages();
+                if id == "clip" && loops.is_multiple_of(3) {
+                    renderer.upload_shared_video_frame("synthetic.mp4", &all, &frame, &config, &visible);
+                }
+                images += u32::from(id == "starfield_nebula" || id == "clip" && loops.is_multiple_of(3));
+                renderer.render_frame(&config, &visible)?;
+                loops += 1;
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            let expected = images as f32 / start.elapsed().as_secs_f32();
+            let text = renderer.hud_text().unwrap_or_default();
+            println!("{id}: HUD '{text}', delivered {expected:.1}, loop {:.1}",
+                loops as f32 / start.elapsed().as_secs_f32());
+            let shown: f32 = text.trim_start_matches("FPS").trim().parse()?;
+            assert!((shown - expected).abs() <= 3., "{id}: HUD {shown}, delivered {expected}");
         }
         Ok(())
     }
