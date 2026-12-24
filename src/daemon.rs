@@ -16,8 +16,8 @@ use crate::ipc::{
 use crate::monitor::activity::{ActivityMonitor, PauseStateMachine};
 use crate::platform::startup::{is_start_with_windows_enabled, set_start_with_windows};
 use crate::platform::win32_desktop::{
-    DesktopHost, ShellEventListener, StudioActivation, activate_studio, studio_window,
-    cleanup_desktop_and_restore_wallpaper, current_process_ram_mb, discover_desktop_host,
+    DesktopHost, ShellEventListener, StudioActivation, activate_studio, close_studio, studio_window,
+    cleanup_desktop_and_restore_wallpaper, current_process_ram_mb, discover_desktop_host, is_process_alive,
     pump_win32_messages, request_shutdown, shutdown_requested, take_desktop_reattach_signal,
     trim_working_set,
 };
@@ -166,6 +166,39 @@ impl StudioState {
 struct StudioChild {
     process: Child,
     state: StudioState,
+}
+
+/// Tray Quit closes Studio before the engine stops. A closing Studio sends its pending edits over
+/// IPC and would start a new daemon if this one were already gone.
+struct StudioQuit {
+    deadline: Instant,
+    closing: Option<u32>,
+}
+
+impl StudioQuit {
+    fn new(now: Instant) -> Self {
+        Self { deadline: now + Duration::from_secs(4), closing: None }
+    }
+
+    /// Returns `true` once the engine may stop. Never blocks the render/IPC loop.
+    fn poll(&mut self, title: &str, child: &mut Option<StudioChild>, now: Instant) -> bool {
+        if self.closing.is_none() {
+            self.closing = studio_window(title, None).and_then(close_studio);
+        }
+        let waiting = match self.closing {
+            Some(pid) => is_process_alive(pid),
+            None => child.as_mut().is_some_and(|c| matches!(c.process.try_wait(), Ok(None))),
+        };
+        if waiting && now < self.deadline {
+            return false;
+        }
+        // A Studio that never showed a window has no edits to lose.
+        if waiting && self.closing.is_none() && let Some(mut c) = child.take() {
+            log::warn!("Studio PID={} was still starting on quit, terminating it", c.process.id());
+            let _ = c.process.kill();
+        }
+        true
+    }
 }
 
 // Never wait synchronously on the UI thread from the render/IPC loop.
@@ -772,6 +805,7 @@ pub fn run_daemon() -> Result<()> {
     sync_video_decoders(&renderer, &mut video_slots, &config, false);
 
     let mut ui_child = None;
+    let mut studio_quit = None;
     let mut next_ui_check = Instant::now();
     let mut pause_sm = PauseStateMachine::new();
     let mut playlist_cycler = PlaylistCycler::new();
@@ -1087,9 +1121,14 @@ pub fn run_daemon() -> Result<()> {
                     }
                 }
                 TrayAction::Exit => {
-                    request_shutdown();
+                    studio_quit.get_or_insert_with(|| StudioQuit::new(Instant::now()));
                 }
             }
+        }
+        if let Some(quit) = &mut studio_quit
+            && quit.poll(CONTROL_PANEL_TITLE, &mut ui_child, Instant::now())
+        {
+            request_shutdown();
         }
 
         if let Some(rx) = &folder_job {
@@ -3114,6 +3153,29 @@ mod tests {
         assert_eq!(frame_limit(0, false, true), 0);
         assert_eq!(frame_limit(0, true, true), 60);
         assert_eq!(frame_limit(30, false, false), 30);
+    }
+
+    #[test]
+    fn quit_waits_for_studio_but_never_forever() {
+        // A title no window has, so a real Studio on this desktop is never touched.
+        let title = "OurWallpaper quit test, no such window";
+        let now = Instant::now();
+        assert!(StudioQuit::new(now).poll(title, &mut None, now));
+
+        let process = Command::new("ping").args(["-n", "30", "127.0.0.1"])
+            .stdout(Stdio::null()).creation_flags(CREATE_NO_WINDOW).spawn().unwrap();
+        let pid = process.id();
+        let mut child = Some(StudioChild { process, state: StudioState::Starting(now) });
+        let mut quit = StudioQuit::new(now);
+        assert!(!quit.poll(title, &mut child, now + Duration::from_secs(3)));
+        assert!(is_process_alive(pid));
+        assert!(quit.poll(title, &mut child, now + Duration::from_secs(4)));
+        assert!(child.is_none());
+        let start = Instant::now();
+        while is_process_alive(pid) {
+            assert!(start.elapsed().as_secs() < 5, "stuck Studio survived quit");
+            std::thread::sleep(Duration::from_millis(10));
+        }
     }
 
     #[test]
