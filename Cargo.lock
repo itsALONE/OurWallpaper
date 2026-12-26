@@ -3200,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "ourwallpaper"
-version = "1.2.8"
+version = "1.2.9"
 dependencies = [
  "ab_glyph",
  "anyhow",

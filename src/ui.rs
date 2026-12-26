@@ -606,15 +606,55 @@ fn apply_studio_theme(ctx: &egui::Context) {
     ctx.set_visuals(visuals);
     ctx.global_style_mut(|style| {
         let scroll = &mut style.spacing.scroll;
-        scroll.floating = true;
-        scroll.bar_width = 6.0;
-        scroll.floating_width = 3.0;
-        scroll.handle_min_length = 32.0;
-        scroll.dormant_handle_opacity = 0.32;
-        scroll.active_handle_opacity = 0.58;
-        scroll.interact_handle_opacity = 0.86;
+        scroll.floating = false;
+        scroll.bar_width = 10.0;
+        scroll.bar_inner_margin = 8.0;
+        scroll.bar_outer_margin = 2.0;
+        scroll.handle_min_length = 40.0;
         scroll.foreground_color = false;
     });
+}
+
+/// Vertical ScrollArea rendered in a dedicated non-overlapping gutter (`floating = false`) with
+/// a subtle recessed track and clearly visible grab handle that brightens on hover/drag.
+/// Restores the regular Studio style inside the viewport so cards, sliders, and inputs stay crisp.
+fn studio_vertical_scroll<R>(
+    ui: &mut egui::Ui,
+    id_salt: impl std::hash::Hash + std::fmt::Debug,
+    max_height: Option<f32>,
+    bar_inner_margin: f32,
+    add_contents: impl FnOnce(&mut egui::Ui) -> R,
+) -> egui::scroll_area::ScrollAreaOutput<R> {
+    let inner_style = ui.style().clone();
+    ui.scope(|ui| {
+        let style = ui.style_mut();
+        style.spacing.scroll.floating = false;
+        style.spacing.scroll.bar_width = 10.0;
+        style.spacing.scroll.bar_inner_margin = bar_inner_margin;
+        style.spacing.scroll.bar_outer_margin = 2.0;
+        style.spacing.scroll.handle_min_length = 40.0;
+        style.spacing.scroll.foreground_color = false;
+        style.visuals.extreme_bg_color = Color32::from_rgb(20, 21, 27);
+        style.visuals.widgets.inactive.bg_fill = Color32::from_rgb(84, 88, 106);
+        style.visuals.widgets.inactive.corner_radius = CornerRadius::same(5);
+        style.visuals.widgets.hovered.bg_fill = Color32::from_rgb(122, 130, 156);
+        style.visuals.widgets.hovered.corner_radius = CornerRadius::same(5);
+        style.visuals.widgets.active.bg_fill = ACCENT_CYAN;
+        style.visuals.widgets.active.corner_radius = CornerRadius::same(5);
+
+        let mut area = egui::ScrollArea::vertical()
+            .id_salt(id_salt)
+            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
+            .auto_shrink([false, false]);
+        if let Some(h) = max_height {
+            area = area.max_height(h);
+        }
+        area.show(ui, |ui| {
+            ui.set_style(inner_style);
+            add_contents(ui)
+        })
+    })
+    .inner
 }
 
 fn selected_surface(accent: Color32) -> Color32 {
@@ -4709,13 +4749,7 @@ impl ControlPanelApp {
         };
         let active_display_note_for_del = target_label.clone();
 
-        egui::ScrollArea::vertical()
-            .id_salt("studio_right_inspector")
-            .scroll_bar_visibility(egui::scroll_area::ScrollBarVisibility::VisibleWhenNeeded)
-            .auto_shrink([false, false])
-            .show(ui, |ui| {
-                // Keep numeric readouts clear of the floating scroll thumb.
-                ui.set_max_width((ui.available_width() - 8.).max(220.));
+        studio_vertical_scroll(ui, "studio_right_inspector", None, 6.0, |ui| {
                 // Keep the image unobstructed. Show the media type and resolution above it.
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("Active wallpaper").font(font_semibold(15.0)).color(TEXT_PRIMARY));
@@ -6380,15 +6414,20 @@ impl ControlPanelApp {
                 }
             });
         } else {
-            ui.horizontal(|ui| {
-                ui.label(
-                    RichText::new("Discover")
-                        .font(font_semibold(18.5))
-                        .color(TEXT_PRIMARY),
-                );
-                discover_subtitle(ui, &subtitle, narrow_disc, "");
-                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                    let search_btn = egui::Button::new(
+            let row1_w = (ui.available_width() - 2.0).max(200.0);
+            ui.allocate_ui_with_layout(
+                Vec2::new(row1_w, 30.0),
+                Layout::left_to_right(Align::Center),
+                |ui| {
+                    ui.set_max_width(row1_w);
+                    ui.label(
+                        RichText::new("Discover")
+                            .font(font_semibold(18.5))
+                            .color(TEXT_PRIMARY),
+                    );
+                    discover_subtitle(ui, &subtitle, narrow_disc, "");
+                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                        let search_btn = egui::Button::new(
                         RichText::new("Search")
                             .font(font_semibold(11.5))
                             .color(Color32::from_rgb(9, 9, 11)),
@@ -6455,15 +6494,21 @@ impl ControlPanelApp {
                                 },
                             );
                         });
-                });
-            });
+                    });
+                },
+            );
         }
 
         ui.add_space(6.0);
 
         // Row 2: Tightened Category Pills + Quality Bar + Sort/Size + Inline Active Filter Reset
-        ui.horizontal_wrapped(|ui| {
-            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+        let row2_w = (ui.available_width() - 4.0).max(200.0);
+        ui.allocate_ui_with_layout(
+            Vec2::new(row2_w, 0.0),
+            Layout::left_to_right(Align::Center).with_main_wrap(true),
+            |ui| {
+                ui.set_max_width(row2_w);
+                ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
             for cat in DiscoverCategory::ALL {
                 let is_sel =
                     self.discover_active_query.is_empty() && self.discover_category == cat;
@@ -6840,7 +6885,8 @@ impl ControlPanelApp {
                     reset_all_filters = true;
                 }
             }
-        });
+            },
+        );
 
         ui.add_space(7.0);
 
@@ -10185,14 +10231,17 @@ impl ControlPanelApp {
                         } else {
                             let pointer_moved =
                                 ctx.input(|i| i.pointer.delta().length_sq() > 0.25);
-                            egui::ScrollArea::vertical()
-                                .id_salt("cmd_palette_results")
-                                .max_height(palette_height(ui.spacing().item_spacing.y))
-                                .show(ui, |ui| {
+                            studio_vertical_scroll(
+                                ui,
+                                "cmd_palette_results",
+                                Some(palette_height(ui.spacing().item_spacing.y)),
+                                6.0,
+                                |ui| {
+                                    let row_w = (ui.available_width() - 2.0).max(200.0);
                                     for (row_idx, (_, _, entry)) in ranked.iter().enumerate() {
                                         let is_sel = row_idx == self.command_palette_selected;
                                         let (row_rect, row_resp) = ui.allocate_exact_size(
-                                            Vec2::new(inner_w - 4.0, 40.0),
+                                            Vec2::new(row_w, 40.0),
                                             Sense::click(),
                                         );
                                         if is_sel && (move_down || move_up || query_changed || reset_scroll) {
@@ -10802,7 +10851,12 @@ impl eframe::App for ControlPanelApp {
             .frame(
                 Frame::new()
                     .fill(BG_INSPECTOR)
-                    .inner_margin(Margin::symmetric(16, 16))
+                    .inner_margin(Margin {
+                        left: 16,
+                        right: 8,
+                        top: 16,
+                        bottom: 16,
+                    })
                     .stroke(Stroke::NONE),
             )
             .show(ui, |ui| {
@@ -10816,7 +10870,12 @@ impl eframe::App for ControlPanelApp {
             .frame(
                 Frame::new()
                     .fill(BG_STAGE)
-                    .inner_margin(Margin::symmetric(20, 16)),
+                    .inner_margin(Margin {
+                        left: 20,
+                        right: 10,
+                        top: 16,
+                        bottom: 16,
+                    }),
             )
             .show(ui, |ui| {
                 self.ambient.paint(ui, false);
@@ -10937,29 +10996,26 @@ impl eframe::App for ControlPanelApp {
                     self.clock_hex = Default::default();
                     self.clock_preview = None;
                 }
-                let scroll_out = egui::ScrollArea::vertical()
-                    .id_salt(self.view)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        match self.view {
-                            ActiveView::Library => self.render_library_stage(ui),
-                            ActiveView::Discover => self.render_discover_stage(ui),
-                            ActiveView::AddWallpaper => self.render_add_wallpaper_stage(ui),
-                            ActiveView::Clock => self.render_clock_stage(ui),
-                            ActiveView::Settings => {
-                                let width = ui.available_width();
-                                ui.allocate_ui_with_layout(
-                                    Vec2::new(width, 0.0),
-                                    Layout::top_down(Align::Min),
-                                    |ui| {
-                                        ui.set_width(width);
-                                        self.render_settings_stage(ui);
-                                    },
-                                );
-                            }
+                let scroll_out = studio_vertical_scroll(ui, self.view, None, 8.0, |ui| {
+                    match self.view {
+                        ActiveView::Library => self.render_library_stage(ui),
+                        ActiveView::Discover => self.render_discover_stage(ui),
+                        ActiveView::AddWallpaper => self.render_add_wallpaper_stage(ui),
+                        ActiveView::Clock => self.render_clock_stage(ui),
+                        ActiveView::Settings => {
+                            let width = ui.available_width();
+                            ui.allocate_ui_with_layout(
+                                Vec2::new(width, 0.0),
+                                Layout::top_down(Align::Min),
+                                |ui| {
+                                    ui.set_width(width);
+                                    self.render_settings_stage(ui);
+                                },
+                            );
                         }
-                        ui.min_rect().right()
-                    });
+                    }
+                    ui.min_rect().right()
+                });
                 self.last_stage_content_right = scroll_out.inner;
                 self.last_stage_viewport_right = scroll_out.inner_rect.right();
             });

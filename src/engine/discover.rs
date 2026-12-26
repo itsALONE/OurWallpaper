@@ -1,6 +1,8 @@
 use crate::engine::egress::{IMAGE_ACCEPT, MediaRequest, VIDEO_ACCEPT};
 use crate::config::{CustomWallpaperKind, app_data_dir};
-use crate::engine::net_accel::{AccelDownloadOptions, download_url_accelerated};
+use crate::engine::net_accel::{
+    AccelDownloadOptions, browser_media_headers, download_url_accelerated, origin_referer_for_url,
+};
 use crate::engine::thumbnail::{THUMB_HEIGHT, THUMB_WIDTH, resize_rgba_cover};
 use crate::engine::video::probe_video_specs;
 use crate::engine::youtube::{
@@ -675,11 +677,14 @@ pub fn fetch_or_cached_preview_clip(
     let part = cache_dir.join(format!("p_{safe_id}_{}_{seq}.part", std::process::id()));
     let _part_guard = PartFileCleanupGuard(&part);
     let agent = build_http_agent(4);
+    let referer = origin_referer_for_url(preview_url)
+        .unwrap_or_else(|| "https://motionbgs.com/".to_string());
 
     let resp = agent
         .get(preview_url)
         .header("User-Agent", USER_AGENT)
-        .header("Referer", "https://motionbgs.com/")
+        .header("Accept-Language", "en-US,en;q=0.9")
+        .header("Referer", &referer)
         .media_call(id, VIDEO_ACCEPT)
         .map_err(|err| anyhow::anyhow!("{}", friendly_network_error(&err)))?;
     let ct = resp
@@ -769,7 +774,8 @@ fn build_http_agent(read_timeout_secs: u64) -> ureq::Agent {
     build_http_agent_with_timeouts(12, 18, read_timeout_secs)
 }
 
-/// Convert low-level `ureq::Error` into calm, user-friendly messaging (never exposing raw Rust debug dumps).
+/// Convert low-level `ureq::Error` into calm, user-friendly messaging (never exposing raw Rust debug dumps)
+/// that clearly distinguishes dead source links (`404`/`410`) from host/network blocks (`403`/`429`).
 pub fn friendly_network_error(err: &ureq::Error) -> String {
     match err {
         ureq::Error::HostNotFound | ureq::Error::ConnectionFailed => {
@@ -778,16 +784,21 @@ pub fn friendly_network_error(err: &ureq::Error) -> String {
         ureq::Error::Timeout(_) => {
             "Wallpaper server timed out. Please check your connection and try again.".to_string()
         }
-        ureq::Error::StatusCode(403) =>
-            "The host denied this download (HTTP 403). Refresh Discover or try another quality.".into(),
-        ureq::Error::StatusCode(code @ (404 | 410)) =>
-            format!("This file is no longer available (HTTP {code}). Refresh Discover or choose another wallpaper."),
-        ureq::Error::StatusCode(429) =>
-            "The host is rate-limited (HTTP 429). Wait a few minutes before retrying.".into(),
-        ureq::Error::StatusCode(code @ 500..=599) =>
-            format!("Wallpaper server error (HTTP {code}). Please retry in a few minutes."),
-        ureq::Error::StatusCode(code) =>
-            format!("The host returned HTTP {code}. Refresh the listing and retry."),
+        ureq::Error::StatusCode(403) => {
+            "The remote host denied or blocked access to this download (HTTP 403). Wait a moment, try 1080p/another quality, or check if a firewall/VPN is blocking the host.".into()
+        }
+        ureq::Error::StatusCode(code @ (404 | 410)) => {
+            format!("This source link is dead and no longer available on the server (HTTP {code}). Refresh Discover or choose another wallpaper.")
+        }
+        ureq::Error::StatusCode(429) => {
+            "The remote host is temporarily rate-limiting requests (HTTP 429). Wait a moment before retrying.".into()
+        }
+        ureq::Error::StatusCode(code @ 500..=599) => {
+            format!("Wallpaper server error (HTTP {code}). Please retry in a few minutes.")
+        }
+        ureq::Error::StatusCode(code) => {
+            format!("The remote host returned HTTP {code}. Refresh the listing and retry.")
+        }
         ureq::Error::Io(io_err) => match io_err.kind() {
             std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
                 "Connection timed out while transferring data. Please try again.".to_string()
@@ -1237,17 +1248,46 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
     }
 
     let agent = build_http_agent(12);
-    let mut resp = agent
-        .get(thumb_url)
-        .header("User-Agent", USER_AGENT)
-        .header("Referer", "https://motionbgs.com/")
-        .media_call(id, IMAGE_ACCEPT)
-        .map_err(|err| anyhow::anyhow!("{}", friendly_network_error(&err)))?;
+    let referer = origin_referer_for_url(thumb_url)
+        .unwrap_or_else(|| "https://motionbgs.com/".to_string());
     let mut buf = Vec::new();
-    resp.body_mut()
-        .as_reader()
-        .take(10 * 1024 * 1024 + 1)
-        .read_to_end(&mut buf)?;
+    let mut last_fetch_err: Option<anyhow::Error> = None;
+    for attempt in 0..2u8 {
+        if attempt > 0 {
+            std::thread::sleep(Duration::from_millis(250));
+        }
+        buf.clear();
+        let call = agent
+            .get(thumb_url)
+            .header("User-Agent", USER_AGENT)
+            .header("Accept-Language", "en-US,en;q=0.9")
+            .header("Referer", &referer)
+            .media_call(id, IMAGE_ACCEPT);
+        match call {
+            Ok(mut resp) => {
+                if let Err(err) = resp
+                    .body_mut()
+                    .as_reader()
+                    .take(10 * 1024 * 1024 + 1)
+                    .read_to_end(&mut buf)
+                {
+                    last_fetch_err = Some(err.into());
+                    continue;
+                }
+                last_fetch_err = None;
+                break;
+            }
+            Err(err @ ureq::Error::StatusCode(404 | 410)) => {
+                return Err(anyhow::anyhow!("{}", friendly_network_error(&err)));
+            }
+            Err(err) => {
+                last_fetch_err = Some(anyhow::anyhow!("{}", friendly_network_error(&err)));
+            }
+        }
+    }
+    if let Some(err) = last_fetch_err {
+        return Err(err);
+    }
     if buf.len() > 10 * 1024 * 1024 {
         bail!("Thumbnail exceeded 10 MB");
     }
@@ -1462,10 +1502,6 @@ where
     let media = staging.0.join("stream.mp4");
     let mut selected = None;
     let mut last_err: Option<anyhow::Error> = None;
-    let headers = vec![
-        ("User-Agent".to_string(), USER_AGENT.to_string()),
-        ("Referer".to_string(), "https://motionbgs.com/".to_string()),
-    ];
 
     for (tier_lbl, dl_url) in &candidates {
         if cancel.load(Ordering::Relaxed) {
@@ -1475,6 +1511,7 @@ where
         on_update(DownloadUpdate::Status(format!(
             "Downloading {tier_lbl}..."
         )));
+        let headers = browser_media_headers(dl_url, None);
         let opts = AccelDownloadOptions {
             wallpaper_id: &item.id,
             url: dl_url,
@@ -1796,6 +1833,156 @@ mod tests {
             let message = friendly_network_error(&ureq::Error::StatusCode(status));
             assert!(message.contains(&status.to_string()) && message.contains(hint), "{message}");
         }
+    }
+
+    #[test]
+    #[ignore = "live HTTP Range & header audit across all curated catalog.json entries"]
+    fn live_catalog_http_audit() -> Result<()> {
+        let items = parse_catalog_json(EMBEDDED_CATALOG_JSON)?;
+        let doc: CatalogDocument = serde_json::from_str(EMBEDDED_CATALOG_JSON)?;
+        assert_eq!(items.len(), doc.wallpapers.len(), "Catalog entry rejected");
+
+        #[derive(Default, Debug)]
+        struct AuditCounts {
+            ok_200_206: usize,
+            err_403: usize,
+            err_404: usize,
+            err_429: usize,
+            err_other: usize,
+        }
+
+        let counts = Mutex::new(AuditCounts::default());
+        let failures = Mutex::new(Vec::<String>::new());
+        let next = std::sync::atomic::AtomicUsize::new(0);
+
+        let record = |kind: &str, id: &str, url: &str, res: std::result::Result<(u16, bool), ureq::Error>| {
+            let mut c = counts.lock().unwrap();
+            match res {
+                Ok((code @ (200 | 206), true)) => {
+                    let _ = code;
+                    c.ok_200_206 += 1;
+                }
+                Ok((code, magic_ok)) => {
+                    c.err_other += 1;
+                    failures.lock().unwrap().push(format!(
+                        "{id} [{kind}] unexpected status={code} magic_ok={magic_ok} url={url}"
+                    ));
+                }
+                Err(ureq::Error::StatusCode(403)) => {
+                    c.err_403 += 1;
+                    failures.lock().unwrap().push(format!("{id} [{kind}] HTTP 403 url={url}"));
+                }
+                Err(ureq::Error::StatusCode(404 | 410)) => {
+                    c.err_404 += 1;
+                    failures.lock().unwrap().push(format!("{id} [{kind}] HTTP 404 url={url}"));
+                }
+                Err(ureq::Error::StatusCode(429)) => {
+                    c.err_429 += 1;
+                    failures.lock().unwrap().push(format!("{id} [{kind}] HTTP 429 url={url}"));
+                }
+                Err(e) => {
+                    c.err_other += 1;
+                    failures.lock().unwrap().push(format!("{id} [{kind}] ERR {e} url={url}"));
+                }
+            }
+        };
+
+        std::thread::scope(|scope| {
+            for _ in 0..6 {
+                scope.spawn(|| {
+                    let agent = build_http_agent(12);
+                    while let Some(item) = items.get(next.fetch_add(1, Ordering::Relaxed)) {
+                        let referer = origin_referer_for_url(&item.download_url_hd)
+                            .unwrap_or_else(|| "https://motionbgs.com/".to_string());
+                        // 1. Thumbnail GET
+                        let thumb_res = (|| -> std::result::Result<(u16, bool), ureq::Error> {
+                            let mut r = agent
+                                .get(&item.thumb_url)
+                                .header("User-Agent", USER_AGENT)
+                                .header("Accept-Language", "en-US,en;q=0.9")
+                                .header("Referer", &referer)
+                                .media_call(&item.id, IMAGE_ACCEPT)?;
+                            let code = r.status().as_u16();
+                            let mut head = [0u8; 16];
+                            let n = r.body_mut().as_reader().read(&mut head).unwrap_or(0);
+                            let is_img = n >= 4
+                                && (head.starts_with(&[0xFF, 0xD8, 0xFF])
+                                    || head.starts_with(b"\x89PNG")
+                                    || &head[0..4] == b"RIFF");
+                            Ok((code, is_img))
+                        })();
+                        record("thumb", &item.id, &item.thumb_url, thumb_res);
+
+                        // 2. Preview Range GET
+                        if let Some(ref purl) = item.preview_url {
+                            let prev_res = (|| -> std::result::Result<(u16, bool), ureq::Error> {
+                                let mut r = agent
+                                    .get(purl)
+                                    .header("User-Agent", USER_AGENT)
+                                    .header("Accept-Language", "en-US,en;q=0.9")
+                                    .header("Referer", &referer)
+                                    .header("Range", "bytes=0-31")
+                                    .media_call(&item.id, VIDEO_ACCEPT)?;
+                                let code = r.status().as_u16();
+                                let mut head = [0u8; 32];
+                                let n = r.body_mut().as_reader().read(&mut head).unwrap_or(0);
+                                let is_mp4 = n >= 12 && head[..n].windows(4).any(|w| w == b"ftyp");
+                                Ok((code, is_mp4))
+                            })();
+                            record("preview", &item.id, purl, prev_res);
+                        }
+
+                        // 3. 1080p stream Range GET
+                        let hd_res = (|| -> std::result::Result<(u16, bool), ureq::Error> {
+                            let mut r = agent
+                                .get(&item.download_url_hd)
+                                .header("User-Agent", USER_AGENT)
+                                .header("Accept-Language", "en-US,en;q=0.9")
+                                .header("Referer", &referer)
+                                .header("Range", "bytes=0-31")
+                                .media_call(&item.id, VIDEO_ACCEPT)?;
+                            let code = r.status().as_u16();
+                            let mut head = [0u8; 32];
+                            let n = r.body_mut().as_reader().read(&mut head).unwrap_or(0);
+                            let is_mp4 = n >= 12 && head[..n].windows(4).any(|w| w == b"ftyp");
+                            Ok((code, is_mp4))
+                        })();
+                        record("1080p", &item.id, &item.download_url_hd, hd_res);
+
+                        // 4. 4K stream Range GET
+                        if let Some(ref u4k) = item.download_url_4k {
+                            let uhd_res = (|| -> std::result::Result<(u16, bool), ureq::Error> {
+                                let mut r = agent
+                                    .get(u4k)
+                                    .header("User-Agent", USER_AGENT)
+                                    .header("Accept-Language", "en-US,en;q=0.9")
+                                    .header("Referer", &referer)
+                                    .header("Range", "bytes=0-31")
+                                    .media_call(&item.id, VIDEO_ACCEPT)?;
+                                let code = r.status().as_u16();
+                                let mut head = [0u8; 32];
+                                let n = r.body_mut().as_reader().read(&mut head).unwrap_or(0);
+                                let is_mp4 = n >= 12 && head[..n].windows(4).any(|w| w == b"ftyp");
+                                Ok((code, is_mp4))
+                            })();
+                            record("4K", &item.id, u4k, uhd_res);
+                        }
+                    }
+                });
+            }
+        });
+
+        let c = counts.into_inner().unwrap();
+        let f = failures.into_inner().unwrap();
+        println!(
+            "CATALOG UREQ HTTP AUDIT: ok_200_206={}, 403={}, 404={}, 429={}, other={}",
+            c.ok_200_206, c.err_403, c.err_404, c.err_429, c.err_other
+        );
+        for line in &f {
+            println!("  FAIL: {line}");
+        }
+        assert!(f.is_empty(), "Catalog HTTP audit had {} failures: {f:?}", f.len());
+        Ok(())
     }
 
     // Use an isolated APPDATA/LOCALAPPDATA and a clean cache. This transfers

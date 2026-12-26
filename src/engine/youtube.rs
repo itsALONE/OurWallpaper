@@ -1,7 +1,8 @@
 use crate::engine::egress::{HTML_ACCEPT, MediaRequest, VIDEO_ACCEPT};
 use crate::config::{CustomWallpaperKind, bin_dir};
 use crate::engine::net_accel::{
-    AccelDownloadOptions, download_url_accelerated, format_bytes_human, format_mb_human,
+    AccelDownloadOptions, browser_media_headers, download_url_accelerated, format_bytes_human,
+    format_mb_human, origin_referer_for_url,
 };
 use crate::engine::renderer::HeadlessVideoUploader;
 use crate::engine::steam_workshop::{
@@ -709,6 +710,14 @@ pub fn build_download_args_with_options(
     ];
     args.extend(yt_dlp_common_args(true));
 
+    if is_generic_webpage_candidate(url) {
+        args.push("--user-agent".to_string());
+        args.push(BROWSER_USER_AGENT.to_string());
+        if let Some(referer) = origin_referer_for_url(url) {
+            args.push("--referer".to_string());
+            args.push(referer);
+        }
+    }
     if speed_limit_kbps > 0 {
         args.push("--limit-rate".to_string());
         args.push(format!("{speed_limit_kbps}K"));
@@ -1822,11 +1831,20 @@ fn friendly_video_engine_error(raw: &str, fallback: &str) -> String {
             .to_string();
     }
     if low.contains("http error 403") || low.contains("403 forbidden") {
-        return "This video host blocked direct access (HTTP 403). Try another quality or enable Browser Cookies in Settings."
+        return "The video host denied or blocked direct access (HTTP 403). Try another quality, wait a moment, or enable Browser Cookies in Settings."
             .to_string();
     }
-    if low.contains("http error 404") || low.contains("404 not found") {
-        return "The video link could not be found (HTTP 404).".to_string();
+    if low.contains("http error 404")
+        || low.contains("404 not found")
+        || low.contains("http error 410")
+        || low.contains("410 gone")
+    {
+        return "This video link is dead and no longer available on the server (HTTP 404)."
+            .to_string();
+    }
+    if low.contains("http error 429") || low.contains("429 too many") {
+        return "The video host is temporarily rate-limiting requests (HTTP 429). Wait a moment and retry."
+            .to_string();
     }
     if low.contains("timed out") || low.contains("timeout") {
         return "The video host timed out. Check your internet connection and try again.".to_string();
@@ -3215,28 +3233,29 @@ pub fn resolve_relative_url(base_url: &str, raw_href: &str) -> Option<String> {
     {
         return None;
     }
-    if href.starts_with("https://") || href.starts_with("http://") {
-        return Some(href.to_string());
-    }
-    let origin = extract_url_origin(base_url)?;
-    if let Some(rest) = href.strip_prefix("//") {
-        let scheme = if base_url.starts_with("http://") {
-            "http"
+    let resolved = if href.starts_with("https://") || href.starts_with("http://") {
+        href.to_string()
+    } else {
+        let origin = extract_url_origin(base_url)?;
+        if let Some(rest) = href.strip_prefix("//") {
+            let scheme = if base_url.starts_with("http://") {
+                "http"
+            } else {
+                "https"
+            };
+            format!("{scheme}://{rest}")
+        } else if href.starts_with('/') {
+            format!("{origin}{href}")
         } else {
-            "https"
-        };
-        return Some(format!("{scheme}://{rest}"));
-    }
-    if href.starts_with('/') {
-        return Some(format!("{origin}{href}"));
-    }
-    // Path-relative against base directory
-    let clean_base = base_url.split(['?', '#']).next().unwrap_or(base_url);
-    let dir = match clean_base.rfind('/') {
-        Some(pos) if pos >= origin.len() => &clean_base[..=pos],
-        _ => return Some(format!("{origin}/{href}")),
+            // Path-relative against base directory
+            let clean_base = base_url.split(['?', '#']).next().unwrap_or(base_url);
+            match clean_base.rfind('/') {
+                Some(pos) if pos >= origin.len() => format!("{}{href}", &clean_base[..=pos]),
+                _ => format!("{origin}/{href}"),
+            }
+        }
     };
-    Some(format!("{dir}{href}"))
+    Some(resolved.replace(' ', "%20"))
 }
 
 fn direct_video_extension(url: &str) -> Option<&'static str> {
@@ -4486,6 +4505,7 @@ pub fn probe_html_webpage_videos(
     // Case A: URL directly ends with `.mp4`/`.webm`/`.mov`/`.mkv` — verify via fast HEAD
     if let Some(ext) = direct_video_extension(page_url) {
         let agent = build_web_probe_agent(8);
+        let origin_ref = origin_referer_for_url(page_url).unwrap_or_else(|| page_url.to_string());
         let (tier, is_preview, adv, tier_explicit, is_over_4k) =
             classify_video_candidate(page_url, "", false);
         let mut cand = HtmlVideoCandidate {
@@ -4499,9 +4519,9 @@ pub fn probe_html_webpage_videos(
             content_length: 0,
             extension: ext.to_string(),
         };
-        if verify_candidate_stream_head(&agent, &mut cand, page_url) {
+        if verify_candidate_stream_head(&agent, &mut cand, &origin_ref) {
             let title = extract_html_page_title("", page_url);
-            let ranked = rank_html_video_candidates(vec![cand], page_url);
+            let ranked = rank_html_video_candidates(vec![cand], &origin_ref);
             return Ok(build_probe_info_from_direct_streams(page_url, title, ranked));
         }
         return Ok(None);
@@ -4509,10 +4529,14 @@ pub fn probe_html_webpage_videos(
 
     // Case B: Fetch HTML webpage (capped to 2 MB read)
     let agent = build_web_probe_agent(10);
-    let mut resp = agent
+    let mut page_req = agent
         .get(page_url)
         .header("User-Agent", BROWSER_USER_AGENT)
-        .media_call("url-import", HTML_ACCEPT)?;
+        .header("Accept-Language", "en-US,en;q=0.9");
+    if let Some(origin_ref) = origin_referer_for_url(page_url) {
+        page_req = page_req.header("Referer", &origin_ref);
+    }
+    let mut resp = page_req.media_call("url-import", HTML_ACCEPT)?;
 
     let ct = resp
         .headers()
@@ -4660,10 +4684,7 @@ where
         message: format!("Downloading {} stream...", selected_tier.label()),
     });
 
-    let headers = vec![
-        ("User-Agent".to_string(), BROWSER_USER_AGENT.to_string()),
-        ("Referer".to_string(), stream.referer.clone()),
-    ];
+    let headers = browser_media_headers(&stream.url, Some(&stream.referer));
     let opts = AccelDownloadOptions {
         wallpaper_id: "url-import",
         url: &stream.url,

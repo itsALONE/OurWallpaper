@@ -8,14 +8,95 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 pub const ACCEL_PARALLEL_WORKERS: usize = 8;
+pub const ACCEL_FALLBACK_WORKERS: usize = 2;
 pub const ACCEL_MIN_PARALLEL_BYTES: u64 = 4 * 1024 * 1024;
 pub const ACCEL_READ_BUF_BYTES: usize = 256 * 1024;
 /// Maximum size per single HTTP Range request (10 MiB): defeats single-request CDN/YouTube
 /// throttling while eliminating tail stragglers across all 8 persistent workers.
 const MAX_RANGE_CHUNK_BYTES: u64 = 10 * 1024 * 1024;
 const MIN_RANGE_CHUNK_BYTES: u64 = 512 * 1024;
+const SINGLE_STREAM_MAX_ATTEMPTS: usize = 3;
 
 const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
+const DEFAULT_ACCEPT_LANGUAGE: &str = "en-US,en;q=0.9";
+
+/// Derive a clean site-root `Referer` (`https://host/`) for a media URL so CDN hotlink checks
+/// pass without leaking path tokens or sending a `.mp4` URL as its own Referer.
+pub fn origin_referer_for_url(raw_url: &str) -> Option<String> {
+    let trimmed = raw_url.trim();
+    let (scheme, rest) = if let Some(r) = trimmed.strip_prefix("https://") {
+        ("https", r)
+    } else {
+        ("http", trimmed.strip_prefix("http://")?)
+    };
+    let authority = rest.split(['/', '?', '#']).next()?.trim();
+    if authority.is_empty() || authority.contains('@') {
+        return None;
+    }
+    let host_only = authority
+        .split(':')
+        .next()
+        .unwrap_or(authority)
+        .to_ascii_lowercase();
+    if host_only == "motionbgs.com" || host_only.ends_with(".motionbgs.com") {
+        return Some("https://motionbgs.com/".to_string());
+    }
+    if host_only == "moewalls.com" || host_only.ends_with(".moewalls.com") {
+        return Some("https://moewalls.com/".to_string());
+    }
+    Some(format!("{scheme}://{authority}/"))
+}
+
+fn looks_like_direct_media_url(raw_url: &str) -> bool {
+    let clean = raw_url
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(raw_url)
+        .to_ascii_lowercase();
+    [".mp4", ".webm", ".mov", ".mkv", ".jpg", ".jpeg", ".png", ".webp"]
+        .iter()
+        .any(|ext| clean.ends_with(ext))
+}
+
+/// Build browser-compatible headers (`User-Agent`, `Accept-Language`, and an origin-safe `Referer`)
+/// for wallpaper media downloads, thumbnails, and preview clips.
+pub fn browser_media_headers(
+    media_url: &str,
+    explicit_referer: Option<&str>,
+) -> Vec<(String, String)> {
+    let mut headers = vec![
+        ("User-Agent".to_string(), DEFAULT_USER_AGENT.to_string()),
+        (
+            "Accept-Language".to_string(),
+            DEFAULT_ACCEPT_LANGUAGE.to_string(),
+        ),
+    ];
+    let chosen_ref = explicit_referer
+        .map(str::trim)
+        .filter(|r| {
+            (r.starts_with("https://") || r.starts_with("http://")) && !looks_like_direct_media_url(r)
+        })
+        .map(str::to_string)
+        .or_else(|| origin_referer_for_url(media_url));
+    if let Some(referer) = chosen_ref {
+        headers.push(("Referer".to_string(), referer));
+    }
+    headers
+}
+
+fn sleep_cancellable(duration: Duration, cancel: &AtomicBool) -> bool {
+    let deadline = Instant::now() + duration;
+    loop {
+        if cancel.load(Ordering::Relaxed) {
+            return false;
+        }
+        let now = Instant::now();
+        if now >= deadline {
+            return true;
+        }
+        std::thread::sleep((deadline - now).min(Duration::from_millis(40)));
+    }
+}
 
 const CLOUDFLARE_SPEED_PROBE_URL: &str = "https://speed.cloudflare.com/__down?bytes=25000000";
 const BANDWIDTH_PROBE_STREAMS: usize = 4;
@@ -396,6 +477,7 @@ fn apply_headers<B>(
     headers: &[(String, String)],
 ) -> ureq::RequestBuilder<B> {
     let mut has_ua = false;
+    let mut has_lang = false;
     for (k, v) in headers {
         if k.eq_ignore_ascii_case("range")
             || k.eq_ignore_ascii_case("host")
@@ -406,11 +488,16 @@ fn apply_headers<B>(
         }
         if k.eq_ignore_ascii_case("user-agent") {
             has_ua = true;
+        } else if k.eq_ignore_ascii_case("accept-language") {
+            has_lang = true;
         }
         req = req.header(k.as_str(), v.as_str());
     }
     if !has_ua {
         req = req.header("User-Agent", DEFAULT_USER_AGENT);
+    }
+    if !has_lang {
+        req = req.header("Accept-Language", DEFAULT_ACCEPT_LANGUAGE);
     }
     req
 }
@@ -430,60 +517,164 @@ fn range_matches(header: &str, start: u64, end: u64, total: u64) -> bool {
     unit.eq_ignore_ascii_case("bytes") && range.trim() == format!("{start}-{end}/{total}")
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct RangeProbeOutcome {
+    total_bytes: u64,
+    supports_ranges: bool,
+    range_rejected: bool,
+    dead_status: Option<u16>,
+}
+
 /// Probe remote URL for total byte size and HTTP `Range` support.
 /// Uses `HEAD` first, then a tiny 1-byte `GET Range: bytes=0-0` fallback so servers/CDNs
-/// (including YouTube `googlevideo.com`) that reject `HEAD` or omit `Accept-Ranges` are still accelerated.
-fn probe_range_support(
+/// (including YouTube `googlevideo.com`) that reject `HEAD` or omit `Accept-Ranges` are still accelerated,
+/// while recording explicit Range rejections (`403`/`405`/`416`/`429`) and dead links (`404`/`410`).
+fn probe_range_support_with<A>(
+    build_agent: &A,
     id: &str,
     url: &str,
     headers: &[(String, String)],
     known_total_bytes: u64,
-) -> (u64, bool) {
-    let agent = build_accel_agent(6);
-    if let Ok(resp) = apply_headers(agent.head(url), headers).media_call(id, VIDEO_ACCEPT) {
-        let len = resp
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(0);
-        let ranges = resp
-            .headers()
-            .get("accept-ranges")
-            .and_then(|v| v.to_str().ok())
-            .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
-        if ranges && len > 0 {
-            return (len, true);
+) -> RangeProbeOutcome
+where
+    A: Fn(u64) -> ureq::Agent,
+{
+    let agent = build_agent(6);
+    let mut head_dead = None;
+    match apply_headers(agent.head(url), headers).media_call(id, VIDEO_ACCEPT) {
+        Ok(resp) => {
+            let len = resp
+                .headers()
+                .get("content-length")
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.parse::<u64>().ok())
+                .unwrap_or(0);
+            let ranges = resp
+                .headers()
+                .get("accept-ranges")
+                .and_then(|v| v.to_str().ok())
+                .is_some_and(|v| v.to_ascii_lowercase().contains("bytes"));
+            if ranges && len > 0 {
+                return RangeProbeOutcome {
+                    total_bytes: len,
+                    supports_ranges: true,
+                    range_rejected: false,
+                    dead_status: None,
+                };
+            }
+            if len > 0 && len < ACCEL_MIN_PARALLEL_BYTES {
+                return RangeProbeOutcome {
+                    total_bytes: len,
+                    supports_ranges: false,
+                    range_rejected: false,
+                    dead_status: None,
+                };
+            }
         }
-        if len > 0 && len < ACCEL_MIN_PARALLEL_BYTES {
-            return (len, false);
+        Err(ureq::Error::StatusCode(code @ (404 | 410))) => {
+            head_dead = Some(code);
         }
+        Err(_) => {}
     }
 
     // 1-byte Range probe (`bytes=0-0`) confirms real `206 Partial Content` + `Content-Range` total.
-    if let Ok(resp) = apply_headers(agent.get(url), headers)
+    match apply_headers(agent.get(url), headers)
         .header("Range", "bytes=0-0")
         .media_call(id, VIDEO_ACCEPT)
     {
-        if resp.status().as_u16() == 206 {
-            let total = resp
+        Ok(resp) => {
+            if resp.status().as_u16() == 206 {
+                let total = resp
+                    .headers()
+                    .get("content-range")
+                    .and_then(|v| v.to_str().ok())
+                    .and_then(parse_content_range_total)
+                    .unwrap_or(known_total_bytes);
+                return RangeProbeOutcome {
+                    total_bytes: total,
+                    supports_ranges: total > 0,
+                    range_rejected: false,
+                    dead_status: None,
+                };
+            }
+            let len = resp
                 .headers()
-                .get("content-range")
+                .get("content-length")
                 .and_then(|v| v.to_str().ok())
-                .and_then(parse_content_range_total)
+                .and_then(|s| s.parse::<u64>().ok())
                 .unwrap_or(known_total_bytes);
-            return (total, total > 0);
+            RangeProbeOutcome {
+                total_bytes: len,
+                supports_ranges: false,
+                range_rejected: false,
+                dead_status: None,
+            }
         }
-        let len = resp
-            .headers()
-            .get("content-length")
-            .and_then(|v| v.to_str().ok())
-            .and_then(|s| s.parse::<u64>().ok())
-            .unwrap_or(known_total_bytes);
-        return (len, false);
+        Err(ureq::Error::StatusCode(code @ (404 | 410))) => RangeProbeOutcome {
+            total_bytes: known_total_bytes,
+            supports_ranges: false,
+            range_rejected: false,
+            dead_status: Some(head_dead.unwrap_or(code)),
+        },
+        Err(ureq::Error::StatusCode(403 | 405 | 416 | 429)) => RangeProbeOutcome {
+            total_bytes: known_total_bytes,
+            supports_ranges: false,
+            range_rejected: true,
+            dead_status: None,
+        },
+        Err(_) => RangeProbeOutcome {
+            total_bytes: known_total_bytes,
+            supports_ranges: false,
+            range_rejected: false,
+            dead_status: None,
+        },
     }
+}
 
-    (known_total_bytes, false)
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ParallelFallbackPlan {
+    /// Upstream returned `404`/`410`: try at most 1 non-Range GET (in case only Range was 404), zero retries.
+    DeadLink,
+    /// Host rejected `Range` semantics (`405`, `416`, or `200 OK` ignoring `Range`): go straight to single-stream GET.
+    SingleStreamDirect,
+    /// Host throttled/denied 8 concurrent connections (`403`, `429`, `5xx`, or dropped chunks): try 2-worker Range, then single-stream GET.
+    StepDownConcurrency,
+}
+
+fn classify_parallel_failure(err: &anyhow::Error) -> ParallelFallbackPlan {
+    if let Some(uerr) = err.downcast_ref::<ureq::Error>() {
+        return match uerr {
+            ureq::Error::StatusCode(404 | 410) => ParallelFallbackPlan::DeadLink,
+            ureq::Error::StatusCode(405 | 416) => ParallelFallbackPlan::SingleStreamDirect,
+            _ => ParallelFallbackPlan::StepDownConcurrency,
+        };
+    }
+    let msg = err.to_string();
+    if msg.contains("ignored Range header") || msg.contains("Mismatched Content-Range") {
+        ParallelFallbackPlan::SingleStreamDirect
+    } else {
+        ParallelFallbackPlan::StepDownConcurrency
+    }
+}
+
+fn alternate_headers_for_403(
+    media_url: &str,
+    original_headers: &[(String, String)],
+    attempt_idx: usize,
+) -> Vec<(String, String)> {
+    // Attempt 1 (retry #1): replace/add canonical site-root Referer (`https://host/`).
+    // Attempt 2 (retry #2): omit Referer completely (covers signed object-storage URLs that reject Referer).
+    let mut out: Vec<(String, String)> = original_headers
+        .iter()
+        .filter(|(k, _)| !k.eq_ignore_ascii_case("referer"))
+        .cloned()
+        .collect();
+    if attempt_idx == 1
+        && let Some(origin_ref) = origin_referer_for_url(media_url)
+    {
+        out.push(("Referer".to_string(), origin_ref));
+    }
+    out
 }
 
 // ureq wraps its own per-read timer in io::ErrorKind::Other. An HTTP
@@ -530,8 +721,9 @@ fn read_chunk_cancellable<R: Read>(
 }
 
 /// Download any direct HTTP/HTTPS media URL using up to 8 parallel range workers (`<= 10 MB`
-/// work-stealing chunks + `256 KB` buffers + shared `TokenBucketLimiter`), falling back cleanly
-/// to a single rate-limited stream if the server does not support ranges or file `< 4 MB`.
+/// work-stealing chunks + `256 KB` buffers + shared `TokenBucketLimiter`), stepping down cleanly
+/// to low concurrency (`2` workers) and then a single rate-limited stream with bounded retries
+/// whenever a host rejects Range requests (`403`, `405`, `416`, `429`) or throttles connections.
 ///
 /// Returns `Ok(true)` on complete download, `Ok(false)` on user cancellation.
 pub fn download_url_accelerated<F>(
@@ -542,6 +734,20 @@ pub fn download_url_accelerated<F>(
 where
     F: FnMut(DownloadUpdate),
 {
+    download_url_accelerated_with_agent(opts, &build_accel_agent, true, cancel, on_update)
+}
+
+fn download_url_accelerated_with_agent<F, A>(
+    opts: &AccelDownloadOptions<'_>,
+    build_agent: &A,
+    require_public_link: bool,
+    cancel: &Arc<AtomicBool>,
+    on_update: &mut F,
+) -> Result<bool>
+where
+    F: FnMut(DownloadUpdate),
+    A: Fn(u64) -> ureq::Agent + Sync,
+{
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
@@ -549,16 +755,21 @@ where
     if !crate::engine::local_files::ordinary(opts.dest_part) {
         anyhow::bail!("Choose a local wallpaper folder without links or junctions");
     }
-    if !crate::engine::egress::valid_link(opts.url) {
+    if require_public_link && !crate::engine::egress::valid_link(opts.url) {
         anyhow::bail!("Expected a public web address");
     }
-    let (probed_total, supports_ranges) =
-        probe_range_support(opts.wallpaper_id, opts.url, opts.headers, opts.known_total_bytes);
+    let probe = probe_range_support_with(
+        build_agent,
+        opts.wallpaper_id,
+        opts.url,
+        opts.headers,
+        opts.known_total_bytes,
+    );
     if cancel.load(Ordering::Relaxed) {
         return Ok(false);
     }
-    let total_bytes = if probed_total > 0 {
-        probed_total
+    let total_bytes = if probe.total_bytes > 0 {
+        probe.total_bytes
     } else {
         opts.known_total_bytes
     };
@@ -573,48 +784,107 @@ where
     }
 
     let limiter = TokenBucketLimiter::new(opts.speed_limit_kbps);
+    let mut single_stream_attempts = if probe.dead_status.is_some() {
+        1
+    } else {
+        SINGLE_STREAM_MAX_ATTEMPTS
+    };
 
-    if supports_ranges && total_bytes >= ACCEL_MIN_PARALLEL_BYTES {
-        match download_parallel_work_stealing(opts, total_bytes, limiter.clone(), cancel, on_update)
-        {
+    if probe.range_rejected && !sleep_cancellable(Duration::from_millis(250), cancel) {
+        return Ok(false);
+    }
+
+    if probe.supports_ranges && total_bytes >= ACCEL_MIN_PARALLEL_BYTES {
+        match download_parallel_work_stealing(
+            opts,
+            build_agent,
+            total_bytes,
+            ACCEL_PARALLEL_WORKERS,
+            limiter.clone(),
+            cancel,
+            on_update,
+        ) {
             Ok(done) => return Ok(done),
             Err(err) => {
+                let _ = std::fs::remove_file(opts.dest_part);
                 if cancel.load(Ordering::Relaxed) {
-                    let _ = std::fs::remove_file(opts.dest_part);
                     return Ok(false);
                 }
-                log::warn!("8x Range accelerator falling back to single-stream ({err})");
-                let _ = std::fs::remove_file(opts.dest_part);
+                match classify_parallel_failure(&err) {
+                    ParallelFallbackPlan::DeadLink => {
+                        log::warn!("8x Range worker hit missing upstream ({err}); verifying once via GET");
+                        single_stream_attempts = 1;
+                    }
+                    ParallelFallbackPlan::SingleStreamDirect => {
+                        log::warn!("8x Range rejected by host ({err}); falling back to single-stream GET");
+                    }
+                    ParallelFallbackPlan::StepDownConcurrency => {
+                        log::warn!(
+                            "8x Range throttled/rejected ({err}); stepping down to {ACCEL_FALLBACK_WORKERS}x Range"
+                        );
+                        if !sleep_cancellable(Duration::from_millis(350), cancel) {
+                            return Ok(false);
+                        }
+                        match download_parallel_work_stealing(
+                            opts,
+                            build_agent,
+                            total_bytes,
+                            ACCEL_FALLBACK_WORKERS,
+                            limiter.clone(),
+                            cancel,
+                            on_update,
+                        ) {
+                            Ok(done) => return Ok(done),
+                            Err(err2) => {
+                                let _ = std::fs::remove_file(opts.dest_part);
+                                if cancel.load(Ordering::Relaxed) {
+                                    return Ok(false);
+                                }
+                                if matches!(classify_parallel_failure(&err2), ParallelFallbackPlan::DeadLink) {
+                                    single_stream_attempts = 1;
+                                } else if !sleep_cancellable(Duration::from_millis(400), cancel) {
+                                    return Ok(false);
+                                }
+                                log::warn!(
+                                    "{ACCEL_FALLBACK_WORKERS}x Range also declined ({err2}); falling back to single-stream GET"
+                                );
+                            }
+                        }
+                    }
+                }
             }
         }
     }
 
-    let mut result = download_single_stream(opts, total_bytes, limiter.clone(), cancel, on_update);
-    // A timed out ureq body cannot always be resumed. Start a clean GET
-    // once, retaining cancellation, rate and size limits on the same URL.
-    if let Err(error) = &result
-        && error.downcast_ref::<std::io::Error>().is_some_and(per_read_timeout)
-        && !cancel.load(Ordering::Relaxed)
-    {
+    let res = download_single_stream_with_retries(
+        opts,
+        build_agent,
+        total_bytes,
+        single_stream_attempts,
+        limiter,
+        cancel,
+        on_update,
+    );
+    if res.is_err() {
         let _ = std::fs::remove_file(opts.dest_part);
-        result = download_single_stream(opts, total_bytes, limiter, cancel, on_update);
     }
-    if result.is_err() {
-        let _ = std::fs::remove_file(opts.dest_part);
-    }
-    result
+    res
 }
 
-fn download_parallel_work_stealing<F>(
+fn download_parallel_work_stealing<F, A>(
     opts: &AccelDownloadOptions<'_>,
+    build_agent: &A,
     total_bytes: u64,
+    max_workers: usize,
     limiter: Option<Arc<TokenBucketLimiter>>,
     cancel: &Arc<AtomicBool>,
     on_update: &mut F,
 ) -> Result<bool>
 where
     F: FnMut(DownloadUpdate),
+    A: Fn(u64) -> ureq::Agent + Sync,
 {
+    let worker_cap = max_workers.clamp(1, ACCEL_PARALLEL_WORKERS);
     let file = std::fs::OpenOptions::new()
         .create(true)
         .write(true)
@@ -623,13 +893,12 @@ where
     file.set_len(total_bytes)?;
     drop(file);
 
-    // Choose chunk size so we always fan out across all 8 workers while keeping every single
+    // Choose chunk size so we fan out across `worker_cap` workers while keeping every single
     // HTTP Range request <= 10 MiB (defeating single-request throttling on YouTube / CDNs).
     let target_chunk = total_bytes
-        .div_ceil(ACCEL_PARALLEL_WORKERS as u64)
+        .div_ceil(worker_cap as u64)
         .clamp(MIN_RANGE_CHUNK_BYTES, MAX_RANGE_CHUNK_BYTES);
-    let worker_count = ((total_bytes.div_ceil(target_chunk)) as usize)
-        .clamp(1, ACCEL_PARALLEL_WORKERS);
+    let worker_count = ((total_bytes.div_ceil(target_chunk)) as usize).clamp(1, worker_cap);
 
     let next_offset = Arc::new(AtomicU64::new(0));
     let downloaded = Arc::new(AtomicU64::new(0));
@@ -637,9 +906,13 @@ where
     let finished_workers = Arc::new(AtomicUsize::new(0));
 
     let headers_arc = Arc::new(opts.headers.to_vec());
+    let mut worker_agents = Vec::with_capacity(worker_count);
+    for _ in 0..worker_count {
+        worker_agents.push(build_agent(1));
+    }
     let mut handles = Vec::with_capacity(worker_count);
 
-    for _ in 0..worker_count {
+    for agent in worker_agents {
         let url_s = opts.url.to_string();
         let id = opts.wallpaper_id.to_owned();
         let path_s = opts.dest_part.to_path_buf();
@@ -672,7 +945,6 @@ where
             };
 
             let res = (|| -> Result<()> {
-                let agent = build_accel_agent(1);
                 let mut f = std::fs::OpenOptions::new().write(true).open(&path_s)?;
                 let mut buf = vec![0u8; ACCEL_READ_BUF_BYTES];
 
@@ -702,9 +974,11 @@ where
                             .media_call(&id, VIDEO_ACCEPT);
                         let mut resp = match call_res {
                             Ok(r) => r,
-                            // Do not repeat rejected ranges. Let the outer downloader
-                            // try one ordinary GET before moving on to the next tier.
-                            Err(e @ ureq::Error::StatusCode(403 | 404 | 416)) => return Err(e.into()),
+                            // Do not hammer rejected ranges (`403`, `405`, `416`, `429`) or missing
+                            // files (`404`, `410`) across parallel workers; step down cleanly outside.
+                            Err(e @ ureq::Error::StatusCode(403 | 404 | 405 | 410 | 416 | 429)) => {
+                                return Err(e.into());
+                            }
                             Err(e) => {
                                 last_chunk_err = Some(e.into());
                                 continue;
@@ -856,20 +1130,129 @@ where
     Ok(true)
 }
 
-fn download_single_stream<F>(
+enum SingleStreamAttemptErr {
+    Fatal(anyhow::Error),
+    Retryable {
+        err: anyhow::Error,
+        was_403: bool,
+        delay: Duration,
+    },
+}
+
+fn download_single_stream_with_retries<F, A>(
     opts: &AccelDownloadOptions<'_>,
+    build_agent: &A,
     fallback_total: u64,
+    max_attempts: usize,
     limiter: Option<Arc<TokenBucketLimiter>>,
     cancel: &Arc<AtomicBool>,
     on_update: &mut F,
 ) -> Result<bool>
 where
     F: FnMut(DownloadUpdate),
+    A: Fn(u64) -> ureq::Agent,
 {
-    let agent = build_accel_agent(4);
-    let mut resp = apply_headers(agent.get(opts.url), opts.headers)
+    let total_attempts = max_attempts.max(1);
+    let mut active_headers: Option<Vec<(String, String)>> = None;
+
+    for attempt in 0..total_attempts {
+        if cancel.load(Ordering::Relaxed) {
+            let _ = std::fs::remove_file(opts.dest_part);
+            return Ok(false);
+        }
+        let hdrs = active_headers.as_deref().unwrap_or(opts.headers);
+        match download_single_stream_once(
+            opts,
+            hdrs,
+            build_agent,
+            fallback_total,
+            limiter.clone(),
+            cancel,
+            on_update,
+        ) {
+            Ok(done) => return Ok(done),
+            Err(SingleStreamAttemptErr::Fatal(err)) => {
+                let _ = std::fs::remove_file(opts.dest_part);
+                return Err(err);
+            }
+            Err(SingleStreamAttemptErr::Retryable { err, was_403, delay }) => {
+                let _ = std::fs::remove_file(opts.dest_part);
+                if attempt + 1 >= total_attempts || cancel.load(Ordering::Relaxed) {
+                    if cancel.load(Ordering::Relaxed) {
+                        return Ok(false);
+                    }
+                    return Err(err);
+                }
+                if was_403 {
+                    active_headers = Some(alternate_headers_for_403(
+                        opts.url,
+                        opts.headers,
+                        attempt + 1,
+                    ));
+                }
+                let backoff = if attempt == 0 { delay } else { delay.saturating_mul(2) };
+                log::warn!(
+                    "Single-stream download attempt {}/{} for '{}' failed ({err}); retrying in {}ms",
+                    attempt + 1,
+                    total_attempts,
+                    opts.wallpaper_id,
+                    backoff.as_millis()
+                );
+                if !sleep_cancellable(backoff, cancel) {
+                    return Ok(false);
+                }
+            }
+        }
+    }
+    unreachable!("total_attempts is always >= 1")
+}
+
+fn classify_ureq_single_stream_err(err: ureq::Error) -> SingleStreamAttemptErr {
+    let friendly = anyhow::anyhow!("{}", crate::engine::discover::friendly_network_error(&err));
+    match err {
+        // Dead links (`404`/`410`) and client format errors must fail immediately without retries.
+        ureq::Error::StatusCode(404 | 410 | 400 | 401 | 405 | 416) => {
+            SingleStreamAttemptErr::Fatal(friendly)
+        }
+        ureq::Error::StatusCode(403) => SingleStreamAttemptErr::Retryable {
+            err: friendly,
+            was_403: true,
+            delay: Duration::from_millis(500),
+        },
+        ureq::Error::StatusCode(429) => SingleStreamAttemptErr::Retryable {
+            err: friendly,
+            was_403: false,
+            delay: Duration::from_millis(800),
+        },
+        ureq::Error::StatusCode(500..=599)
+        | ureq::Error::Timeout(_)
+        | ureq::Error::ConnectionFailed
+        | ureq::Error::Io(_) => SingleStreamAttemptErr::Retryable {
+            err: friendly,
+            was_403: false,
+            delay: Duration::from_millis(450),
+        },
+        _ => SingleStreamAttemptErr::Fatal(friendly),
+    }
+}
+
+fn download_single_stream_once<F, A>(
+    opts: &AccelDownloadOptions<'_>,
+    headers: &[(String, String)],
+    build_agent: &A,
+    fallback_total: u64,
+    limiter: Option<Arc<TokenBucketLimiter>>,
+    cancel: &Arc<AtomicBool>,
+    on_update: &mut F,
+) -> std::result::Result<bool, SingleStreamAttemptErr>
+where
+    F: FnMut(DownloadUpdate),
+    A: Fn(u64) -> ureq::Agent,
+{
+    let agent = build_agent(4);
+    let mut resp = apply_headers(agent.get(opts.url), headers)
         .media_call(opts.wallpaper_id, VIDEO_ACCEPT)
-        .map_err(|err| anyhow::anyhow!("{}", crate::engine::discover::friendly_network_error(&err)))?;
+        .map_err(classify_ureq_single_stream_err)?;
 
     let declared_length = resp
         .headers()
@@ -882,14 +1265,15 @@ where
     let limit_bytes = download_limit(opts.max_bytes);
     if stream_total > limit_bytes {
         let limit_mb = limit_bytes / (1024 * 1024);
-        bail!(
+        return Err(SingleStreamAttemptErr::Fatal(anyhow::anyhow!(
             "Wallpaper ({}) exceeds your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings.",
             format_bytes_human(stream_total)
-        );
+        )));
     }
 
     let mut reader = resp.body_mut().as_reader();
-    let mut out = std::fs::File::create(opts.dest_part)?;
+    let mut out = std::fs::File::create(opts.dest_part)
+        .map_err(|e| SingleStreamAttemptErr::Fatal(e.into()))?;
     let mut buf = vec![0u8; ACCEL_READ_BUF_BYTES];
     let mut downloaded: u64 = 0;
     let start = Instant::now();
@@ -901,14 +1285,23 @@ where
             let _ = std::fs::remove_file(opts.dest_part);
             return Ok(false);
         }
-        let n = read_chunk_cancellable(&mut reader, &mut buf, cancel, None, 12)
-            .map_err(|err| {
-                if err.downcast_ref::<std::io::Error>().is_some_and(per_read_timeout) {
+        let n = match read_chunk_cancellable(&mut reader, &mut buf, cancel, None, 12) {
+            Ok(n) => n,
+            Err(err) => {
+                drop(out);
+                let _ = std::fs::remove_file(opts.dest_part);
+                let wrapped = if err.downcast_ref::<std::io::Error>().is_some_and(per_read_timeout) {
                     err.context("The video transfer timed out. Check your connection and retry.")
                 } else {
                     err
-                }
-            })?;
+                };
+                return Err(SingleStreamAttemptErr::Retryable {
+                    err: wrapped,
+                    was_403: false,
+                    delay: Duration::from_millis(450),
+                });
+            }
+        };
         if cancel.load(Ordering::Relaxed) {
             drop(out);
             let _ = std::fs::remove_file(opts.dest_part);
@@ -930,11 +1323,12 @@ where
             drop(out);
             let _ = std::fs::remove_file(opts.dest_part);
             let limit_mb = limit_bytes / (1024 * 1024);
-            bail!(
+            return Err(SingleStreamAttemptErr::Fatal(anyhow::anyhow!(
                 "Download exceeded your Max Download Size limit ({limit_mb} MB). Increase or remove the limit in Settings."
-            );
+            )));
         }
-        out.write_all(&buf[..n])?;
+        out.write_all(&buf[..n])
+            .map_err(|e| SingleStreamAttemptErr::Fatal(e.into()))?;
         if last_emit.is_none_or(|t| t.elapsed() >= Duration::from_millis(100)) {
             let elapsed = start.elapsed().as_secs_f64().max(0.05);
             let (frac, label) = format_accel_progress(
@@ -950,17 +1344,24 @@ where
             last_emit = Some(Instant::now());
         }
     }
-    out.flush()?;
+    out.flush()
+        .map_err(|e| SingleStreamAttemptErr::Fatal(e.into()))?;
     drop(out);
 
     if let Some(expected) = declared_length
         && downloaded != expected
     {
-        bail!("Incomplete stream ({downloaded}/{expected} bytes)");
+        return Err(SingleStreamAttemptErr::Retryable {
+            err: anyhow::anyhow!("Incomplete stream ({downloaded}/{expected} bytes)"),
+            was_403: false,
+            delay: Duration::from_millis(450),
+        });
     }
     if downloaded < 16 * 1024 {
         let _ = std::fs::remove_file(opts.dest_part);
-        bail!("Downloaded file was too small ({downloaded} bytes)");
+        return Err(SingleStreamAttemptErr::Fatal(anyhow::anyhow!(
+            "Downloaded file was too small ({downloaded} bytes)"
+        )));
     }
 
     let elapsed = start.elapsed().as_secs_f64().max(0.05);
@@ -1101,5 +1502,318 @@ mod tests {
         assert_eq!(parse_content_range_total("bytes 0-0/123456789"), Some(123_456_789));
         assert_eq!(parse_content_range_total("bytes 0-1023/*"), None);
         assert_eq!(parse_content_range_total("invalid"), None);
+    }
+
+    #[test]
+    fn browser_media_headers_derive_clean_site_origin_referers() {
+        assert_eq!(
+            origin_referer_for_url("https://cdn.motionbgs.com/dl/4k/2055/"),
+            Some("https://motionbgs.com/".to_string())
+        );
+        assert_eq!(
+            origin_referer_for_url("https://go.moewalls.com/download.php?video=abc"),
+            Some("https://moewalls.com/".to_string())
+        );
+        assert_eq!(
+            origin_referer_for_url("https://cdn.example.org/videos/forest.mp4"),
+            Some("https://cdn.example.org/".to_string())
+        );
+        assert_eq!(
+            origin_referer_for_url("https://user@cdn.example.org/videos/forest.mp4"),
+            None
+        );
+
+        // When explicit_referer is a direct `.mp4` URL itself, normalize to site-root origin.
+        let direct_hdrs = browser_media_headers(
+            "https://cdn.example.org/videos/forest.mp4",
+            Some("https://cdn.example.org/videos/forest.mp4"),
+        );
+        let ref_val = direct_hdrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(ref_val, Some("https://cdn.example.org/"));
+
+        // When explicit_referer is an HTML page URL, preserve it verbatim.
+        let page_hdrs = browser_media_headers(
+            "https://cdn.example.org/videos/forest.mp4",
+            Some("https://example.org/wallpapers/forest-4k"),
+        );
+        let page_ref = page_hdrs
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case("referer"))
+            .map(|(_, v)| v.as_str());
+        assert_eq!(page_ref, Some("https://example.org/wallpapers/forest-4k"));
+    }
+
+    fn loopback_test_agent(read_timeout_secs: u64) -> ureq::Agent {
+        ureq::Agent::config_builder()
+            .timeout_connect(Some(Duration::from_secs(3)))
+            .timeout_recv_response(Some(Duration::from_secs(5)))
+            .timeout_per_read(Some(Duration::from_secs(read_timeout_secs.max(1))))
+            .proxy(None)
+            .build()
+            .new_agent()
+    }
+
+    #[test]
+    fn rejected_range_codes_403_405_416_429_fall_back_to_single_stream_get() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024 + 8192))
+            .map(|i| ((i * 31 + 7) & 0xFF) as u8)
+            .collect();
+        let total = payload.len();
+
+        for reject_code in [403u16, 405, 416, 429] {
+            let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+            let addr = listener.local_addr().unwrap();
+            let body_arc = Arc::new(payload.clone());
+            let body_srv = Arc::clone(&body_arc);
+            let saw_single_get = Arc::new(AtomicBool::new(false));
+            let saw_srv = Arc::clone(&saw_single_get);
+
+            let srv = std::thread::spawn(move || {
+                while !saw_srv.load(Ordering::SeqCst) {
+                    let Ok((mut conn, _)) = listener.accept() else {
+                        break;
+                    };
+                    let _ = conn.set_read_timeout(Some(Duration::from_secs(3)));
+                    let req_lines: Vec<String> = BufReader::new(&conn)
+                        .lines()
+                        .map_while(std::result::Result::ok)
+                        .take_while(|l| !l.is_empty())
+                        .collect();
+                    if req_lines.is_empty() {
+                        continue;
+                    }
+                    let first = req_lines[0].to_ascii_lowercase();
+                    let has_range = req_lines
+                        .iter()
+                        .any(|l| l.to_ascii_lowercase().starts_with("range:"));
+
+                    if first.starts_with("head ") {
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                    } else if has_range {
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 {reject_code} Range Rejected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    } else {
+                        saw_srv.store(true, Ordering::SeqCst);
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = conn.write_all(&body_srv);
+                    }
+                }
+            });
+
+            let dir = std::env::temp_dir().join(format!(
+                "ow_range_fb_{reject_code}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::create_dir_all(&dir);
+            let part = dir.join("stream.part");
+            let url = format!("http://{addr}/video.mp4");
+            let headers = browser_media_headers(&url, None);
+            let opts = AccelDownloadOptions {
+                wallpaper_id: "test_fb",
+                url: &url,
+                dest_part: &part,
+                headers: &headers,
+                known_total_bytes: 0,
+                max_bytes: None,
+                speed_limit_kbps: 0,
+                progress_prefix: Some("4K"),
+            };
+            let cancel = Arc::new(AtomicBool::new(false));
+            let ok = download_url_accelerated_with_agent(
+                &opts,
+                &loopback_test_agent,
+                false,
+                &cancel,
+                &mut |_| {},
+            )
+            .unwrap_or_else(|e| panic!("Fallback failed for HTTP {reject_code}: {e}"));
+            assert!(ok);
+            assert!(saw_single_get.load(Ordering::SeqCst));
+            let saved = std::fs::read(&part).unwrap();
+            assert_eq!(saved.len(), total);
+            assert_eq!(saved, payload);
+            let _ = std::fs::remove_dir_all(&dir);
+            let _ = srv.join();
+        }
+    }
+
+    #[test]
+    fn eight_worker_throttle_steps_down_to_two_worker_range_and_dead_404_fails_fast() {
+        use std::io::{BufRead, BufReader, Write};
+        use std::net::TcpListener;
+
+        // 1. Server allows <= 2 concurrent Range chunks; rejects smaller 8-worker chunks with 429
+        let payload: Vec<u8> = (0..(4 * 1024 * 1024))
+            .map(|i| ((i * 17 + 3) & 0xFF) as u8)
+            .collect();
+        let total = payload.len();
+        let two_worker_chunk = total.div_ceil(ACCEL_FALLBACK_WORKERS);
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let body_srv = Arc::new(payload.clone());
+        let done_flag = Arc::new(AtomicBool::new(false));
+        let done_srv = Arc::clone(&done_flag);
+        let two_worker_hits = Arc::new(AtomicUsize::new(0));
+        let hits_srv = Arc::clone(&two_worker_hits);
+
+        let srv = std::thread::spawn(move || {
+            let _ = listener.set_nonblocking(false);
+            while !done_srv.load(Ordering::SeqCst) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let req_lines: Vec<String> = BufReader::new(&conn)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                if req_lines.is_empty() {
+                    continue;
+                }
+                let first = req_lines[0].to_ascii_lowercase();
+                if first.starts_with("head ") {
+                    let _ = write!(
+                        conn,
+                        "HTTP/1.1 200 OK\r\nContent-Type: video/mp4\r\nAccept-Ranges: bytes\r\nContent-Length: {total}\r\nConnection: close\r\n\r\n"
+                    );
+                    continue;
+                }
+                let range_hdr = req_lines
+                    .iter()
+                    .find_map(|l| {
+                        let low = l.to_ascii_lowercase();
+                        low.strip_prefix("range:").map(|v| v.trim().to_string())
+                    })
+                    .unwrap_or_default();
+                if let Some(spec) = range_hdr.strip_prefix("bytes=")
+                    && let Some((s_str, e_str)) = spec.split_once('-')
+                    && let (Ok(s), Ok(e)) = (s_str.parse::<usize>(), e_str.parse::<usize>())
+                {
+                    let len = e.saturating_sub(s) + 1;
+                    if len < two_worker_chunk {
+                        // Simulate 8-worker burst rejection (429 Too Many Requests)
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 429 Too Many Requests\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                        );
+                    } else {
+                        let prev = hits_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                        let _ = write!(
+                            conn,
+                            "HTTP/1.1 206 Partial Content\r\nContent-Type: video/mp4\r\nContent-Range: bytes {s}-{e}/{total}\r\nContent-Length: {len}\r\nConnection: close\r\n\r\n"
+                        );
+                        let _ = conn.write_all(&body_srv[s..=e]);
+                        if prev >= ACCEL_FALLBACK_WORKERS {
+                            done_srv.store(true, Ordering::SeqCst);
+                        }
+                    }
+                }
+            }
+        });
+
+        let dir = std::env::temp_dir().join(format!("ow_stepdown_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let part = dir.join("stepdown.part");
+        let url = format!("http://{addr}/video.mp4");
+        let headers = browser_media_headers(&url, None);
+        let opts = AccelDownloadOptions {
+            wallpaper_id: "test_step",
+            url: &url,
+            dest_part: &part,
+            headers: &headers,
+            known_total_bytes: 0,
+            max_bytes: None,
+            speed_limit_kbps: 0,
+            progress_prefix: Some("4K"),
+        };
+        let cancel = Arc::new(AtomicBool::new(false));
+        let ok = download_url_accelerated_with_agent(
+            &opts,
+            &loopback_test_agent,
+            false,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+        done_flag.store(true, Ordering::SeqCst);
+        let _ = std::net::TcpStream::connect(addr);
+        let _ = srv.join();
+        assert!(ok);
+        assert_eq!(two_worker_hits.load(Ordering::SeqCst), ACCEL_FALLBACK_WORKERS);
+        assert_eq!(std::fs::read(&part).unwrap(), payload);
+
+        // 2. Dead 404 link fails fast without retrying single-stream 3 times
+        let l404 = TcpListener::bind("127.0.0.1:0").unwrap();
+        let a404 = l404.local_addr().unwrap();
+        let req_count = Arc::new(AtomicUsize::new(0));
+        let rc_srv = Arc::clone(&req_count);
+        let srv404 = std::thread::spawn(move || {
+            for _ in 0..3 {
+                let Ok((mut conn, _)) = l404.accept() else {
+                    break;
+                };
+                let _ = conn.set_read_timeout(Some(Duration::from_secs(2)));
+                let lines: Vec<String> = BufReader::new(&conn)
+                    .lines()
+                    .map_while(std::result::Result::ok)
+                    .take_while(|l| !l.is_empty())
+                    .collect();
+                if lines.is_empty() {
+                    break;
+                }
+                let n = rc_srv.fetch_add(1, Ordering::SeqCst) + 1;
+                let _ = write!(
+                    conn,
+                    "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+                );
+                if n >= 3 {
+                    break;
+                }
+            }
+        });
+
+        let part404 = dir.join("dead.part");
+        let url404 = format!("http://{a404}/missing.mp4");
+        let opts404 = AccelDownloadOptions {
+            wallpaper_id: "test_404",
+            url: &url404,
+            dest_part: &part404,
+            headers: &headers,
+            known_total_bytes: 0,
+            max_bytes: None,
+            speed_limit_kbps: 0,
+            progress_prefix: None,
+        };
+        let err = download_url_accelerated_with_agent(
+            &opts404,
+            &loopback_test_agent,
+            false,
+            &cancel,
+            &mut |_| {},
+        )
+        .unwrap_err();
+        let _ = std::net::TcpStream::connect(a404);
+        let _ = srv404.join();
+        assert!(err.to_string().contains("404"), "Expected 404 message, got: {err}");
+        // HEAD (1) + Range probe (1) + at most 1 non-Range GET (1) = 3 total (zero multi-second retry loop)
+        assert!(req_count.load(Ordering::SeqCst) <= 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
