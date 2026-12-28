@@ -4,7 +4,7 @@
 
 <p align="center">
   <a href="https://itsalone.github.io/OurWallpaper/"><img src="https://img.shields.io/badge/Official%20Website-3B82F6?style=flat-square" alt="Official website" /></a>
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.9"><img src="https://img.shields.io/badge/release-v1.2.9-2842E2?style=flat-square" alt="Release v1.2.9" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.10"><img src="https://img.shields.io/badge/release-v1.2.10-2842E2?style=flat-square" alt="Release v1.2.10" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-passing-10B981?style=flat-square" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
   <img src="https://img.shields.io/badge/size-~18.14%20MB%20Portable-10B981?style=flat-square" alt="~18.14 MB Portable" />
@@ -18,7 +18,14 @@
 
 ---
 
-## New in v1.2.9
+## New in v1.2.10
+
+- **Bounded GPU uploads.** The desktop clock and system monitor wait for a drawable frame before uploading textures. If the display is unavailable, the renderer submits pending video transfers and limits further uploads until the GPU catches up.
+- **Recovery on held frames.** Widget changes still appear on photos and held video frames when presentation resumes.
+
+The local Windows x64 executable is **18,144,256 bytes**. Verification passed **265 automated tests** and **4 interactive GPU tests** on two displays, including 600 simulated display timeouts with a 4K H.264 source.
+
+## Previously in v1.2.9
 
 - **Overlay isolation ([#2](https://github.com/itsALONE/OurWallpaper/pull/2) by [@onkeld2313](https://github.com/onkeld2313)).** Blocks RivaTuner/RTSS and legacy extension-point DLL hooks (`DISABLE_RTSS_LAYER=1` and `ProcessExtensionPointDisablePolicy`) before graphics startup so gaming OSD overlays stay out of your wallpaper and Studio.
 - **Optional wallpaper FPS counter ([#3](https://github.com/itsALONE/OurWallpaper/pull/3) by [@onkeld2313](https://github.com/onkeld2313)).** Enable **Wallpaper FPS** in **Widgets → System Monitor** to show the wallpaper’s presented frame rate on the desktop HUD. Counts newly uploaded/rendered frames only, shows `0` on still images, and resets cleanly when paused.
@@ -26,20 +33,18 @@
 - **Dedicated Studio scrollbar gutter.** Studio now renders a non-overlapping `10px` vertical scrollbar gutter with a recessed track and high-contrast drag thumb across **Discover**, **Library**, **Add Wallpaper**, **Widgets**, **Settings**, the **Right Inspector**, and the **`Ctrl+K` Command Palette** (`0.0px` overflow across all tested sizes and DPIs).
 - **Hardened `403/404` download recovery & live catalog verification ([#1](https://github.com/itsALONE/OurWallpaper/issues/1)).** Sends origin-safe browser media headers (`User-Agent`, `Accept-Language`, and site-root `Referer`), steps down automatically from 8-connection Range downloads (`8× → 2× → single-stream GET` with bounded retries and `Referer` fallback) when hosts reject HTTP Range requests (`403`, `405`, `416`, `429`), distinguishes dead `404`/`410` links from `403`/`429` host blocks, and re-verifies all 90 curated [`catalog.json`](catalog.json) entries (`358/358` live `200`/`206` streams and thumbnails).
 
-The local Windows x64 executable is **18,139,648 bytes**. Verification passed **265 unit tests** and **3 interactive GPU tests** on two displays.
-
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.9-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.10-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer or bundled browser required. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ### Verify the download
 
-The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.9/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
+The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.10/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
 
 ```powershell
 Get-FileHash .\ourwallpaper.exe -Algorithm SHA256
-gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.9
+gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.10
 ```
 
 ## Key Features
@@ -98,11 +103,11 @@ CPU is process time across all 32 threads after warmup. Memory is the final samp
 
 The video row used the interactive Rust playback test with a generated clip and four Studio open/close cycles over 90 seconds. On the same clip, mean CPU fell from **5.19% on v1.2.6 to 0.92% on v1.2.7** with DXVA hardware decoding. Windows reported 25–29% VideoDecode utilization in sampled intervals. Private memory rose from 327.5 to 477.5 MiB. The v1.2.6 run lasted 18 seconds with one Studio cycle. Studio ran in a separate process and is excluded.
 
-**Portable build:** The local x64 executable is 17.3 MiB (18,139,648 bytes). No DLLs ship alongside it. These workloads use Windows graphics and media APIs without WebView2 or Chromium. Optional Web3D scenes use the Windows WebView2 runtime.
+**Portable build:** The local x64 executable is 17.3 MiB (18,144,256 bytes). No DLLs ship alongside it. These workloads use Windows graphics and media APIs without WebView2 or Chromium. Optional Web3D scenes use the Windows WebView2 runtime.
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.2.9** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.2.10** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | Varies with codec, resolution and driver | ~60–180 MB | ~150–400+ MB |
@@ -151,9 +156,9 @@ cargo clippy --all-targets -- -D warnings
 cargo test
 
 # Optional interactive GPU tests create temporary wallpaper surfaces.
-# Point this variable at a short H.264 video on this PC.
+# Use two displays and a 3840x2160 H.264 clip for the full GPU suite.
 $env:OURWALLPAPER_TEST_MP4 = 'C:\Media\sample.mp4'
-cargo test -- desktop_clock_pause_resume_on_real_displays desktop_rapid_media_and_host_recovery --ignored --test-threads=1
+cargo test --locked engine::renderer::tests::desktop_ -- --ignored --nocapture --test-threads=1
 
 # Live desktop attachment, GPU render & VRAM pause/resume verification
 .\target\release\ourwallpaper.exe --smoke-test

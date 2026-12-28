@@ -145,6 +145,9 @@ fn upload_still(
     let (width, height) = (frame.width, frame.height);
     let (color, uv) = create_video_textures(device, &frame);
     write_video_frame_to_textures(queue, &color, &uv, &frame);
+    // A poster can be restored while both swapchains are unavailable. Submit its
+    // one-time upload independently so repeated restores cannot retain staging data.
+    queue.submit([]);
     SharedVideoTexEntry {
         width, height, format: frame.format, generation,
         primary_texture: Arc::new(color), uv_texture: Arc::new(uv),
@@ -276,6 +279,7 @@ pub struct RenderSurface {
     last_scene_failure: Option<Instant>,
     widgets: Vec<DisplayWidgets>,
     presented: bool,
+    widget_tick: Option<(u64, super::stats::Reading)>,
     presented_hud: String,
     fps: super::stats::FpsMeter,
     new_video_frame: bool,
@@ -285,6 +289,14 @@ pub struct RenderSurface {
 }
 
 impl RenderSurface {
+    fn acquire(&self) -> wgpu::CurrentSurfaceTexture {
+        #[cfg(test)]
+        if TEST_TIMEOUT.get() {
+            return wgpu::CurrentSurfaceTexture::Timeout;
+        }
+        self.surface.get_current_texture()
+    }
+
     pub(crate) fn restore_failed(&self) -> bool {
         self.restore_failures >= 2
     }
@@ -334,6 +346,12 @@ impl RenderSurface {
     }
 }
 
+#[cfg(test)]
+thread_local! {
+    // Exercise the real upload/presentation path while simulating an unavailable swapchain.
+    static TEST_TIMEOUT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
 pub struct Renderer {
     preference: crate::config::GpuPreference,
     instance: wgpu::Instance,
@@ -354,6 +372,8 @@ pub struct Renderer {
     /// allocate ONE set of textures and perform ONE `queue.write_texture` upload per frame.
     still_job: Option<StillJob>,
     freeze_pending: bool,
+    video_writes_pending: bool,
+    draining_missed_frame: bool,
     shared_video_textures: HashMap<String, SharedVideoTexEntry>,
     video_tex_gen_counter: u64,
     /// Lazily initialized only when a `.glb`/`.gltf` or 2.5D parallax wallpaper is actually loaded.
@@ -647,6 +667,8 @@ impl Renderer {
             video_sampler,
             still_job: None,
             freeze_pending: false,
+            video_writes_pending: false,
+            draining_missed_frame: false,
             shared_video_textures: HashMap::new(),
             video_tex_gen_counter: 0,
             scene3d_pipelines: None,
@@ -717,6 +739,7 @@ impl Renderer {
                 restore_failures: 0,
                 last_scene_failure: None,
                 presented: false,
+                widget_tick: None,
                 presented_hud: String::new(),
                 fps: Default::default(),
                 new_video_frame: false,
@@ -1100,6 +1123,15 @@ impl Renderer {
             return;
         }
 
+        // After a missed present, coalesce decoded frames until the last upload
+        // retires. A stalled GPU must not turn the upload queue into a video FIFO.
+        if self.draining_missed_frame {
+            if !matches!(self.device.poll(wgpu::PollType::Poll), Ok(status) if status.is_queue_empty()) {
+                return;
+            }
+            self.draining_missed_frame = false;
+        }
+        self.video_writes_pending = true;
         let need_alloc = self.shared_video_textures.get(path_key).is_none_or(|e| {
             e.width != frame.width || e.height != frame.height || e.format != frame.format
         });
@@ -1226,6 +1258,9 @@ impl Renderer {
             }
         }
         self.shared_video_textures.clear();
+        if std::mem::take(&mut self.video_writes_pending) {
+            self.queue.submit([]);
+        }
         let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
         crate::platform::win32_desktop::trim_working_set();
         self.vram_released = true;
@@ -1381,6 +1416,12 @@ impl Renderer {
                 {
                     requested.include_metrics(stats);
                 }
+                if widget.settings != (clock, stats)
+                    && let SurfaceContent::Video(video) = &mut surface.content
+                {
+                    // Remains dirty across unsuccessful acquisitions, including tile removal.
+                    video.dirty = true;
+                }
                 widget.settings = (clock, stats);
             }
         }
@@ -1388,6 +1429,10 @@ impl Renderer {
         let mut drew_shader = false;
         let mut drew_video = false;
         self.cancel_unused_still(paused_monitors);
+
+        // Decide whether a held image needs a widget repaint without staging any pixels.
+        let second = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
 
         for surf in &mut self.surfaces {
             let is_mon_paused = if surf.monitor_name == "SpanAll" {
@@ -1476,7 +1521,6 @@ impl Renderer {
             }
             surf.restore_failures = 0;
             surf.last_scene_failure = None;
-            surf.update_clock(&self.device, &self.queue, &self.monitors, reading, now);
             // Skip redundant video GPU blits/presents when neither a new decoded frame nor a
             // visual tuning/size change occurred since the last presented frame (cuts 30 FPS video
             // GPU usage by ~50% at 60 FPS cap).
@@ -1492,11 +1536,23 @@ impl Renderer {
                 surf.config.width,
                 surf.config.height,
             ];
+            let mut tick = None;
+            for widget in &surf.widgets {
+                let (clock, stats) = widget.settings;
+                if stats.visible() || (clock.enabled && clock.seconds) {
+                    tick = Some((second, reading));
+                    break;
+                }
+                if clock.enabled {
+                    tick = Some((second / 60, super::stats::Reading::default()));
+                }
+            }
             let content_ready = match &surf.content {
                 SurfaceContent::Video(vs) => {
                     vs.has_frame
                         && vs.bind_group.is_some()
-                        && (vs.dirty || surf.fade.current().is_some() || vs.last_tuning_bits != cur_tuning_bits)
+                        && (vs.dirty || surf.widget_tick != tick || surf.fade.current().is_some()
+                            || vs.last_tuning_bits != cur_tuning_bits)
                 }
                 SurfaceContent::Shader(ss) => ss.pipeline.is_some(),
                 SurfaceContent::Scene3D(s3d) => s3d.has_meshes(),
@@ -1507,7 +1563,7 @@ impl Renderer {
                 continue;
             }
             let max_tex_dim = self.device.limits().max_texture_dimension_2d.max(256);
-            let frame = match surf.surface.get_current_texture() {
+            let frame = match surf.acquire() {
                 wgpu::CurrentSurfaceTexture::Success(tex)
                 | wgpu::CurrentSurfaceTexture::Suboptimal(tex) => {
                     surf.failures.acquired();
@@ -1521,7 +1577,6 @@ impl Renderer {
                     surf.config.height = ch.clamp(1, max_tex_dim);
                     surf.fade.clear();
                     surf.surface.configure(&self.device, &surf.config);
-                    surf.update_clock(&self.device, &self.queue, &self.monitors, reading, now);
                     // Immediately re-acquire and draw on the same frame so DXGI reconfiguration
                     // never drops a visible frame or exposes background pixels.
                     match surf.surface.get_current_texture() {
@@ -1558,6 +1613,9 @@ impl Renderer {
                 }
             };
 
+            // Queue writes retain staging memory until submit. Acquire first, even on resize.
+            surf.widget_tick = tick;
+            surf.update_clock(&self.device, &self.queue, &self.monitors, reading, now);
             let view = frame
                 .texture
                 .create_view(&wgpu::TextureViewDescriptor::default());
@@ -1748,6 +1806,7 @@ impl Renderer {
             surf.presented = true;
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
+            self.video_writes_pending = false;
             if std::mem::take(&mut surf.new_video_frame) || surf.fade.running()
                 || !matches!(surf.content, SurfaceContent::Video(_))
             {
@@ -1760,6 +1819,11 @@ impl Renderer {
             }
         }
 
+        // Video planes arrive before render_frame. Flush once if no surface submitted them.
+        if std::mem::take(&mut self.video_writes_pending) {
+            self.queue.submit([]);
+            self.draining_missed_frame = true;
+        }
         if drew_shader {
             self.shader_frames_rendered = self.shader_frames_rendered.wrapping_add(1);
         }
@@ -2717,6 +2781,114 @@ mod tests {
         r.render_frame(&AppConfig::default(), &visible)?;
         assert!(!r.needs_device_rebuild());
         std::fs::remove_dir_all(root)?;
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "dual-display Windows desktop, set OURWALLPAPER_TEST_MP4 to a 4K H.264 clip"]
+    fn desktop_failed_present_widget_uploads_stay_bounded() -> Result<()> {
+        use crate::engine::video::VideoDecoder;
+        use crate::platform::win32_desktop::{
+            discover_desktop_host, process_resource_snapshot, pump_win32_messages,
+        };
+        let clip = std::env::var("OURWALLPAPER_TEST_MP4")?;
+        let host = discover_desktop_host()?;
+        let visible = HashSet::new();
+        let mut cfg = AppConfig {
+            transition: crate::automation::Transition::Off,
+            ..Default::default()
+        };
+        cfg.clock.enabled = true;
+        cfg.clock.all_displays = true;
+        cfg.clock.seconds = true;
+        cfg.stats.enabled = true;
+        cfg.stats.ram = true;
+        cfg.custom_wallpapers.push(serde_json::from_value(serde_json::json!({
+            "name": "clip", "id": "clip", "kind": "video", "path": &clip
+        }))?);
+        let mut renderer = Renderer::new(&host, &cfg)?;
+        renderer.apply_wallpaper(None, "clip", &cfg)?;
+        let indices: Vec<_> = (0..renderer.surfaces.len()).collect();
+        let decoder = VideoDecoder::start(clip.clone());
+        let mut frame = VideoFrameBuffer::default();
+        let mut seq = 0;
+        let start = Instant::now();
+        while !decoder.take_if_newer(&mut seq, &mut frame) {
+            if let Some(err) = decoder.last_error() { bail!("{err}"); }
+            anyhow::ensure!(start.elapsed().as_secs() < 8, "stalled reader");
+            pump_win32_messages();
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        renderer.upload_shared_video_frame(
+            &crate::config::normalize_path_key(&clip), &indices, &frame, &cfg, &visible,
+        );
+        assert_eq!((frame.width, frame.height), (3840, 2160));
+        renderer.render_frame(&cfg, &visible)?;
+        decoder.set_paused(true);
+        assert!(decoder.wait_until_unloaded(std::time::Duration::from_secs(3)));
+
+        let primary = renderer.monitors.iter().find(|m| m.is_primary).context("primary")?;
+        let covered = HashSet::from([primary.device_name.clone()]);
+        let screen = renderer.surfaces.iter().position(|s| !covered.contains(&s.monitor_name))
+            .context("requires a second display")?;
+        let key = crate::config::normalize_path_key(&clip);
+        let delay = std::time::Duration::from_millis(8);
+        for _ in 0..12 {
+            renderer.release_vram_for_pause();
+            renderer.resume_from_pause()?;
+            renderer.upload_shared_video_frame(&key, &indices, &frame, &cfg, &visible);
+            renderer.render_frame(&cfg, &visible)?;
+            renderer.release_occluded_monitor_vram(&covered);
+            pump_win32_messages();
+        }
+        for _ in 0..400 {
+            cfg.clock.color[0] ^= 1;
+            cfg.stats.color[0] ^= 1;
+            renderer.render_frame(&cfg, &covered)?;
+            pump_win32_messages();
+            std::thread::sleep(delay);
+        }
+        // Change the clock on a held frame without a new decode. The edit must survive
+        // every timeout, then appear on the first successful presentation.
+        let presented = renderer.video_frames_rendered;
+        let baseline = process_resource_snapshot(std::process::id()).context("baseline counters")?;
+        println!("before: {:.1} private, {:.1} WS, {} handles",
+            baseline.private_mb, baseline.working_set_mb, baseline.handle_count);
+        TEST_TIMEOUT.set(true);
+        for i in 1..=600 {
+            cfg.clock.color[0] ^= 1;
+            cfg.stats.color[0] ^= 1;
+            if i % 10 == 0 {
+                renderer.upload_shared_video_frame(&key, &indices, &frame, &cfg, &covered);
+            }
+            renderer.render_frame(&cfg, &covered)?;
+            assert!(!renderer.video_writes_pending);
+            assert_eq!(renderer.video_frames_rendered, presented);
+            assert!(decoder.is_reader_unloaded());
+            pump_win32_messages();
+            std::thread::sleep(delay);
+            if i % 50 == 0 {
+                let current = process_resource_snapshot(std::process::id()).context("counters")?;
+                println!("failed-present {i}: private={:.1} WS={:.1} handles={}",
+                    current.private_mb, current.working_set_mb, current.handle_count);
+                anyhow::ensure!(
+                    current.private_mb < baseline.private_mb + 64.0
+                        && current.working_set_mb < baseline.working_set_mb + 64.0
+                        && current.handle_count <= baseline.handle_count + 32,
+                    "failed-present resources grew without bound"
+                );
+            }
+        }
+        TEST_TIMEOUT.set(false);
+        renderer.render_frame(&cfg, &covered)?;
+        assert_eq!(renderer.video_frames_rendered, presented + 1);
+        assert!(renderer.surfaces[screen].widgets[0].clock.tile_count().is_some());
+        cfg.clock.enabled = false;
+        cfg.stats.enabled = false;
+        renderer.render_frame(&cfg, &covered)?;
+        assert_eq!(renderer.video_frames_rendered, presented + 2);
+        assert!(renderer.surfaces[screen].widgets[0].clock.tile_count().is_none());
+        assert!(renderer.surfaces[screen].presented_hud.is_empty());
         Ok(())
     }
 
