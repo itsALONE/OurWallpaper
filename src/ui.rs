@@ -3,6 +3,7 @@ mod chrome;
 mod clock_card;
 mod controls;
 mod crop;
+mod live_preview;
 
 use crate::config::{
     MAX_APP_RULES, AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MAX_BLUR,
@@ -1691,6 +1692,7 @@ struct ControlPanelApp {
 
     // Live Hover Motion Previews (strictly 1 active worker, >350ms hover, 0 idle CPU)
     hover_preview: HoverPreviewController,
+    live_previews: live_preview::LivePreviews,
     frame_hovered_preview: Option<HoverPreviewTarget>,
 
     // `Ctrl+K` Raycast/Linear-style Command Palette & `Ctrl+F` search focus
@@ -1918,6 +1920,7 @@ impl ControlPanelApp {
             toasts: ToastQueue::new(),
             focused_once: false,
             hover_preview: HoverPreviewController::new(),
+            live_previews: Default::default(),
             frame_hovered_preview: None,
             command_palette_open: false,
             command_palette_query: String::new(),
@@ -3646,7 +3649,8 @@ impl ControlPanelApp {
         }
         // Cancel any active hover preview non-blockingly (<0.1ms) and hand off worker JoinHandles
         // to the dedicated background delete thread so the UI thread NEVER freezes on a heavy `.mp4`.
-        let preview_handles = self.hover_preview.take_workers_for_background_join();
+        let mut preview_handles = self.hover_preview.take_workers_for_background_join();
+        preview_handles.extend(self.live_previews.take_workers());
 
         let wp_name = self.wallpaper_display_name(&id);
         let managed = Path::new(&path).starts_with(self.local_config.resolved_wallpapers_dir());
@@ -4748,6 +4752,8 @@ impl ControlPanelApp {
             "All Displays".to_string()
         };
         let active_display_note_for_del = target_label.clone();
+        let live_displays = if self.test_mode == UiTestMode::Normal { self.live_displays() } else { Vec::new() };
+        self.live_previews.sync(ui.ctx(), &live_displays);
 
         studio_vertical_scroll(ui, "studio_right_inspector", None, 6.0, |ui| {
                 // Keep the image unobstructed. Show the media type and resolution above it.
@@ -4764,7 +4770,11 @@ impl ControlPanelApp {
                     ui.allocate_exact_size(Vec2::new(preview_w, preview_h), Sense::hover());
 
                 let (g1, g2) = placeholder_gradient_colors(&active_id);
-                let thumb = self.thumbnails.get(&active_id);
+                let selected = self.selected_monitor.as_deref()
+                    .filter(|_| self.local_config.monitor_layout == MonitorLayout::PerMonitor);
+                let thumb = live_preview::active_card_display(&live_displays, selected, &active_id)
+                    .and_then(|d| self.live_previews.on_display(&d.name, &active_id))
+                    .or_else(|| self.thumbnails.get(&active_id));
 
                 paint_fullbleed_thumbnail(
                     ui.painter(),
@@ -5120,7 +5130,8 @@ impl ControlPanelApp {
                     let live = self.telemetry.as_ref().map(|t| (&t.config, t.displayed_wallpapers.as_slice()));
                     let assigned_id = inspector_wallpaper(&self.local_config, Some(&m.device_name), live).to_owned();
                     let assigned_name = self.wallpaper_display_name(&assigned_id);
-                    let assigned_thumb = self.thumbnails.get(&assigned_id);
+                    let assigned_thumb = self.live_previews.on_display(&m.device_name, &assigned_id)
+                        .or_else(|| self.thumbnails.get(&assigned_id));
                     let (mg1, mg2) = placeholder_gradient_colors(&assigned_id);
 
                     let bezel_round = CornerRadius::same(6);
@@ -11140,6 +11151,7 @@ impl eframe::App for ControlPanelApp {
             self.frame_hovered_preview.take()
         };
         self.hover_preview.tick(ui.ctx(), next_hover);
+        self.live_previews.end_frame();
 
         // Sleek Raycast/Linear `Ctrl+K` Command Palette overlay
         self.render_command_palette(ui.ctx());

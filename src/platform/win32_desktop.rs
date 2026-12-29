@@ -493,6 +493,25 @@ pub fn studio_window(title: &str, expected: Option<u32>) -> Option<HWND> {
     None
 }
 
+/// Whether any part of this process's Studio window is on screen and not covered.
+/// Call it off the UI thread, `WindowFromPoint` sends messages to windows of the calling thread.
+pub fn studio_in_view(title: &str) -> bool {
+    use windows::Win32::Foundation::POINT;
+    use windows::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, WindowFromPoint};
+    let Some(hwnd) = studio_window(title, Some(std::process::id())) else { return false };
+    let mut r = RECT::default();
+    unsafe {
+        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool() || GetWindowRect(hwnd, &mut r).is_err() {
+            return false;
+        }
+        (0..25).any(|i| {
+            let at = |low: i32, high: i32, step: i32| low + (high - low) * (step * 2 + 1) / 10;
+            let point = POINT { x: at(r.left, r.right, i % 5), y: at(r.top, r.bottom, i / 5) };
+            GetAncestor(WindowFromPoint(point), GA_ROOT) == hwnd
+        })
+    }
+}
+
 /// Ask Studio to close as if the user had clicked X. Returns the owning process ID.
 pub fn close_studio(hwnd: HWND) -> Option<u32> {
     use windows::Win32::UI::WindowsAndMessaging::{GetWindowThreadProcessId, PostMessageW, WM_CLOSE};
