@@ -817,7 +817,7 @@ pub fn run_daemon() -> Result<()> {
     let mut night = None;
     let mut schedule_status = String::from("Day / Night · Off");
     let mut scheduled = ScheduledDisplays::default();
-    let mut tray_state: Option<(bool, String)> = None;
+    let mut tray_state: Option<(bool, String, (crate::config::PauseMode, bool))> = None;
     let mut check_on_resume = true;
     let mut last_auto_pause_all = false;
     let mut last_auto_reason = String::new();
@@ -1111,6 +1111,17 @@ pub fn run_daemon() -> Result<()> {
                                 );
                             }
                         }
+                    }
+                }
+                action @ (TrayAction::SetPauseMode(_) | TrayAction::KeepOtherDisplays(_)) => {
+                    match action {
+                        TrayAction::SetPauseMode(mode) => config.pause_mode = mode,
+                        TrayAction::KeepOtherDisplays(keep) => config.keep_other_displays_running = keep,
+                        _ => {}
+                    }
+                    activity.invalidate();
+                    if let Err(err) = config.save() {
+                        last_error = Some(err.to_string());
                     }
                 }
                 TrayAction::ToggleStartWithWindows(enabled) => {
@@ -2310,10 +2321,13 @@ pub fn run_daemon() -> Result<()> {
             night = None;
         }
         check_on_resume = effective_paused;
-        if tray_state.as_ref().is_none_or(|(hidden, label)| *hidden != widgets_hidden || label != &schedule_status)
-            && let Some(t) = &tray {
+        let pause_rules = (config.pause_mode, config.keep_other_displays_running);
+        if tray_state.as_ref().is_none_or(|(hidden, label, rules)| {
+            *hidden != widgets_hidden || label != &schedule_status || *rules != pause_rules
+        }) && let Some(t) = &tray {
             t.set_widgets(widgets_hidden, &schedule_status);
-            tray_state = Some((widgets_hidden, schedule_status.clone()));
+            t.set_pause_rules(pause_rules.0, pause_rules.1);
+            tray_state = Some((widgets_hidden, schedule_status.clone(), pause_rules));
         }
 
         renderer.widgets_hidden = widgets_hidden;

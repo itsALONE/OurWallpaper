@@ -1,4 +1,4 @@
-use crate::config::CustomWallpaper;
+use crate::config::{CustomWallpaper, PauseMode};
 use crate::engine::shaders::BUILTIN_SHADERS;
 use anyhow::{Context, Result};
 use std::collections::HashMap;
@@ -14,6 +14,8 @@ pub enum TrayAction {
     NextWallpaper,
     ToggleWidgets,
     SelectWallpaper(String),
+    SetPauseMode(PauseMode),
+    KeepOtherDisplays(bool),
     ToggleStartWithWindows(bool),
     Exit,
 }
@@ -62,6 +64,11 @@ fn menu_entries(library: &[CustomWallpaper], active_id: &str) -> Vec<(String, St
     entries
 }
 
+/// Unticking the active rule turns automatic pausing off.
+fn clicked_pause_mode(mode: PauseMode, checked: bool) -> PauseMode {
+    if checked { mode } else { PauseMode::AlwaysRun }
+}
+
 pub struct SystemTray {
     _tray: TrayIcon,
     id_open: MenuId,
@@ -72,6 +79,8 @@ pub struct SystemTray {
     id_startup: MenuId,
     id_exit: MenuId,
     item_pause: MenuItem,
+    pause_rules: [(PauseMode, CheckMenuItem); 2],
+    keep_others: CheckMenuItem,
     item_startup: CheckMenuItem,
     switch_submenu: Submenu,
     /// Maps submenu `MenuId` -> wallpaper ID for 1-click wallpaper switching from the tray.
@@ -97,6 +106,9 @@ impl SystemTray {
         let switch_submenu = Submenu::new("Switch Wallpaper", true);
         let item_startup = CheckMenuItem::new("Start with Windows", true, start_with_windows, None);
         let item_exit = MenuItem::new("Quit", true, None);
+        let pause_rules = [PauseMode::Fullscreen, PauseMode::Maximized]
+            .map(|mode| (mode, CheckMenuItem::new(mode.label(), true, false, None)));
+        let keep_others = CheckMenuItem::new("Keep other displays playing", true, false, None);
 
         let menu = Menu::new();
         menu.append(&item_open)?;
@@ -108,6 +120,11 @@ impl SystemTray {
         menu.append(&widgets)?;
         menu.append(&item_pause)?;
         menu.append(&switch_submenu)?;
+        menu.append(&PredefinedMenuItem::separator())?;
+        for (_, item) in &pause_rules {
+            menu.append(item)?;
+        }
+        menu.append(&keep_others)?;
         menu.append(&PredefinedMenuItem::separator())?;
         menu.append(&item_startup)?;
         menu.append(&PredefinedMenuItem::separator())?;
@@ -131,6 +148,8 @@ impl SystemTray {
             id_startup: item_startup.id().clone(),
             id_exit: item_exit.id().clone(),
             item_pause,
+            pause_rules,
+            keep_others,
             item_startup,
             switch_submenu,
             wp_menu_to_id: HashMap::new(),
@@ -194,6 +213,14 @@ impl SystemTray {
         self.schedule.set_text(status);
     }
 
+    pub fn set_pause_rules(&self, mode: PauseMode, keep_others: bool) {
+        for (rule, item) in &self.pause_rules {
+            item.set_checked(*rule == mode);
+        }
+        self.keep_others.set_checked(keep_others);
+        self.keep_others.set_enabled(mode != PauseMode::AlwaysRun);
+    }
+
     pub fn set_paused_label(&self, paused: bool) {
         self.item_pause
             .set_text(if paused { "Resume Engine" } else { "Pause Engine" });
@@ -235,6 +262,12 @@ impl SystemTray {
                 actions.push(TrayAction::ToggleWidgets);
             } else if event.id == self.id_next {
                 actions.push(TrayAction::NextWallpaper);
+            } else if let Some((mode, item)) =
+                self.pause_rules.iter().find(|(_, item)| event.id == *item.id())
+            {
+                actions.push(TrayAction::SetPauseMode(clicked_pause_mode(*mode, item.is_checked())));
+            } else if event.id == *self.keep_others.id() {
+                actions.push(TrayAction::KeepOtherDisplays(self.keep_others.is_checked()));
             } else if event.id == self.id_startup {
                 actions.push(TrayAction::ToggleStartWithWindows(
                     self.item_startup.is_checked(),
@@ -340,6 +373,14 @@ mod tests {
         assert_eq!(items[19].0, "34");
         assert_eq!(menu_entries(&library, "3")[19].0, "19");
         assert_eq!(menu_entries(&library, "builtin")[19].0, "19");
+    }
+
+    #[test]
+    fn unticking_a_pause_rule_turns_auto_pause_off() {
+        for mode in [PauseMode::Fullscreen, PauseMode::Maximized] {
+            assert_eq!(clicked_pause_mode(mode, true), mode);
+            assert_eq!(clicked_pause_mode(mode, false), PauseMode::AlwaysRun);
+        }
     }
 
     #[test]
