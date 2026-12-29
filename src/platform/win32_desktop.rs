@@ -6,7 +6,7 @@ use raw_window_handle::{
 use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
 use std::num::NonZeroIsize;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use windows::Win32::Foundation::{
     COLORREF, CloseHandle, HANDLE, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, STILL_ACTIVE,
@@ -44,12 +44,12 @@ use windows::Win32::UI::WindowsAndMessaging::{
     PeekMessageW, RegisterClassExW, RegisterWindowMessageW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
     SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SMTO_NORMAL, SPI_GETDESKWALLPAPER, SPI_SETDESKWALLPAPER,
     SPIF_SENDCHANGE, SPIF_UPDATEINIFILE, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE,
-    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW,
+    SWP_HIDEWINDOW, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSENDCHANGING, SWP_NOSIZE, SWP_SHOWWINDOW,
     SYSTEM_PARAMETERS_INFO_UPDATE_FLAGS, SendMessageTimeoutW, SetForegroundWindow,
     SetLayeredWindowAttributes, SetParent, SetWindowLongPtrW, SetWindowPos, ShowWindow,
     SystemParametersInfoW, TranslateMessage, WINDOW_EX_STYLE, WINDOW_STYLE,
     WINDOWPOS, WM_DISPLAYCHANGE, WM_DPICHANGED, WM_ERASEBKGND, WM_WINDOWPOSCHANGING, WNDCLASSEXW,
-    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
+    WS_CHILD, WS_CLIPSIBLINGS, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_NOREDIRECTIONBITMAP, WS_EX_TOOLWINDOW,
     WS_EX_TRANSPARENT, WS_POPUP, WS_VISIBLE,
 };
 use windows::core::{BOOL, PCWSTR, w};
@@ -124,6 +124,84 @@ pub struct DesktopHost {
     pub parent_is_layered: bool,
 }
 
+/// Explorer replaces its child WorkerW on every display mode change, for example when a game enters
+/// or leaves exclusive fullscreen, and destroys our surfaces with it. Progman survives. Once raised
+/// it has no redirection bitmap that could paint over its children, so our surfaces can sit there.
+fn progman_hosts_surfaces(progman_ex: u32) -> bool {
+    progman_ex & WS_EX_NOREDIRECTIONBITMAP.0 != 0
+}
+
+/// The raised Progman that hosts our surfaces directly, or 0.
+static WATCHED_PROGMAN: AtomicIsize = AtomicIsize::new(0);
+
+/// Explorer stacks each replacement WorkerW in front of our surfaces, showing the static wallpaper.
+/// React to its window events instead of waiting for the daemon's one-second placement check.
+fn watch_shell_layers(progman: HWND) {
+    use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER, GetMessageW, GetWindowThreadProcessId, SetTimer,
+        WINEVENT_OUTOFCONTEXT, WINEVENT_SKIPOWNPROCESS,
+    };
+    let raw = progman.0 as isize;
+    if WATCHED_PROGMAN.swap(raw, Ordering::AcqRel) == raw {
+        return;
+    }
+    let spawned = std::thread::Builder::new().name("shell-layers".into()).spawn(move || unsafe {
+        let progman = HWND(raw as *mut c_void);
+        let mut pid = 0;
+        let tid = GetWindowThreadProcessId(progman, Some(&mut pid));
+        // Create, destroy, show, hide and reorder of the desktop thread only.
+        let hook = SetWinEventHook(
+            EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER, None, Some(shell_layer_event),
+            pid, tid, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
+        );
+        if tid == 0 || hook.is_invalid() {
+            log::warn!("Desktop layer events unavailable; relying on the periodic placement check");
+        } else {
+            raise_over_shell_worker(progman);
+            // The timer only wakes the loop so it can end once Explorer has restarted.
+            SetTimer(None, 0, 30_000, None);
+            let mut msg = MSG::default();
+            while IsWindow(Some(progman)).as_bool() && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+                let _ = DispatchMessageW(&msg);
+            }
+        }
+        if !hook.is_invalid() {
+            let _ = UnhookWinEvent(hook);
+        }
+    });
+    if let Err(err) = spawned {
+        log::warn!("Could not watch desktop layers: {err}");
+    }
+}
+
+unsafe extern "system" fn shell_layer_event(
+    _: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32,
+) {
+    unsafe { raise_over_shell_worker(HWND(WATCHED_PROGMAN.load(Ordering::Acquire) as *mut c_void)) }
+}
+
+/// Move our surfaces back in front of Explorer's WorkerW, directly behind the desktop icons.
+/// Moving the WorkerW instead would wait for Explorer, which is busy for 80-230 ms at that moment.
+unsafe fn raise_over_shell_worker(progman: HWND) {
+    unsafe {
+        let child = |class| FindWindowExW(Some(progman), None, class, PCWSTR::null());
+        let (Ok(worker), Ok(defview)) = (child(w!("WorkerW")), child(w!("SHELLDLL_DefView"))) else {
+            return;
+        };
+        // Copied so the lock is never held across a call into Explorer.
+        let ours = TRACKED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        for hwnd in ours.into_iter().map(|h| HWND(h as *mut c_void)) {
+            if is_hwnd_behind_sibling(worker, hwnd) {
+                let _ = SetWindowPos(
+                    hwnd, Some(defview), 0, 0, 0, 0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                );
+            }
+        }
+    }
+}
+
 // Explorer sometimes publishes its child WorkerW after the initial Progman
 // fallback has already produced a valid surface. Alive HWNDs alone miss this.
 fn layer_became_available(on_progman: bool, has_defview: bool, has_worker: bool) -> bool {
@@ -136,6 +214,10 @@ impl DesktopHost {
             return false;
         }
         unsafe {
+            // Attached here on purpose: a WorkerW coming or going does not affect our surfaces.
+            if WATCHED_PROGMAN.load(Ordering::Acquire) == self.progman_hwnd.0 as isize {
+                return false;
+            }
             let child = |class| FindWindowExW(Some(self.progman_hwnd), None, class, PCWSTR::null()).is_ok();
             layer_became_available(true, child(w!("SHELLDLL_DefView")), child(w!("WorkerW")))
                 || (self.mode == DesktopAttachMode::ProgmanFallback
@@ -282,8 +364,11 @@ impl WallpaperWindow {
             ) && let Some(defview) = host.defview_hwnd
             {
                 if host.parent_hwnd == host.progman_hwnd {
-                    // `self.hwnd` must sit strictly behind `SHELLDLL_DefView` inside `Progman`.
+                    // `self.hwnd` must sit strictly behind `SHELLDLL_DefView` inside `Progman`,
+                    // and in front of the WorkerW that paints the static wallpaper.
                     !is_hwnd_behind_sibling(defview, self.hwnd)
+                        || FindWindowExW(Some(host.progman_hwnd), None, w!("WorkerW"), PCWSTR::null())
+                            .is_ok_and(|worker| is_hwnd_behind_sibling(worker, self.hwnd))
                 } else {
                     // Child `WorkerW` must sit strictly behind `SHELLDLL_DefView` inside `Progman`!
                     !is_hwnd_behind_sibling(defview, host.parent_hwnd)
@@ -936,6 +1021,17 @@ pub fn discover_desktop_host() -> Result<DesktopHost> {
                     worker_layered
                 );
 
+                if progman_hosts_surfaces(progman_ex) {
+                    watch_shell_layers(progman);
+                    return Ok(DesktopHost {
+                        parent_hwnd: progman,
+                        progman_hwnd: progman,
+                        defview_hwnd: Some(defview),
+                        mode: DesktopAttachMode::Win11RaisedDesktop24H2,
+                        parent_is_layered: progman_layered,
+                    });
+                }
+
                 return Ok(DesktopHost {
                     parent_hwnd: workerw,
                     progman_hwnd: progman,
@@ -951,6 +1047,10 @@ pub fn discover_desktop_host() -> Result<DesktopHost> {
                 progman.0,
                 progman_layered
             );
+
+            if progman_hosts_surfaces(progman_ex) {
+                watch_shell_layers(progman);
+            }
 
             return Ok(DesktopHost {
                 parent_hwnd: progman,
@@ -1637,6 +1737,13 @@ fn _keep_types(_: WINDOW_STYLE) {}
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_a_raised_progman_hosts_surfaces_directly() {
+        assert!(progman_hosts_surfaces(0x0020_0080));
+        assert!(!progman_hosts_surfaces(0x0000_0080));
+        assert!(!progman_hosts_surfaces(WS_EX_LAYERED.0));
+    }
 
     #[test]
     fn delayed_worker_requires_both_desktop_layers() {
