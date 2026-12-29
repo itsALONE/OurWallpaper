@@ -444,6 +444,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
                 cfg.fps_cap = fps;
                 match send_request(IpcRequest::UpdateConfig {
                     config: Box::new(cfg.clone()),
+                    pause_rules: crate::ipc::PauseRulesMask::default(),
                 }) {
                     Ok(IpcResponse::Ok) => {}
                     other => failures.push(format!(
@@ -869,6 +870,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
             switched_cfg.wallpapers_dir = Some(folder_b.to_string_lossy().to_string());
             let _ = send_request(IpcRequest::UpdateConfig {
                 config: Box::new(switched_cfg.clone()),
+                pause_rules: crate::ipc::PauseRulesMask::default(),
             });
             if let Ok(IpcResponse::Status { telemetry: after_sw }) =
                 send_request(IpcRequest::GetStatus)
@@ -890,6 +892,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
             restore_cfg.wallpapers_dir = orig_dir;
             let _ = send_request(IpcRequest::UpdateConfig {
                 config: Box::new(restore_cfg),
+                pause_rules: crate::ipc::PauseRulesMask::default(),
             });
         }
 
@@ -938,6 +941,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
                 cfg.brightness = br;
                 let _ = send_request(IpcRequest::UpdateConfig {
                     config: Box::new(cfg.clone()),
+                    pause_rules: crate::ipc::PauseRulesMask::default(),
                 });
                 std::thread::sleep(Duration::from_millis(160));
             }
@@ -1022,6 +1026,7 @@ pub fn run_chaos_torture_suite() -> Result<()> {
             cfg.set_tuning_for(&id_video, custom_tuning);
             let _ = send_request(IpcRequest::UpdateConfig {
                 config: Box::new(cfg),
+                pause_rules: crate::ipc::PauseRulesMask::default(),
             });
         }
         let _ = send_request(IpcRequest::ToggleFavorite {

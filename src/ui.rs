@@ -757,6 +757,7 @@ enum UiIpcCmd {
     UpdateConfig {
         seq: u64,
         config: Box<AppConfig>,
+        pause_rules: crate::ipc::PauseRulesMask,
     },
     ImportVideo {
         seq: u64,
@@ -917,12 +918,17 @@ fn spawn_ipc_worker(egui_ctx: egui::Context) -> (Sender<UiIpcCmd>, Receiver<UiIp
                         let _ = send_request(IpcRequest::PreviewFraming { wallpaper_id, framing });
                         busy.store(false, Ordering::Release);
                     }
-                    UiIpcCmd::UpdateConfig { seq, mut config } => {
+                    UiIpcCmd::UpdateConfig {
+                        seq,
+                        mut config,
+                        pause_rules,
+                    } => {
                         config.sanitize_and_migrate();
                         // Only the daemon has the current library and monitor assignments.
                         // Never persist a potentially stale UI snapshot before the merge.
                         match send_or_autostart_daemon(IpcRequest::UpdateConfig {
                             config: config.clone(),
+                            pause_rules,
                         }) {
                             Ok(IpcResponse::Ok) => {
                                 if let Ok(IpcResponse::Status { telemetry }) =
@@ -1702,6 +1708,8 @@ struct ControlPanelApp {
 
     // Smooth debounced live-tuning IPC push (for Brightness / Speed drags)
     pending_config_push: bool,
+    dirty_pause_mode: bool,
+    dirty_keep_other_displays: bool,
     crop_preview: crop::Preview,
     last_config_push: Instant,
 
@@ -1925,6 +1933,8 @@ impl ControlPanelApp {
             command_palette_focus_requested: false,
             focus_search_requested: false,
             pending_config_push: false,
+            dirty_pause_mode: false,
+            dirty_keep_other_displays: false,
             crop_preview: crop::Preview::default(),
             last_config_push: Instant::now() - Duration::from_secs(1),
             ipc_tx,
@@ -2198,6 +2208,15 @@ impl ControlPanelApp {
                     if !self.pending_config_push {
                         self.local_config = telemetry.config.clone();
                         config_updated = true;
+                    } else {
+                        // Keep tray-toggled auto-pause rules synced even during unrelated slider drags.
+                        if !self.dirty_pause_mode {
+                            self.local_config.pause_mode = telemetry.config.pause_mode;
+                        }
+                        if !self.dirty_keep_other_displays {
+                            self.local_config.keep_other_displays_running =
+                                telemetry.config.keep_other_displays_running;
+                        }
                     }
                     self.telemetry = Some(*telemetry);
                 }
@@ -3180,9 +3199,14 @@ impl ControlPanelApp {
         self.last_config_push = Instant::now();
         self.mutation_seq = self.mutation_seq.wrapping_add(1);
         self.error_banner = None;
+        let pause_rules = crate::ipc::PauseRulesMask {
+            pause_mode: std::mem::take(&mut self.dirty_pause_mode),
+            keep_other_displays: std::mem::take(&mut self.dirty_keep_other_displays),
+        };
         let _ = self.ipc_tx.send(UiIpcCmd::UpdateConfig {
             seq: self.mutation_seq,
             config: Box::new(self.local_config.clone()),
+            pause_rules,
         });
     }
 
@@ -5770,6 +5794,7 @@ impl ControlPanelApp {
                         ) && !is_sel
                         {
                             self.local_config.pause_mode = mode;
+                            self.dirty_pause_mode = true;
                             live_changed = true;
                             commit_immediate = true;
                         }
@@ -9249,14 +9274,29 @@ impl ControlPanelApp {
                             ACCENT_CYAN,
                         )
                         .clicked()
+                            && self.local_config.pause_mode != mode
                         {
                             self.local_config.pause_mode = mode;
+                            self.dirty_pause_mode = true;
                             dirty = true;
                         }
                     }
                 });
 
                 ui.add_space(14.0);
+                if self.local_config.pause_mode != PauseMode::AlwaysRun {
+                    if animated_toggle_row(
+                        ui,
+                        "toggle_keep_other_displays",
+                        &mut self.local_config.keep_other_displays_running,
+                        "Keep other displays playing",
+                        "On: only the covered display pauses. Off: one covered display pauses them all",
+                    ) {
+                        self.dirty_keep_other_displays = true;
+                        dirty = true;
+                    }
+                    ui.add_space(10.0);
+                }
                 if animated_toggle_row(
                     ui,
                     "toggle_battery_pause",
@@ -14204,10 +14244,61 @@ mod tests {
             flag.store(true, Ordering::Release);
             done.send(()).unwrap();
         });
-        tx.send(UiIpcCmd::UpdateConfig { seq: 42, config: Box::default() }).unwrap();
+        tx.send(UiIpcCmd::UpdateConfig {
+            seq: 42,
+            config: Box::default(),
+            pause_rules: crate::ipc::PauseRulesMask::default(),
+        })
+        .unwrap();
         flush_ipc_before_exit(&tx);
         assert!(applied.load(Ordering::Acquire));
         worker.join().unwrap();
+    }
+
+    #[test]
+    fn studio_push_mask_preserves_unedited_tray_pause_rules() {
+        use crate::ipc::PauseRulesMask;
+
+        let ctx = egui::Context::default();
+        let mut app = ControlPanelApp::new(
+            &eframe::CreationContext::_new_kittest(ctx),
+            UiTestMode::Stress,
+            new_smoke_state(),
+            Arc::new(AtomicBool::new(true)),
+        );
+        let (tx, rx) = mpsc::channel();
+        app.ipc_tx = tx;
+
+        // 1. Unrelated config change (e.g. OLED pixel shift) emits false/false pause_rules mask.
+        app.local_config.oled_pixel_shift = true;
+        app.push_config_async();
+        let UiIpcCmd::UpdateConfig { pause_rules, .. } = rx.try_recv().unwrap() else {
+            panic!("expected UpdateConfig");
+        };
+        assert_eq!(
+            pause_rules,
+            PauseRulesMask {
+                pause_mode: false,
+                keep_other_displays: false,
+            }
+        );
+
+        // 2. Editing only keep_other_displays sets only that mask bit and resets after push.
+        app.local_config.keep_other_displays_running = true;
+        app.dirty_keep_other_displays = true;
+        app.push_config_async();
+        let UiIpcCmd::UpdateConfig { pause_rules, .. } = rx.try_recv().unwrap() else {
+            panic!("expected UpdateConfig");
+        };
+        assert_eq!(
+            pause_rules,
+            PauseRulesMask {
+                pause_mode: false,
+                keep_other_displays: true,
+            }
+        );
+        assert!(!app.dirty_keep_other_displays);
+        assert!(!app.dirty_pause_mode);
     }
 
     #[test]

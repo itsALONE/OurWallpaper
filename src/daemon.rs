@@ -599,12 +599,26 @@ fn active_wallpaper_display_name(config: &AppConfig) -> String {
         .unwrap_or_else(|| "Starfield Nebula".to_string())
 }
 
+#[cfg(test)]
 pub(crate) fn merge_ui_settings(config: &mut AppConfig, new_cfg: AppConfig) {
+    merge_ui_settings_with_mask(config, new_cfg, crate::ipc::PauseRulesMask::default());
+}
+
+pub(crate) fn merge_ui_settings_with_mask(
+    config: &mut AppConfig,
+    new_cfg: AppConfig,
+    pause_rules: crate::ipc::PauseRulesMask,
+) {
     // Merge UI-controlled settings cleanly without clobbering daemon-authoritative
-    // active selections or background-probed video specs (`width`/`height`/`fps`).
+    // active selections, tray-toggled auto-pause rules, or background-probed video specs.
     config.monitor_layout = new_cfg.monitor_layout;
     config.fps_cap = new_cfg.fps_cap;
-    config.pause_mode = new_cfg.pause_mode;
+    if pause_rules.pause_mode {
+        config.pause_mode = new_cfg.pause_mode;
+    }
+    if pause_rules.keep_other_displays {
+        config.keep_other_displays_running = new_cfg.keep_other_displays_running;
+    }
     config.pause_on_battery = new_cfg.pause_on_battery;
     config.gpu_preference = new_cfg.gpu_preference;
     config.oled_pixel_shift = new_cfg.oled_pixel_shift;
@@ -816,7 +830,7 @@ pub fn run_daemon() -> Result<()> {
     let mut night = None;
     let mut schedule_status = String::from("Day / Night · Off");
     let mut scheduled = ScheduledDisplays::default();
-    let mut tray_state: Option<(bool, String)> = None;
+    let mut tray_state: Option<(bool, String, (crate::config::PauseMode, bool))> = None;
     let mut check_on_resume = true;
     let mut last_auto_pause_all = false;
     let mut last_auto_reason = String::new();
@@ -1110,6 +1124,17 @@ pub fn run_daemon() -> Result<()> {
                                 );
                             }
                         }
+                    }
+                }
+                action @ (TrayAction::SetPauseMode(_) | TrayAction::KeepOtherDisplays(_)) => {
+                    match action {
+                        TrayAction::SetPauseMode(mode) => config.pause_mode = mode,
+                        TrayAction::KeepOtherDisplays(keep) => config.keep_other_displays_running = keep,
+                        _ => {}
+                    }
+                    activity.invalidate();
+                    if let Err(err) = config.save() {
+                        last_error = Some(err.to_string());
                     }
                 }
                 TrayAction::ToggleStartWithWindows(enabled) => {
@@ -1557,10 +1582,17 @@ pub fn run_daemon() -> Result<()> {
                     renderer.framing_preview = Some((wallpaper_id, framing.sanitized(), Instant::now()));
                     IpcResponse::Ok
                 }
-                IpcRequest::UpdateConfig { config: new_cfg } => {
+                IpcRequest::UpdateConfig {
+                    config: new_cfg,
+                    pause_rules,
+                } => {
                     renderer.framing_preview = None;
                     let new_cfg = *new_cfg;
-                    let rules_changed = config.pause_mode != new_cfg.pause_mode
+                    let rules_changed = (pause_rules.pause_mode
+                        && config.pause_mode != new_cfg.pause_mode)
+                        || (pause_rules.keep_other_displays
+                            && config.keep_other_displays_running
+                                != new_cfg.keep_other_displays_running)
                         || config.pause_on_battery != new_cfg.pause_on_battery
                         || config.pause_apps != new_cfg.pause_apps
                         || config.never_pause_apps != new_cfg.never_pause_apps;
@@ -1596,7 +1628,7 @@ pub fn run_daemon() -> Result<()> {
                         night = None;
                         playlist_cycler.reset(Instant::now());
                     }
-                    merge_ui_settings(&mut config, new_cfg);
+                    merge_ui_settings_with_mask(&mut config, new_cfg, pause_rules);
                     if prev_sync_static && !config.sync_static_wallpaper {
                         cancel_static_sync();
                     }
@@ -2091,6 +2123,7 @@ pub fn run_daemon() -> Result<()> {
         // 5. Per-monitor Smart Pause & Battery/Power-Saver evaluation (500ms debounced).
         let decision = activity.poll(
             config.pause_mode,
+            config.keep_other_displays_running,
             config.pause_on_battery,
             renderer.monitors.len(),
             &config.pause_apps,
@@ -2307,10 +2340,13 @@ pub fn run_daemon() -> Result<()> {
             night = None;
         }
         check_on_resume = effective_paused;
-        if tray_state.as_ref().is_none_or(|(hidden, label)| *hidden != widgets_hidden || label != &schedule_status)
-            && let Some(t) = &tray {
+        let pause_rules = (config.pause_mode, config.keep_other_displays_running);
+        if tray_state.as_ref().is_none_or(|(hidden, label, rules)| {
+            *hidden != widgets_hidden || label != &schedule_status || *rules != pause_rules
+        }) && let Some(t) = &tray {
             t.set_widgets(widgets_hidden, &schedule_status);
-            tray_state = Some((widgets_hidden, schedule_status.clone()));
+            t.set_pause_rules(pause_rules.0, pause_rules.1);
+            tray_state = Some((widgets_hidden, schedule_status.clone(), pause_rules));
         }
 
         renderer.widgets_hidden = widgets_hidden;
@@ -2769,12 +2805,99 @@ mod tests {
         assert_eq!(current.gpu_preference, GpuPreference::Auto);
         assert!(!current.oled_pixel_shift);
         assert!(!current.pause_on_battery);
+        assert!(!current.keep_other_displays_running);
         for mode in [GpuPreference::LowPower, GpuPreference::HighPerformance, GpuPreference::Auto] {
-            let panel = AppConfig { gpu_preference: mode, oled_pixel_shift: true, ..Default::default() };
+            let panel = AppConfig { gpu_preference: mode, oled_pixel_shift: true,
+                keep_other_displays_running: true, ..Default::default() };
             merge_ui_settings(&mut current, toml::from_str(&toml::to_string(&panel).unwrap()).unwrap());
             assert_eq!(current.gpu_preference, mode);
             assert!(current.oled_pixel_shift && current.pause_on_battery);
+            assert!(current.keep_other_displays_running);
         }
+    }
+
+    #[test]
+    fn stale_studio_update_preserves_tray_toggled_pause_rules() {
+        use crate::config::PauseMode;
+        use crate::ipc::PauseRulesMask;
+
+        // Simulate daemon state after the user toggled both rules from the System Tray.
+        let mut daemon = AppConfig {
+            pause_mode: PauseMode::Maximized,
+            keep_other_displays_running: true,
+            fps_cap: 60,
+            oled_pixel_shift: false,
+            ..Default::default()
+        };
+
+        // 1. Stale Studio snapshot edits an unrelated setting (FPS + OLED) without touching pause rules.
+        let stale_studio = AppConfig {
+            pause_mode: PauseMode::Fullscreen,
+            keep_other_displays_running: false,
+            fps_cap: 144,
+            oled_pixel_shift: true,
+            ..Default::default()
+        };
+        merge_ui_settings_with_mask(
+            &mut daemon,
+            stale_studio,
+            PauseRulesMask {
+                pause_mode: false,
+                keep_other_displays: false,
+            },
+        );
+        assert_eq!(daemon.fps_cap, 144);
+        assert!(daemon.oled_pixel_shift);
+        assert_eq!(daemon.pause_mode, PauseMode::Maximized);
+        assert!(daemon.keep_other_displays_running);
+
+        // 2. Studio changes ONLY pause_mode while holding stale keep_other_displays_running = false.
+        let partial_studio = AppConfig {
+            pause_mode: PauseMode::AlwaysRun,
+            keep_other_displays_running: false,
+            fps_cap: 144,
+            oled_pixel_shift: true,
+            ..Default::default()
+        };
+        merge_ui_settings_with_mask(
+            &mut daemon,
+            partial_studio,
+            PauseRulesMask {
+                pause_mode: true,
+                keep_other_displays: false,
+            },
+        );
+        assert_eq!(daemon.pause_mode, PauseMode::AlwaysRun);
+        assert!(daemon.keep_other_displays_running);
+
+        // 3. Studio explicitly toggles keep_other_displays_running = false while leaving pause_mode preserved.
+        let toggle_only = AppConfig {
+            pause_mode: PauseMode::Fullscreen,
+            keep_other_displays_running: false,
+            ..Default::default()
+        };
+        merge_ui_settings_with_mask(
+            &mut daemon,
+            toggle_only,
+            PauseRulesMask {
+                pause_mode: false,
+                keep_other_displays: true,
+            },
+        );
+        assert_eq!(daemon.pause_mode, PauseMode::AlwaysRun);
+        assert!(!daemon.keep_other_displays_running);
+
+        // 4. Backward-compatible JSON deserialization when `pause_rules` is omitted.
+        let legacy_json = serde_json::json!({
+            "type": "update_config",
+            "config": AppConfig::default(),
+        });
+        let IpcRequest::UpdateConfig { pause_rules, .. } =
+            serde_json::from_value(legacy_json).unwrap()
+        else {
+            panic!("expected UpdateConfig");
+        };
+        assert_eq!(pause_rules, PauseRulesMask::default());
     }
 
     #[test]
@@ -2880,9 +3003,12 @@ mod tests {
         let mut daemon = AppConfig { active_wallpaper: "live".into(), ..Default::default() };
         for opacity in [75, 120] {
             panel.clock.opacity = opacity;
-            let request = IpcRequest::UpdateConfig { config: Box::new(panel.clone()) };
+            let request = IpcRequest::UpdateConfig {
+                config: Box::new(panel.clone()),
+                pause_rules: crate::ipc::PauseRulesMask::default(),
+            };
             let bytes = serde_json::to_vec(&request).unwrap();
-            let IpcRequest::UpdateConfig { config } = serde_json::from_slice(&bytes).unwrap() else {
+            let IpcRequest::UpdateConfig { config, .. } = serde_json::from_slice(&bytes).unwrap() else {
                 panic!("unexpected IPC variant");
             };
             merge_ui_settings(&mut daemon, *config);
@@ -2914,8 +3040,12 @@ mod tests {
         stats.shadow = false;
         panel.display_stats.insert("first".into(), stats);
         panel.display_stats.insert(id.into(), secondary.1);
-        let bytes = serde_json::to_vec(&IpcRequest::UpdateConfig { config: Box::new(panel) }).unwrap();
-        let IpcRequest::UpdateConfig { config } = serde_json::from_slice(&bytes).unwrap() else { unreachable!() };
+        let bytes = serde_json::to_vec(&IpcRequest::UpdateConfig {
+            config: Box::new(panel),
+            pause_rules: crate::ipc::PauseRulesMask::default(),
+        })
+        .unwrap();
+        let IpcRequest::UpdateConfig { config, .. } = serde_json::from_slice(&bytes).unwrap() else { unreachable!() };
         let mut daemon = AppConfig::default();
         merge_ui_settings(&mut daemon, *config);
         let mut saved: AppConfig = toml::from_str(&toml::to_string(&daemon).unwrap()).unwrap();

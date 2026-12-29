@@ -235,6 +235,7 @@ impl ActivityMonitor {
     pub fn poll(
         &mut self,
         mode: PauseMode,
+        keep_others_running: bool,
         pause_on_battery: bool,
         total_monitors: usize,
         pause_apps: &[String],
@@ -249,6 +250,7 @@ impl ActivityMonitor {
         self.last_poll = Some(now);
         let raw = evaluate_desktop_activity(
             mode,
+            keep_others_running,
             pause_on_battery,
             total_monitors.max(1),
             self.self_pid,
@@ -406,15 +408,39 @@ pub fn evaluate_app_rule_match_with_title(
 ///   when a secondary monitor remains visible, it stays cleanly frozen on its last presented
 ///   frame (zero native-wallpaper flash) while occluded monitors release their GPU textures
 ///   and all Media Foundation decoders unload cleanly.
+/// - `keep_others_running` pauses only covered monitors until all of them are covered.
+///   Otherwise one covered monitor, fullscreen or maximized, pauses them all.
 pub fn classify_scan_pause_decision(
     covered_count: usize,
     fullscreen_count: usize,
     total_monitors: usize,
+    keep_others_running: bool,
 ) -> (bool, bool) {
     let total = total_monitors.max(1);
-    let pause_all = fullscreen_count > 0 || covered_count >= total;
+    let pause_all = (covered_count > 0 && !keep_others_running) || covered_count >= total;
     let can_release_vram = pause_all && fullscreen_count >= total;
     (pause_all, can_release_vram)
+}
+
+/// Decide `(pause_all, can_release_vram)` for an exclusive D3D fullscreen session
+/// (`QUNS_RUNNING_D3D_FULL_SCREEN`):
+/// - Any active forced per-app pause rule (`pause_apps`) ALWAYS pauses all displays, even when
+///   `keep_others_running` is enabled.
+/// - Without a known covered display (`covered_count == 0`), pause everything rather than nothing.
+/// - Only when `keep_others_running` is enabled, no forced per-app rule is active, and at least one
+///   display remains uncovered (`0 < covered_count < total_monitors`) can uncovered displays keep playing.
+pub fn classify_exclusive_d3d_pause_decision(
+    covered_count: usize,
+    fullscreen_count: usize,
+    total_monitors: usize,
+    keep_others_running: bool,
+    forced_app_active: bool,
+) -> (bool, bool) {
+    let total = total_monitors.max(1);
+    let all_occluded = total <= 1 || fullscreen_count >= total;
+    let others_visible =
+        !forced_app_active && keep_others_running && covered_count > 0 && covered_count < total;
+    (!others_visible, all_occluded)
 }
 
 /// Pure geometry check determining whether window rect `rc` covers monitor `mon` in fullscreen /
@@ -470,6 +496,7 @@ pub fn rect_covers_monitor_fullscreen(
 
 fn evaluate_desktop_activity(
     mode: PauseMode,
+    keep_others_running: bool,
     pause_on_battery: bool,
     total_monitors: usize,
     self_pid: u32,
@@ -525,22 +552,36 @@ fn evaluate_desktop_activity(
                     // Do NOT discard genuine exclusive D3D fullscreen merely because an overlay
                     // (NVIDIA Overlay / GameBar / RTSS) briefly held focus; only skip if user
                     // explicitly whitelisted the foreground process or window title in `never_pause_apps`.
-                    let explicitly_whitelisted = evaluate_app_rule_match_with_title(
+                    let fg_rule = evaluate_app_rule_match_with_title(
                         &fg_proc,
                         &fg_title,
                         pause_apps,
                         never_pause_apps,
-                    ) == AppRuleMatch::NeverPause;
-                    if !explicitly_whitelisted {
+                    );
+                    if fg_rule != AppRuleMatch::NeverPause {
                         let scan = scan_covered_monitors(mode, self_pid, pause_apps, never_pause_apps);
-                        let all_occluded = total_monitors <= 1 || scan.fullscreen.len() >= total_monitors;
+                        let forced_app = scan.forced_app_proc.or_else(|| {
+                            (fg_rule == AppRuleMatch::ForcePause).then(|| fg_proc.clone())
+                        });
+                        let (pause_all, can_release_vram) = classify_exclusive_d3d_pause_decision(
+                            scan.covered.len(),
+                            scan.fullscreen.len(),
+                            total_monitors,
+                            keep_others_running,
+                            forced_app.is_some(),
+                        );
+                        let reason = if let Some(ref app_proc) = forced_app {
+                            format!("App pause rule ({app_proc})")
+                        } else {
+                            format!("Exclusive D3D fullscreen ({fg_proc})")
+                        };
                         return ActivityDecision {
-                            pause_all: true,
-                            can_release_vram: all_occluded,
+                            pause_all,
+                            can_release_vram,
                             paused_monitors: scan.covered,
-                            reason: format!("Exclusive D3D fullscreen ({fg_proc})"),
+                            reason,
                             diagnostic: format!(
-                                "quns=D3D_FULLSCREEN, fg_proc='{fg_proc}', fg_class='{fg_class}', monitors={total_monitors}"
+                                "quns=D3D_FULLSCREEN, fg_proc='{fg_proc}', fg_class='{fg_class}', forced_app={forced_app:?}, monitors={total_monitors}"
                             ),
                         };
                     }
@@ -603,7 +644,8 @@ fn evaluate_desktop_activity(
     }
 
     let (pause_all, can_release_vram) =
-        classify_scan_pause_decision(scan.covered.len(), scan.fullscreen.len(), total_monitors);
+        classify_scan_pause_decision(
+            scan.covered.len(), scan.fullscreen.len(), total_monitors, keep_others_running);
     ActivityDecision {
         pause_all,
         can_release_vram,
@@ -1334,13 +1376,50 @@ mod tests {
         // Dual-monitor gaming (1 of 2 monitors has fullscreen game):
         // pauses ALL decoding/disk reads (`pause_all = true`) while keeping secondary monitor visibly
         // frozen (`can_release_vram = false`) so native Windows wallpaper never flashes!
-        assert_eq!(classify_scan_pause_decision(1, 1, 2), (true, false));
+        assert_eq!(classify_scan_pause_decision(1, 1, 2, false), (true, false));
         // Both monitors occluded by fullscreen apps -> full VRAM release allowed
-        assert_eq!(classify_scan_pause_decision(2, 2, 2), (true, true));
+        assert_eq!(classify_scan_pause_decision(2, 2, 2, false), (true, true));
         // Single-monitor fullscreen game -> pause_all + full VRAM release
-        assert_eq!(classify_scan_pause_decision(1, 1, 1), (true, true));
-        // Dual-monitor with ONLY 1 maximized (non-fullscreen) window -> per-monitor pause only
-        assert_eq!(classify_scan_pause_decision(1, 0, 2), (false, false));
+        assert_eq!(classify_scan_pause_decision(1, 1, 1, false), (true, true));
+        // One maximized (non-fullscreen) window follows the same setting
+        assert_eq!(classify_scan_pause_decision(1, 0, 2, false), (true, false));
+        assert_eq!(classify_scan_pause_decision(1, 0, 2, true), (false, false));
+        assert_eq!(classify_scan_pause_decision(0, 0, 2, false), (false, false));
+        // Keep other displays running: only full coverage pauses the whole engine
+        assert_eq!(classify_scan_pause_decision(1, 1, 2, true), (false, false));
+        assert_eq!(classify_scan_pause_decision(2, 1, 2, true), (true, false));
+        assert_eq!(classify_scan_pause_decision(2, 2, 2, true), (true, true));
+        assert_eq!(classify_scan_pause_decision(1, 1, 1, true), (true, true));
+    }
+
+    #[test]
+    fn exclusive_d3d_pause_decision_honors_forced_app_rule_and_keep_others() {
+        // Dual monitor, exclusive D3D on 1 display, keep_others=true, no forced app -> keep other playing
+        assert_eq!(
+            classify_exclusive_d3d_pause_decision(1, 1, 2, true, false),
+            (false, false)
+        );
+        // Same setup, but a forced per-app pause rule matched (either foreground or another visible app):
+        // MUST pause all displays (`pause_all = true`) while keeping secondary display visibly frozen.
+        assert_eq!(
+            classify_exclusive_d3d_pause_decision(1, 1, 2, true, true),
+            (true, false)
+        );
+        // Forced app rule + all displays occluded -> pause_all + VRAM release allowed.
+        assert_eq!(
+            classify_exclusive_d3d_pause_decision(2, 2, 2, true, true),
+            (true, true)
+        );
+        // Exclusive D3D without an identified covered display -> safe fallback pauses everything.
+        assert_eq!(
+            classify_exclusive_d3d_pause_decision(0, 0, 2, true, false),
+            (true, false)
+        );
+        // Default (keep_others=false) pauses all displays even without a forced app rule.
+        assert_eq!(
+            classify_exclusive_d3d_pause_decision(1, 1, 2, false, false),
+            (true, false)
+        );
     }
 
     #[test]
