@@ -825,6 +825,10 @@ fn preserve_corrupt_config(path: &Path, bytes: &[u8]) -> std::io::Result<()> {
 
 /// 4 MiB of UTF-8 TOML, including the library. Apply the same limit on write
 /// so this version cannot create a file it would refuse to reload.
+fn toml_has_top_level_key(text: &str, key: &str) -> bool {
+    toml::from_str::<toml::Table>(text).is_ok_and(|table| table.contains_key(key))
+}
+
 const MAX_CONFIG_BYTES: u64 = 4 * 1024 * 1024;
 
 fn read_config(path: &Path) -> std::io::Result<Vec<u8>> {
@@ -1060,11 +1064,20 @@ impl AppConfig {
             .and_then(|text| Ok((text, toml::from_str::<Self>(text)?)));
         match parsed {
             Ok((text, mut cfg)) => {
-                // Serde supplies a default version for legacy files, so check the text too.
-                if !text.lines().any(|l| l.trim_start().starts_with("config_version")) {
+                let mut migrated = false;
+                // Serde supplies defaults for keys omitted in older files, so inspect the TOML table too.
+                if !toml_has_top_level_key(text, "config_version") {
                     cfg.config_version = 1;
                 }
-                if cfg.sanitize_and_migrate() {
+                // Existing Pause on Maximized setups previously paused only the covered display;
+                // preserve that behavior by default unless the file chose explicitly.
+                if cfg.pause_mode == PauseMode::Maximized
+                    && !toml_has_top_level_key(text, "keep_other_displays_running")
+                {
+                    cfg.keep_other_displays_running = true;
+                    migrated = true;
+                }
+                if cfg.sanitize_and_migrate() || migrated {
                     let _ = cfg.save_to_path(path);
                 }
                 cfg
@@ -2127,6 +2140,54 @@ mod tests {
         assert_eq!(cfg.fps_cap, 45);
         assert!(cfg.clock.enabled);
         assert!(!toml::to_string(&cfg).unwrap().contains("[taskbar]"));
+    }
+
+    #[test]
+    fn migrates_legacy_maximized_config_to_keep_other_displays_running() {
+        let dir = std::env::temp_dir().join(format!(
+            "ourwallpaper_legacy_max_cfg_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        // 1. Legacy v1.2.10 config with pause_mode = "maximized" and no keep_other_displays_running key
+        let legacy_max = dir.join("legacy_max.toml");
+        std::fs::write(
+            &legacy_max,
+            "config_version = 2\npause_mode = \"maximized\"\n",
+        )
+        .unwrap();
+        let loaded = AppConfig::load_from_path(&legacy_max);
+        assert_eq!(loaded.pause_mode, PauseMode::Maximized);
+        assert!(
+            loaded.keep_other_displays_running,
+            "Legacy Maximized configs must stay per-monitor by default"
+        );
+        let persisted = std::fs::read_to_string(&legacy_max).unwrap();
+        assert!(persisted.contains("keep_other_displays_running = true"));
+
+        // 2. Explicit keep_other_displays_running = false with Maximized must be respected
+        let explicit_false = dir.join("explicit_false.toml");
+        std::fs::write(
+            &explicit_false,
+            "config_version = 2\npause_mode = \"maximized\"\nkeep_other_displays_running = false\n",
+        )
+        .unwrap();
+        let loaded_false = AppConfig::load_from_path(&explicit_false);
+        assert_eq!(loaded_false.pause_mode, PauseMode::Maximized);
+        assert!(!loaded_false.keep_other_displays_running);
+
+        // 3. Legacy Fullscreen config without keep_other_displays_running keeps default false without rewriting
+        let legacy_fs = dir.join("legacy_fs.toml");
+        let fs_raw = "config_version = 2\npause_mode = \"fullscreen\"\n";
+        std::fs::write(&legacy_fs, fs_raw).unwrap();
+        let loaded_fs = AppConfig::load_from_path(&legacy_fs);
+        assert_eq!(loaded_fs.pause_mode, PauseMode::Fullscreen);
+        assert!(!loaded_fs.keep_other_displays_running);
+        assert_eq!(std::fs::read_to_string(&legacy_fs).unwrap(), fs_raw);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

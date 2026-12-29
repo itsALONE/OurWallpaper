@@ -765,7 +765,7 @@ mod tests {
             app.schedule_live_config_push(false);
         }
         app.schedule_live_config_push(true);
-        let UiIpcCmd::UpdateConfig { config, seq } = rx.try_iter().last().unwrap() else {
+        let UiIpcCmd::UpdateConfig { config, seq, .. } = rx.try_iter().last().unwrap() else {
             panic!()
         };
         assert_eq!(config.clock.offset_x, 99);

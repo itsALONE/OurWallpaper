@@ -64,6 +64,29 @@ pub struct DaemonTelemetry {
     pub config: AppConfig,
 }
 
+fn default_true() -> bool {
+    true
+}
+
+/// Identifies which tray-controlled auto-pause rules were explicitly edited in an `UpdateConfig`
+/// push so a stale Studio snapshot never overwrites changes toggled from the System Tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PauseRulesMask {
+    #[serde(default = "default_true")]
+    pub pause_mode: bool,
+    #[serde(default = "default_true")]
+    pub keep_other_displays: bool,
+}
+
+impl Default for PauseRulesMask {
+    fn default() -> Self {
+        Self {
+            pause_mode: true,
+            keep_other_displays: true,
+        }
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum IpcRequest {
@@ -91,6 +114,8 @@ pub enum IpcRequest {
     },
     UpdateConfig {
         config: Box<AppConfig>,
+        #[serde(default)]
+        pause_rules: PauseRulesMask,
     },
     SetStartWithWindows {
         enabled: bool,
@@ -536,7 +561,7 @@ mod tests {
             let mut states = Vec::new();
             for _ in 0..3 {
                 let cmd = rx.recv_timeout(Duration::from_secs(5)).unwrap();
-                let IpcRequest::UpdateConfig { config } = cmd.request else { panic!("expected settings") };
+                let IpcRequest::UpdateConfig { config, .. } = cmd.request else { panic!("expected settings") };
                 crate::daemon::merge_ui_settings(&mut live, *config);
                 states.push(live.clock);
                 cmd.reply_tx.send(IpcResponse::Ok).unwrap();
@@ -551,7 +576,10 @@ mod tests {
             expected.push(panel.clock);
             let mut message = serde_json::to_vec(&Envelope {
                 token: "test".into(),
-                request: IpcRequest::UpdateConfig { config: Box::new(panel.clone()) },
+                request: IpcRequest::UpdateConfig {
+                    config: Box::new(panel.clone()),
+                    pause_rules: PauseRulesMask::default(),
+                },
             }).unwrap();
             message.push(b'\n');
             let reply = send_raw(port, &message).unwrap();
