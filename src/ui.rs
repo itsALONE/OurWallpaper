@@ -36,9 +36,9 @@ use crate::engine::thumbnail::{
     render_parallax_thumbnail_rgba,
 };
 use crate::engine::updater::{
-    CURRENT_VERSION, ReleaseInfo, StagedUpdate, UpdateCheckResult, UpdateInstallEvent,
-    apply_staged_update, check_for_updates, download_and_install_update,
-    download_and_stage_update, find_pending_staged_update,
+    CURRENT_VERSION, DeferredUiRelaunch, ReleaseInfo, StagedUpdate, UpdateCheckResult,
+    UpdateInstallEvent, apply_staged_update, check_for_updates, download_and_install_update,
+    download_and_stage_update, find_pending_staged_update, launch_deferred_ui_relaunch,
 };
 use crate::engine::youtube::{
     ClipRange, DownloadUpdate, DownloadedVideo, ProbeUpdate, QualityTier, VideoProbeInfo,
@@ -438,13 +438,25 @@ fn run_control_panel_inner(test_mode: UiTestMode) -> Result<()> {
             crate::platform::single_instance::InstanceCheck::Primary(guard) => Some(guard),
             crate::platform::single_instance::InstanceCheck::AlreadyRunning => {
                 let deadline = Instant::now() + Duration::from_secs(2);
+                let mut recovered_guard = None;
                 while Instant::now() < deadline {
                     if request_studio_activation(CONTROL_PANEL_TITLE) {
                         return Ok(());
                     }
+                    // If the previous Studio process was shutting down (e.g., self-update relaunch),
+                    // acquire the mutex as soon as it exits rather than failing prematurely.
+                    if let Ok(crate::platform::single_instance::InstanceCheck::Primary(guard)) =
+                        crate::platform::single_instance::SingleInstanceGuard::acquire_ui()
+                    {
+                        recovered_guard = Some(guard);
+                        break;
+                    }
                     std::thread::sleep(Duration::from_millis(80));
                 }
-                bail!("Studio mutex held but no responsive Studio window was found");
+                match recovered_guard {
+                    Some(guard) => Some(guard),
+                    None => bail!("Studio mutex held but no responsive Studio window was found"),
+                }
             }
         }
     } else {
@@ -458,6 +470,9 @@ fn run_control_panel_inner(test_mode: UiTestMode) -> Result<()> {
     let smoke_done = Arc::new(AtomicBool::new(false));
     let smoke_state_app = Arc::clone(&smoke_state);
     let smoke_done_app = Arc::clone(&smoke_done);
+    let pending_ui_relaunch: Arc<std::sync::Mutex<Option<DeferredUiRelaunch>>> =
+        Arc::new(std::sync::Mutex::new(None));
+    let pending_ui_relaunch_app = Arc::clone(&pending_ui_relaunch);
 
     let local_config = if test_mode == UiTestMode::Stress {
         AppConfig::default()
@@ -478,9 +493,22 @@ fn run_control_panel_inner(test_mode: UiTestMode) -> Result<()> {
                 test_mode,
                 smoke_state_app,
                 smoke_done_app,
+                pending_ui_relaunch_app,
             )))
         }),
     );
+
+    // Release the Studio single-instance mutex BEFORE launching the updated `--ui` process so
+    // the new build immediately acquires the mutex instead of racing our dying window.
+    drop(_ui_instance_guard);
+    if let Some(plan) = pending_ui_relaunch
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .take()
+        && let Err(err) = launch_deferred_ui_relaunch(&plan)
+    {
+        log::error!("Failed to relaunch updated Studio UI after exit: {err:#}");
+    }
 
     if let Err(err) = run_res {
         log::error!("eframe Studio UI failed to start: {err}");
@@ -1378,7 +1406,7 @@ enum UpdaterUiState {
     },
     ApplyingStaged {
         staged: StagedUpdate,
-        rx: Receiver<Result<(), String>>,
+        rx: Receiver<Result<Option<DeferredUiRelaunch>, String>>,
     },
     Installing {
         release: ReleaseInfo,
@@ -1798,6 +1826,7 @@ struct ControlPanelApp {
     updater_startup_checked: bool,
     updater_banner_dismissed: bool,
     updater_relaunching: bool,
+    pending_ui_relaunch: Arc<std::sync::Mutex<Option<DeferredUiRelaunch>>>,
 
     // v1.0.10 Auto 80% bandwidth probe & Static Boot Frame sync state
     bandwidth_probe_rx: Option<Receiver<Result<BandwidthProbeResult, String>>>,
@@ -1830,7 +1859,14 @@ impl ControlPanelApp {
         smoke_state: Arc<std::sync::Mutex<UiSmokeVerification>>,
         smoke_done: Arc<AtomicBool>,
     ) -> Self {
-        Self::with_config(AppConfig::default(), cc, test_mode, smoke_state, smoke_done)
+        Self::with_config(
+            AppConfig::default(),
+            cc,
+            test_mode,
+            smoke_state,
+            smoke_done,
+            Arc::new(std::sync::Mutex::new(None)),
+        )
     }
 
     fn with_config(
@@ -1839,6 +1875,7 @@ impl ControlPanelApp {
         test_mode: UiTestMode,
         smoke_state: Arc<std::sync::Mutex<UiSmokeVerification>>,
         smoke_done: Arc<AtomicBool>,
+        pending_ui_relaunch: Arc<std::sync::Mutex<Option<DeferredUiRelaunch>>>,
     ) -> Self {
         let init_t0 = Instant::now();
         let (thumb_tx, thumb_rx) = mpsc::channel();
@@ -2005,6 +2042,7 @@ impl ControlPanelApp {
             updater_startup_checked: false,
             updater_banner_dismissed: false,
             updater_relaunching: false,
+            pending_ui_relaunch,
             bandwidth_probe_rx: None,
             bandwidth_probe_cancel: None,
             bandwidth_probe_error: None,
@@ -3572,14 +3610,18 @@ impl ControlPanelApp {
                             });
                             break;
                         }
-                        UpdateInstallEvent::Installing | UpdateInstallEvent::ReadyToRelaunch => {}
+                        UpdateInstallEvent::Installing | UpdateInstallEvent::ReadyToRelaunch(_) => {}
                     }
                 }
             }
             UpdaterUiState::ApplyingStaged { staged, rx } => {
                 if let Ok(res) = rx.try_recv() {
                     match res {
-                        Ok(()) => {
+                        Ok(plan) => {
+                            *self
+                                .pending_ui_relaunch
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = plan;
                             close_for_relaunch = true;
                         }
                         Err(err) => {
@@ -3620,9 +3662,13 @@ impl ControlPanelApp {
                             });
                             break;
                         }
-                        UpdateInstallEvent::ReadyToRelaunch => {
+                        UpdateInstallEvent::ReadyToRelaunch(plan) => {
                             *fraction = 1.0;
                             *status = "Restarting OurWallpaper...".to_string();
+                            *self
+                                .pending_ui_relaunch
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner()) = plan;
                             close_for_relaunch = true;
                         }
                         UpdateInstallEvent::Failed(err) => {
@@ -3676,7 +3722,10 @@ impl ControlPanelApp {
         let preview_handles = self.hover_preview.take_workers_for_background_join();
 
         let wp_name = self.wallpaper_display_name(&id);
-        let managed = Path::new(&path).starts_with(self.local_config.resolved_wallpapers_dir());
+        let managed = crate::engine::local_files::path_is_inside_dir(
+            &self.local_config.resolved_wallpapers_dir(),
+            Path::new(&path),
+        );
         self.confirm_delete_id = None;
         self.inspector_confirm_delete_id = None;
         self.discover_confirm_delete_id = None;
@@ -4905,8 +4954,10 @@ impl ControlPanelApp {
                                 });
                             });
                     } else if is_confirming {
-                        let managed = Path::new(&cw.path)
-                            .starts_with(self.local_config.resolved_wallpapers_dir());
+                        let managed = crate::engine::local_files::path_is_inside_dir(
+                            &self.local_config.resolved_wallpapers_dir(),
+                            Path::new(&cw.path),
+                        );
                         let del_ctx = format_delete_confirm_context(
                             cw,
                             Some(active_display_note_for_del.as_str()),
@@ -6059,8 +6110,11 @@ impl ControlPanelApp {
                             is_active,
                             is_fav,
                             is_confirming,
-                            is_confirming && Path::new(&cw.path)
-                                .starts_with(self.local_config.resolved_wallpapers_dir()),
+                            is_confirming
+                                && crate::engine::local_files::path_is_inside_dir(
+                                    &self.local_config.resolved_wallpapers_dir(),
+                                    Path::new(&cw.path),
+                                ),
                             is_deleting,
                             hover_active,
                             hover_tex.is_some(),
@@ -7106,7 +7160,10 @@ impl ControlPanelApp {
                             is_fav,
                             is_confirming_del,
                             is_confirming_del && installed.as_ref().is_some_and(|cw| {
-                                Path::new(&cw.path).starts_with(self.local_config.resolved_wallpapers_dir())
+                                crate::engine::local_files::path_is_inside_dir(
+                                    &self.local_config.resolved_wallpapers_dir(),
+                                    Path::new(&cw.path),
+                                )
                             }),
                             is_deleting,
                             hover_active,

@@ -4,7 +4,7 @@ use crate::engine::scene3d::{
 };
 use crate::engine::shaders::{BUILTIN_SHADERS, BuiltinShader, find_builtin};
 use crate::engine::uniforms::{ShaderUniforms, apply_visual_grade_cpu, clamp_visual_params};
-use crate::engine::video::{extract_first_frame_bgra, extract_frame_at_pct_bgra};
+use crate::engine::video::{extract_first_frame_bgra, extract_frame_at_pct_bgra_cancellable};
 use anyhow::{Context, Result};
 use image::imageops::{FilterType, crop_imm, resize};
 use image::{ImageBuffer, Rgba};
@@ -867,6 +867,21 @@ pub fn render_static_sync_frame_png(
     out_path: &Path,
     shared: Option<&(wgpu::Device, wgpu::Queue)>,
 ) -> Result<()> {
+    render_static_sync_frame_png_cancellable(config, wallpaper_id, out_path, shared, None)
+}
+
+/// Cancellable variant used by the daemon's background static-sync worker so file handles
+/// are released promptly when a wallpaper is deleted or superseded.
+pub fn render_static_sync_frame_png_cancellable(
+    config: &AppConfig,
+    wallpaper_id: &str,
+    out_path: &Path,
+    shared: Option<&(wgpu::Device, wgpu::Queue)>,
+    cancel: Option<&std::sync::atomic::AtomicBool>,
+) -> Result<()> {
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        anyhow::bail!("Static frame sync cancelled");
+    }
     let (_, _, pm_w, pm_h) = crate::platform::win32_desktop::primary_monitor_bounds();
     let dst_w = pm_w.clamp(1280, 2560);
     let dst_h = pm_h.clamp(720, 1440);
@@ -888,7 +903,12 @@ pub fn render_static_sync_frame_png(
                 let image = if cw.kind == CustomWallpaperKind::Image {
                     load_still(Path::new(&cw.path))?
                 } else {
-                    let (sw, sh, mut bgra) = extract_frame_at_pct_bgra(&cw.path, tuning.trim_start_pct)?;
+                    let (sw, sh, mut bgra) =
+                        extract_frame_at_pct_bgra_cancellable(
+                            &cw.path,
+                            tuning.trim_start_pct,
+                            cancel,
+                        )?;
                     for pixel in bgra.as_chunks_mut::<4>().0 {
                         pixel.swap(0, 2);
                         pixel[3] = 255;
@@ -970,6 +990,9 @@ pub fn render_static_sync_frame_png(
         )?
     };
 
+    if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed)) {
+        anyhow::bail!("Static frame sync cancelled");
+    }
     if let Some(parent) = out_path.parent() {
         std::fs::create_dir_all(parent)
             .with_context(|| format!("Creating static sync directory '{}'", parent.display()))?;

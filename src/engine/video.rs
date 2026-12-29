@@ -2058,16 +2058,20 @@ fn set_video_error(shared: &SharedVideoState, msg: String) {
 /// Decode a single video frame into BGRA via Windows Media Foundation (supports NV12 and RGB32).
 /// Used for first-frame thumbnail extraction (seeks ~1s in first).
 pub fn extract_first_frame_bgra(path: &str) -> Result<(u32, u32, Vec<u8>)> {
-    extract_frame_bgra_with_seek(path, true, None)
+    extract_frame_bgra_with_seek(path, true, None, None)
 }
 
 /// Decode a single video frame at normalized timestamp `pct` (`0.0..=1.0`, or ~1s intro skip when `0.0`)
-/// for Seamless Static Boot Frame Sync.
-pub fn extract_frame_at_pct_bgra(path: &str, pct: f32) -> Result<(u32, u32, Vec<u8>)> {
+/// for Seamless Static Boot Frame Sync, aborting early if `cancel` is signalled.
+pub fn extract_frame_at_pct_bgra_cancellable(
+    path: &str,
+    pct: f32,
+    cancel: Option<&AtomicBool>,
+) -> Result<(u32, u32, Vec<u8>)> {
     if pct > 0.005 {
-        extract_frame_bgra_with_seek(path, false, Some(pct.clamp(0.0, 0.95)))
+        extract_frame_bgra_with_seek(path, false, Some(pct.clamp(0.0, 0.95)), cancel)
     } else {
-        extract_frame_bgra_with_seek(path, true, None)
+        extract_frame_bgra_with_seek(path, true, None, cancel)
     }
 }
 
@@ -2316,7 +2320,11 @@ fn extract_frame_bgra_with_seek(
     path: &str,
     seek_past_intro: bool,
     target_pct: Option<f32>,
+    cancel: Option<&AtomicBool>,
 ) -> Result<(u32, u32, Vec<u8>)> {
+    if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+        bail!("Video frame extraction cancelled");
+    }
     let _guard = ComMfGuard::init()?;
     let mut opened = open_mf_reader(path)?;
     let stream_index = MF_SOURCE_READER_FIRST_VIDEO_STREAM.0 as u32;
@@ -2343,6 +2351,9 @@ fn extract_frame_bgra_with_seek(
     let mut best_frame: Option<(f32, u32, u32, Vec<u8>)> = None;
 
     for (cand_idx, &target_ticks) in candidates.iter().enumerate() {
+        if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+            bail!("Video frame extraction cancelled");
+        }
         if target_ticks > 0 || cand_idx > 0 {
             let pos = make_i64_propvariant(target_ticks);
             unsafe {
@@ -2356,6 +2367,9 @@ fn extract_frame_bgra_with_seek(
         // never hand back black frame 0!
         let max_reads = if target_ticks > 0 { 160 } else { 20 };
         for read_idx in 0..max_reads {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                bail!("Video frame extraction cancelled");
+            }
             let mut flags: u32 = 0;
             let mut ts: i64 = 0;
             let mut sample_opt: Option<IMFSample> = None;

@@ -279,6 +279,10 @@ pub struct RenderSurface {
     last_scene_failure: Option<Instant>,
     widgets: Vec<DisplayWidgets>,
     presented: bool,
+    /// True once this HWND's swapchain holds a presented frame for its current wallpaper.
+    /// Survives `pause_visible_freeze()`/`release_clock()` (unlike `presented`, which gates
+    /// GPU texture replay in `snapshot()`), and resets only on rebuild, wallpaper change, or VRAM release.
+    has_swapchain_frame: bool,
     widget_tick: Option<(u64, super::stats::Reading)>,
     presented_hud: String,
     fps: super::stats::FpsMeter,
@@ -739,6 +743,7 @@ impl Renderer {
                 restore_failures: 0,
                 last_scene_failure: None,
                 presented: false,
+                has_swapchain_frame: false,
                 widget_tick: None,
                 presented_hud: String::new(),
                 fps: Default::default(),
@@ -796,12 +801,40 @@ impl Renderer {
         }
     }
 
+    pub fn has_presented_surface(&self, idx: usize) -> bool {
+        self.surfaces.get(idx).is_some_and(|s| s.has_swapchain_frame)
+    }
+
+    pub fn has_unpresented_videos(&self, hidden: &HashSet<String>) -> bool {
+        self.surfaces.iter().any(|s| {
+            !s.has_swapchain_frame
+                && !hidden.contains(&s.monitor_name)
+                && (s.monitor_name != "SpanAll" || hidden.is_empty())
+                && matches!(&s.content, SurfaceContent::Video(v) if !v.still)
+        })
+    }
+
+    fn has_unpresented_stills(&self, hidden: &HashSet<String>) -> bool {
+        self.surfaces.iter().any(|s| {
+            !s.has_swapchain_frame
+                && s.restore_failures == 0
+                && !hidden.contains(&s.monitor_name)
+                && (s.monitor_name != "SpanAll" || hidden.is_empty())
+                && matches!(&s.content, SurfaceContent::Video(v) if v.still)
+        })
+    }
+
     /// Freeze playback visibly on screen (used for Manual Pause and Battery / Power Saver pause
     /// where the desktop remains visible to the user). Halts GPU rendering and WebGL animation
     /// (`0% GPU`) while keeping every desktop HWND and last rendered frame cleanly visible so
     /// the static native Windows wallpaper NEVER flashes through.
     pub fn pause_visible_freeze(&mut self) {
-        self.freeze_pending = self.still_job.is_some();
+        self.freeze_pending = self.still_job.is_some()
+            || self.surfaces.iter().any(|s| {
+                !s.has_swapchain_frame
+                    && s.restore_failures == 0
+                    && matches!(&s.content, SurfaceContent::Video(v) if v.still)
+            });
         self.sampler.stop();
         let mut released = false;
         for surf in &mut self.surfaces {
@@ -826,13 +859,16 @@ impl Renderer {
         if !self.freeze_pending { return; }
         let mut skip = hidden.clone();
         for s in &self.surfaces {
-            if s.presented || s.restore_failures > 0 || !matches!(&s.content, SurfaceContent::Video(v) if v.still) {
+            if s.has_swapchain_frame || s.restore_failures > 0 || !matches!(&s.content, SurfaceContent::Video(v) if v.still) {
                 skip.insert(s.monitor_name.clone());
             }
         }
         let _ = self.render_frame(config, &skip);
-        if self.still_job.is_none() {
+        if self.still_job.is_none() && !self.has_unpresented_stills(hidden) {
             self.pause_visible_freeze();
+            // Any remaining unpresented stills are either hidden (occluded) or failed;
+            // do not spin further while paused.
+            self.freeze_pending = false;
         }
     }
 
@@ -993,6 +1029,7 @@ impl Renderer {
                 self.snapshot(idx, config.transition.millis());
             }
             self.surfaces[idx].presented = false;
+            self.surfaces[idx].has_swapchain_frame = false;
             self.surfaces[idx].content = content;
             self.surfaces[idx].restore_failures = 0;
             self.surfaces[idx].last_scene_failure = None;
@@ -1239,6 +1276,7 @@ impl Renderer {
         }
         for surf in &mut self.surfaces {
             surf.release_clock();
+            surf.has_swapchain_frame = false;
             match &mut surf.content {
                 SurfaceContent::Shader(ss) => {
                     ss.pipeline = None;
@@ -1804,6 +1842,7 @@ impl Renderer {
                 widget.hud.draw(&mut encoder, &view, surf.widget_shift);
             }
             surf.presented = true;
+            surf.has_swapchain_frame = true;
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
             self.video_writes_pending = false;

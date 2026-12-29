@@ -414,7 +414,7 @@ pub fn probe_auto_bandwidth_cap(cancel: &Arc<AtomicBool>) -> Result<BandwidthPro
                             std::io::ErrorKind::TimedOut
                                 | std::io::ErrorKind::WouldBlock
                                 | std::io::ErrorKind::Interrupted
-                        ) =>
+                        ) || per_read_timeout(&err) =>
                     {
                         continue;
                     }
@@ -708,7 +708,7 @@ fn read_chunk_cancellable<R: Read>(
                     std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::Interrupted
-                ) =>
+                ) || per_read_timeout(&err) =>
             {
                 timeouts += 1;
                 if timeouts >= max_timeouts {
@@ -1397,6 +1397,51 @@ mod tests {
             assert!(!per_read_timeout(&ureq::Error::StatusCode(code).into_io()));
         }
         assert!(!per_read_timeout(&std::io::Error::other("disk")));
+    }
+
+    #[test]
+    fn read_chunk_cancellable_retries_ureq_per_read_timeout_and_bounds_stalls() {
+        struct FlakyPerReadReader {
+            timeouts_left: u32,
+            payload: &'static [u8],
+            sent: bool,
+        }
+        impl Read for FlakyPerReadReader {
+            fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+                if self.timeouts_left > 0 {
+                    self.timeouts_left -= 1;
+                    return Err(ureq::Error::Timeout(ureq::Timeout::PerRead).into_io());
+                }
+                if self.sent {
+                    return Ok(0);
+                }
+                self.sent = true;
+                let n = self.payload.len().min(buf.len());
+                buf[..n].copy_from_slice(&self.payload[..n]);
+                Ok(n)
+            }
+        }
+
+        let cancel = AtomicBool::new(false);
+        let mut buf = [0u8; 32];
+
+        // Transient PerRead stalls (2 < max_timeouts 3) must retry and read the payload cleanly.
+        let mut recovering = FlakyPerReadReader {
+            timeouts_left: 2,
+            payload: b"hello-4k",
+            sent: false,
+        };
+        let n = read_chunk_cancellable(&mut recovering, &mut buf, &cancel, None, 3).unwrap();
+        assert_eq!(&buf[..n], b"hello-4k");
+
+        // Persistent PerRead stalls (>= max_timeouts 3) must abort cleanly and preserve PerRead.
+        let mut stalled = FlakyPerReadReader {
+            timeouts_left: 5,
+            payload: b"never",
+            sent: false,
+        };
+        let err = read_chunk_cancellable(&mut stalled, &mut buf, &cancel, None, 3).unwrap_err();
+        assert!(err.downcast_ref::<std::io::Error>().is_some_and(per_read_timeout));
     }
 
     #[test]

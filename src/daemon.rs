@@ -56,6 +56,8 @@ impl StaticJob {
 struct StaticQueue {
     running: bool,
     pending: Option<StaticJob>,
+    active_wallpaper: Option<String>,
+    active_cancel: Option<Arc<std::sync::atomic::AtomicBool>>,
     cancelled: bool,
 }
 
@@ -64,14 +66,47 @@ impl StaticQueue {
         if let Some(old) = self.pending.replace(job) {
             old.finish(Err(anyhow::anyhow!("Superseded by a newer wallpaper")));
         }
+        // Cancel any superseded in-flight render immediately so its video handle closes fast.
+        if let Some(ref flag) = self.active_cancel {
+            flag.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
         !std::mem::replace(&mut self.running, true)
     }
 
-    fn take(&mut self) -> Option<StaticJob> {
+    fn take(&mut self) -> Option<(StaticJob, Arc<std::sync::atomic::AtomicBool>)> {
         self.cancelled = false;
         let job = self.pending.take();
-        self.running = job.is_some();
-        job
+        if let Some(job) = job {
+            let cancel = Arc::new(std::sync::atomic::AtomicBool::new(false));
+            self.active_wallpaper = Some(job.wallpaper.clone());
+            self.active_cancel = Some(Arc::clone(&cancel));
+            self.running = true;
+            Some((job, cancel))
+        } else {
+            self.running = false;
+            self.active_wallpaper = None;
+            self.active_cancel = None;
+            None
+        }
+    }
+
+    fn clear_active(&mut self) {
+        self.active_wallpaper = None;
+        self.active_cancel = None;
+    }
+
+    fn cancel_for(&mut self, wallpaper_id: &str) {
+        if self.pending.as_ref().is_some_and(|j| j.wallpaper == wallpaper_id)
+            && let Some(job) = self.pending.take()
+        {
+            job.finish(Err(anyhow::anyhow!("Static sync cancelled for removal")));
+        }
+        if self.active_wallpaper.as_deref() == Some(wallpaper_id) {
+            self.cancelled = true;
+            if let Some(ref flag) = self.active_cancel {
+                flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
     }
 
     fn publish(&self, staged: &std::path::Path, out: &std::path::Path) -> Result<()> {
@@ -88,8 +123,26 @@ fn static_queue() -> std::sync::MutexGuard<'static, StaticQueue> {
 fn cancel_static_sync() {
     let mut queue = static_queue();
     queue.cancelled = true;
+    if let Some(ref flag) = queue.active_cancel {
+        flag.store(true, std::sync::atomic::Ordering::Relaxed);
+    }
     if let Some(job) = queue.pending.take() {
         job.finish(Err(anyhow::anyhow!("Static sync cancelled")));
+    }
+}
+
+fn cancel_static_sync_for(wallpaper_id: &str) {
+    static_queue().cancel_for(wallpaper_id);
+}
+
+fn wait_static_sync_idle_for(wallpaper_id: &str, timeout: Duration) {
+    let deadline = Instant::now() + timeout;
+    while Instant::now() < deadline {
+        let busy = static_queue().active_wallpaper.as_deref() == Some(wallpaper_id);
+        if !busy {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(15));
     }
 }
 
@@ -108,12 +161,16 @@ fn queue_static_frame(job: StaticJob) {
             let out = crate::config::static_sync_frame_path();
             let staged = out.with_extension(format!("{}.png", std::process::id()));
             loop {
-                let Some(job) = static_queue().take() else { break };
-                let result = crate::engine::thumbnail::render_static_sync_frame_png(
-                    &job.config, &job.wallpaper, &staged, job.gpu.as_ref(),
-                )
-                .and_then(|()| static_queue().publish(&staged, &out))
-                .and_then(|()| crate::platform::win32_desktop::set_static_desktop_wallpaper(&out));
+                let Some((job, cancel)) = static_queue().take() else { break };
+                let rendered = crate::engine::thumbnail::render_static_sync_frame_png_cancellable(
+                    &job.config, &job.wallpaper, &staged, job.gpu.as_ref(), Some(&cancel),
+                );
+                // Clear active_wallpaper right after video extraction drops its Media Foundation
+                // reader so any waiting deletion thread unblocks immediately.
+                let result = rendered
+                    .and_then(|()| static_queue().publish(&staged, &out))
+                    .and_then(|()| crate::platform::win32_desktop::set_static_desktop_wallpaper(&out));
+                static_queue().clear_active();
                 if result.is_err() {
                     let _ = std::fs::remove_file(&staged);
                 }
@@ -122,6 +179,7 @@ fn queue_static_frame(job: StaticJob) {
         })
     {
         queue.running = false;
+        queue.clear_active();
         if let Some(job) = queue.pending.take() {
             job.finish(Err(err.into()));
         }
@@ -515,6 +573,113 @@ fn should_attempt_gpu_rebuild(
     last_attempt.is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(2))
 }
 
+/// Prepare a newly rebuilt `Renderer` while the engine is paused.
+/// On visible freeze (`!can_release_vram`), render any immediately ready shaders/3D scenes,
+/// kick off still loads, and briefly wake unpresented video decoders so `finish_frozen_videos`
+/// presents one freeze-frame before unloading back to 0% GPU/CPU.
+fn prepare_rebuilt_renderer_for_pause(
+    renderer: &mut Renderer,
+    video_slots: &HashMap<String, VideoSlot>,
+    config: &AppConfig,
+    can_release_vram: bool,
+) {
+    if can_release_vram {
+        renderer.release_vram_for_pause();
+        return;
+    }
+    let _ = renderer.render_frame(config, &HashSet::new());
+    let mut waking_video = false;
+    for slot in video_slots.values() {
+        if slot
+            .surface_indices
+            .iter()
+            .any(|&idx| !renderer.has_presented_surface(idx))
+        {
+            slot.decoder.set_paused(false);
+            waking_video = true;
+        }
+    }
+    if !waking_video {
+        renderer.pause_visible_freeze();
+    }
+}
+
+/// Complete single-frame presentation for video surfaces that were rebuilt during a visible pause,
+/// then immediately re-pause & unload decoders back to 0% GPU / 0% CPU.
+fn finish_frozen_videos(
+    renderer: &mut Renderer,
+    video_slots: &mut HashMap<String, VideoSlot>,
+    config: &AppConfig,
+    hidden: &HashSet<String>,
+    deadline: &mut Option<Instant>,
+) {
+    if video_slots.values().all(|s| s.decoder.is_paused()) {
+        *deadline = None;
+        return;
+    }
+    let cap = *deadline.get_or_insert_with(|| Instant::now() + Duration::from_secs(3));
+    let timed_out = Instant::now() >= cap;
+    let slot_all_visible_presented = |r: &Renderer, indices: &[usize]| {
+        indices.iter().all(|&idx| {
+            r.has_presented_surface(idx)
+                || r.surfaces.get(idx).is_none_or(|s| {
+                    hidden.contains(&s.monitor_name)
+                        || (s.monitor_name == "SpanAll" && !hidden.is_empty())
+                })
+        })
+    };
+
+    let mut uploaded = false;
+    for (key, slot) in video_slots.iter_mut() {
+        if slot.decoder.is_paused() {
+            continue;
+        }
+        if timed_out
+            || slot.decoder.last_error().is_some()
+            || slot_all_visible_presented(renderer, &slot.surface_indices)
+        {
+            slot.decoder.set_paused(true);
+            continue;
+        }
+        if slot.decoder.visit_newer(&mut slot.last_seq, |frame| {
+            renderer.upload_shared_video_frame(key, &slot.surface_indices, frame, config, hidden);
+        }) {
+            uploaded = true;
+        }
+    }
+
+    if uploaded {
+        let mut skip = hidden.clone();
+        for (idx, s) in renderer.surfaces.iter().enumerate() {
+            if renderer.has_presented_surface(idx) {
+                skip.insert(s.monitor_name.clone());
+            }
+        }
+        let _ = renderer.render_frame(config, &skip);
+        for slot in video_slots.values() {
+            if !slot.decoder.is_paused()
+                && slot_all_visible_presented(renderer, &slot.surface_indices)
+            {
+                slot.decoder.set_paused(true);
+            }
+        }
+    }
+
+    if video_slots.values().all(|s| s.decoder.is_paused()) {
+        *deadline = None;
+        let unload_deadline = Instant::now() + Duration::from_millis(80);
+        for slot in video_slots.values() {
+            let rem = unload_deadline.saturating_duration_since(Instant::now());
+            if rem.is_zero() {
+                break;
+            }
+            let _ = slot.decoder.wait_until_unloaded(rem);
+        }
+        renderer.pause_visible_freeze();
+        trim_working_set();
+    }
+}
+
 fn rebuild_renderer_after_device_lost(
     host: &mut DesktopHost,
     renderer: &mut Renderer,
@@ -533,12 +698,7 @@ fn rebuild_renderer_after_device_lost(
     *renderer = new_renderer;
     sync_video_decoders(renderer, video_slots, config, paused);
     if paused {
-        if can_release_vram {
-            renderer.release_vram_for_pause();
-        } else {
-            let _ = renderer.render_frame(config, &HashSet::new());
-            renderer.pause_visible_freeze();
-        }
+        prepare_rebuilt_renderer_for_pause(renderer, video_slots, config, can_release_vram);
     } else {
         let _ = renderer.render_frame(config, &HashSet::new());
     }
@@ -557,9 +717,9 @@ fn ensure_desktop_attached(
     video_slots: &mut HashMap<String, VideoSlot>,
     paused: bool,
     can_release_vram: bool,
-) {
+) -> bool {
     if !host.has_new_shell_layer() && renderer.ensure_surfaces_visible(host) {
-        return;
+        return false;
     }
     log::warn!("Desktop wallpaper host changed or lost (Explorer restart / Win+D); re-attaching...");
     if let Ok(new_host) = discover_desktop_host() {
@@ -570,20 +730,21 @@ fn ensure_desktop_attached(
                 *renderer = new_renderer;
                 sync_video_decoders(renderer, video_slots, config, paused);
                 if paused {
-                    if can_release_vram {
-                        renderer.release_vram_for_pause();
-                    } else {
-                        // Draw one visible frame before freezing so displays never sit black after reattach.
-                        let _ = renderer.render_frame(config, &HashSet::new());
-                        renderer.pause_visible_freeze();
-                    }
+                    prepare_rebuilt_renderer_for_pause(
+                        renderer,
+                        video_slots,
+                        config,
+                        can_release_vram,
+                    );
                 }
+                return true;
             }
             Err(err) => {
                 log::warn!("Desktop re-attach renderer rebuild failed: {err}");
             }
         }
     }
+    false
 }
 
 fn active_wallpaper_display_name(config: &AppConfig) -> String {
@@ -840,6 +1001,7 @@ pub fn run_daemon() -> Result<()> {
     let mut pause_reason = String::new();
     let mut last_error: Option<String> = None;
     let mut last_zorder_check = Instant::now();
+    let mut frozen_video_deadline: Option<Instant> = None;
     let mut last_folder_sync = Instant::now();
     // At most one scan and one result, even when many clients poll status.
     let mut folder_job: Option<std::sync::mpsc::Receiver<crate::config::FolderScan>> = None;
@@ -959,8 +1121,6 @@ pub fn run_daemon() -> Result<()> {
             );
             if effective_paused && effective_can_release_vram && !renderer.is_vram_released() {
                 renderer.release_vram_for_pause();
-            } else if effective_paused && !effective_can_release_vram {
-                renderer.pause_visible_freeze();
             }
         }
 
@@ -1688,12 +1848,12 @@ pub fn run_daemon() -> Result<()> {
                                     effective_paused,
                                 );
                                 if effective_paused {
-                                    if effective_can_release_vram {
-                                        renderer.release_vram_for_pause();
-                                    } else {
-                                        let _ = renderer.render_frame(&config, &HashSet::new());
-                                        renderer.pause_visible_freeze();
-                                    }
+                                    prepare_rebuilt_renderer_for_pause(
+                                        &mut renderer,
+                                        &video_slots,
+                                        &config,
+                                        effective_can_release_vram,
+                                    );
                                 }
                                 last_error = None;
                             }
@@ -2028,6 +2188,9 @@ pub fn run_daemon() -> Result<()> {
                             &pause_reason,
                         );
                     }
+                    // Cancel any queued or in-flight static-sync frame render for this wallpaper
+                    // so its Media Foundation reader releases the OS file handle before deletion.
+                    cancel_static_sync_for(&id);
                     let (reply_tx, result) = mpsc::channel();
                     removals.push(PendingRemoval { scope, entry, position, result, reply: cmd.reply_tx });
                     let probe_inflight = Arc::clone(&probed_ids_inflight);
@@ -2038,6 +2201,9 @@ pub fn run_daemon() -> Result<()> {
                             // Drop detached `VideoDecoder`s right here off-thread so every daemon
                             // `IMFSourceReader` & OS file handle is 100% closed before Recycle Bin!
                             drop(removed_slots);
+
+                            // Wait briefly if `ourwallpaper-static-sync` is currently reading this wallpaper.
+                            wait_static_sync_idle_for(&target_id, Duration::from_millis(1500));
 
                             // Wait briefly if `probe_worker` is currently probing this wallpaper ID.
                             let probe_deadline = Instant::now() + Duration::from_millis(1500);
@@ -2368,13 +2534,35 @@ pub fn run_daemon() -> Result<()> {
         if effective_paused {
             // An IPC change can build fresh resources without a pause-state transition.
             if effective_can_release_vram {
+                frozen_video_deadline = None;
+                for slot in video_slots.values() {
+                    if !slot.decoder.is_paused() {
+                        slot.decoder.set_paused(true);
+                    }
+                }
                 if !renderer.is_vram_released() { renderer.release_vram_for_pause(); }
             } else {
+                finish_frozen_videos(
+                    &mut renderer,
+                    &mut video_slots,
+                    &config,
+                    active_paused_mons,
+                    &mut frozen_video_deadline,
+                );
                 renderer.finish_frozen_stills(&config, active_paused_mons);
             }
-            std::thread::sleep(Duration::from_millis(120));
+            let sleep_ms = if !effective_can_release_vram
+                && renderer.has_unpresented_videos(active_paused_mons)
+                && !video_slots.values().all(|s| s.decoder.is_paused())
+            {
+                16
+            } else {
+                120
+            };
+            std::thread::sleep(Duration::from_millis(sleep_ms));
             continue;
         }
+        frozen_video_deadline = None;
 
         // Defer startup probes until the tray, IPC and pause decision are ready.
         if startup_probe_pending {
@@ -2737,14 +2925,15 @@ mod tests {
         };
         let mut q = StaticQueue::default();
         assert!(q.enqueue(job("first", None)));
-        let first = q.take().unwrap();
+        let (first, first_cancel) = q.take().unwrap();
         assert!(!q.enqueue(job("second", Some(tx))));
+        assert!(first_cancel.load(std::sync::atomic::Ordering::Relaxed));
         assert!(!q.enqueue(job("third", None)));
         assert!(matches!(rx.try_recv(), Ok(IpcResponse::Error { .. })));
         assert!(q.publish(&staged, &out).is_err());
         assert_eq!(std::fs::read(&out).unwrap(), b"valid");
         assert_eq!(first.wallpaper, "first");
-        assert_eq!(q.take().unwrap().wallpaper, "third");
+        assert_eq!(q.take().unwrap().0.wallpaper, "third");
         std::fs::write(&staged, b"third").unwrap();
         q.publish(&staged, &out).unwrap();
         assert!(q.publish(&staged, &out).is_err());
@@ -3330,6 +3519,128 @@ mod tests {
         state.observe(t + STUDIO_TIMEOUT * 3, false);
         state.observe(t + STUDIO_TIMEOUT * 4, false);
         assert_eq!(state, StudioState::TimedOut);
+    }
+
+    #[test]
+    fn static_queue_cancels_pending_and_active_wallpaper_for_deletion() {
+        let mut q = StaticQueue::default();
+        let (tx, rx) = mpsc::channel();
+        q.enqueue(StaticJob {
+            gpu: None,
+            config: AppConfig::default(),
+            wallpaper: "wp_a".to_string(),
+            reply: Some(tx),
+        });
+        let (active_job, cancel) = q.take().expect("active job");
+        assert_eq!(active_job.wallpaper, "wp_a");
+        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+
+        // Cancelling an unrelated wallpaper must not touch wp_a.
+        q.cancel_for("wp_other");
+        assert!(!cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(!q.cancelled);
+
+        // Cancelling wp_a flips its atomic cancel flag immediately.
+        q.cancel_for("wp_a");
+        assert!(cancel.load(std::sync::atomic::Ordering::Relaxed));
+        assert!(q.cancelled);
+        q.clear_active();
+        assert!(q.active_wallpaper.is_none());
+        drop(active_job);
+        let _ = rx.try_recv();
+
+        // Queued pending job for wp_b is cancelled cleanly when wp_b is deleted.
+        let (tx_b, rx_b) = mpsc::channel();
+        q.enqueue(StaticJob {
+            gpu: None,
+            config: AppConfig::default(),
+            wallpaper: "wp_b".to_string(),
+            reply: Some(tx_b),
+        });
+        q.cancel_for("wp_b");
+        assert!(q.pending.is_none());
+        assert!(matches!(rx_b.try_recv(), Ok(IpcResponse::Error { .. })));
+    }
+
+    #[test]
+    #[ignore = "interactive Windows desktop, set OURWALLPAPER_TEST_MP4 to a short local H.264 clip"]
+    fn desktop_paused_rebuild_renders_video_and_distinct_stills() -> Result<()> {
+        let clip = std::env::var("OURWALLPAPER_TEST_MP4")?;
+        let root = std::env::temp_dir().join(format!("ow_paused_rebuild_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root)?;
+        let img1 = root.join("still_a.png");
+        let img2 = root.join("still_b.png");
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([20, 120, 220, 255])).save(&img1)?;
+        image::RgbaImage::from_pixel(64, 64, image::Rgba([220, 80, 40, 255])).save(&img2)?;
+
+        let host = discover_desktop_host()?;
+        let mut cfg = AppConfig {
+            monitor_layout: crate::config::MonitorLayout::PerMonitor,
+            active_wallpaper: "vid".to_string(),
+            ..Default::default()
+        };
+        for (id, kind, path) in [
+            ("vid", CustomWallpaperKind::Video, std::path::PathBuf::from(&clip)),
+            ("still_a", CustomWallpaperKind::Image, img1),
+            ("still_b", CustomWallpaperKind::Image, img2),
+        ] {
+            cfg.custom_wallpapers.push(serde_json::from_value(serde_json::json!({
+                "id": id, "kind": kind, "name": id, "path": path,
+            }))?);
+        }
+
+        // 1. Rebuild renderer during visual pause with a Video wallpaper: must present 1 frame
+        //    on every display and then immediately re-pause + unload the decoder.
+        let mut renderer = Renderer::new(&host, &cfg)?;
+        let mut video_slots = HashMap::new();
+        sync_video_decoders(&renderer, &mut video_slots, &cfg, true);
+        prepare_rebuilt_renderer_for_pause(&mut renderer, &video_slots, &cfg, false);
+        assert!(
+            video_slots.values().any(|s| !s.decoder.is_paused()),
+            "unpresented video slot should wake briefly for freeze-frame bootstrap"
+        );
+        let visible = HashSet::new();
+        let mut deadline = None;
+        let start = Instant::now();
+        while !video_slots.values().all(|s| s.decoder.is_paused()) {
+            finish_frozen_videos(&mut renderer, &mut video_slots, &cfg, &visible, &mut deadline);
+            pump_win32_messages();
+            anyhow::ensure!(start.elapsed().as_secs() < 8, "frozen video bootstrap timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let errs: Vec<_> = video_slots.values().map(|s| (s.decoder.is_paused(), s.last_seq, s.decoder.last_error())).collect();
+        let pres: Vec<_> = (0..renderer.surfaces.len()).map(|i| (renderer.surfaces[i].monitor_name.clone(), renderer.surfaces[i].wallpaper_id.clone(), renderer.has_presented_surface(i))).collect();
+        assert!(
+            (0..renderer.surfaces.len()).all(|i| renderer.has_presented_surface(i)),
+            "every video display must have presented its freeze-frame: surfaces={pres:?} slots={errs:?}"
+        );
+        assert!(video_slots.values().all(|s| s.decoder.is_paused()));
+
+        // 2. Rebuild renderer during visual pause with distinct stills per monitor: must finish
+        //    ALL visible stills before clearing freeze_pending.
+        cfg.active_wallpaper = "still_a".to_string();
+        if renderer.monitors.len() >= 2 {
+            cfg.per_monitor_wallpapers
+                .insert(renderer.monitors[1].device_name.clone(), "still_b".to_string());
+        }
+        renderer = renderer.reattach(&host, &cfg)?;
+        video_slots.clear();
+        sync_video_decoders(&renderer, &mut video_slots, &cfg, true);
+        prepare_rebuilt_renderer_for_pause(&mut renderer, &video_slots, &cfg, false);
+        let start = Instant::now();
+        while !(0..renderer.surfaces.len()).all(|i| renderer.has_presented_surface(i)) {
+            renderer.finish_frozen_stills(&cfg, &visible);
+            pump_win32_messages();
+            anyhow::ensure!(start.elapsed().as_secs() < 8, "multi-still frozen rebuild timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // One more pass ensures final freeze cleanup completes once all stills are presented.
+        renderer.finish_frozen_stills(&cfg, &visible);
+        assert!((0..renderer.surfaces.len()).all(|i| renderer.has_presented_surface(i)));
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
     }
 
     #[test]

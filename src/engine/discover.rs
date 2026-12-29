@@ -799,12 +799,17 @@ pub fn friendly_network_error(err: &ureq::Error) -> String {
         ureq::Error::StatusCode(code) => {
             format!("The remote host returned HTTP {code}. Refresh the listing and retry.")
         }
-        ureq::Error::Io(io_err) => match io_err.kind() {
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock => {
+        ureq::Error::Io(io_err) => {
+            if matches!(
+                io_err.kind(),
+                std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+            ) || crate::engine::net_accel::per_read_timeout(io_err)
+            {
                 "Connection timed out while transferring data. Please try again.".to_string()
+            } else {
+                "Network connection interrupted. Please check your internet and retry.".to_string()
             }
-            _ => "Network connection interrupted. Please check your internet and retry.".to_string(),
-        },
+        }
         _ => "Unable to reach wallpaper server. Please check your internet connection and retry."
             .to_string(),
     }
@@ -1431,7 +1436,7 @@ fn read_chunk_cancellable<R: Read>(
                     std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::Interrupted
-                ) =>
+                ) || crate::engine::net_accel::per_read_timeout(&err) =>
             {
                 if cancel.load(Ordering::Relaxed)
                     || failed.is_some_and(|f| f.load(Ordering::Relaxed))

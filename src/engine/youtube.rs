@@ -1631,7 +1631,7 @@ where
                     std::io::ErrorKind::TimedOut
                         | std::io::ErrorKind::WouldBlock
                         | std::io::ErrorKind::Interrupted
-                ) =>
+                ) || crate::engine::net_accel::per_read_timeout(&err) =>
             {
                 if cancel.load(Ordering::Relaxed) {
                     drop(file);

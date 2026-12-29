@@ -176,11 +176,19 @@ pub struct StagedUpdate {
 }
 
 #[derive(Debug, Clone)]
+pub struct DeferredUiRelaunch {
+    exe: PathBuf,
+    digest: String,
+    previous_digest: String,
+    first_launch: bool,
+}
+
+#[derive(Debug, Clone)]
 pub enum UpdateInstallEvent {
     Progress { fraction: f32, message: String },
     Installing,
     Staged(StagedUpdate),
-    ReadyToRelaunch,
+    ReadyToRelaunch(Option<DeferredUiRelaunch>),
     Failed(String),
 }
 
@@ -651,6 +659,25 @@ pub fn find_pending_staged_update() -> Option<StagedUpdate> {
     find_pending_staged_update_in(&staged_updates_dir(), CURRENT_VERSION, MIN_RELEASE_EXE_BYTES)
 }
 
+fn verify_exe_dir_writable(current_exe: &Path) -> Result<()> {
+    let exe_dir = current_exe
+        .parent()
+        .context("Executable has no parent directory")?;
+    let probe = exe_dir.join(format!(
+        ".ourwallpaper_upd_{}_{}.tmp",
+        std::process::id(),
+        STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    if std::fs::File::create_new(&probe).is_err() {
+        bail!(
+            "Cannot write to {} — move OurWallpaper to a user-writable folder or run as Administrator to auto-update.",
+            exe_dir.display()
+        );
+    }
+    let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
 /// Download and PE-verify `release` into `%APPDATA%\OurWallpaper\updates\<edition>\ourwallpaper-staged.exe`
 /// without disrupting the running app. Returns immediately if an equal or newer version is already staged.
 pub fn download_and_stage_update<F>(release: &ReleaseInfo, mut on_event: F) -> Result<StagedUpdate>
@@ -658,6 +685,10 @@ where
     F: FnMut(UpdateInstallEvent),
 {
     validate_download(release)?;
+    // Reject read-only install directories (e.g. Program Files without elevation) up front
+    // so we never waste bandwidth staging an update that apply_staged_update() cannot swap in.
+    let current_exe = std::env::current_exe().context("Could not locate running executable")?;
+    verify_exe_dir_writable(&current_exe)?;
 
     let dir = staged_updates_dir();
     if !crate::engine::local_files::ordinary(&dir) {
@@ -886,8 +917,26 @@ fn start_updated_process(current: &Path, arg: &str, first_launch: bool,
     })
 }
 
+/// Launch the verified updated Studio UI executable *after* the current Studio process has
+/// closed its window and released `SingleInstanceGuard::acquire_ui()`.
+pub fn launch_deferred_ui_relaunch(plan: &DeferredUiRelaunch) -> Result<()> {
+    start_updated_process(
+        &plan.exe,
+        "--ui",
+        plan.first_launch,
+        &plan.digest,
+        &plan.previous_digest,
+    )
+}
+
 /// Apply an already-staged update binary cleanly (either immediately with relaunch or silently on exit).
-pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: bool) -> Result<()> {
+/// When `relaunch && reopen_ui`, returns a `DeferredUiRelaunch` plan so Studio spawns the new `--ui`
+/// process ONLY after dropping its single-instance mutex (never racing itself!).
+pub fn apply_staged_update(
+    staged: &StagedUpdate,
+    relaunch: bool,
+    reopen_ui: bool,
+) -> Result<Option<DeferredUiRelaunch>> {
     let current_exe = std::env::current_exe().context("Could not locate running executable")?;
     if !staged.staged_exe.is_file() {
         bail!("Staged update binary is no longer present");
@@ -904,17 +953,13 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
     }
     validate_windows_pe_binary(&staged.staged_exe, MIN_RELEASE_EXE_BYTES)?;
 
-    let exe_dir = current_exe
-        .parent()
-        .context("Executable has no parent directory")?;
-    let probe = exe_dir.join(format!(".ourwallpaper_upd_{}.tmp", std::process::id()));
-    if std::fs::File::create_new(&probe).is_err() {
-        bail!(
-            "Cannot write to {} — move OurWallpaper to a user-writable folder or run as Administrator to apply the update.",
-            exe_dir.display()
-        );
+    if let Err(err) = verify_exe_dir_writable(&current_exe) {
+        // Clear unapplyable staged metadata & binary so the user is not trapped in a
+        // recurring "Restart Now" banner loop in a read-only installation folder.
+        let _ = std::fs::remove_file(&metadata);
+        let _ = std::fs::remove_file(&exe);
+        return Err(err);
     }
-    let _ = std::fs::remove_file(&probe);
 
     let digest = manifest.lines().nth(1).context("Missing staged SHA-256")?;
     let previous_digest = file_digest(&current_exe)?;
@@ -927,6 +972,7 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
     let _ = std::fs::remove_file(dir.join("staged_version.txt"));
     drop(lock);
 
+    let mut ui_relaunch = None;
     if relaunch {
         let old_daemon_pid = read_running_endpoint().map(|ep| ep.pid);
         let daemon_was_running = matches!(send_request(IpcRequest::Ping), Ok(IpcResponse::Ok));
@@ -946,14 +992,19 @@ pub fn apply_staged_update(staged: &StagedUpdate, relaunch: bool, reopen_ui: boo
             std::thread::sleep(Duration::from_millis(250));
         }
         if reopen_ui {
-            start_updated_process(&current_exe, "--ui", !daemon_was_running, digest, &previous_digest)?;
+            ui_relaunch = Some(DeferredUiRelaunch {
+                exe: current_exe,
+                digest: digest.to_string(),
+                previous_digest,
+                first_launch: !daemon_was_running,
+            });
         }
     }
     log::info!(
         "Applied staged OurWallpaper update v{} (relaunch={relaunch})",
         staged.version
     );
-    Ok(())
+    Ok(ui_relaunch)
 }
 
 /// Clean up any stale `ourwallpaper.exe.old`/`.bak` and orphaned staging artifacts left by a prior update.
@@ -984,18 +1035,10 @@ where
     validate_download(release)?;
 
     let current_exe = std::env::current_exe().context("Could not locate running executable")?;
+    verify_exe_dir_writable(&current_exe)?;
     let exe_dir = current_exe
         .parent()
         .context("Executable has no parent directory")?;
-    // Verify directory is writable before downloading (e.g. Program Files without elevation).
-    let probe = exe_dir.join(format!(".ourwallpaper_upd_{}.tmp", std::process::id()));
-    if std::fs::File::create_new(&probe).is_err() {
-        bail!(
-            "Cannot write to {} — move OurWallpaper to a user-writable folder or run as Administrator to auto-update.",
-            exe_dir.display()
-        );
-    }
-    let _ = std::fs::remove_file(&probe);
 
     let seq = STAGE_TMP_SEQ.fetch_add(1, Ordering::Relaxed);
     let base = format!("ourwallpaper.update.{}.{seq}", std::process::id());
@@ -1130,22 +1173,40 @@ where
         }
     }
 
-    // Launch the updated daemon + Control Panel UI cleanly.
+    // Launch the updated daemon cleanly; defer `--ui` relaunch until Studio releases its mutex.
     if daemon_was_running {
         start_updated_process(&current_exe, "--daemon", true, digest, &previous_digest)?;
         std::thread::sleep(Duration::from_millis(250));
     }
-    if reopen_ui {
-        start_updated_process(&current_exe, "--ui", !daemon_was_running, digest, &previous_digest)?;
-    }
+    let ui_relaunch = reopen_ui.then(|| DeferredUiRelaunch {
+        exe: current_exe,
+        digest: digest.to_string(),
+        previous_digest,
+        first_launch: !daemon_was_running,
+    });
 
-    on_event(UpdateInstallEvent::ReadyToRelaunch);
+    on_event(UpdateInstallEvent::ReadyToRelaunch(ui_relaunch));
     Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn verify_exe_dir_writable_rejects_unwritable_parent_and_allows_temp_dir() {
+        let dir = std::env::temp_dir().join(format!("ow-upd-write-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        assert!(verify_exe_dir_writable(&dir.join("ourwallpaper.exe")).is_ok());
+
+        // A file used as a parent directory cannot accept probe file creation.
+        let file_as_dir = dir.join("not_a_dir");
+        std::fs::write(&file_as_dir, b"x").unwrap();
+        assert!(verify_exe_dir_writable(&file_as_dir.join("ourwallpaper.exe")).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     #[test]
     fn update_source_and_launch_image_are_bound_to_the_verified_release() {
@@ -1227,7 +1288,7 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.2.12");
+        assert_eq!(CURRENT_VERSION, "1.2.13");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{

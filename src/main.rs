@@ -222,7 +222,7 @@ fn main() -> Result<()> {
     // Always initialize file logger + panic hook BEFORE launching eframe so any startup issue is logged.
     if args.iter().any(|a| a == "--ui") {
         let detached = detach_console_if_owned();
-        logging::init(!detached, debug_logs);
+        logging::init_with_file(!detached, debug_logs, "ourwallpaper-ui.log");
         install_ui_panic_hook();
         let res = ui::run_control_panel();
         if let Err(ref err) = res {

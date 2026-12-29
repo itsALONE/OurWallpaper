@@ -136,6 +136,10 @@ static WATCHED_PROGMAN: AtomicIsize = AtomicIsize::new(0);
 
 /// Explorer stacks each replacement WorkerW in front of our surfaces, showing the static wallpaper.
 /// React to its window events instead of waiting for the daemon's one-second placement check.
+fn clear_watched_progman(raw: isize) {
+    let _ = WATCHED_PROGMAN.compare_exchange(raw, 0, Ordering::AcqRel, Ordering::Relaxed);
+}
+
 fn watch_shell_layers(progman: HWND) {
     use windows::Win32::UI::Accessibility::{SetWinEventHook, UnhookWinEvent};
     use windows::Win32::UI::WindowsAndMessaging::{
@@ -146,7 +150,14 @@ fn watch_shell_layers(progman: HWND) {
     if WATCHED_PROGMAN.swap(raw, Ordering::AcqRel) == raw {
         return;
     }
+    struct WatchResetGuard(isize);
+    impl Drop for WatchResetGuard {
+        fn drop(&mut self) {
+            clear_watched_progman(self.0);
+        }
+    }
     let spawned = std::thread::Builder::new().name("shell-layers".into()).spawn(move || unsafe {
+        let _reset_guard = WatchResetGuard(raw);
         let progman = HWND(raw as *mut c_void);
         let mut pid = 0;
         let tid = GetWindowThreadProcessId(progman, Some(&mut pid));
@@ -171,6 +182,7 @@ fn watch_shell_layers(progman: HWND) {
         }
     });
     if let Err(err) = spawned {
+        clear_watched_progman(raw);
         log::warn!("Could not watch desktop layers: {err}");
     }
 }
@@ -184,6 +196,7 @@ unsafe extern "system" fn shell_layer_event(
 /// Move our surfaces back in front of Explorer's WorkerW, directly behind the desktop icons.
 /// Moving the WorkerW instead would wait for Explorer, which is busy for 80-230 ms at that moment.
 unsafe fn raise_over_shell_worker(progman: HWND) {
+    use windows::Win32::UI::WindowsAndMessaging::SWP_ASYNCWINDOWPOS;
     unsafe {
         let child = |class| FindWindowExW(Some(progman), None, class, PCWSTR::null());
         let (Ok(worker), Ok(defview)) = (child(w!("WorkerW")), child(w!("SHELLDLL_DefView"))) else {
@@ -193,9 +206,11 @@ unsafe fn raise_over_shell_worker(progman: HWND) {
         let ours = TRACKED_WINDOWS.lock().unwrap_or_else(|e| e.into_inner()).clone();
         for hwnd in ours.into_iter().map(|h| HWND(h as *mut c_void)) {
             if is_hwnd_behind_sibling(worker, hwnd) {
+                // Async Z-order move avoids cross-thread SendMessage deadlock if the daemon
+                // thread is momentarily blocked in a GPU/DXGI call during fullscreen transition.
                 let _ = SetWindowPos(
                     hwnd, Some(defview), 0, 0, 0, 0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOSENDCHANGING | SWP_ASYNCWINDOWPOS,
                 );
             }
         }
@@ -630,28 +645,43 @@ pub fn activate_studio(hwnd: HWND) -> StudioActivation {
         if IsHungAppWindow(hwnd).as_bool() {
             return StudioActivation::Unavailable;
         }
+        let mut restore_posted = false;
         if IsIconic(hwnd).as_bool() || !IsWindowVisible(hwnd).as_bool() {
             let cmd = if IsIconic(hwnd).as_bool() { SW_RESTORE } else { SW_SHOW };
             if !ShowWindowAsync(hwnd, cmd).as_bool() {
                 return StudioActivation::Unavailable;
             }
+            restore_posted = true;
+            // ShowWindowAsync queues the restore on Studio's UI thread; poll briefly so
+            // IsIconic/IsWindowVisible reflect the restored state before bounds checks.
+            for _ in 0..10 {
+                if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(15));
+                if !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+                    return StudioActivation::Unavailable;
+                }
+            }
         }
         let mut r = RECT::default();
-        if !IsWindowVisible(hwnd).as_bool() || IsIconic(hwnd).as_bool()
-            || GetWindowRect(hwnd, &mut r).is_err()
-        {
-            return StudioActivation::Unavailable;
-        }
-        if r.right <= r.left || r.bottom <= r.top ||
-            MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid()
-        {
-            let ([l, t, right, bottom], _) = primary_work_area();
-            let width = (r.right - r.left).max(960).min(right - l);
-            let height = (r.bottom - r.top).max(580).min(bottom - t);
-            if SetWindowPos(hwnd, None, l, t, width, height,
-                SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE).is_err() {
+        if IsWindowVisible(hwnd).as_bool() && !IsIconic(hwnd).as_bool() {
+            if GetWindowRect(hwnd, &mut r).is_err() {
                 return StudioActivation::Unavailable;
             }
+            if r.right <= r.left || r.bottom <= r.top ||
+                MonitorFromRect(&r, MONITOR_DEFAULTTONULL).is_invalid()
+            {
+                let ([l, t, right, bottom], _) = primary_work_area();
+                let width = (r.right - r.left).max(960).min(right - l);
+                let height = (r.bottom - r.top).max(580).min(bottom - t);
+                if SetWindowPos(hwnd, None, l, t, width, height,
+                    SWP_ASYNCWINDOWPOS | SWP_NOZORDER | SWP_NOACTIVATE).is_err() {
+                    return StudioActivation::Unavailable;
+                }
+            }
+        } else if !restore_posted || !IsWindow(Some(hwnd)).as_bool() || IsHungAppWindow(hwnd).as_bool() {
+            return StudioActivation::Unavailable;
         }
         if GetForegroundWindow() == hwnd || SetForegroundWindow(hwnd).as_bool() {
             return StudioActivation::Focused;
@@ -1762,6 +1792,24 @@ mod tests {
         assert!(progman_hosts_surfaces(0x0020_0080));
         assert!(!progman_hosts_surfaces(0x0000_0080));
         assert!(!progman_hosts_surfaces(WS_EX_LAYERED.0));
+    }
+
+    #[test]
+    fn watch_shell_layers_resets_watched_progman_on_invalid_hwnd() {
+        let prev = WATCHED_PROGMAN.swap(0, Ordering::AcqRel);
+        // Bogus non-window HWND causes GetWindowThreadProcessId == 0 and immediate thread exit;
+        // WatchResetGuard must clear WATCHED_PROGMAN back to 0 so future retries are never blocked.
+        let fake = HWND(0x0000_7FFF_BEEFusize as *mut c_void);
+        watch_shell_layers(fake);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
+        while WATCHED_PROGMAN.load(Ordering::Acquire) != 0
+            && std::time::Instant::now() < deadline
+        {
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        let cleared = WATCHED_PROGMAN.load(Ordering::Acquire);
+        WATCHED_PROGMAN.store(prev, Ordering::Release);
+        assert_eq!(cleared, 0, "WATCHED_PROGMAN must reset to 0 after watcher exits");
     }
 
     #[test]
