@@ -479,6 +479,11 @@ fn run_control_panel_inner(test_mode: UiTestMode) -> Result<()> {
     } else {
         AppConfig::load()
     };
+    if test_mode == UiTestMode::Normal {
+        crate::engine::youtube::cleanup_stale_download_staging_dirs(
+            &local_config.resolved_wallpapers_dir(),
+        );
+    }
     let mut options = build_native_options(test_mode);
     options.wgpu_options.wgpu_setup = studio_gpu(local_config.gpu_preference)?;
 
@@ -1786,6 +1791,8 @@ struct ControlPanelApp {
     discover_thumb_job_tx: Sender<(String, String)>,
     discover_thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
     discover_thumbs: HashMap<String, TextureHandle>,
+    discover_thumbs_last_used: HashMap<String, u64>,
+    discover_thumb_touch_seq: u64,
     discover_thumbs_queued: HashSet<String>,
     discover_thumbs_failed: HashSet<String>,
     discover_downloads: HashMap<String, DiscoverDownloadTask>,
@@ -2013,6 +2020,8 @@ impl ControlPanelApp {
             discover_thumb_job_tx,
             discover_thumb_rx,
             discover_thumbs: HashMap::new(),
+            discover_thumbs_last_used: HashMap::new(),
+            discover_thumb_touch_seq: 0,
             discover_thumbs_queued: HashSet::new(),
             discover_thumbs_failed: HashSet::new(),
             discover_downloads: HashMap::new(),
@@ -2676,17 +2685,40 @@ impl ControlPanelApp {
             });
     }
 
+    fn touch_discover_thumb(&mut self, id: &str) {
+        self.discover_thumb_touch_seq = self.discover_thumb_touch_seq.saturating_add(1);
+        self.discover_thumbs_last_used
+            .insert(id.to_string(), self.discover_thumb_touch_seq);
+    }
+
+    fn ensure_discover_thumb_queued(&mut self, id: &str, thumb_url: &str) {
+        if self.discover_thumbs.contains_key(id)
+            || self.discover_thumbs_queued.contains(id)
+            || self.discover_thumbs_failed.contains(id)
+        {
+            return;
+        }
+        self.discover_thumbs_queued.insert(id.to_string());
+        let _ = self
+            .discover_thumb_job_tx
+            .send((id.to_string(), thumb_url.to_string()));
+    }
+
     fn queue_discover_thumbnails(&mut self) {
-        for item in &self.discover_items {
-            if self.discover_thumbs.contains_key(&item.id)
-                || self.discover_thumbs_queued.contains(&item.id)
-            {
-                continue;
-            }
-            self.discover_thumbs_queued.insert(item.id.clone());
-            let _ = self
-                .discover_thumb_job_tx
-                .send((item.id.clone(), item.thumb_url.clone()));
+        // Prefetch only the leading viewport batch; cards further down queue on demand as they scroll near view.
+        let batch: Vec<(String, String)> = self
+            .discover_items
+            .iter()
+            .take(DISCOVER_THUMB_PREFETCH_BATCH)
+            .filter(|item| {
+                !self.discover_thumbs.contains_key(&item.id)
+                    && !self.discover_thumbs_queued.contains(&item.id)
+                    && !self.discover_thumbs_failed.contains(&item.id)
+            })
+            .map(|item| (item.id.clone(), item.thumb_url.clone()))
+            .collect();
+        for (id, url) in batch {
+            self.ensure_discover_thumb_queued(&id, &url);
         }
     }
 
@@ -2791,6 +2823,7 @@ impl ControlPanelApp {
 
         // 2. Async cached thumbnails
         while let Ok((id, maybe_rgba)) = self.discover_thumb_rx.try_recv() {
+            self.discover_thumbs_queued.remove(&id);
             if let Some(rgba) = maybe_rgba {
                 let img = ColorImage::from_rgba_unmultiplied(
                     [THUMB_WIDTH as usize, THUMB_HEIGHT as usize],
@@ -2800,25 +2833,31 @@ impl ControlPanelApp {
                     ctx.load_texture(format!("discover_thumb_{id}"), img, TextureOptions::LINEAR);
                 self.discover_thumbs_failed.remove(&id);
                 self.ambient.record(&handle, &rgba, &self.thumbnails, &self.discover_thumbs);
+                self.touch_discover_thumb(&id);
                 self.discover_thumbs.insert(id, handle);
             } else {
                 self.discover_thumbs_failed.insert(id);
             }
         }
 
-        // Keep GPU thumbnail cache bounded during long Discover sessions
-        if self.discover_thumbs.len() > 220 {
-            let visible: HashSet<&str> = self
+        // Keep GPU thumbnail cache strictly bounded (<= 220 textures) using LRU eviction,
+        // without rebuilding active-ID HashSets on every idle frame.
+        if self.discover_thumbs.len() > MAX_DISCOVER_THUMBS
+            || self.discover_thumbs_failed.len() > MAX_DISCOVER_THUMBS
+        {
+            let active_ids: HashSet<&str> = self
                 .discover_items
                 .iter()
                 .map(|i| i.id.as_str())
                 .collect();
-            self.discover_thumbs
-                .retain(|k, _| visible.contains(k.as_str()));
-            self.discover_thumbs_queued
-                .retain(|k| visible.contains(k.as_str()));
-            self.discover_thumbs_failed
-                .retain(|k| visible.contains(k.as_str()));
+            evict_discover_thumbs_lru(
+                &mut self.discover_thumbs,
+                &mut self.discover_thumbs_last_used,
+                &mut self.discover_thumbs_queued,
+                &mut self.discover_thumbs_failed,
+                &active_ids,
+                MAX_DISCOVER_THUMBS,
+            );
         }
 
         // 3. Per-card active Discover downloads
@@ -7122,8 +7161,26 @@ impl ControlPanelApp {
                 });
         } else {
             let time = ui.ctx().input(|i| i.time);
+            let mut thumbs_to_queue: Vec<(String, String)> = Vec::new();
+            let mut thumbs_to_touch: Vec<String> = Vec::new();
+            let prefetch_viewport = ui.clip_rect().expand(card_h * 2.5);
 
             for row in filtered_items.chunks(cols) {
+                let row_rect = Rect::from_min_size(
+                    ui.cursor().min,
+                    Vec2::new(ui.available_width().max(card_w), card_h),
+                );
+                if prefetch_viewport.intersects(row_rect) {
+                    for item in row {
+                        if self.discover_thumbs.contains_key(&item.id) {
+                            thumbs_to_touch.push(item.id.clone());
+                        } else if !self.discover_thumbs_queued.contains(&item.id)
+                            && !self.discover_thumbs_failed.contains(&item.id)
+                        {
+                            thumbs_to_queue.push((item.id.clone(), item.thumb_url.clone()));
+                        }
+                    }
+                }
                 ui.horizontal(|ui| {
                     ui.spacing_mut().item_spacing.x = spacing;
                     for item in row {
@@ -7246,6 +7303,13 @@ impl ControlPanelApp {
                     }
                 });
                 ui.add_space(spacing);
+            }
+
+            for id in thumbs_to_touch {
+                self.touch_discover_thumb(&id);
+            }
+            for (id, url) in thumbs_to_queue {
+                self.ensure_discover_thumb_queued(&id, &url);
             }
 
             // Pagination (`Load More`)
@@ -10886,9 +10950,9 @@ impl eframe::App for ControlPanelApp {
         }
 
         let discover_has_pending_thumbs = self.view == ActiveView::Discover
-            && self.discover_items.iter().any(|it| {
-                !self.discover_thumbs.contains_key(&it.id)
-                    && !self.discover_thumbs_failed.contains(&it.id)
+            && self.discover_thumbs_queued.iter().any(|id| {
+                !self.discover_thumbs.contains_key(id)
+                    && !self.discover_thumbs_failed.contains(id)
             });
 
         let repaint_ms = if self.hover_preview.is_busy() {
@@ -14717,6 +14781,47 @@ mod rule_editor_tests {
     }
 }
 
+const MAX_DISCOVER_THUMBS: usize = 220;
+const DISCOVER_THUMB_PREFETCH_BATCH: usize = 36;
+
+fn evict_discover_thumbs_lru<V>(
+    thumbs: &mut HashMap<String, V>,
+    last_used: &mut HashMap<String, u64>,
+    queued: &mut HashSet<String>,
+    failed: &mut HashSet<String>,
+    active_ids: &HashSet<&str>,
+    max_entries: usize,
+) {
+    last_used.retain(|k, _| thumbs.contains_key(k));
+    if failed.len() > max_entries {
+        failed.retain(|k| active_ids.contains(k.as_str()));
+    }
+    if thumbs.len() <= max_entries {
+        return;
+    }
+    let excess = thumbs.len() - max_entries;
+    let mut candidates: Vec<(bool, u64, String)> = thumbs
+        .keys()
+        .map(|k| {
+            let is_active = active_ids.contains(k.as_str());
+            let used = last_used.get(k).copied().unwrap_or(0);
+            (is_active, used, k.clone())
+        })
+        .collect();
+    // Evict off-list entries first, then oldest least-recently-used textures.
+    candidates.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.1.cmp(&b.1))
+            .then_with(|| a.2.cmp(&b.2))
+    });
+    for (_, _, id) in candidates.into_iter().take(excess) {
+        thumbs.remove(&id);
+        last_used.remove(&id);
+        queued.remove(&id);
+        failed.remove(&id);
+    }
+}
+
 #[test]
 fn surface_fades_keep_the_original_alpha_and_pill_contrast() {
     let tint = Color32::from_rgba_unmultiplied(105, 165, 245, 55);
@@ -14724,4 +14829,46 @@ fn surface_fades_keep_the_original_alpha_and_pill_contrast() {
     let fill = selected_surface(ACCENT_CYAN);
     assert!(fill.b() > BG_CARD.b());
     assert!(control_edge(ACCENT_CYAN).b() < ACCENT_CYAN.b());
+}
+
+#[test]
+fn discover_thumbs_lru_eviction_caps_cache_even_when_all_items_are_active() {
+    let mut thumbs: HashMap<String, u32> = HashMap::new();
+    let mut last_used: HashMap<String, u64> = HashMap::new();
+    let mut queued: HashSet<String> = HashSet::new();
+    let mut failed: HashSet<String> = HashSet::new();
+    let mut ids: Vec<String> = Vec::new();
+
+    for i in 0..300u64 {
+        let id = format!("item_{i:03}");
+        thumbs.insert(id.clone(), i as u32);
+        last_used.insert(id.clone(), i + 1);
+        queued.insert(id.clone());
+        ids.push(id);
+    }
+    // Touch an early item (`item_005`) so it becomes most-recently-used and survives eviction.
+    last_used.insert("item_005".to_string(), 999);
+    // Also insert an off-list item with a high timestamp; off-list entries must be evicted first.
+    thumbs.insert("stale_offlist".to_string(), 777);
+    last_used.insert("stale_offlist".to_string(), 5000);
+
+    let active_ids: HashSet<&str> = ids.iter().map(String::as_str).collect();
+    evict_discover_thumbs_lru(
+        &mut thumbs,
+        &mut last_used,
+        &mut queued,
+        &mut failed,
+        &active_ids,
+        MAX_DISCOVER_THUMBS,
+    );
+
+    assert_eq!(thumbs.len(), MAX_DISCOVER_THUMBS);
+    assert!(!thumbs.contains_key("stale_offlist"), "off-list entries must evict first");
+    assert!(thumbs.contains_key("item_005"), "recently viewed item must survive LRU eviction");
+    assert!(!thumbs.contains_key("item_000"), "oldest item must be evicted");
+    assert!(
+        !queued.contains("item_000"),
+        "evicted item must be removed from queued set so scrolling back re-queues it"
+    );
+    assert!(thumbs.contains_key("item_299"), "newest items must survive eviction");
 }

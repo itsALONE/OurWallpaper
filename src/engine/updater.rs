@@ -542,6 +542,27 @@ pub fn cleanup_old_binary_next_to(exe_path: &Path) -> bool {
                 let _ = std::fs::remove_file(p);
             }
         }
+        // Clean up PID-scoped temporary update artifacts left behind by crashed/killed updaters,
+        // leaving active-PID files and `.bak` rollback copies untouched.
+        if let Ok(entries) = std::fs::read_dir(dir) {
+            for entry in entries.flatten() {
+                let p = entry.path();
+                if !p.is_file() {
+                    continue;
+                }
+                let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+                    continue;
+                };
+                if let Some(rest) = name.strip_prefix("ourwallpaper.update.")
+                    && (name.ends_with(".part") || name.ends_with(".exe"))
+                    && let Some(pid_s) = rest.split('.').next()
+                    && let Ok(pid) = pid_s.parse::<u32>()
+                    && !crate::platform::win32_desktop::is_process_alive(pid)
+                {
+                    let _ = std::fs::remove_file(&p);
+                }
+            }
+        }
     }
     removed_old
 }
@@ -1288,7 +1309,7 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.2.13");
+        assert_eq!(CURRENT_VERSION, "1.2.14");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{
@@ -1491,6 +1512,29 @@ mod tests {
         cleanup_staged_temp_artifacts_in(&stage_dir);
         assert!(live_part.is_file(), "Live PID staging file must not be deleted");
         assert!(!dead_part.exists(), "Dead PID staging file must be cleaned up");
+
+        // Orphaned PID-scoped update files next to the exe are removed only for dead PIDs;
+        // live PIDs and `.bak` rollback backups remain untouched.
+        let exe_dir = dir.join("exe_cleanup_pid_test");
+        std::fs::create_dir_all(&exe_dir).unwrap();
+        let test_exe = exe_dir.join("ourwallpaper.exe");
+        std::fs::write(&test_exe, &staged_pe).unwrap();
+        let dead_upd_part = exe_dir.join("ourwallpaper.update.999999.0.part");
+        let dead_upd_exe = exe_dir.join("ourwallpaper.update.999999.1.exe");
+        let live_upd_part = exe_dir.join(format!("ourwallpaper.update.{}.0.part", std::process::id()));
+        let live_upd_exe = exe_dir.join(format!("ourwallpaper.update.{}.1.exe", std::process::id()));
+        let rollback_bak = exe_dir.join("ourwallpaper.exe.v1.2.13.bak");
+        let pid_bak = exe_dir.join("ourwallpaper.update.999999.2.bak");
+        for p in [&dead_upd_part, &dead_upd_exe, &live_upd_part, &live_upd_exe, &rollback_bak, &pid_bak] {
+            std::fs::write(p, b"data").unwrap();
+        }
+        cleanup_old_binary_next_to(&test_exe);
+        assert!(!dead_upd_part.exists(), "Dead PID update .part must be removed");
+        assert!(!dead_upd_exe.exists(), "Dead PID update .exe must be removed");
+        assert!(live_upd_part.is_file(), "Live PID update .part must be preserved");
+        assert!(live_upd_exe.is_file(), "Live PID update .exe must be preserved");
+        assert!(rollback_bak.is_file(), "Named rollback .bak must be preserved");
+        assert!(pid_bak.is_file(), "Update .bak must be preserved");
 
         let _ = std::fs::remove_dir_all(&dir);
     }

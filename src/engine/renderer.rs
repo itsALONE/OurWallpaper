@@ -898,6 +898,19 @@ impl Renderer {
         })
     }
 
+    /// Return `(monitor_name, wallpaper_id)` for every Web3D surface whose WebView2 process crashed.
+    pub fn failed_web3d_surfaces(&self) -> Vec<(String, String)> {
+        self.surfaces
+            .iter()
+            .filter_map(|s| match &s.content {
+                SurfaceContent::Web3D(wv) if wv.has_process_failed() => {
+                    Some((s.monitor_name.clone(), s.wallpaper_id.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// Return the active video path for a surface, if it is currently playing a video wallpaper.
     pub fn surface_video_path(&self, surface_idx: usize) -> Option<&str> {
         self.surfaces.get(surface_idx).and_then(|s| match &s.content {

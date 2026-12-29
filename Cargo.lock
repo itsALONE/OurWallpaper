@@ -3200,7 +3200,7 @@ dependencies = [
 
 [[package]]
 name = "ourwallpaper"
-version = "1.2.13"
+version = "1.2.14"
 dependencies = [
  "ab_glyph",
  "anyhow",
@@ -3219,6 +3219,7 @@ dependencies = [
  "toml",
  "tray-icon",
  "ureq",
+ "webview2-com",
  "wgpu",
  "windows 0.101.0",
  "winresource",

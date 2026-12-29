@@ -573,6 +573,61 @@ fn should_attempt_gpu_rebuild(
     last_attempt.is_none_or(|prev| now.saturating_duration_since(prev) >= Duration::from_secs(2))
 }
 
+const WEB3D_CRASH_WINDOW: Duration = Duration::from_secs(60);
+const WEB3D_MAX_REBUILDS_IN_WINDOW: usize = 2;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Web3DRecoveryAction {
+    Rebuild,
+    FallbackToDefault,
+}
+
+#[derive(Default)]
+struct Web3DCrashGuard {
+    crashes_by_wallpaper: HashMap<String, Vec<Instant>>,
+}
+
+impl Web3DCrashGuard {
+    fn record_crash(&mut self, wallpaper_id: &str, now: Instant) -> Web3DRecoveryAction {
+        let history = self
+            .crashes_by_wallpaper
+            .entry(wallpaper_id.to_string())
+            .or_default();
+        history.retain(|&t| now.saturating_duration_since(t) <= WEB3D_CRASH_WINDOW);
+        history.push(now);
+        if history.len() <= WEB3D_MAX_REBUILDS_IN_WINDOW {
+            Web3DRecoveryAction::Rebuild
+        } else {
+            Web3DRecoveryAction::FallbackToDefault
+        }
+    }
+}
+
+/// Briefly wake any paused video decoder whose visible desktop surface does not yet have a
+/// presented swapchain frame so `finish_frozen_videos` can present 1 freeze-frame before
+/// returning to 0% GPU/CPU.
+fn wake_unpresented_frozen_videos(
+    renderer: &Renderer,
+    video_slots: &HashMap<String, VideoSlot>,
+    hidden: &HashSet<String>,
+) -> bool {
+    let mut waking_video = false;
+    for slot in video_slots.values() {
+        let needs_visible_frame = slot.surface_indices.iter().any(|&idx| {
+            !renderer.has_presented_surface(idx)
+                && renderer.surfaces.get(idx).is_some_and(|s| {
+                    !hidden.contains(&s.monitor_name)
+                        && (s.monitor_name != "SpanAll" || hidden.is_empty())
+                })
+        });
+        if needs_visible_frame {
+            slot.decoder.set_paused(false);
+            waking_video = true;
+        }
+    }
+    waking_video
+}
+
 /// Prepare a newly rebuilt `Renderer` while the engine is paused.
 /// On visible freeze (`!can_release_vram`), render any immediately ready shaders/3D scenes,
 /// kick off still loads, and briefly wake unpresented video decoders so `finish_frozen_videos`
@@ -588,20 +643,124 @@ fn prepare_rebuilt_renderer_for_pause(
         return;
     }
     let _ = renderer.render_frame(config, &HashSet::new());
-    let mut waking_video = false;
-    for slot in video_slots.values() {
-        if slot
-            .surface_indices
-            .iter()
-            .any(|&idx| !renderer.has_presented_surface(idx))
-        {
-            slot.decoder.set_paused(false);
-            waking_video = true;
-        }
-    }
-    if !waking_video {
+    if !wake_unpresented_frozen_videos(renderer, video_slots, &HashSet::new()) {
         renderer.pause_visible_freeze();
     }
+}
+
+/// Transition a paused renderer into visible-freeze mode (e.g., exiting a fullscreen game onto
+/// Battery or Manual Pause). If VRAM was previously released, rebuilds pipelines, renders ready
+/// non-video surfaces, and wakes any visible unpresented video decoders for a single freeze-frame
+/// instead of leaving video displays blank.
+fn transition_paused_to_visible_freeze(
+    renderer: &mut Renderer,
+    video_slots: &HashMap<String, VideoSlot>,
+    config: &AppConfig,
+    occluded_monitors: &HashSet<String>,
+) {
+    let empty_mask = HashSet::new();
+    let hidden = if config.monitor_layout == crate::config::MonitorLayout::SpanAll
+        && !span_fully_covered(&renderer.monitors, occluded_monitors)
+    {
+        &empty_mask
+    } else {
+        occluded_monitors
+    };
+    if renderer.is_vram_released() {
+        let _ = renderer.resume_from_pause();
+        let _ = renderer.render_frame(config, hidden);
+    }
+    // Free GPU textures on occluded gaming monitors while leaving visible secondary
+    // displays cleanly frozen on their last presented swapchain frame.
+    if !hidden.is_empty() {
+        renderer.release_occluded_monitor_vram(hidden);
+    }
+    if wake_unpresented_frozen_videos(renderer, video_slots, hidden) {
+        return;
+    }
+    renderer.pause_visible_freeze();
+    trim_working_set();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn recover_failed_web3d_surfaces(
+    renderer: &mut Renderer,
+    config: &mut AppConfig,
+    video_slots: &mut HashMap<String, VideoSlot>,
+    tray: &mut Option<SystemTray>,
+    crash_guard: &mut Web3DCrashGuard,
+    last_error: &mut Option<String>,
+    paused: bool,
+    can_release_vram: bool,
+    pause_reason: &str,
+) -> bool {
+    let failed = renderer.failed_web3d_surfaces();
+    if failed.is_empty() {
+        return false;
+    }
+    let now = Instant::now();
+    let mut fell_back = false;
+    let mut rebuilt_any = false;
+
+    for (mon_name, wp_id) in failed {
+        let action = crash_guard.record_crash(&wp_id, now);
+        let wp_name = config
+            .custom_wallpapers
+            .iter()
+            .find(|w| w.id == wp_id)
+            .map(|w| w.name.clone())
+            .unwrap_or_else(|| wp_id.clone());
+
+        let should_fallback = match action {
+            Web3DRecoveryAction::Rebuild => {
+                log::warn!(
+                    "WebView2 3D process failed on '{mon_name}' for '{wp_name}'; rebuilding Web3D surface..."
+                );
+                match renderer.apply_wallpaper(Some(&mon_name), &wp_id, config) {
+                    Ok(()) => {
+                        rebuilt_any = true;
+                        false
+                    }
+                    Err(err) => {
+                        log::error!(
+                            "WebView2 3D rebuild failed on '{mon_name}' for '{wp_name}': {err}; falling back"
+                        );
+                        true
+                    }
+                }
+            }
+            Web3DRecoveryAction::FallbackToDefault => {
+                log::error!(
+                    "WebView2 3D wallpaper '{wp_name}' on '{mon_name}' crashed repeatedly; falling back to {DEFAULT_WALLPAPER_ID}"
+                );
+                true
+            }
+        };
+
+        if should_fallback {
+            let fallback_id = failed_selection(config, &mon_name, &wp_id);
+            let _ = renderer.apply_wallpaper(Some(&mon_name), &fallback_id, config);
+            *last_error = Some(format!(
+                "Interactive 3D scene '{wp_name}' crashed repeatedly; switched to Starfield Nebula."
+            ));
+            fell_back = true;
+        }
+    }
+
+    if fell_back {
+        sync_video_decoders(renderer, video_slots, config, paused);
+        if let Some(t) = tray.as_mut() {
+            t.sync_wallpapers(&config.custom_wallpapers, &config.active_wallpaper);
+            t.set_status_tooltip(&active_wallpaper_display_name(config), paused, pause_reason);
+        }
+        let _ = config.save();
+    }
+
+    if (rebuilt_any || fell_back) && paused {
+        prepare_rebuilt_renderer_for_pause(renderer, video_slots, config, can_release_vram);
+    }
+
+    true
 }
 
 /// Complete single-frame presentation for video surfaces that were rebuilt during a visible pause,
@@ -941,6 +1100,7 @@ fn phase_status(schedule: &crate::automation::Schedule, night: bool) -> String {
 
 pub fn run_daemon() -> Result<()> {
     let mut config = AppConfig::load();
+    crate::engine::youtube::cleanup_stale_download_staging_dirs(&config.resolved_wallpapers_dir());
     if config.sync_wallpapers_folder() {
         let _ = config.save();
     }
@@ -1064,6 +1224,7 @@ pub fn run_daemon() -> Result<()> {
     let mut fps_frames = 0u32;
     let mut fps_window_start = Instant::now();
     let mut last_gpu_rebuild_attempt: Option<Instant> = None;
+    let mut web3d_crash_guard = Web3DCrashGuard::default();
 
     log::info!(
         "OurWallpaper daemon active [mode: {} | monitors: {} | wallpaper: {} | RAM: {:.1} MB]",
@@ -1111,6 +1272,17 @@ pub fn run_daemon() -> Result<()> {
         }
         if shell_changed || last_zorder_check.elapsed() >= Duration::from_secs(1) {
             last_zorder_check = Instant::now();
+            recover_failed_web3d_surfaces(
+                &mut renderer,
+                &mut config,
+                &mut video_slots,
+                &mut tray,
+                &mut web3d_crash_guard,
+                &mut last_error,
+                effective_paused,
+                effective_can_release_vram,
+                &pause_reason,
+            );
             ensure_desktop_attached(
                 &mut host,
                 &mut renderer,
@@ -2356,22 +2528,18 @@ pub fn run_daemon() -> Result<()> {
                 if effective_can_release_vram {
                     renderer.release_vram_for_pause();
                 } else {
-                    // If transitioning from occluded VRAM release to visible freeze (e.g., exiting
-                    // fullscreen game onto Battery), restore pipelines first!
-                    if renderer.is_vram_released() {
-                        let _ = renderer.resume_from_pause();
-                        let _ = renderer.render_frame(&config, &HashSet::new());
-                    }
-                    // Free GPU textures on occluded gaming monitors while leaving visible secondary
-                    // displays cleanly frozen on their last presented swapchain frame.
-                    if !decision.paused_monitors.is_empty()
-                        && (config.monitor_layout != crate::config::MonitorLayout::SpanAll
-                            || span_fully_covered(&renderer.monitors, &decision.paused_monitors))
-                    {
-                        renderer.release_occluded_monitor_vram(&decision.paused_monitors);
-                    }
-                    renderer.pause_visible_freeze();
-                    trim_working_set();
+                    let no_occluded = HashSet::new();
+                    let occluded = if pause_sm.is_auto_suppressed() {
+                        &no_occluded
+                    } else {
+                        &decision.paused_monitors
+                    };
+                    transition_paused_to_visible_freeze(
+                        &mut renderer,
+                        &video_slots,
+                        &config,
+                        occluded,
+                    );
                 }
                 smoothed_fps = 0.0;
                 fps_frames = 0;
@@ -3641,6 +3809,116 @@ mod tests {
 
         let _ = std::fs::remove_dir_all(&root);
         Ok(())
+    }
+
+    #[test]
+    #[ignore = "interactive Windows desktop, set OURWALLPAPER_TEST_MP4 to a short local H.264 clip"]
+    fn desktop_vram_release_to_visible_pause_presents_video_frame() -> Result<()> {
+        let clip = std::env::var("OURWALLPAPER_TEST_MP4")?;
+        let host = discover_desktop_host()?;
+        let mut cfg = AppConfig {
+            monitor_layout: crate::config::MonitorLayout::PerMonitor,
+            active_wallpaper: "vid".to_string(),
+            ..Default::default()
+        };
+        cfg.custom_wallpapers.push(serde_json::from_value(serde_json::json!({
+            "id": "vid",
+            "kind": CustomWallpaperKind::Video,
+            "name": "vid",
+            "path": clip,
+        }))?);
+
+        let mut renderer = Renderer::new(&host, &cfg)?;
+        let mut video_slots = HashMap::new();
+        sync_video_decoders(&renderer, &mut video_slots, &cfg, false);
+
+        // Warm up until every display presents a live video frame.
+        let visible = HashSet::new();
+        let start = Instant::now();
+        while !(0..renderer.surfaces.len()).all(|i| renderer.has_presented_surface(i)) {
+            for (key, slot) in video_slots.iter_mut() {
+                slot.decoder.visit_newer(&mut slot.last_seq, |frame| {
+                    renderer.upload_shared_video_frame(key, &slot.surface_indices, frame, &cfg, &visible);
+                });
+            }
+            let _ = renderer.render_frame(&cfg, &visible);
+            pump_win32_messages();
+            anyhow::ensure!(start.elapsed().as_secs() < 8, "initial video warmup timed out");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        // 1. Enter occluded VRAM-released pause (e.g., fullscreen game covers all displays).
+        for slot in video_slots.values() {
+            slot.decoder.set_paused(true);
+            let _ = slot.decoder.wait_until_unloaded(Duration::from_millis(200));
+        }
+        renderer.release_vram_for_pause();
+        assert!(renderer.is_vram_released());
+        assert!((0..renderer.surfaces.len()).all(|i| !renderer.has_presented_surface(i)));
+
+        // 2. Transition directly from VRAM release to visible pause (e.g., exit game onto Battery).
+        transition_paused_to_visible_freeze(&mut renderer, &video_slots, &cfg, &visible);
+        assert!(!renderer.is_vram_released());
+        assert!(
+            video_slots.values().any(|s| !s.decoder.is_paused()),
+            "video decoder must wake briefly for freeze-frame recovery after VRAM release"
+        );
+
+        let mut deadline = None;
+        let t_recover = Instant::now();
+        while !video_slots.values().all(|s| s.decoder.is_paused()) {
+            finish_frozen_videos(&mut renderer, &mut video_slots, &cfg, &visible, &mut deadline);
+            pump_win32_messages();
+            anyhow::ensure!(
+                t_recover.elapsed().as_secs() < 8,
+                "VRAM release -> visible pause video recovery timed out"
+            );
+            std::thread::sleep(Duration::from_millis(10));
+        }
+
+        assert!(
+            (0..renderer.surfaces.len()).all(|i| renderer.has_presented_surface(i)),
+            "every video display must present a freeze frame instead of staying blank"
+        );
+        assert!(video_slots.values().all(|s| s.decoder.is_paused()));
+
+        // Verify decoders stay unloaded (0 new frames) once frozen.
+        let seqs_before: Vec<u64> = video_slots.values().map(|s| s.last_seq).collect();
+        std::thread::sleep(Duration::from_millis(250));
+        for (slot, before) in video_slots.values_mut().zip(seqs_before) {
+            let mut probe = before;
+            assert!(
+                !slot.decoder.visit_newer(&mut probe, |_| {}),
+                "paused video decoder must produce 0 frames after freeze recovery"
+            );
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn web3d_crash_guard_rebuilds_then_falls_back_within_window() {
+        let mut guard = Web3DCrashGuard::default();
+        let t0 = Instant::now();
+        assert_eq!(guard.record_crash("web_scene_1", t0), Web3DRecoveryAction::Rebuild);
+        assert_eq!(
+            guard.record_crash("web_scene_1", t0 + Duration::from_secs(5)),
+            Web3DRecoveryAction::Rebuild
+        );
+        // Third crash within 60s triggers clean fallback to Starfield Nebula.
+        assert_eq!(
+            guard.record_crash("web_scene_1", t0 + Duration::from_secs(12)),
+            Web3DRecoveryAction::FallbackToDefault
+        );
+        // Unrelated wallpaper has its own crash history.
+        assert_eq!(
+            guard.record_crash("web_scene_2", t0 + Duration::from_secs(15)),
+            Web3DRecoveryAction::Rebuild
+        );
+        // Once the 60s window passes, recovery can rebuild cleanly again.
+        assert_eq!(
+            guard.record_crash("web_scene_1", t0 + Duration::from_secs(90)),
+            Web3DRecoveryAction::Rebuild
+        );
     }
 
     #[test]

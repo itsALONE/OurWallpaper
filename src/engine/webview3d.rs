@@ -8,10 +8,19 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use webview2_com::Microsoft::Web::WebView2::Win32::{
+    COREWEBVIEW2_PROCESS_FAILED_KIND,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED,
+    COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE,
+};
+use webview2_com::ProcessFailedEventHandler;
 use windows::Win32::System::Com::{COINIT_APARTMENTTHREADED, CoInitializeEx, CoUninitialize};
 use windows::Win32::UI::WindowsAndMessaging::IsWindow;
 use wry::dpi::{PhysicalPosition, PhysicalSize};
-use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows};
+use wry::{Rect, WebContext, WebView, WebViewBuilder, WebViewBuilderExtWindows, WebViewExtWindows};
 
 const MAX_HTTP_REQ_LINE_BYTES: u64 = 8192;
 const MAX_CONCURRENT_HTTP_WORKERS: usize = 16;
@@ -77,15 +86,18 @@ const WEBVIEW_INIT_SCRIPT: &str = r#"
   };
 
   window.__ourwallpaperMouse = function(px, py, nx, ny) {
-    window.__ourwallpaperCursor = { x: px, y: py, nx: nx, ny: ny };
+    var dpr = (window.devicePixelRatio && window.devicePixelRatio > 0) ? window.devicePixelRatio : 1;
+    var cx = (window.innerWidth > 0 && Number.isFinite(nx)) ? (nx * window.innerWidth) : (px / dpr);
+    var cy = (window.innerHeight > 0 && Number.isFinite(ny)) ? (ny * window.innerHeight) : (py / dpr);
+    window.__ourwallpaperCursor = { x: cx, y: cy, px: px, py: py, nx: nx, ny: ny };
     try {
       var init = {
         bubbles: true,
         cancelable: false,
-        clientX: px,
-        clientY: py,
-        screenX: px,
-        screenY: py,
+        clientX: cx,
+        clientY: cy,
+        screenX: cx,
+        screenY: cy,
         pointerType: 'mouse'
       };
       var canvas = document.querySelector('canvas');
@@ -405,12 +417,27 @@ fn serve_http_connection(mut stream: TcpStream, canonical_root: &Path) {
     let _ = stream.shutdown(std::net::Shutdown::Write);
 }
 
+/// Returns `true` for WebView2 `ProcessFailed` kinds that leave a WebGL wallpaper blank,
+/// frozen, or detached and therefore require recreating the WebView2 host.
+pub(crate) fn is_fatal_webview_process_failure(kind: i32) -> bool {
+    matches!(
+        COREWEBVIEW2_PROCESS_FAILED_KIND(kind),
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED
+            | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED
+            | COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE
+            | COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED
+            | COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED
+    )
+}
+
 /// Borderless Windows 11 Edge WebView2 host attached strictly behind `SHELLDLL_DefView`
 /// for interactive WebGL / Three.js / Steam Workshop `Type: Web` 3D wallpapers.
 pub struct WebViewWallpaperHost {
     _html_path: String,
     // Keep WebView dropped BEFORE `window` and `_web_context` so HWND stays alive during COM teardown.
     webview: Option<WebView>,
+    process_failed: Arc<AtomicBool>,
+    process_failed_token: Option<i64>,
     window: WallpaperWindow,
     _web_context: WebContext,
     _asset_server: LocalWebAssetServer,
@@ -477,6 +504,44 @@ impl WebViewWallpaperHost {
                 )
             })?;
 
+        let process_failed = Arc::new(AtomicBool::new(false));
+        let process_failed_flag = Arc::clone(&process_failed);
+        let mon_label = monitor_name.to_string();
+        let mut process_failed_token = None;
+        let handler = ProcessFailedEventHandler::create(Box::new(move |_sender, args| {
+            let (fatal, kind_val) = match args {
+                Some(ref a) => {
+                    let mut kind = COREWEBVIEW2_PROCESS_FAILED_KIND::default();
+                    if unsafe { a.ProcessFailedKind(&mut kind) }.is_ok() {
+                        (is_fatal_webview_process_failure(kind.0), kind.0)
+                    } else {
+                        (true, -1)
+                    }
+                }
+                None => (true, -1),
+            };
+            if fatal {
+                log::warn!(
+                    "WebView2 3D process failed on '{}' (kind={kind_val}); marking surface for recovery",
+                    mon_label
+                );
+                process_failed_flag.store(true, Ordering::Release);
+            } else {
+                log::debug!(
+                    "Non-fatal WebView2 helper process event on '{}' (kind={kind_val})",
+                    mon_label
+                );
+            }
+            Ok(())
+        }));
+        let mut token: i64 = 0;
+        match unsafe { webview.webview().add_ProcessFailed(&handler, &mut token) } {
+            Ok(()) => process_failed_token = Some(token),
+            Err(err) => {
+                log::debug!("Could not register WebView2 ProcessFailed handler on '{monitor_name}': {err}");
+            }
+        }
+
         log::info!(
             "Attached WebView2 3D WebGL wallpaper '{}' on '{}' ({}x{}) via {}",
             html_path,
@@ -489,6 +554,8 @@ impl WebViewWallpaperHost {
         Ok(Self {
             _html_path: html_path.to_string(),
             webview: Some(webview),
+            process_failed,
+            process_failed_token,
             window,
             _web_context: web_context,
             _asset_server: asset_server,
@@ -500,6 +567,10 @@ impl WebViewWallpaperHost {
             last_brightness: 1.0,
             _sta: sta,
         })
+    }
+
+    pub fn has_process_failed(&self) -> bool {
+        self.process_failed.load(Ordering::Acquire)
     }
 
     /// Pause or resume WebGL animation.
@@ -536,6 +607,9 @@ impl WebViewWallpaperHost {
     }
 
     pub fn ensure_visible_behind_icons(&self, host: &DesktopHost) -> bool {
+        if self.has_process_failed() {
+            return false;
+        }
         if self.surface_hidden {
             // Even while hidden under a fullscreen game, verify window/Explorer/Progman/parent are still alive.
             return self.window.is_alive()
@@ -611,6 +685,9 @@ impl WebViewWallpaperHost {
 impl Drop for WebViewWallpaperHost {
     fn drop(&mut self) {
         if let Some(wv) = self.webview.take() {
+            if let Some(token) = self.process_failed_token.take() {
+                let _ = unsafe { wv.webview().remove_ProcessFailed(token) };
+            }
             let _ = wv.evaluate_script(
                 "if(window.__ourwallpaperSetPaused)window.__ourwallpaperSetPaused(true);",
             );
@@ -687,4 +764,47 @@ fn scene_navigation_only_allows_entry_and_fragments() {
         "http://127.0.0.1:1235/index.html", "http://127.0.0.1:1234/index.html.other"] {
         assert!(!scene_navigation(entry, target));
     }
+}
+
+#[test]
+fn webview_mouse_init_script_converts_physical_pixels_to_css_viewport_coords() {
+    assert!(
+        WEBVIEW_INIT_SCRIPT.contains("window.devicePixelRatio"),
+        "init script must fall back to devicePixelRatio"
+    );
+    assert!(
+        WEBVIEW_INIT_SCRIPT.contains("nx * window.innerWidth")
+            && WEBVIEW_INIT_SCRIPT.contains("ny * window.innerHeight"),
+        "init script must compute exact CSS viewport coordinates from normalized coordinates"
+    );
+    assert!(
+        WEBVIEW_INIT_SCRIPT.contains("clientX: cx") && WEBVIEW_INIT_SCRIPT.contains("clientY: cy"),
+        "MouseEvent/PointerEvent must receive CSS clientX/clientY rather than raw physical px/py"
+    );
+    assert!(
+        !WEBVIEW_INIT_SCRIPT.contains("clientX: px") && !WEBVIEW_INIT_SCRIPT.contains("clientY: py"),
+        "Raw physical coordinates must not be dispatched as CSS clientX/clientY"
+    );
+}
+
+#[test]
+fn webview_process_failure_classification_marks_fatal_render_and_gpu_crashes() {
+    assert!(is_fatal_webview_process_failure(
+        COREWEBVIEW2_PROCESS_FAILED_KIND_BROWSER_PROCESS_EXITED.0
+    ));
+    assert!(is_fatal_webview_process_failure(
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_EXITED.0
+    ));
+    assert!(is_fatal_webview_process_failure(
+        COREWEBVIEW2_PROCESS_FAILED_KIND_RENDER_PROCESS_UNRESPONSIVE.0
+    ));
+    assert!(is_fatal_webview_process_failure(
+        COREWEBVIEW2_PROCESS_FAILED_KIND_FRAME_RENDER_PROCESS_EXITED.0
+    ));
+    assert!(is_fatal_webview_process_failure(
+        COREWEBVIEW2_PROCESS_FAILED_KIND_GPU_PROCESS_EXITED.0
+    ));
+    // Non-fatal helper/utility exits should not force full wallpaper teardowns.
+    assert!(!is_fatal_webview_process_failure(4));
+    assert!(!is_fatal_webview_process_failure(5));
 }

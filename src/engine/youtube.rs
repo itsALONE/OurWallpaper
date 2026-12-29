@@ -15,6 +15,7 @@ use crate::engine::video::{
 use anyhow::{Context, Result, bail};
 use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Read, Write};
+use std::os::windows::io::AsRawHandle;
 use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -45,12 +46,13 @@ pub(crate) fn active_youtube_cookies_browser() -> Option<String> {
 }
 
 /// Shared CLI flags appended to every `yt-dlp` invocation:
+/// - `--ignore-config` prevents local/user `yt-dlp.conf` files from injecting `--exec` or breaking `--print`/`-J` parsing.
 /// - `--force-ipv4` avoids YouTube's aggressive residential IPv6 `/64` bot-check blocks
 ///   (callers fall back to `force_ipv4 = false` automatically on IPv6-only networks).
 /// - Detected local JS runtimes (`deno`/`node`/`bun`/`quickjs`) unlock full 4K/2K formats.
 /// - Optional `--cookies-from-browser <browser>` when explicitly enabled in Settings.
 pub(crate) fn yt_dlp_common_args(force_ipv4: bool) -> Vec<String> {
-    let mut args = Vec::new();
+    let mut args = vec!["--ignore-config".to_string()];
     if force_ipv4 {
         args.push("--force-ipv4".to_string());
     }
@@ -692,6 +694,8 @@ pub fn build_download_args_with_options(
         "1M".to_string(),
         "--http-chunk-size".to_string(),
         "10M".to_string(),
+        "--socket-timeout".to_string(),
+        "15".to_string(),
         "--no-mtime".to_string(),
         "--no-playlist".to_string(),
         "--newline".to_string(),
@@ -1684,6 +1688,63 @@ where
     Ok(BackendOutcome::Ready(backend))
 }
 
+/// Process-wide Windows Job Object configured with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE`.
+/// Keeping this handle alive for the lifetime of the process ensures every spawned `yt-dlp`
+/// (including PyInstaller's child Python process) and `ffmpeg` worker dies automatically if
+/// Studio or the daemon crashes or exits abruptly.
+struct KillOnCloseJob(windows::Win32::Foundation::HANDLE);
+
+// SAFETY: A Windows Job Object handle can be shared across threads for `AssignProcessToJobObject`.
+unsafe impl Send for KillOnCloseJob {}
+unsafe impl Sync for KillOnCloseJob {}
+
+static CHILD_PROCESS_JOB: OnceLock<Option<KillOnCloseJob>> = OnceLock::new();
+
+fn init_kill_on_close_job() -> Option<KillOnCloseJob> {
+    use windows::Win32::Foundation::CloseHandle;
+    use windows::Win32::System::JobObjects::{
+        CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+        JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+        SetInformationJobObject,
+    };
+    let job = unsafe { CreateJobObjectW(None, windows::core::PCWSTR::null()) }.ok()?;
+    let mut info = JOBOBJECT_EXTENDED_LIMIT_INFORMATION::default();
+    info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+    let res = unsafe {
+        SetInformationJobObject(
+            job,
+            JobObjectExtendedLimitInformation,
+            (&raw const info).cast(),
+            std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+        )
+    };
+    if let Err(err) = res {
+        log::debug!("SetInformationJobObject(KILL_ON_JOB_CLOSE) unavailable: {err}");
+        let _ = unsafe { CloseHandle(job) };
+        return None;
+    }
+    Some(KillOnCloseJob(job))
+}
+
+/// Attach a spawned child process to our `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` Windows Job Object.
+/// Fails silently with a debug log if the OS/environment disallows job assignment so downloads
+/// continue working seamlessly.
+pub(crate) fn assign_child_to_kill_on_close_job(child: &std::process::Child) -> bool {
+    use windows::Win32::Foundation::HANDLE;
+    use windows::Win32::System::JobObjects::AssignProcessToJobObject;
+    let Some(job) = CHILD_PROCESS_JOB.get_or_init(init_kill_on_close_job) else {
+        return false;
+    };
+    let proc_handle = HANDLE(child.as_raw_handle());
+    match unsafe { AssignProcessToJobObject(job.0, proc_handle) } {
+        Ok(()) => true,
+        Err(err) => {
+            log::debug!("AssignProcessToJobObject skipped for pid {}: {err}", child.id());
+            false
+        }
+    }
+}
+
 /// RAII process-tree guard ensuring spawned child trees are always terminated on early return or panic.
 struct ChildKillGuard {
     child: Option<std::process::Child>,
@@ -1691,6 +1752,7 @@ struct ChildKillGuard {
 
 impl ChildKillGuard {
     fn new(child: std::process::Child) -> Self {
+        let _ = assign_child_to_kill_on_close_job(&child);
         Self { child: Some(child) }
     }
 
@@ -2100,6 +2162,24 @@ where
     Ok(())
 }
 
+const DOWNLOAD_STALL_TIMEOUT: Duration = Duration::from_secs(90);
+const FFMPEG_REMUX_TIMEOUT: Duration = Duration::from_secs(30);
+const FFMPEG_REMUX_STALL_TIMEOUT: Duration = Duration::from_secs(20);
+const FFMPEG_TRANSCODE_TIMEOUT: Duration = Duration::from_secs(600);
+const FFMPEG_TRANSCODE_STALL_TIMEOUT: Duration = Duration::from_secs(60);
+
+fn dir_total_file_bytes(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    entries
+        .flatten()
+        .filter_map(|e| e.metadata().ok())
+        .filter(|m| m.is_file())
+        .map(|m| m.len())
+        .fold(0u64, u64::saturating_add)
+}
+
 enum SingleDownloadOutcome {
     Downloaded { path: PathBuf, title: String },
     Cancelled,
@@ -2185,9 +2265,13 @@ where
     let mut final_path: Option<PathBuf> = None;
     let mut final_title: Option<String> = None;
     let mut saw_max_filesize_abort = false;
+    let mut last_activity = Instant::now();
+    let mut last_size_probe = Instant::now();
+    let mut last_dir_bytes = dir_total_file_bytes(out_dir);
 
     let exit_status = loop {
         while let Ok((_is_err, line)) = line_rx.try_recv() {
+            last_activity = Instant::now();
             let trimmed = line.trim();
             if let Some(p) = trimmed.strip_prefix(FINAL_PATH_PREFIX) {
                 let p = p.trim();
@@ -2210,6 +2294,15 @@ where
             }
         }
 
+        if last_size_probe.elapsed() >= Duration::from_secs(2) {
+            last_size_probe = Instant::now();
+            let cur_bytes = dir_total_file_bytes(out_dir);
+            if cur_bytes != last_dir_bytes {
+                last_dir_bytes = cur_bytes;
+                last_activity = Instant::now();
+            }
+        }
+
         if cancel.load(Ordering::Relaxed) {
             child_guard.kill_now();
             let _ = out_handle.join();
@@ -2219,6 +2312,23 @@ where
             std::thread::sleep(Duration::from_millis(60));
             cleanup_partial_downloads(out_dir, started_at);
             return Ok(SingleDownloadOutcome::Cancelled);
+        }
+
+        if last_activity.elapsed() >= DOWNLOAD_STALL_TIMEOUT {
+            log::warn!(
+                "yt-dlp download stalled with no output or disk growth for {}s; terminating",
+                DOWNLOAD_STALL_TIMEOUT.as_secs()
+            );
+            child_guard.kill_now();
+            let _ = out_handle.join();
+            let _ = err_handle.join();
+            cleanup_partial_downloads(out_dir, started_at);
+            std::thread::sleep(Duration::from_millis(60));
+            cleanup_partial_downloads(out_dir, started_at);
+            bail!(
+                "Download stalled with no progress for {}s. Check your connection and try again.",
+                DOWNLOAD_STALL_TIMEOUT.as_secs()
+            );
         }
 
         let Some(child) = child_guard.as_mut() else {
@@ -2370,6 +2480,9 @@ pub(crate) fn try_remux_or_transcode_with_ffmpeg(
             "+faststart",
             &remux_path.to_string_lossy(),
         ],
+        &remux_path,
+        FFMPEG_REMUX_TIMEOUT,
+        FFMPEG_REMUX_STALL_TIMEOUT,
         cancel,
     );
     if remux_ok && remux_path.is_file() {
@@ -2405,6 +2518,9 @@ pub(crate) fn try_remux_or_transcode_with_ffmpeg(
             "+faststart",
             &dst_path.to_string_lossy(),
         ],
+        &dst_path,
+        FFMPEG_TRANSCODE_TIMEOUT,
+        FFMPEG_TRANSCODE_STALL_TIMEOUT,
         cancel,
     );
     if transcode_ok && dst_path.is_file() {
@@ -2415,7 +2531,14 @@ pub(crate) fn try_remux_or_transcode_with_ffmpeg(
     }
 }
 
-fn run_ffmpeg_job(ffmpeg: &Path, args: &[&str], cancel: &AtomicBool) -> bool {
+fn run_ffmpeg_job(
+    ffmpeg: &Path,
+    args: &[&str],
+    output_path: &Path,
+    max_duration: Duration,
+    stall_timeout: Duration,
+    cancel: &AtomicBool,
+) -> bool {
     let Ok(child) = Command::new(ffmpeg)
         .args(args)
         .stdin(Stdio::null())
@@ -2427,9 +2550,30 @@ fn run_ffmpeg_job(ffmpeg: &Path, args: &[&str], cancel: &AtomicBool) -> bool {
         return false;
     };
     let mut guard = ChildKillGuard::new(child);
+    let started = Instant::now();
+    let mut last_activity = Instant::now();
+    let mut last_probe = Instant::now();
+    let mut last_size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
 
     loop {
         if cancel.load(Ordering::Relaxed) {
+            guard.kill_now();
+            return false;
+        }
+        if last_probe.elapsed() >= Duration::from_secs(1) {
+            last_probe = Instant::now();
+            let cur_size = std::fs::metadata(output_path).map(|m| m.len()).unwrap_or(0);
+            if cur_size != last_size {
+                last_size = cur_size;
+                last_activity = Instant::now();
+            }
+        }
+        if started.elapsed() >= max_duration || last_activity.elapsed() >= stall_timeout {
+            log::warn!(
+                "FFmpeg job exceeded timeout (elapsed={:.1}s, stall={:.1}s); terminating",
+                started.elapsed().as_secs_f32(),
+                last_activity.elapsed().as_secs_f32()
+            );
             guard.kill_now();
             return false;
         }
@@ -2897,6 +3041,41 @@ pub(crate) fn new_download_folder(parent: &Path) -> Result<TempDirGuard> {
             Err(err) => return Err(err).context("creating download staging folder"),
         }
     }
+}
+
+/// Remove orphaned `.ourwallpaper-<dead_pid>-<seq>` download staging folders left behind by a
+/// crashed or force-terminated process, leaving live-PID folders and non-staging entries intact.
+pub fn cleanup_stale_download_staging_dirs(wallpapers_dir: &Path) -> usize {
+    let Ok(entries) = std::fs::read_dir(wallpapers_dir) else {
+        return 0;
+    };
+    let my_pid = std::process::id();
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let p = entry.path();
+        if !p.is_dir() || !crate::engine::local_files::ordinary(&p) {
+            continue;
+        }
+        let Some(name) = p.file_name().and_then(|n| n.to_str()) else {
+            continue;
+        };
+        if let Some(rest) = name.strip_prefix(".ourwallpaper-")
+            && let Some(pid_s) = rest.split('-').next()
+            && let Ok(pid) = pid_s.parse::<u32>()
+            && pid != my_pid
+            && !crate::platform::win32_desktop::is_process_alive(pid)
+            && std::fs::remove_dir_all(&p).is_ok()
+        {
+            removed += 1;
+        }
+    }
+    if removed > 0 {
+        log::info!(
+            "Cleaned up {removed} orphaned download staging folder(s) in {}",
+            wallpapers_dir.display()
+        );
+    }
+    removed
 }
 
 // Reserve a destination before renaming so simultaneous imports of the same
@@ -5769,8 +5948,93 @@ mod tests {
         assert!(is_fatal_non_format_error(&locked));
 
         let args = yt_dlp_common_args(true);
+        assert_eq!(args.first().map(String::as_str), Some("--ignore-config"));
         assert!(args.iter().any(|a| a == "--force-ipv4"));
         assert!(is_partial_download_filename("anime_4k.f315.webm"));
         assert!(!is_partial_download_filename("anime_4k.webm"));
+    }
+
+    #[test]
+    fn yt_dlp_args_always_include_ignore_config_and_socket_timeout() {
+        let ipv4_args = yt_dlp_common_args(true);
+        let ipv6_args = yt_dlp_common_args(false);
+        assert_eq!(ipv4_args.first().map(String::as_str), Some("--ignore-config"));
+        assert_eq!(ipv6_args.first().map(String::as_str), Some("--ignore-config"));
+
+        let dl_args = build_download_args_with_options(
+            "https://www.youtube.com/watch?v=dQw4w9WgXcQ",
+            Path::new("C:\\tmp"),
+            "bestvideo",
+            None,
+            0,
+            None,
+        );
+        assert!(dl_args.iter().any(|a| a == "--ignore-config"));
+        let st_idx = dl_args
+            .iter()
+            .position(|a| a == "--socket-timeout")
+            .expect("missing --socket-timeout");
+        assert_eq!(dl_args.get(st_idx + 1).map(String::as_str), Some("15"));
+    }
+
+    #[test]
+    fn kill_on_close_job_assigns_child_and_cleanup_removes_only_dead_pid_staging_dirs() {
+        // Spawn a tiny helper process and verify ChildKillGuard attaches cleanly without failing.
+        let child = Command::new("cmd")
+            .args(["/C", "exit", "0"])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
+            .spawn()
+            .expect("spawn cmd helper");
+        let mut guard = ChildKillGuard::new(child);
+        let _ = guard.as_mut().unwrap().wait();
+        guard.disarm();
+
+        let root = std::env::temp_dir().join(format!(
+            "ow_staging_cleanup_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let dead_dir = root.join(".ourwallpaper-999999-0");
+        let live_dir = root.join(format!(".ourwallpaper-{}-1", std::process::id()));
+        let normal_dir = root.join("MyWallpaperScene");
+        std::fs::create_dir_all(&dead_dir).unwrap();
+        std::fs::write(dead_dir.join("stream.part"), b"partial").unwrap();
+        std::fs::create_dir_all(&live_dir).unwrap();
+        std::fs::create_dir_all(&normal_dir).unwrap();
+
+        let removed = cleanup_stale_download_staging_dirs(&root);
+        assert_eq!(removed, 1);
+        assert!(!dead_dir.exists(), "dead-PID staging dir should be removed");
+        assert!(live_dir.is_dir(), "live-PID staging dir must be preserved");
+        assert!(normal_dir.is_dir(), "normal wallpaper folder must be preserved");
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn run_ffmpeg_job_kills_hanging_child_on_timeout() {
+        let out = std::env::temp_dir().join(format!("ow_ffmpeg_timeout_{}.mp4", std::process::id()));
+        let _ = std::fs::remove_file(&out);
+        let cancel = AtomicBool::new(false);
+        let t0 = Instant::now();
+        let ok = run_ffmpeg_job(
+            Path::new("ping"),
+            &["-n", "30", "127.0.0.1"],
+            &out,
+            Duration::from_millis(250),
+            Duration::from_millis(250),
+            &cancel,
+        );
+        assert!(!ok, "timed-out child must fail");
+        assert!(
+            t0.elapsed() < Duration::from_secs(4),
+            "timed-out child must be terminated promptly, took {:?}",
+            t0.elapsed()
+        );
     }
 }
