@@ -3649,8 +3649,7 @@ impl ControlPanelApp {
         }
         // Cancel any active hover preview non-blockingly (<0.1ms) and hand off worker JoinHandles
         // to the dedicated background delete thread so the UI thread NEVER freezes on a heavy `.mp4`.
-        let mut preview_handles = self.hover_preview.take_workers_for_background_join();
-        preview_handles.extend(self.live_previews.take_workers());
+        let preview_handles = self.hover_preview.take_workers_for_background_join();
 
         let wp_name = self.wallpaper_display_name(&id);
         let managed = Path::new(&path).starts_with(self.local_config.resolved_wallpapers_dir());
@@ -4773,7 +4772,7 @@ impl ControlPanelApp {
                 let selected = self.selected_monitor.as_deref()
                     .filter(|_| self.local_config.monitor_layout == MonitorLayout::PerMonitor);
                 let thumb = live_preview::active_card_display(&live_displays, selected, &active_id)
-                    .and_then(|d| self.live_previews.on_display(&d.name, &active_id))
+                    .and_then(|d| self.live_previews.picture(d, ui.is_rect_visible(preview_rect)))
                     .or_else(|| self.thumbnails.get(&active_id));
 
                 paint_fullbleed_thumbnail(
@@ -5130,7 +5129,8 @@ impl ControlPanelApp {
                     let live = self.telemetry.as_ref().map(|t| (&t.config, t.displayed_wallpapers.as_slice()));
                     let assigned_id = inspector_wallpaper(&self.local_config, Some(&m.device_name), live).to_owned();
                     let assigned_name = self.wallpaper_display_name(&assigned_id);
-                    let assigned_thumb = self.live_previews.on_display(&m.device_name, &assigned_id)
+                    let assigned_thumb = live_displays.iter().find(|d| d.name == m.device_name)
+                        .and_then(|d| self.live_previews.picture(d, ui.is_rect_visible(m_rect)))
                         .or_else(|| self.thumbnails.get(&assigned_id));
                     let (mg1, mg2) = placeholder_gradient_colors(&assigned_id);
 
@@ -11151,7 +11151,7 @@ impl eframe::App for ControlPanelApp {
             self.frame_hovered_preview.take()
         };
         self.hover_preview.tick(ui.ctx(), next_hover);
-        self.live_previews.end_frame();
+        self.live_previews.end_frame(ui.ctx());
 
         // Sleek Raycast/Linear `Ctrl+K` Command Palette overlay
         self.render_command_palette(ui.ctx());

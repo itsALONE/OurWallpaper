@@ -1,175 +1,116 @@
 //! Moving pictures for the Active wallpaper card and the display map.
-//! Each displayed video is decoded once. A paused display keeps its last picture.
+//! The engine sends small copies of the frames it plays. A paused display keeps its last picture.
 
 use super::*;
-use crate::engine::hover_preview::{
-    HOVER_PREVIEW_H, HOVER_PREVIEW_W, scale_video_frame_to_preview_rgba,
-};
-use crate::engine::video::VideoDecoder;
+use crate::config::normalize_path_key;
+use crate::engine::hover_preview::{HOVER_PREVIEW_H, HOVER_PREVIEW_W};
 use crate::platform::win32_desktop::studio_in_view;
 use eframe::egui::{ColorImage, TextureOptions};
-use std::thread::JoinHandle;
+use std::cell::Cell;
 
-const FRAME_INTERVAL: Duration = Duration::from_millis(66);
 const VIEW_CHECK: Duration = Duration::from_millis(300);
-const RETRY_AFTER: Duration = Duration::from_secs(60);
-const MAX_CLOSING: usize = 4;
+const RETRY_AFTER: Duration = Duration::from_secs(3);
 
 /// What one physical display shows right now.
 #[derive(Clone, Debug, PartialEq)]
 pub(super) struct Display {
     pub(super) name: String,
     pub(super) wallpaper: String,
-    /// Set for local videos only. Everything else keeps its thumbnail.
-    pub(super) video: Option<Playback>,
+    /// Path key of a local video. Everything else keeps its thumbnail.
+    pub(super) video: Option<String>,
     pub(super) paused: bool,
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub(super) struct Playback {
-    pub(super) path: String,
-    pub(super) speed: f32,
-    pub(super) trim: (f32, f32),
-}
-
+#[derive(Default)]
 struct Shared {
     stop: AtomicBool,
-    playing: AtomicBool,
-    failed: AtomicBool,
-    playback: Mutex<Playback>,
-    frame: Mutex<Option<ColorImage>>,
+    wanted: AtomicBool,
+    frames: Mutex<HashMap<String, ColorImage>>,
 }
 
-struct Session {
-    shared: Arc<Shared>,
-    worker: Option<JoinHandle<()>>,
-    playback: Playback,
-    started: Instant,
-    image: Option<Arc<ColorImage>>,
-    texture: Option<TextureHandle>,
-}
-
-impl Session {
-    fn start(playback: Playback, ctx: &egui::Context) -> Self {
-        let shared = Arc::new(Shared {
-            stop: AtomicBool::new(false),
-            playing: AtomicBool::new(true),
-            failed: AtomicBool::new(false),
-            playback: Mutex::new(playback.clone()),
-            frame: Mutex::new(None),
-        });
-        let (state, ctx) = (Arc::clone(&shared), ctx.clone());
-        let worker = std::thread::Builder::new()
-            .name("ourwallpaper-live-preview".to_string())
-            .spawn(move || run_worker(&state, &ctx))
-            .ok();
-        Self { shared, worker, playback, started: Instant::now(), image: None, texture: None }
-    }
-
-    fn stop(&mut self) -> Option<JoinHandle<()>> {
-        self.shared.stop.store(true, Ordering::Release);
-        self.worker.take()
-    }
+struct Picture {
+    image: Arc<ColorImage>,
+    texture: TextureHandle,
 }
 
 #[derive(Default)]
 pub(super) struct LivePreviews {
-    sessions: HashMap<String, Session>,
-    /// Display name to the wallpaper and picture it stopped on.
+    shared: Arc<Shared>,
+    started: bool,
+    /// Newest picture per video path key.
+    playing: HashMap<String, Picture>,
+    /// Display name to the video and picture it stopped on.
     frozen: HashMap<String, (String, TextureHandle)>,
-    closing: Vec<JoinHandle<()>>,
-    drawn: bool,
+    any_playing: bool,
+    seen: Cell<bool>,
 }
 
 impl LivePreviews {
-    /// Call while drawing the inspector. `end_frame` pauses playback when it was not drawn.
+    /// Call before drawing the inspector. `end_frame` stops the stream when nothing was visible.
     pub(super) fn sync(&mut self, ctx: &egui::Context, displays: &[Display]) {
-        self.drawn = true;
-        self.closing.retain(|worker| !worker.is_finished());
+        self.any_playing = displays.iter().any(|d| d.video.is_some() && !d.paused);
 
         // Freeze before taking newer frames, so the picture is the one last seen.
-        self.frozen.retain(|name, (wallpaper, _)| {
-            displays.iter().any(|d| d.paused && d.name == *name && d.wallpaper == *wallpaper)
+        self.frozen.retain(|name, (video, _)| {
+            displays.iter().any(|d| d.paused && d.name == *name && d.video.as_ref() == Some(video))
         });
         for display in displays.iter().filter(|d| d.paused) {
             if !self.frozen.contains_key(&display.name)
-                && let Some(image) = self.sessions.get(&display.wallpaper).and_then(|s| s.image.clone())
+                && let Some(video) = &display.video
+                && let Some(picture) = self.playing.get(video)
             {
+                let image = Arc::clone(&picture.image);
                 let texture = ctx.load_texture("studio_frozen_preview", image, TextureOptions::LINEAR);
-                self.frozen.insert(display.name.clone(), (display.wallpaper.clone(), texture));
+                self.frozen.insert(display.name.clone(), (video.clone(), texture));
             }
         }
 
-        let gone: Vec<String> = self.sessions.iter()
-            .filter(|(id, session)| {
-                let path = displays.iter().find(|d| d.wallpaper == **id)
-                    .and_then(|d| d.video.as_ref()).map(|v| &v.path);
-                path != Some(&session.playback.path)
-                    || session.shared.failed.load(Ordering::Acquire)
-                        && session.started.elapsed() >= RETRY_AFTER
-            })
-            .map(|(id, _)| id.clone())
-            .collect();
-        for id in gone {
-            if let Some(mut session) = self.sessions.remove(&id) {
-                self.closing.extend(session.stop());
-            }
-        }
-
-        for display in displays {
-            let Some(video) = &display.video else { continue };
-            let playing = displays.iter().any(|d| d.wallpaper == display.wallpaper && !d.paused);
-            if let Some(session) = self.sessions.get_mut(&display.wallpaper) {
-                session.shared.playing.store(playing, Ordering::Release);
-                if session.playback != *video {
-                    session.playback = video.clone();
-                    *session.shared.playback.lock().unwrap_or_else(|e| e.into_inner()) = video.clone();
+        self.playing.retain(|video, _| displays.iter().any(|d| d.video.as_ref() == Some(video)));
+        let frames = std::mem::take(&mut *self.shared.frames.lock().unwrap_or_else(|e| e.into_inner()));
+        for (video, frame) in frames {
+            if !displays.iter().any(|d| d.video.as_ref() == Some(&video)) { continue; }
+            let image = Arc::new(frame);
+            match self.playing.get_mut(&video) {
+                Some(picture) => {
+                    picture.texture.set(Arc::clone(&image), TextureOptions::LINEAR);
+                    picture.image = image;
                 }
-            } else if playing && self.closing.len() < MAX_CLOSING {
-                self.sessions.insert(display.wallpaper.clone(), Session::start(video.clone(), ctx));
-            }
-        }
-
-        for session in self.sessions.values_mut() {
-            let frame = session.shared.frame.lock().unwrap_or_else(|e| e.into_inner()).take();
-            let Some(frame) = frame.map(Arc::new) else { continue };
-            match &mut session.texture {
-                Some(texture) => texture.set(Arc::clone(&frame), TextureOptions::LINEAR),
-                None => session.texture =
-                    Some(ctx.load_texture("studio_live_preview", Arc::clone(&frame), TextureOptions::LINEAR)),
-            }
-            session.image = Some(frame);
-        }
-    }
-
-    pub(super) fn end_frame(&mut self) {
-        if !std::mem::take(&mut self.drawn) {
-            for session in self.sessions.values() {
-                session.shared.playing.store(false, Ordering::Release);
+                None => {
+                    let texture = ctx.load_texture(
+                        "studio_live_preview", Arc::clone(&image), TextureOptions::LINEAR);
+                    self.playing.insert(video, Picture { image, texture });
+                }
             }
         }
     }
 
-    pub(super) fn on_display(&self, name: &str, wallpaper: &str) -> Option<&TextureHandle> {
-        match self.frozen.get(name) {
-            Some((id, texture)) if id == wallpaper => Some(texture),
-            _ => self.sessions.get(wallpaper)?.texture.as_ref(),
+    pub(super) fn end_frame(&mut self, ctx: &egui::Context) {
+        let wanted = self.seen.take() && self.any_playing;
+        self.shared.wanted.store(wanted, Ordering::Release);
+        if wanted && !self.started {
+            let (shared, ctx) = (Arc::clone(&self.shared), ctx.clone());
+            self.started = std::thread::Builder::new()
+                .name("ourwallpaper-live-preview".to_string())
+                .spawn(move || run_worker(&shared, &ctx))
+                .is_ok();
         }
     }
 
-    /// Stop everything and hand over the workers, which hold the video files open.
-    pub(super) fn take_workers(&mut self) -> Vec<JoinHandle<()>> {
-        self.frozen.clear();
-        let mut workers = std::mem::take(&mut self.closing);
-        workers.extend(self.sessions.drain().filter_map(|(_, mut session)| session.stop()));
-        workers
+    /// The picture for `display`, drawn at a place that is currently `visible` or scrolled away.
+    pub(super) fn picture(&self, display: &Display, visible: bool) -> Option<&TextureHandle> {
+        let video = display.video.as_ref()?;
+        if visible { self.seen.set(true); }
+        match self.frozen.get(&display.name) {
+            Some((frozen, texture)) if frozen == video => Some(texture),
+            _ => self.playing.get(video).map(|p| &p.texture),
+        }
     }
 }
 
 impl Drop for LivePreviews {
     fn drop(&mut self) {
-        // Do not hold up closing Studio. The process exit releases the files.
-        drop(self.take_workers());
+        // The worker ends by itself. Do not hold up closing Studio.
+        self.shared.stop.store(true, Ordering::Release);
     }
 }
 
@@ -209,67 +150,39 @@ impl ControlPanelApp {
         self.known_monitors.iter().zip(paused).map(|(m, paused)| {
             let id = inspector_wallpaper(&self.local_config, Some(&m.device_name), live);
             let video = self.local_config.custom_wallpapers.iter()
-                .find(|w| w.id == id && w.kind.is_video() && !self.deleting_wallpapers.contains(&w.id))
-                .map(|w| {
-                    let tuning = self.local_config.effective_tuning_for(id);
-                    Playback {
-                        path: w.path.clone(),
-                        speed: tuning.playback_speed,
-                        trim: (tuning.trim_start_pct, tuning.trim_end_pct),
-                    }
-                });
+                .find(|w| w.id == id && w.kind.is_video())
+                .map(|w| normalize_path_key(&w.path));
             Display { name: m.device_name.clone(), wallpaper: id.to_owned(), video, paused }
         }).collect()
     }
 }
 
 fn run_worker(shared: &Shared, ctx: &egui::Context) {
-    let mut playback = shared.playback.lock().unwrap_or_else(|e| e.into_inner()).clone();
-    let decoder = VideoDecoder::start_with_options_paused(
-        playback.path.clone(), playback.speed, playback.trim.0, playback.trim.1, false, true,
-    );
-    let mut last_seq = 0;
-    let mut last_frame = Instant::now() - FRAME_INTERVAL;
-    let mut next_view_check = Instant::now();
+    let mut checked: Option<Instant> = None;
     let mut in_view = false;
-
-    while !shared.stop.load(Ordering::Acquire) {
-        if Instant::now() >= next_view_check {
-            next_view_check = Instant::now() + VIEW_CHECK;
+    // The engine copies frames only while this connection is open.
+    let mut wanted = || {
+        if checked.is_none_or(|t| t.elapsed() >= VIEW_CHECK) {
+            checked = Some(Instant::now());
             in_view = studio_in_view(CONTROL_PANEL_TITLE);
-            let wanted = shared.playback.lock().unwrap_or_else(|e| e.into_inner()).clone();
-            if wanted != playback {
-                decoder.set_playback_speed(wanted.speed);
-                decoder.set_trim_and_loop(wanted.trim.0, wanted.trim.1, false);
-                playback = wanted;
-            }
         }
-        // A paused decoder closes its reader and file, so a hidden Studio costs nothing.
-        let playing = in_view && shared.playing.load(Ordering::Acquire);
-        decoder.set_paused(!playing);
-        if !playing {
-            std::thread::sleep(Duration::from_millis(60));
+        in_view && shared.wanted.load(Ordering::Acquire) && !shared.stop.load(Ordering::Acquire)
+    };
+    while !shared.stop.load(Ordering::Acquire) {
+        if !wanted() {
+            std::thread::sleep(Duration::from_millis(100));
             continue;
         }
-        if last_frame.elapsed() >= FRAME_INTERVAL {
-            let mut image = None;
-            decoder.visit_newer(&mut last_seq, |frame| {
-                let mut rgba = vec![0u8; (HOVER_PREVIEW_W * HOVER_PREVIEW_H * 4) as usize];
-                if scale_video_frame_to_preview_rgba(frame, HOVER_PREVIEW_W, HOVER_PREVIEW_H, &mut rgba) {
-                    image = Some(ColorImage::from_rgba_unmultiplied(
-                        [HOVER_PREVIEW_W as usize, HOVER_PREVIEW_H as usize], &rgba));
-                }
-            });
-            if let Some(image) = image {
-                last_frame = Instant::now();
-                *shared.frame.lock().unwrap_or_else(|e| e.into_inner()) = Some(image);
-                ctx.request_repaint();
-            } else if decoder.last_error().is_some() {
-                shared.failed.store(true, Ordering::Release);
-                return;
-            }
+        let result = crate::ipc::watch_previews(&mut wanted, |video, rgba| {
+            let size = [HOVER_PREVIEW_W as usize, HOVER_PREVIEW_H as usize];
+            let image = ColorImage::from_rgba_unmultiplied(size, &rgba);
+            shared.frames.lock().unwrap_or_else(|e| e.into_inner()).insert(video, image);
+            ctx.request_repaint();
+        });
+        if result.is_err() {
+            // The engine is closed, restarting or older. Thumbnails stay in place.
+            std::thread::sleep(RETRY_AFTER);
         }
-        std::thread::sleep(Duration::from_millis(14));
     }
 }
 
@@ -284,7 +197,7 @@ mod tests {
 
     fn display(name: &str, wallpaper: &str, paused: bool) -> Display {
         Display { name: name.into(), wallpaper: wallpaper.into(), paused,
-            video: Some(Playback { path: "missing.mp4".into(), speed: 1.0, trim: (0.0, 1.0) }) }
+            video: Some(format!("{wallpaper}.mp4")) }
     }
 
     #[test]
@@ -318,38 +231,44 @@ mod tests {
     fn a_paused_display_keeps_its_picture_while_another_moves_on() {
         let ctx = egui::Context::default();
         let mut live = LivePreviews::default();
-        let image = |v| ColorImage::filled([2, 2], Color32::from_gray(v));
-        let shared = Arc::new(Shared {
-            stop: AtomicBool::new(false), playing: AtomicBool::new(true), failed: AtomicBool::new(false),
-            playback: Mutex::new(display("D1", "a", false).video.unwrap()),
-            frame: Mutex::new(Some(image(1))),
-        });
-        live.sessions.insert("a".into(), Session {
-            shared: Arc::clone(&shared), worker: None, started: Instant::now(),
-            playback: display("D1", "a", false).video.unwrap(), image: None, texture: None,
-        });
-        live.sync(&ctx, &[display("D1", "a", false), display("D2", "a", false)]);
-        let moving = live.on_display("D1", "a").unwrap().id();
-        assert_eq!(live.on_display("D2", "a").unwrap().id(), moving);
+        live.started = true;
+        let shared = Arc::clone(&live.shared);
+        let send = |v| {
+            shared.frames.lock().unwrap().insert("a.mp4".into(), ColorImage::filled([2, 2], Color32::from_gray(v)));
+        };
+        let wanted = || shared.wanted.load(Ordering::Acquire);
+        let (d1, d2) = (display("D1", "a", false), display("D2", "a", false));
+        let d1_paused = display("D1", "a", true);
 
-        *shared.frame.lock().unwrap() = Some(image(2));
-        live.sync(&ctx, &[display("D1", "a", true), display("D2", "a", false)]);
-        assert_ne!(live.on_display("D1", "a").unwrap().id(), moving);
-        assert_eq!(live.on_display("D2", "a").unwrap().id(), moving);
-        assert!(shared.playing.load(Ordering::Acquire));
+        send(1);
+        live.sync(&ctx, &[d1.clone(), d2.clone()]);
+        let moving = live.picture(&d1, true).unwrap().id();
+        assert_eq!(live.picture(&d2, true).unwrap().id(), moving);
+        live.end_frame(&ctx);
+        assert!(wanted());
 
-        live.sync(&ctx, &[display("D1", "a", true), display("D2", "a", true)]);
-        assert!(!shared.playing.load(Ordering::Acquire));
-        live.sync(&ctx, &[display("D1", "a", false), display("D2", "a", true)]);
-        assert_eq!(live.on_display("D1", "a").unwrap().id(), moving);
-        assert!(shared.playing.load(Ordering::Acquire));
+        send(2);
+        live.sync(&ctx, &[d1_paused.clone(), d2.clone()]);
+        assert_ne!(live.picture(&d1_paused, true).unwrap().id(), moving);
+        assert_eq!(live.picture(&d2, true).unwrap().id(), moving);
+        live.end_frame(&ctx);
+        assert!(wanted());
 
-        // Leaving the inspector pauses, changing wallpaper stops.
-        live.end_frame();
-        assert!(shared.playing.load(Ordering::Acquire));
-        live.end_frame();
-        assert!(!shared.playing.load(Ordering::Acquire));
+        // Scrolled out of view, not drawn at all, and everything paused.
+        live.sync(&ctx, &[d1.clone(), d2.clone()]);
+        assert_eq!(live.picture(&d1, false).unwrap().id(), moving);
+        live.end_frame(&ctx);
+        assert!(!wanted());
+        live.end_frame(&ctx);
+        assert!(!wanted());
+        live.sync(&ctx, std::slice::from_ref(&d1_paused));
+        live.picture(&d1_paused, true).unwrap();
+        live.end_frame(&ctx);
+        assert!(!wanted());
+
+        // Frames of a wallpaper that was just replaced are dropped.
+        send(3);
         live.sync(&ctx, &[Display { video: None, ..display("D1", "b", false) }]);
-        assert!(live.sessions.is_empty() && shared.stop.load(Ordering::Acquire));
+        assert!(live.playing.is_empty() && live.frozen.is_empty());
     }
 }

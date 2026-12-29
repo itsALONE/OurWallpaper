@@ -71,6 +71,8 @@ pub enum IpcRequest {
     OpenUi,
     GetStatus,
     GetHudStatus,
+    /// Keeps the connection open: `Ok`, then small frames of the playing videos.
+    WatchPreviews,
     SetWallpaper {
         monitor: Option<String>,
         wallpaper_id: String,
@@ -383,6 +385,16 @@ fn handle_ipc_connection(
         Ok(line) if line.trim().is_empty() => return,
         Ok(line) => match serde_json::from_str::<Envelope>(line) {
             Ok(env) if constant_time_eq(env.token.as_bytes(), token.as_bytes()) => {
+                // Served here, the render loop never sees preview traffic.
+                if matches!(env.request, IpcRequest::WatchPreviews)
+                    && let Some(watcher) = crate::engine::live_frames::watch()
+                {
+                    let ok = serde_json::to_string(&IpcResponse::Ok).unwrap_or_default();
+                    if writeln!(stream, "{ok}").is_ok() {
+                        let _ = watcher.stream(&mut stream);
+                    }
+                    return;
+                }
                 let reply_timeout = match &env.request {
                     IpcRequest::RemoveCustomWallpaper { .. } | IpcRequest::SyncStaticFrame { .. } => {
                         Duration::from_secs(25)
@@ -454,11 +466,43 @@ pub fn send_request(request: IpcRequest) -> Result<IpcResponse> {
     send_request_with_timeout(request, Duration::from_secs(8))
 }
 
+/// Receive live preview frames as path key and RGBA until `keep` says stop.
+/// `keep` runs at least twice a second, also when no video is playing.
+pub fn watch_previews(
+    mut keep: impl FnMut() -> bool,
+    mut on_frame: impl FnMut(String, Vec<u8>),
+) -> Result<()> {
+    let mut input = BufReader::new(open_request(IpcRequest::WatchPreviews, Duration::from_secs(3))?);
+    let mut reply = Vec::new();
+    input.by_ref().take(4096).read_until(b'\n', &mut reply)?;
+    // An older engine answers with an error.
+    if !matches!(serde_json::from_slice(&reply)?, IpcResponse::Ok) {
+        bail!("The wallpaper engine does not offer live previews");
+    }
+    while keep() {
+        if let Some((path, rgba)) = crate::engine::live_frames::read_frame(&mut input)? {
+            on_frame(path, rgba);
+        }
+    }
+    Ok(())
+}
+
 /// Send a synchronous IPC request with a custom read timeout (used for heavy Recycle Bin deletes).
 pub fn send_request_with_timeout(
     request: IpcRequest,
     read_timeout: Duration,
 ) -> Result<IpcResponse> {
+    let stream = open_request(request, read_timeout)?;
+    let raw_reply = read_ipc_frame(&stream).context("Reading daemon IPC response")?;
+    let reply_line =
+        std::str::from_utf8(&raw_reply).context("Daemon IPC response is not valid UTF-8")?;
+
+    let response: IpcResponse =
+        serde_json::from_str(reply_line).context("Failed to decode daemon IPC response")?;
+    Ok(response)
+}
+
+fn open_request(request: IpcRequest, read_timeout: Duration) -> Result<TcpStream> {
     let path = endpoint_file_path();
     let raw = String::from_utf8(crate::engine::local_files::read_small(&path, 4096)?)
         .with_context(|| format!("OurWallpaper daemon is not reachable ({})", path.display()))?;
@@ -482,14 +526,7 @@ pub fn send_request_with_timeout(
     stream.write_all(line.as_bytes())?;
     stream.write_all(b"\n")?;
     stream.flush()?;
-
-    let raw_reply = read_ipc_frame(&stream).context("Reading daemon IPC response")?;
-    let reply_line =
-        std::str::from_utf8(&raw_reply).context("Daemon IPC response is not valid UTF-8")?;
-
-    let response: IpcResponse =
-        serde_json::from_str(reply_line).context("Failed to decode daemon IPC response")?;
-    Ok(response)
+    Ok(stream)
 }
 
 #[cfg(test)]
@@ -604,6 +641,29 @@ mod tests {
         let wrong = send_raw(port, b"{\"token\":\"nope\",\"request\":{\"type\":\"ping\"}}\n").unwrap();
         assert!(wrong.contains("Invalid IPC auth token"));
         drop(stallers);
+    }
+
+    #[test]
+    fn preview_frames_bypass_the_daemon_loop() {
+        use crate::engine::hover_preview::{HOVER_PREVIEW_H, HOVER_PREVIEW_W};
+        use crate::engine::live_frames::{publish, read_frame};
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        // Nobody answers `rx`, as if the render loop were busy.
+        let (_rx, worker) = spawn_ipc_listener(listener, "tok".into(), Arc::clone(&stop)).unwrap();
+        let mut s = TcpStream::connect(("127.0.0.1", port)).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(4))).unwrap();
+        s.write_all(b"{\"token\":\"tok\",\"request\":{\"type\":\"watch_previews\"}}\n").unwrap();
+        let mut input = BufReader::new(s);
+        let mut reply = String::new();
+        input.read_line(&mut reply).unwrap();
+        assert!(matches!(serde_json::from_str(&reply), Ok(IpcResponse::Ok)));
+        publish("C:/clip.mp4", vec![9; (HOVER_PREVIEW_W * HOVER_PREVIEW_H * 4) as usize]);
+        let frame = (0..4).find_map(|_| read_frame(&mut input).unwrap());
+        assert_eq!(frame.map(|(path, rgba)| (path, rgba[0])), Some(("c:\\clip.mp4".into(), 9)));
+        stop.store(true, Ordering::Release);
+        worker.join().unwrap();
     }
 
     #[test]

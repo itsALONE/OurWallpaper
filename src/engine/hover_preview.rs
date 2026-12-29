@@ -469,8 +469,34 @@ fn run_hover_preview_worker(
 
 /// Fast zero-allocation direct-sampled downscaler from `VideoFrameBuffer` (`NV12` or `BGRA`)
 /// straight to a `dst_w × dst_h` RGBA preview texture (< 0.4 ms even from 4K `3840×2160` NV12!).
+/// Borrowed planes of one decoded picture. `primary` holds luma for NV12, or packed BGRA.
+pub(crate) struct Planes<'a> {
+    pub width: u32,
+    pub height: u32,
+    pub format: VideoPixelFormat,
+    pub color: super::video::VideoColor,
+    pub primary: &'a [u8],
+    pub primary_stride: u32,
+    pub uv: &'a [u8],
+    pub uv_stride: u32,
+}
+
 pub fn scale_video_frame_to_preview_rgba(
     src: &VideoFrameBuffer,
+    dst_w: u32,
+    dst_h: u32,
+    dst_rgba: &mut [u8],
+) -> bool {
+    let planes = Planes {
+        width: src.width, height: src.height, format: src.format, color: src.color,
+        primary: &src.primary, primary_stride: src.primary_stride,
+        uv: &src.uv, uv_stride: src.uv_stride,
+    };
+    scale_planes_to_preview_rgba(&planes, dst_w, dst_h, dst_rgba)
+}
+
+pub(crate) fn scale_planes_to_preview_rgba(
+    src: &Planes<'_>,
     dst_w: u32,
     dst_h: u32,
     dst_rgba: &mut [u8],
@@ -519,12 +545,11 @@ pub fn scale_video_frame_to_preview_rgba(
         }
         VideoPixelFormat::Nv12 => {
             let y_stride = (src.primary_stride as usize).max(sw);
-            let uv_w = (src.uv_width as usize).max(sw.div_ceil(2));
-            let uv_h = (src.uv_height as usize).max(sh.div_ceil(2));
-            let uv_stride = (src.uv_stride as usize).max(uv_w * 2);
-            if src.primary.len() < y_stride.saturating_mul(sh)
-                || src.uv.len() < uv_stride.saturating_mul(uv_h)
-            {
+            let uv_stride = (src.uv_stride as usize).max(2);
+            // Odd sizes can come with one chroma row or column less.
+            let uv_w = sw.div_ceil(2).min(uv_stride / 2);
+            let uv_h = sh.div_ceil(2).min(src.uv.len() / uv_stride);
+            if src.primary.len() < y_stride.saturating_mul(sh) || uv_h < (sh / 2).max(1) {
                 return false;
             }
             for dy in 0..dh {
@@ -598,6 +623,7 @@ mod tests {
         // Odd-dimension NV12 white (Y=235, U=128, V=128) with 256-byte row stride padding
         let nv12 = VideoFrameBuffer {
             upload: None,
+            preview: None,
             color: Default::default(),
             width: 19,
             height: 11,
@@ -626,6 +652,7 @@ mod tests {
         }
         let bgra = VideoFrameBuffer {
             upload: None,
+            preview: None,
             color: Default::default(),
             width: 4,
             height: 4,
@@ -661,6 +688,7 @@ mod tests {
         }
         let portrait_fb = VideoFrameBuffer {
             upload: None,
+            preview: None,
             color: Default::default(),
             width: sw as u32,
             height: sh as u32,

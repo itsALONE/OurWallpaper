@@ -4,6 +4,7 @@ pub mod stats;
 pub mod discover;
 pub mod hover_preview;
 pub(crate) mod egress;
+pub(crate) mod live_frames;
 pub(crate) mod local_files;
 pub mod net_accel;
 pub mod renderer;
