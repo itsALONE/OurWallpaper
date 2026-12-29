@@ -4,10 +4,10 @@
 
 <p align="center">
   <a href="https://itsalone.github.io/OurWallpaper/"><img src="https://img.shields.io/badge/Official%20Website-3B82F6?style=flat-square" alt="Official website" /></a>
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.11"><img src="https://img.shields.io/badge/release-v1.2.11-2842E2?style=flat-square" alt="Release v1.2.11" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.2.12"><img src="https://img.shields.io/badge/release-v1.2.12-2842E2?style=flat-square" alt="Release v1.2.12" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-passing-10B981?style=flat-square" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
-  <img src="https://img.shields.io/badge/size-~18.18%20MB%20Portable-10B981?style=flat-square" alt="~18.18 MB Portable" />
+  <img src="https://img.shields.io/badge/size-~18.23%20MB%20Portable-10B981?style=flat-square" alt="~18.23 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -18,30 +18,30 @@
 
 ---
 
-## New in v1.2.11
+## New in v1.2.12
 
-- **Multi-monitor auto-pause toggle ([#5](https://github.com/itsALONE/OurWallpaper/pull/5) by [@onkeld2313](https://github.com/onkeld2313)).** Choose **Keep other displays playing** in **Settings → Power & Rules** (or from the system tray) so covering one display pauses only that display while uncovered monitors keep playing, or leave it off to pause all displays together. Existing `Pause on Maximized` setups preserve their per-monitor behavior automatically on upgrade.
-- **System tray auto-pause controls ([#5](https://github.com/itsALONE/OurWallpaper/pull/5) by [@onkeld2313](https://github.com/onkeld2313)).** Switch between **Pause on Fullscreen**, **Pause on Maximized** (untick to switch to Always Run), and **Keep other displays playing** directly from the tray menu without opening Studio. Unrelated Studio edits preserve tray-toggled rules cleanly, and forced per-app pause rules continue to pause all displays even during exclusive D3D fullscreen.
+- **Live Studio previews with zero extra video decode ([#6](https://github.com/itsALONE/OurWallpaper/pull/6) by [@onkeld2313](https://github.com/onkeld2313)).** Both the **Active wallpaper** card and the **Display map** now play local videos live and freeze per display with the engine. The engine scales `384×216` preview copies at ~15 FPS directly from its existing playback decoder only while Studio is visible, streaming over authenticated IPC (`WatchPreviews`, capped at 4 concurrent watchers) with **`0%` Studio `VideoDecode`**, flat Studio memory across 1 or multiple simultaneous 4K/60 videos, and automatic stop when scrolled away, minimized, covered, or paused.
+- **No wallpaper flash across exclusive fullscreen switches ([#7](https://github.com/itsALONE/OurWallpaper/pull/7) by [@onkeld2313](https://github.com/onkeld2313)).** On Windows 11 24H2+ raised desktops (`Progman` with `WS_EX_NOREDIRECTIONBITMAP`), wallpaper surfaces attach directly to `Progman` instead of the transient child `WorkerW` that Explorer destroys on display mode changes, and a lightweight `SetWinEventHook` watcher moves surfaces back in front of any replacement `WorkerW` within milliseconds without rebuilding surfaces or reopening videos.
 
-The local Windows x64 executable is **18,175,488 bytes**. Verification passed **270 automated tests** and **16/16 Studio layout stress checks** (`0.0px` overflow across `960×640`, `1180×740`, and Maximized viewports).
+The local Windows x64 executable is **18,230,272 bytes**. Verification passed **278 automated unit tests**, **4 interactive dual-monitor GPU tests** (including 600 simulated display timeouts with flat memory and handles), and **16/16 Studio layout stress checks** (`0.0px` overflow).
 
-## Previously in v1.2.10
+## Previously in v1.2.11
 
-- **Bounded GPU uploads & held-frame recovery.** The desktop clock and system monitor wait for a drawable frame before uploading textures; when a display is unavailable, pending video transfers stay bounded until the GPU catches up, and widget updates still appear on photos and held frames when presentation resumes.
-- **v1.2.9 highlights ([#2](https://github.com/itsALONE/OurWallpaper/pull/2), [#3](https://github.com/itsALONE/OurWallpaper/pull/3), [#4](https://github.com/itsALONE/OurWallpaper/pull/4) by [@onkeld2313](https://github.com/onkeld2313) & [#1](https://github.com/itsALONE/OurWallpaper/issues/1)).** RTSS/extension-point overlay isolation, optional wallpaper FPS counter in the System Monitor HUD, clean Studio shutdown on Tray Quit, dedicated `10px` Studio scrollbar gutter, and hardened `403/404` download recovery across all 90 curated [`catalog.json`](catalog.json) wallpapers.
+- **Multi-monitor auto-pause toggle & tray pause rules ([#5](https://github.com/itsALONE/OurWallpaper/pull/5) by [@onkeld2313](https://github.com/onkeld2313)).** Choose **Keep other displays playing** in **Settings → Power & Rules** or toggle **Pause on Fullscreen**, **Pause on Maximized**, and **Keep other displays playing** directly from the system tray, with backward-compatible `Maximized` migration, safe tray-vs-Studio sync, and exclusive D3D forced-app pause rules.
+- **Earlier highlights (v1.2.9–v1.2.10, [#2](https://github.com/itsALONE/OurWallpaper/pull/2)–[#4](https://github.com/itsALONE/OurWallpaper/pull/4), [#1](https://github.com/itsALONE/OurWallpaper/issues/1)).** Bounded GPU uploads during display timeouts, held-frame widget recovery, RTSS/extension-point overlay isolation, optional wallpaper FPS HUD, clean Studio shutdown on Tray Quit, dedicated `10px` Studio scrollbar gutter, and hardened `403/404` download recovery.
 
 ## Quick Start
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.11-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.2.12-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer or bundled browser required. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ### Verify the download
 
-The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.11/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
+The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.2.12/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
 
 ```powershell
 Get-FileHash .\ourwallpaper.exe -Algorithm SHA256
-gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.11
+gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.2.12
 ```
 
 ## Key Features
@@ -100,18 +100,18 @@ CPU is process time across all 32 threads after warmup. Memory is the final samp
 
 The video row used the interactive Rust playback test with a generated clip and four Studio open/close cycles over 90 seconds. On the same clip, mean CPU fell from **5.19% on v1.2.6 to 0.92% on v1.2.7** with DXVA hardware decoding. Windows reported 25–29% VideoDecode utilization in sampled intervals. Private memory rose from 327.5 to 477.5 MiB. The v1.2.6 run lasted 18 seconds with one Studio cycle. Studio ran in a separate process and is excluded.
 
-**Portable build:** The local x64 executable is 17.3 MiB (18,175,488 bytes). No DLLs ship alongside it. These workloads use Windows graphics and media APIs without WebView2 or Chromium. Optional Web3D scenes use the Windows WebView2 runtime.
+**Portable build:** The local x64 executable is 17.4 MiB (18,230,272 bytes). No DLLs ship alongside it. These workloads use Windows graphics and media APIs without WebView2 or Chromium. Optional Web3D scenes use the Windows WebView2 runtime.
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.2.11** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.2.12** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | Varies with codec, resolution and driver | ~60–180 MB | ~150–400+ MB |
 | **Daemon RAM (Paused)** | Media buffers released when occluded | ~40–90 MB | ~120–250 MB |
 | **GPU Usage When Gaming** | Rendering pauses on fullscreen coverage | ~0% | ~0–2% |
 | **Resume Latency** | Depends on decoder and device | ~50–200 ms | ~100–500 ms |
-| **Package Size** | **Single portable ~18.18 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
+| **Package Size** | **Single portable ~18.23 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
 | **Win11 24H2+ Raised Desktop** | Native auto-detection | Supported | Supported |
 | **License** | **MIT (Open Source)** | Proprietary | GPL-3.0 |
 
@@ -148,7 +148,7 @@ The app code uses the MIT license. The unmodified [Orbitron](assets/fonts/Orbitr
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run 270 unit tests and check all targets
+# Run 278 unit tests and check all targets
 cargo clippy --all-targets -- -D warnings
 cargo test
 
