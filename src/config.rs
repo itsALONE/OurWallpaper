@@ -632,6 +632,9 @@ pub struct AppConfig {
     /// Target FPS cap (0 = Unlimited; default = 60).
     pub fps_cap: u32,
     pub pause_mode: PauseMode,
+    /// Keep uncovered displays playing while a fullscreen or maximized window covers another one.
+    #[serde(default)]
+    pub keep_other_displays_running: bool,
     /// Pause rendering & free VRAM automatically when running on laptop Battery or Windows Power Saver.
     pub pause_on_battery: bool,
     #[serde(default)]
@@ -701,6 +704,7 @@ impl Default for AppConfig {
             per_monitor_wallpapers: HashMap::new(),
             fps_cap: 60,
             pause_mode: PauseMode::Fullscreen,
+            keep_other_displays_running: false,
             pause_on_battery: true,
             gpu_preference: GpuPreference::Auto,
             oled_pixel_shift: false,
@@ -2055,6 +2059,7 @@ mod tests {
         let mut cfg = AppConfig {
             fps_cap: 144,
             pause_mode: PauseMode::Maximized,
+            keep_other_displays_running: true,
             pause_on_battery: false,
             video_scaling: VideoScaling::Fit,
             brightness: 0.72,
@@ -2081,6 +2086,7 @@ mod tests {
 
         assert_eq!(decoded.fps_cap, 144);
         assert_eq!(decoded.pause_mode, PauseMode::Maximized);
+        assert!(decoded.keep_other_displays_running);
         assert!(!decoded.pause_on_battery);
         assert_eq!(decoded.video_scaling, VideoScaling::Fit);
         assert!((decoded.brightness - 0.72).abs() < 0.001);

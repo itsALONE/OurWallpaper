@@ -9257,6 +9257,16 @@ impl ControlPanelApp {
                 });
 
                 ui.add_space(14.0);
+                if self.local_config.pause_mode != PauseMode::AlwaysRun {
+                    dirty |= animated_toggle_row(
+                        ui,
+                        "toggle_keep_other_displays",
+                        &mut self.local_config.keep_other_displays_running,
+                        "Keep other displays playing",
+                        "On: only the covered display pauses. Off: one covered display pauses them all",
+                    );
+                    ui.add_space(10.0);
+                }
                 if animated_toggle_row(
                     ui,
                     "toggle_battery_pause",

@@ -605,6 +605,7 @@ pub(crate) fn merge_ui_settings(config: &mut AppConfig, new_cfg: AppConfig) {
     config.monitor_layout = new_cfg.monitor_layout;
     config.fps_cap = new_cfg.fps_cap;
     config.pause_mode = new_cfg.pause_mode;
+    config.keep_other_displays_running = new_cfg.keep_other_displays_running;
     config.pause_on_battery = new_cfg.pause_on_battery;
     config.gpu_preference = new_cfg.gpu_preference;
     config.oled_pixel_shift = new_cfg.oled_pixel_shift;
@@ -1561,6 +1562,7 @@ pub fn run_daemon() -> Result<()> {
                     renderer.framing_preview = None;
                     let new_cfg = *new_cfg;
                     let rules_changed = config.pause_mode != new_cfg.pause_mode
+                        || config.keep_other_displays_running != new_cfg.keep_other_displays_running
                         || config.pause_on_battery != new_cfg.pause_on_battery
                         || config.pause_apps != new_cfg.pause_apps
                         || config.never_pause_apps != new_cfg.never_pause_apps;
@@ -2091,6 +2093,7 @@ pub fn run_daemon() -> Result<()> {
         // 5. Per-monitor Smart Pause & Battery/Power-Saver evaluation (500ms debounced).
         let decision = activity.poll(
             config.pause_mode,
+            config.keep_other_displays_running,
             config.pause_on_battery,
             renderer.monitors.len(),
             &config.pause_apps,
@@ -2769,11 +2772,14 @@ mod tests {
         assert_eq!(current.gpu_preference, GpuPreference::Auto);
         assert!(!current.oled_pixel_shift);
         assert!(!current.pause_on_battery);
+        assert!(!current.keep_other_displays_running);
         for mode in [GpuPreference::LowPower, GpuPreference::HighPerformance, GpuPreference::Auto] {
-            let panel = AppConfig { gpu_preference: mode, oled_pixel_shift: true, ..Default::default() };
+            let panel = AppConfig { gpu_preference: mode, oled_pixel_shift: true,
+                keep_other_displays_running: true, ..Default::default() };
             merge_ui_settings(&mut current, toml::from_str(&toml::to_string(&panel).unwrap()).unwrap());
             assert_eq!(current.gpu_preference, mode);
             assert!(current.oled_pixel_shift && current.pause_on_battery);
+            assert!(current.keep_other_displays_running);
         }
     }
 
