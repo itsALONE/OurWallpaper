@@ -1238,6 +1238,10 @@ pub fn run_daemon() -> Result<()> {
         while let Ok(cmd) = ipc.rx.try_recv() {
             let reply = match cmd.request {
                 IpcRequest::Ping => IpcResponse::Ok,
+                // The connection thread serves these. Only a surplus watcher gets here.
+                IpcRequest::WatchPreviews => IpcResponse::Error {
+                    message: "Too many live preview connections".into(),
+                },
                 IpcRequest::OpenUi => match spawn_ui_process(&mut ui_child) {
                     Ok(()) => IpcResponse::Ok,
                     Err(err) => {

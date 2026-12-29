@@ -3,6 +3,7 @@ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+use super::hover_preview::{HOVER_PREVIEW_H, HOVER_PREVIEW_W, Planes, scale_planes_to_preview_rgba};
 use windows::Win32::Foundation::{CloseHandle, HANDLE};
 use windows::Win32::Graphics::Direct3D::{
     D3D_DRIVER_TYPE_HARDWARE, D3D_FEATURE_LEVEL_11_0, D3D_FEATURE_LEVEL_11_1,
@@ -179,6 +180,8 @@ impl VideoColor {
 /// Media Foundation worker thread and the GPU upload thread with zero per-frame heap allocations.
 pub struct VideoFrameBuffer {
     pub(crate) upload: Option<PlaneUpload>,
+    /// Set to ask for a small RGBA copy for Studio along with the planes.
+    pub(crate) preview: Option<Vec<u8>>,
     pub color: VideoColor,
     pub width: u32,
     pub height: u32,
@@ -203,6 +206,7 @@ impl Default for VideoFrameBuffer {
     fn default() -> Self {
         Self {
             upload: None,
+            preview: None,
             color: VideoColor::default(),
             width: 0,
             height: 0,
@@ -305,6 +309,7 @@ impl VideoFrameBuffer {
     /// or battery so 4K NV12/BGRA CPU buffers return ~12–33 MB each to the OS immediately).
     pub fn clear_and_shrink(&mut self) {
         self.upload = None;
+        self.preview = None;
         self.width = 0;
         self.height = 0;
         self.primary = Vec::new();
@@ -1004,6 +1009,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
     let mut mf_guard_opt: Option<ComMfGuard> = None;
     let mut opened_opt: Option<OpenedReader> = None;
     let mut work_buf = VideoFrameBuffer::default();
+    let mut last_preview = None;
     let mut seq = 0u64;
     let mut pacer = PtsPacer::new(Duration::from_secs_f64(1.0 / 30.0), Instant::now());
     let mut resume_pts_100ns: i64 = 0;
@@ -1300,6 +1306,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                         shared.dropped_frames.fetch_add(1, Ordering::Relaxed);
                         continue;
                     }
+                    work_buf.preview = super::live_frames::due(&mut last_preview).then(Vec::new);
                     let converted = extract_sample_to_aligned_planes(&sample, opened, &mut work_buf);
                     if converted.is_err() && opened._dxgi_ctx.is_some() {
                         log::warn!("DXVA transfer unavailable, retrying with system memory");
@@ -1346,6 +1353,18 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                             trim_end_100ns,
                             smooth_loop,
                         );
+                        let preview = work_buf.preview.take();
+                        if let Some(mut rgba) = preview {
+                            if work_buf.upload.is_none() {
+                                scale_preview(&mut rgba, &Planes {
+                                    width: work_buf.width, height: work_buf.height,
+                                    format: work_buf.format, color: work_buf.color,
+                                    primary: &work_buf.primary, primary_stride: work_buf.primary_stride,
+                                    uv: &work_buf.uv, uv_stride: work_buf.uv_stride,
+                                });
+                            }
+                            super::live_frames::publish(path, rgba);
+                        }
                         if let Ok(mut slot) = shared.latest_frame.lock() {
                             std::mem::swap(&mut *slot, &mut work_buf);
                         }
@@ -1360,6 +1379,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
 
     drop(opened_opt);
     drop(mf_guard_opt);
+    super::live_frames::forget(path);
     work_buf.clear_and_shrink();
     if let Ok(mut slot) = shared.latest_frame.lock() {
         slot.clear_and_shrink();
@@ -1643,6 +1663,13 @@ fn extract_sample_to_aligned_planes(
     }
 }
 
+fn scale_preview(rgba: &mut Vec<u8>, planes: &Planes<'_>) {
+    rgba.resize((HOVER_PREVIEW_W * HOVER_PREVIEW_H * 4) as usize, 0);
+    if !scale_planes_to_preview_rgba(planes, HOVER_PREVIEW_W, HOVER_PREVIEW_H, rgba) {
+        rgba.clear();
+    }
+}
+
 fn copy_nv12_to_aligned_planes(
     src: &[u8],
     width: u32,
@@ -1714,6 +1741,14 @@ fn copy_nv12_to_aligned_planes(
     let uv_dst_stride = align_up_256(uv_w * 2);
     let uv_needed = uv_dst_stride * uv_h;
     if let Some(slot) = &dst.upload {
+        // Upload memory is slow to read back, so scale from the decoder's own planes.
+        if let Some(rgba) = &mut dst.preview {
+            scale_preview(rgba, &Planes {
+                width, height, format: VideoPixelFormat::Nv12, color: dst.color,
+                primary: y_plane, primary_stride: src_stride as u32,
+                uv: uv_plane, uv_stride: src_stride as u32,
+            });
+        }
         // One CPU transfer, directly from the MF read lock into reusable GPU
         // upload memory. Preserve actual pitch and skip any macroblock padding.
         let mut mapped = slot.buffer.get_mapped_range_mut(..)?;
