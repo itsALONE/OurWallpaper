@@ -1,11 +1,11 @@
 'use strict';
 
-// The HTML is the offline copy of the verified v1.2.13 release, including all three URLs.
+// The HTML is the offline copy of the verified v1.2.14 release, including all three URLs.
 const byId = id => document.getElementById(id);
 const repo = 'itsALONE/OurWallpaper';
 const pinned = {
-  tag: 'v1.2.13', bytes: 18242048, zipBytes: 7619204,
-  hash: '755cb7dbce38facad2316a64bb76e2faead0c5a0c1fd6a8fac10db9bc5da533e'
+  tag: 'v1.2.14', bytes: 18297344, zipBytes: 7636144,
+  hash: 'e437822c49135039ae42fa5512351789443476b10829c5fb5261f66590be6930'
 };
 
 function bindRelease({ tag, bytes, zipBytes, hash }) {
