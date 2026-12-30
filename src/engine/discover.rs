@@ -1,5 +1,5 @@
 use crate::engine::egress::{IMAGE_ACCEPT, MediaRequest, VIDEO_ACCEPT};
-use crate::config::{CustomWallpaperKind, app_data_dir};
+use crate::config::{CustomCatalogSource, CustomWallpaperKind, app_data_dir};
 use crate::engine::net_accel::{
     AccelDownloadOptions, browser_media_headers, download_url_accelerated, origin_referer_for_url,
 };
@@ -21,6 +21,8 @@ pub const REMOTE_CATALOG_URL: &str =
 const EMBEDDED_CATALOG_JSON: &str = include_str!("../../catalog.json");
 const CATALOG_CACHE_TTL: Duration = Duration::from_secs(300);
 const CATALOG_FETCH_TIMEOUT_SECS: u64 = 6;
+const MAX_CUSTOM_CATALOG_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_CUSTOM_CATALOG_ITEMS: usize = 500;
 const USER_AGENT: &str = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36";
 const THUMB_CACHE_PREFIX: &str = "v4_";
 const MAX_DISCOVER_CACHE_FILES: usize = 250;
@@ -32,10 +34,12 @@ const MAX_PREVIEW_CACHE_BYTES: u64 = 25 * 1024 * 1024;
 const MAX_PREVIEW_CLIP_BYTES: u64 = 6 * 1024 * 1024;
 
 type CatalogCache = Mutex<Option<(Instant, Vec<DiscoverItem>)>>;
+type CustomCatalogCache = Mutex<std::collections::HashMap<String, (Instant, Vec<DiscoverItem>)>>;
 
 static CACHE_PURGED_ONCE: OnceLock<()> = OnceLock::new();
 static CACHE_WRITE_SEQ: AtomicU64 = AtomicU64::new(0);
 static CATALOG_MEM_CACHE: OnceLock<CatalogCache> = OnceLock::new();
+static CUSTOM_CATALOG_CACHE: OnceLock<CustomCatalogCache> = OnceLock::new();
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum DiscoverCategory {
@@ -960,6 +964,115 @@ pub fn parse_catalog_json(json_str: &str) -> Result<Vec<DiscoverItem>> {
     parse_catalog_document(json_str).map(|(_, items)| items)
 }
 
+/// Strictly validate a user-supplied community `catalog.json` URL:
+/// requires `https://`, <= 2048 chars, and public non-SSRF destination via `egress::valid_link`.
+pub fn validate_custom_catalog_url(raw: &str) -> Result<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        bail!("Catalog URL cannot be empty.");
+    }
+    if trimmed.len() > 2048 {
+        bail!("Catalog URL is too long (max 2048 characters).");
+    }
+    if !trimmed.starts_with("https://") {
+        bail!("Custom catalog URLs must use HTTPS (https://...).");
+    }
+    if !crate::engine::egress::valid_link(trimmed) {
+        bail!("Only public HTTPS web addresses are allowed for custom catalogs.");
+    }
+    Ok(trimmed.to_string())
+}
+
+/// Parse an external community `catalog.json` feed with strict item-count cap (`<= 500`),
+/// per-entry HTTPS/SSRF validation, and deterministic ID namespacing so external items
+/// never collide with built-in catalog IDs.
+pub fn parse_custom_catalog_json(json_str: &str, source_url: &str) -> Result<Vec<DiscoverItem>> {
+    let doc: CatalogDocument =
+        serde_json::from_str(json_str).context("Invalid community catalog.json format")?;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for b in source_url.as_bytes() {
+        hash ^= u64::from(*b);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    let ns = format!("ext_{:08x}_", (hash & 0xffff_ffff) as u32);
+    let mut items = Vec::new();
+    for entry in doc.wallpapers.into_iter().take(MAX_CUSTOM_CATALOG_ITEMS) {
+        if let Some(mut item) = DiscoverItem::from_catalog_entry(entry)
+            && !is_non_wallpaper_video_title(&item.title)
+        {
+            let suffix: String = item.id.chars().take(36).collect();
+            item.id = format!("{ns}{suffix}");
+            items.push(item);
+        }
+    }
+    if items.is_empty() {
+        bail!("Community catalog contained no valid HTTPS wallpaper entries.");
+    }
+    Ok(items)
+}
+
+/// Fetch one validated community `catalog.json` feed over SSRF-protected HTTPS (bounded to 2 MiB)
+/// with a 5-minute in-memory cache.
+pub fn fetch_custom_catalog_items(url: &str) -> Result<Vec<DiscoverItem>> {
+    let clean = validate_custom_catalog_url(url)?;
+    let cache = CUSTOM_CATALOG_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    if let Ok(guard) = cache.lock()
+        && let Some((fetched_at, items)) = guard.get(&clean)
+        && fetched_at.elapsed() < CATALOG_CACHE_TTL
+    {
+        return Ok(items.clone());
+    }
+    let agent = build_http_agent_with_timeouts(
+        CATALOG_FETCH_TIMEOUT_SECS,
+        CATALOG_FETCH_TIMEOUT_SECS,
+        CATALOG_FETCH_TIMEOUT_SECS,
+    );
+    let mut resp = agent
+        .get(&clean)
+        .header("User-Agent", USER_AGENT)
+        .media_call("custom_catalog", "application/json")
+        .map_err(|err| anyhow::anyhow!("{}", friendly_network_error(&err)))?;
+    let body = resp
+        .body_mut()
+        .with_config()
+        .limit(MAX_CUSTOM_CATALOG_BYTES)
+        .read_to_string()
+        .context("Community catalog exceeded 2 MiB limit or was unreadable.")?;
+    let items = parse_custom_catalog_json(&body, &clean)?;
+    if let Ok(mut guard) = cache.lock() {
+        guard.insert(clean, (Instant::now(), items.clone()));
+    }
+    Ok(items)
+}
+
+/// Load the built-in curated catalog plus all enabled user-added community `catalog.json` feeds,
+/// deduplicating by stream URL while keeping any failing external feed non-fatal.
+pub fn load_combined_catalog(custom_sources: &[CustomCatalogSource]) -> Vec<DiscoverItem> {
+    let mut combined = load_curated_catalog();
+    if custom_sources.is_empty() {
+        return combined;
+    }
+    let mut seen_urls: std::collections::HashSet<String> = combined
+        .iter()
+        .map(|it| it.download_url_hd.to_ascii_lowercase())
+        .collect();
+    for src in custom_sources.iter().filter(|s| s.enabled) {
+        match fetch_custom_catalog_items(&src.url) {
+            Ok(extra) => {
+                for item in extra {
+                    if seen_urls.insert(item.download_url_hd.to_ascii_lowercase()) {
+                        combined.push(item);
+                    }
+                }
+            }
+            Err(err) => {
+                log::warn!("Custom catalog '{}' failed to load: {err}", src.name);
+            }
+        }
+    }
+    combined
+}
+
 /// Load the embedded zero-latency offline curated catalog compiled into the binary.
 #[cfg(test)]
 pub fn embedded_catalog_items() -> Vec<DiscoverItem> {
@@ -1056,13 +1169,20 @@ pub fn filter_catalog_by_query(items: &[DiscoverItem], query: &str) -> Vec<Disco
 /// - Any explicit `http://` / `https://` URL fetches JSON directly (preserving clean offline
 ///   error reporting for external endpoints and resilience tests).
 pub fn fetch_discover_page(url: &str) -> Result<DiscoverPage> {
+    fetch_discover_page_with_catalogs(url, &[])
+}
+
+pub fn fetch_discover_page_with_catalogs(
+    url: &str,
+    custom_sources: &[CustomCatalogSource],
+) -> Result<DiscoverPage> {
     if let Some(rest) = url.strip_prefix("catalog://category/") {
         let (slug, query_part) = rest.split_once('?').unwrap_or((rest, ""));
         let only_4k = query_part
             .split('&')
             .any(|kv| kv == "only_4k=1" || kv == "only_4k=true");
         let cat = DiscoverCategory::from_slug(slug);
-        let all = load_curated_catalog();
+        let all = load_combined_catalog(custom_sources);
         let items: Vec<DiscoverItem> = all
             .into_iter()
             .filter(|it| cat.matches_category_label(&it.category))
@@ -1080,7 +1200,7 @@ pub fn fetch_discover_page(url: &str) -> Result<DiscoverPage> {
             .map(|(_, v)| v.split('&').next().unwrap_or(""))
             .unwrap_or("");
         let query = url_decode_query(q_raw);
-        let all = load_curated_catalog();
+        let all = load_combined_catalog(custom_sources);
         let items = filter_catalog_by_query(&all, &query);
         return Ok(DiscoverPage {
             items,
@@ -2538,5 +2658,55 @@ mod tests {
         // Every single curated Public catalog wallpaper must pass with zero false positives.
         let curated = embedded_catalog_items();
         assert_eq!(curated.len(), 90, "No curated catalog item should be falsely filtered out");
+    }
+
+    #[test]
+    fn custom_catalog_urls_enforce_https_ssrf_and_bounded_parsing() {
+        for bad in [
+            "",
+            "http://example.org/catalog.json",
+            "https://127.0.0.1/catalog.json",
+            "https://localhost/catalog.json",
+            "https://192.168.1.50/catalog.json",
+            "https://10.0.0.1/catalog.json",
+            "https://user:pass@example.org/catalog.json",
+            "file:///C:/catalog.json",
+        ] {
+            assert!(validate_custom_catalog_url(bad).is_err(), "Should reject {bad}");
+        }
+        assert_eq!(
+            validate_custom_catalog_url("  https://example.org/community/catalog.json  ").unwrap(),
+            "https://example.org/community/catalog.json"
+        );
+
+        let sample = r#"{
+            "version": 1,
+            "wallpapers": [
+                {
+                    "id": "neon_city",
+                    "title": "Neon City Rain 4K",
+                    "category": "abstract",
+                    "thumbnail_url": "https://cdn.example.org/thumb.jpg",
+                    "video_url_4k": "https://cdn.example.org/4k.mp4",
+                    "video_url_1080p": "https://cdn.example.org/1080p.mp4",
+                    "fps": 60,
+                    "is_4k": true
+                },
+                {
+                    "id": "ssrf_bad",
+                    "title": "Bad Local",
+                    "category": "abstract",
+                    "thumbnail_url": "http://127.0.0.1/thumb.jpg",
+                    "video_url_1080p": "https://cdn.example.org/1080p.mp4"
+                }
+            ]
+        }"#;
+        let parsed =
+            parse_custom_catalog_json(sample, "https://example.org/community/catalog.json")
+                .unwrap();
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].id.starts_with("ext_"));
+        assert_eq!(parsed[0].title, "Neon City Rain 4K");
+        assert!(parsed[0].has_4k);
     }
 }

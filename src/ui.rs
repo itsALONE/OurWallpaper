@@ -6,18 +6,21 @@ mod crop;
 mod live_preview;
 
 use crate::config::{
-    MAX_APP_RULES, AppConfig, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID, MAX_BLUR,
-    MAX_BRIGHTNESS, MAX_CONTRAST, MAX_FPS_CAP, MAX_PLAYBACK_SPEED, MAX_SATURATION, MAX_TRIM_END,
+    AppConfig, CustomCatalogSource, CustomWallpaper, CustomWallpaperKind, DEFAULT_WALLPAPER_ID,
+    LoopCrossfade, MAX_APP_RULES, MAX_BLUR, MAX_BRIGHTNESS, MAX_CONTRAST, MAX_CUSTOM_CATALOGS,
+    MAX_FPS_CAP, MAX_PLAYBACK_SPEED, MAX_PLAYLISTS, MAX_SATURATION, MAX_SHARPENING, MAX_TRIM_END,
     MAX_TRIM_START, MIN_BLUR, MIN_BRIGHTNESS, MIN_CONTRAST, MIN_FPS_CAP, MIN_PLAYBACK_SPEED,
-    MIN_SATURATION, MIN_TRIM_END, MIN_TRIM_START, MonitorLayout, PauseMode, PlaylistSource,
-    VideoScaling, WallpaperTuning, deterministic_file_wallpaper_id,
-    infer_wallpaper_kind_from_path, normalize_path_key, sanitize_fps_cap, sanitize_trim_bounds,
+    MIN_SATURATION, MIN_SHARPENING, MIN_TRIM_END, MIN_TRIM_START, MonitorLayout, NamedPlaylist,
+    OledIdleAction, PauseMode, PlaylistSource, StillMotionFx, VideoScaling, WallpaperTuning,
+    deterministic_file_wallpaper_id, infer_wallpaper_kind_from_path, normalize_path_key,
+    sanitize_fps_cap, sanitize_trim_bounds,
 };
 use crate::engine::discover::{
     DiscoverCategory, DiscoverItem, DiscoverPage, DiscoverQuality, DiscoverResolution,
-    DiscoverSizeRange, DiscoverSortMode, download_discover_wallpaper, fetch_discover_page,
-    filter_items_for_resolution, filter_items_for_size_range,
+    DiscoverSizeRange, DiscoverSortMode, download_discover_wallpaper,
+    fetch_discover_page_with_catalogs, filter_items_for_resolution, filter_items_for_size_range,
     load_or_fetch_discover_thumbnail_rgba, search_url, sort_discover_items,
+    validate_custom_catalog_url,
 };
 use crate::engine::hover_preview::{HoverPreviewController, HoverPreviewTarget};
 use crate::engine::net_accel::{
@@ -1818,6 +1821,10 @@ struct ControlPanelApp {
     /// Draft entry for the Per-App Rules input in Settings.
     app_rule_input: String,
     app_rule_title: bool,
+    /// Draft inputs for Smart Playlists & Custom Catalog URLs (v1.3.0).
+    playlist_name_input: String,
+    custom_catalog_name_input: String,
+    custom_catalog_url_input: String,
 
     // 1-Click Local Steam Workshop Library Scanner (`Add Wallpaper` card)
     steam_scan_loading: bool,
@@ -2040,6 +2047,9 @@ impl ControlPanelApp {
             last_min_toggle_text_w: f32::INFINITY,
             app_rule_input: String::new(),
             app_rule_title: false,
+            playlist_name_input: String::new(),
+            custom_catalog_name_input: String::new(),
+            custom_catalog_url_input: String::new(),
             steam_scan_loading: false,
             steam_scan_done: false,
             steam_local_items: Vec::new(),
@@ -2673,11 +2683,13 @@ impl ControlPanelApp {
 
         let tx = self.discover_page_tx.clone();
         let bg_ctx = ctx.clone();
+        let custom_catalogs = self.local_config.custom_catalog_urls.clone();
         let _ = std::thread::Builder::new()
             .name("ourwallpaper-discover-fetch".to_string())
             .spawn(move || {
                 let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                    fetch_discover_page(&url).map_err(|e| e.to_string())
+                    fetch_discover_page_with_catalogs(&url, &custom_catalogs)
+                        .map_err(|e| e.to_string())
                 }))
                 .unwrap_or_else(|_| Err("Unexpected error loading Discover catalog.".to_string()));
                 let _ = tx.send((req_seq, append, res));
@@ -5578,14 +5590,34 @@ impl ControlPanelApp {
                     );
                     commit_immediate = true;
                 } else {
-                    // Subtle bordered collapsible card: Visual Adjustments (`Contrast`, `Saturation`, `Blur`)
+                    // Subtle bordered collapsible card: Visual Adjustments & GPU Mastering
+                    let active_is_image = self
+                        .local_config
+                        .custom_wallpapers
+                        .iter()
+                        .find(|w| w.id == active_id)
+                        .is_some_and(|w| matches!(w.kind, CustomWallpaperKind::Image));
+                    let active_is_video = self
+                        .local_config
+                        .custom_wallpapers
+                        .iter()
+                        .find(|w| w.id == active_id)
+                        .is_some_and(|w| w.kind.is_video());
+                    let active_supports_mastering = active_is_video || active_is_image;
                     ui.add_space(8.0);
                     let has_vis = tuning.has_visual_adjustments();
+                    let vis_subtitle = if active_is_image {
+                        "Mastering · Live FX · Blur"
+                    } else if active_is_video {
+                        "Deband · CAS · Anime · Blur"
+                    } else {
+                        "Contrast · Saturation · Blur"
+                    };
                     inspector_collapsible_card(
                         ui,
                         ("insp_visual_adj", &active_id),
                         "Visual Adjustments",
-                        "Contrast · Saturation · Blur",
+                        vis_subtitle,
                         has_vis,
                         |ui| {
                             // Contrast (50% - 150%)
@@ -5695,12 +5727,148 @@ impl ControlPanelApp {
                                 commit_immediate = true;
                             }
 
+                            if active_supports_mastering {
+                                ui.add_space(8.0);
+                                inspector_divider(ui);
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("GPU Mastering")
+                                        .font(font_semibold(11.2))
+                                        .color(TEXT_MUTED),
+                                );
+                                ui.add_space(4.0);
+
+                                // CAS Sharpening (0% - 100%)
+                                let sharp_pct = (tuning.sharpening * 100.0).round() as u32;
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("CAS Sharpening")
+                                            .font(font_semibold(11.4))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .on_hover_text(
+                                        "Contrast-adaptive sharpening boosts fine detail without haloing (~0% cost when 0%)",
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        ui.label(
+                                            RichText::new(format!("{sharp_pct:>3}%"))
+                                                .font(font_tabular(11.0))
+                                                .color(ACCENT_CYAN),
+                                        );
+                                    });
+                                });
+                                let sharp_resp = studio_slider(
+                                    ui,
+                                    ("insp_cas_sharpen", &active_id),
+                                    &mut tuning.sharpening,
+                                    MIN_SHARPENING,
+                                    MAX_SHARPENING,
+                                    Some(0.05),
+                                    None,
+                                    ACCENT_INDIGO,
+                                    ACCENT_CYAN,
+                                );
+                                if sharp_resp.changed {
+                                    tuning.sharpening =
+                                        tuning.sharpening.clamp(MIN_SHARPENING, MAX_SHARPENING);
+                                    live_changed = true;
+                                }
+                                if sharp_resp.drag_stopped {
+                                    commit_immediate = true;
+                                }
+
+                                ui.add_space(6.0);
+                                // Debanding toggle
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Debanding")
+                                            .font(font_semibold(11.4))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .on_hover_text(
+                                        "Multi-tap rotated shader debanding removes 8-bit dark-scene banding in 4K movies & anime",
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if animated_switch(
+                                            ui,
+                                            ("insp_deband", &active_id),
+                                            &mut tuning.debanding,
+                                        )
+                                        .changed()
+                                        {
+                                            live_changed = true;
+                                            commit_immediate = true;
+                                        }
+                                    });
+                                });
+
+                                ui.add_space(5.0);
+                                // Anime Clean-Sharp toggle
+                                ui.horizontal(|ui| {
+                                    ui.label(
+                                        RichText::new("Anime Clean-Sharp")
+                                            .font(font_semibold(11.4))
+                                            .color(TEXT_SECONDARY),
+                                    )
+                                    .on_hover_text(
+                                        "Edge-clarity preset tuned for animated & illustrated wallpapers (smooths flat cel zones, crisps dark lines)",
+                                    );
+                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                        if animated_switch(
+                                            ui,
+                                            ("insp_anime_sharp", &active_id),
+                                            &mut tuning.anime_clean_sharp,
+                                        )
+                                        .changed()
+                                        {
+                                            live_changed = true;
+                                            commit_immediate = true;
+                                        }
+                                    });
+                                });
+                            }
+
+                            // Static 4K/8K Image Live Motion Overlays (`0% GPU` when paused/covered)
+                            if active_is_image {
+                                ui.add_space(8.0);
+                                inspector_divider(ui);
+                                ui.add_space(6.0);
+                                ui.label(
+                                    RichText::new("Live Motion FX")
+                                        .font(font_semibold(11.2))
+                                        .color(TEXT_MUTED),
+                                )
+                                .on_hover_text(
+                                    "Lightweight GPU parallax & atmospheric overlays for static 4K/8K images (0% GPU when paused)",
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                    for fx in StillMotionFx::ALL {
+                                        let sel = tuning.still_motion_fx == fx;
+                                        if compact_segment_pill(
+                                            ui,
+                                            ("insp_still_fx", &active_id, fx.label()),
+                                            fx.label(),
+                                            sel,
+                                        )
+                                        .clicked()
+                                            && !sel
+                                        {
+                                            tuning.still_motion_fx = fx;
+                                            live_changed = true;
+                                            commit_immediate = true;
+                                        }
+                                    }
+                                });
+                            }
+
                             if tuning.has_visual_adjustments() {
                                 ui.add_space(6.0);
                                 ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                     if compact_segment_pill(ui, "insp_reset_visuals", "Reset", true)
                                         .on_hover_text(
-                                            "Reset contrast, saturation & blur to defaults",
+                                            "Reset visual adjustments, mastering & live FX to defaults",
                                         )
                                         .clicked()
                                     {
@@ -5713,13 +5881,7 @@ impl ControlPanelApp {
                         },
                     );
 
-                    // Subtle bordered collapsible card: Video Trim & Smooth Loop (video wallpapers only)
-                    let active_is_video = self
-                        .local_config
-                        .custom_wallpapers
-                        .iter()
-                        .find(|w| w.id == active_id)
-                        .is_some_and(|w| w.kind.is_video());
+                    // Subtle bordered collapsible card: Video Trim & Real GPU Loop Crossfade (video wallpapers only)
                     if active_is_video {
                         ui.add_space(6.0);
                         let has_loop = tuning.has_trim_or_smooth_loop();
@@ -5727,7 +5889,7 @@ impl ControlPanelApp {
                             ui,
                             ("insp_playback_loop", &active_id),
                             "Playback & Loop",
-                            "Trim · Smooth Loop",
+                            "Trim · Loop Crossfade",
                             has_loop,
                             |ui| {
                                 // Trim Start (0% - 90%)
@@ -5812,27 +5974,34 @@ impl ControlPanelApp {
                                 }
 
                                 ui.add_space(8.0);
-                                ui.horizontal(|ui| {
-                                    ui.label(
-                                        RichText::new("Smooth Loop")
-                                            .font(font_semibold(11.6))
-                                            .color(TEXT_SECONDARY),
-                                    )
-                                    .on_hover_text(
-                                        "Subtle 0.35s crossfade across the loop seam so non-looping clips wrap smoothly",
-                                    );
-                                    ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                                        if animated_switch(
+                                ui.label(
+                                    RichText::new("Loop Crossfade")
+                                        .font(font_semibold(11.4))
+                                        .color(TEXT_SECONDARY),
+                                )
+                                .on_hover_text(
+                                    "Smoothly GPU-blends the loop tail into the loop start with zero jump cut and zero re-encoding",
+                                );
+                                ui.add_space(4.0);
+                                ui.horizontal_wrapped(|ui| {
+                                    ui.spacing_mut().item_spacing = Vec2::new(4.0, 4.0);
+                                    for mode in LoopCrossfade::ALL {
+                                        let sel = tuning.loop_crossfade == mode;
+                                        if compact_segment_pill(
                                             ui,
-                                            ("insp_smooth_loop", &active_id),
-                                            &mut tuning.smooth_loop,
+                                            ("insp_loop_xfade", &active_id, mode.label()),
+                                            mode.label(),
+                                            sel,
                                         )
-                                        .changed()
+                                        .clicked()
+                                            && !sel
                                         {
+                                            tuning.loop_crossfade = mode;
+                                            tuning.smooth_loop = mode != LoopCrossfade::Off;
                                             live_changed = true;
                                             commit_immediate = true;
                                         }
-                                    });
+                                    }
                                 });
 
                                 if tuning.has_trim_or_smooth_loop() {
@@ -5844,7 +6013,7 @@ impl ControlPanelApp {
                                             "Reset",
                                             true,
                                         )
-                                        .on_hover_text("Reset trim range and smooth loop")
+                                        .on_hover_text("Reset trim range and loop crossfade")
                                         .clicked()
                                         {
                                             tuning.reset_trim_and_loop();
@@ -6982,6 +7151,210 @@ impl ControlPanelApp {
                         );
                     }
                 });
+
+            // Custom Community `Catalogs ▾` Popover (`Add Catalog URL`, strictly HTTPS + SSRF-protected)
+            let enabled_custom_cnt = self
+                .local_config
+                .custom_catalog_urls
+                .iter()
+                .filter(|c| c.enabled)
+                .count();
+            let cat_btn_lbl = if enabled_custom_cnt > 0 {
+                format!("Catalogs (+{enabled_custom_cnt}) ▾")
+            } else {
+                "Catalogs ▾".to_string()
+            };
+            let cat_btn = ui.add(
+                egui::Button::new(
+                    RichText::new(cat_btn_lbl)
+                        .font(font_semibold(11.2))
+                        .color(if enabled_custom_cnt > 0 {
+                            ACCENT_CYAN
+                        } else {
+                            TEXT_SECONDARY
+                        }),
+                )
+                .fill(if enabled_custom_cnt > 0 {
+                    Color32::from_rgba_unmultiplied(56, 189, 248, 22)
+                } else {
+                    BG_INPUT
+                })
+                .stroke(Stroke::new(
+                    1.0,
+                    if enabled_custom_cnt > 0 {
+                        ACCENT_CYAN.linear_multiply(0.85)
+                    } else {
+                        BORDER_SUBTLE
+                    },
+                ))
+                .corner_radius(CornerRadius::same(8))
+                .min_size(Vec2::new(86.0, 28.0)),
+            );
+            if cat_btn.hovered() {
+                ui.ctx().set_cursor_icon(CursorIcon::PointingHand);
+            }
+            let mut catalogs_changed = false;
+            egui::Popup::from_toggle_button_response(&cat_btn)
+                .close_behavior(egui::PopupCloseBehavior::CloseOnClickOutside)
+                .width(304.0)
+                .show(|ui| {
+                    ui.set_min_width(288.0);
+                    ui.label(
+                        RichText::new("Community Catalogs")
+                            .font(font_semibold(12.2))
+                            .color(TEXT_PRIMARY),
+                    );
+                    ui.label(
+                        RichText::new(
+                            "Add external HTTPS catalog.json feeds (strictly SSRF-protected).",
+                        )
+                        .font(FontId::proportional(10.6))
+                        .color(TEXT_MUTED),
+                    );
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("● Built-in Curated (90)")
+                                .font(font_semibold(11.2))
+                                .color(ACCENT_EMERALD),
+                        );
+                    });
+                    if !self.local_config.custom_catalog_urls.is_empty() {
+                        ui.add_space(4.0);
+                        let mut remove_idx: Option<usize> = None;
+                        for (idx, src) in
+                            self.local_config.custom_catalog_urls.iter_mut().enumerate()
+                        {
+                            ui.horizontal(|ui| {
+                                if ui.checkbox(&mut src.enabled, "").changed() {
+                                    catalogs_changed = true;
+                                }
+                                ui.add(
+                                    egui::Label::new(
+                                        RichText::new(&src.name)
+                                            .font(font_semibold(11.2))
+                                            .color(if src.enabled {
+                                                TEXT_PRIMARY
+                                            } else {
+                                                TEXT_MUTED
+                                            }),
+                                    )
+                                    .truncate(),
+                                )
+                                .on_hover_text(&src.url);
+                                ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                                    if vector_icon_button(
+                                        ui,
+                                        ("rm_custom_cat", idx),
+                                        StudioIcon::Close,
+                                        18.0,
+                                        TEXT_MUTED,
+                                        ACCENT_ROSE,
+                                        Color32::from_rgba_unmultiplied(244, 63, 94, 24),
+                                        "Remove catalog",
+                                    )
+                                    .clicked()
+                                    {
+                                        remove_idx = Some(idx);
+                                    }
+                                });
+                            });
+                        }
+                        if let Some(i) = remove_idx {
+                            self.local_config.custom_catalog_urls.remove(i);
+                            catalogs_changed = true;
+                        }
+                    }
+
+                    ui.add_space(8.0);
+                    ui.separator();
+                    ui.add_space(6.0);
+                    ui.label(
+                        RichText::new("Add Catalog URL")
+                            .font(font_semibold(11.2))
+                            .color(TEXT_SECONDARY),
+                    );
+                    ui.add_space(4.0);
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_catalog_name_input)
+                            .id_salt("disc_custom_cat_name")
+                            .hint_text("Feed name (optional)")
+                            .desired_width(276.0),
+                    );
+                    ui.add_space(4.0);
+                    let url_resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_catalog_url_input)
+                            .id_salt("disc_custom_cat_url")
+                            .hint_text("https://.../catalog.json")
+                            .desired_width(276.0),
+                    );
+                    ui.add_space(6.0);
+                    let can_add = !self.custom_catalog_url_input.trim().is_empty()
+                        && self.local_config.custom_catalog_urls.len() < MAX_CUSTOM_CATALOGS;
+                    let submit = ui
+                        .add_enabled(
+                            can_add,
+                            egui::Button::new(
+                                RichText::new("+ Add Catalog URL")
+                                    .font(font_semibold(11.2))
+                                    .color(if can_add {
+                                        Color32::from_rgb(9, 9, 11)
+                                    } else {
+                                        TEXT_MUTED
+                                    }),
+                            )
+                            .fill(if can_add { ACCENT_CYAN } else { BG_CARD_HOVER })
+                            .corner_radius(CornerRadius::same(7))
+                            .min_size(Vec2::new(276.0, 26.0)),
+                        )
+                        .clicked()
+                        || (can_add
+                            && url_resp.lost_focus()
+                            && ui.input(|i| i.key_pressed(egui::Key::Enter)));
+                    if submit {
+                        match validate_custom_catalog_url(&self.custom_catalog_url_input) {
+                            Ok(clean_url) => {
+                                if self
+                                    .local_config
+                                    .custom_catalog_urls
+                                    .iter()
+                                    .any(|c| c.url.eq_ignore_ascii_case(&clean_url))
+                                {
+                                    self.toasts
+                                        .push(ToastKind::Info, "Catalog URL is already added.");
+                                } else {
+                                    let name = {
+                                        let n = self.custom_catalog_name_input.trim();
+                                        if n.is_empty() {
+                                            "Community Catalog".to_string()
+                                        } else {
+                                            n.chars().take(48).collect()
+                                        }
+                                    };
+                                    self.local_config.custom_catalog_urls.push(
+                                        CustomCatalogSource {
+                                            name: name.clone(),
+                                            url: clean_url,
+                                            enabled: true,
+                                        },
+                                    );
+                                    self.custom_catalog_name_input.clear();
+                                    self.custom_catalog_url_input.clear();
+                                    self.toasts
+                                        .push(ToastKind::Success, format!("Added catalog '{name}'"));
+                                    catalogs_changed = true;
+                                }
+                            }
+                            Err(err) => {
+                                self.toasts.push(ToastKind::Error, err.to_string());
+                            }
+                        }
+                    }
+                });
+            if catalogs_changed {
+                self.schedule_live_config_push(true);
+                trigger_retry = true;
+            }
 
             // Inline active filter chips + single `Reset Filters` pill (appears only when filters are active)
             let any_filter_active = !self.discover_active_query.is_empty()
@@ -9463,6 +9836,140 @@ impl ControlPanelApp {
                     "Move the clock and system monitor one pixel every three minutes",
                 );
                 ui.add_space(8.0);
+                if animated_toggle_row(
+                    ui,
+                    "oled_idle_toggle",
+                    &mut self.local_config.oled_idle.enabled,
+                    "OLED Idle Auto-Dim / Pure Black",
+                    "Smoothly fade displays after keyboard/mouse inactivity and wake instantly on input",
+                ) {
+                    dirty = true;
+                }
+                if self.local_config.oled_idle.enabled {
+                    ui.add_space(6.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                        ui.label(RichText::new("Idle timeout:").color(TEXT_MUTED).size(11.6));
+                        for mins in [5u16, 10, 15, 30] {
+                            if animated_pill(
+                                ui,
+                                ("oled_idle_mins", mins),
+                                &format!("{mins}m"),
+                                self.local_config.oled_idle.timeout_mins == mins,
+                                true,
+                                ACCENT_CYAN,
+                            )
+                            .clicked()
+                            {
+                                self.local_config.oled_idle.timeout_mins = mins;
+                                dirty = true;
+                            }
+                        }
+                    });
+                    ui.add_space(4.0);
+                    ui.horizontal_wrapped(|ui| {
+                        ui.spacing_mut().item_spacing = Vec2::new(6.0, 5.0);
+                        ui.label(RichText::new("Idle action:").color(TEXT_MUTED).size(11.6));
+                        for act in [OledIdleAction::Dim, OledIdleAction::PureBlack] {
+                            if animated_pill(
+                                ui,
+                                ("oled_idle_act", act.label()),
+                                act.label(),
+                                self.local_config.oled_idle.action == act,
+                                true,
+                                ACCENT_INDIGO,
+                            )
+                            .clicked()
+                            {
+                                self.local_config.oled_idle.action = act;
+                                dirty = true;
+                            }
+                        }
+                    });
+                }
+
+                ui.add_space(10.0);
+                if animated_toggle_row(
+                    ui,
+                    "smart_focus_blur_toggle",
+                    &mut self.local_config.focus_blur.enabled,
+                    "Smart Focus Blur / Dim",
+                    "Subtly blur or dim wallpapers when an app window is open on that display, restoring clarity when clear",
+                ) {
+                    dirty = true;
+                }
+                if self.local_config.focus_blur.enabled {
+                    ui.add_space(6.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Focus blur")
+                                .font(font_semibold(11.4))
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{} px", self.local_config.focus_blur.blur_strength))
+                                    .font(font_tabular(11.2))
+                                    .color(ACCENT_CYAN),
+                            );
+                        });
+                    });
+                    let mut fb_blur = f32::from(self.local_config.focus_blur.blur_strength);
+                    let fb_blur_resp = studio_slider(
+                        ui,
+                        "settings_focus_blur_px",
+                        &mut fb_blur,
+                        0.0,
+                        10.0,
+                        Some(1.0),
+                        Some(4.0),
+                        ACCENT_INDIGO,
+                        ACCENT_CYAN,
+                    );
+                    if fb_blur_resp.changed {
+                        self.local_config.focus_blur.blur_strength = fb_blur.round().clamp(0.0, 10.0) as u8;
+                        self.schedule_live_config_push(false);
+                    }
+                    if fb_blur_resp.drag_stopped {
+                        dirty = true;
+                    }
+
+                    ui.add_space(4.0);
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new("Focus dimming")
+                                .font(font_semibold(11.4))
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            ui.label(
+                                RichText::new(format!("{}%", self.local_config.focus_blur.dim_percent))
+                                    .font(font_tabular(11.2))
+                                    .color(ACCENT_CYAN),
+                            );
+                        });
+                    });
+                    let mut fb_dim = f32::from(self.local_config.focus_blur.dim_percent);
+                    let fb_dim_resp = studio_slider(
+                        ui,
+                        "settings_focus_dim_pct",
+                        &mut fb_dim,
+                        0.0,
+                        60.0,
+                        Some(5.0),
+                        Some(20.0),
+                        ACCENT_INDIGO,
+                        ACCENT_CYAN,
+                    );
+                    if fb_dim_resp.changed {
+                        self.local_config.focus_blur.dim_percent = fb_dim.round().clamp(0.0, 60.0) as u8;
+                        self.schedule_live_config_push(false);
+                    }
+                    if fb_dim_resp.drag_stopped {
+                        dirty = true;
+                    }
+                }
+                ui.add_space(8.0);
                 ui.weak("Playback always pauses when Windows locks or the display turns off.");
 
                 // Per-App Rules (`pause_apps` / `never_pause_apps`) — previously persisted in
@@ -9597,7 +10104,7 @@ impl ControlPanelApp {
         self.automation_cards(ui, pending_jump);
         ui.add_space(12.0);
 
-        // Card 3: Auto-Cycle Playlist (rotates Favorites or My Wallpapers while respecting Auto-Pause)
+        // Card 3: Smart Playlists & Auto-Cycle (named playlists, shuffle, startup rotation)
         let playlist_frame = Frame::new()
             .fill(BG_CARD)
             .corner_radius(CornerRadius::same(12))
@@ -9607,12 +10114,19 @@ impl ControlPanelApp {
                 ui.set_width((ui.available_width() - 4.0).max(0.0));
                 ui.horizontal(|ui| {
                     ui.label(
-                        RichText::new("Auto-Cycle Playlist")
+                        RichText::new("Smart Playlists & Auto-Cycle")
                             .font(font_semibold(15.0))
                             .color(TEXT_PRIMARY),
                     );
                     if self.local_config.playlist_interval_mins > 0 && !self.local_config.schedule.enabled {
                         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            let badge = if self.local_config.playlist_interval_mins >= 1440 {
+                                "Daily".to_string()
+                            } else if self.local_config.playlist_interval_mins == 60 {
+                                "Every 1h".to_string()
+                            } else {
+                                format!("Every {}m", self.local_config.playlist_interval_mins)
+                            };
                             Frame::new()
                                 .fill(Color32::from_rgba_unmultiplied(16, 185, 129, 24))
                                 .corner_radius(CornerRadius::same(10))
@@ -9623,12 +10137,9 @@ impl ControlPanelApp {
                                 .inner_margin(Margin::symmetric(8, 2))
                                 .show(ui, |ui| {
                                     ui.label(
-                                        RichText::new(format!(
-                                            "Every {} min",
-                                            self.local_config.playlist_interval_mins
-                                        ))
-                                        .font(font_tabular(10.5))
-                                        .color(ACCENT_EMERALD),
+                                        RichText::new(badge)
+                                            .font(font_tabular(10.5))
+                                            .color(ACCENT_EMERALD),
                                     );
                                 });
                         });
@@ -9638,9 +10149,9 @@ impl ControlPanelApp {
                 ui.label(
                     RichText::new(
                         if self.local_config.schedule.enabled {
-                            "On hold for Day / Night. Turn off the schedule to resume this playlist."
+                            "On hold for Day / Night. Turn off the schedule to resume playlist rotation."
                         } else {
-                            "Automatically rotates your wallpaper and waits while the engine is paused."
+                            "Rotate wallpapers smoothly across Favorites, My Wallpapers, or custom Smart Playlists while respecting Auto-Pause."
                         },
                     )
                     .font(FontId::proportional(12.0))
@@ -9652,9 +10163,10 @@ impl ControlPanelApp {
                     ui.label(RichText::new("Interval:").color(TEXT_MUTED).size(12.0));
                     for (mins, lbl) in [
                         (0u32, "Off"),
-                        (15, "15 min"),
-                        (30, "30 min"),
-                        (60, "60 min"),
+                        (15, "15m"),
+                        (30, "30m"),
+                        (60, "1h"),
+                        (1440, "Daily"),
                     ] {
                         if animated_pill(
                             ui,
@@ -9673,27 +10185,228 @@ impl ControlPanelApp {
                 });
 
                 ui.add_space(8.0);
+                dirty |= animated_toggle_row(
+                    ui,
+                    "playlist_shuffle_toggle",
+                    &mut self.local_config.playlist_shuffle,
+                    "Auto-Shuffle",
+                    "Pick a non-repeating random wallpaper on each rotation",
+                );
+                ui.add_space(6.0);
+                dirty |= animated_toggle_row(
+                    ui,
+                    "playlist_startup_toggle",
+                    &mut self.local_config.playlist_on_startup,
+                    "Rotate on Startup",
+                    "Automatically switch to the next playlist wallpaper when OurWallpaper launches",
+                );
+
+                ui.add_space(8.0);
                 ui.horizontal_wrapped(|ui| {
-                    ui.label(RichText::new("Source:").color(TEXT_MUTED).size(12.0));
+                    ui.label(RichText::new("Active Pool:").color(TEXT_MUTED).size(12.0));
                     for src in [
                         PlaylistSource::FavoritesOrMyWallpapers,
                         PlaylistSource::MyWallpapers,
                     ] {
+                        let sel = self.local_config.active_playlist_id.is_none()
+                            && self.local_config.playlist_source == src;
                         if animated_pill(
                             ui,
                             ("playlist_src", src.label()),
                             src.label(),
-                            self.local_config.playlist_source == src,
+                            sel,
                             true,
                             ACCENT_INDIGO,
                         )
                         .clicked()
                         {
+                            self.local_config.active_playlist_id = None;
                             self.local_config.playlist_source = src;
                             dirty = true;
                         }
                     }
+                    let mut select_pl: Option<String> = None;
+                    for pl in &self.local_config.playlists {
+                        let sel = self.local_config.active_playlist_id.as_deref()
+                            == Some(pl.id.as_str());
+                        let lbl = format!("{} ({})", pl.name, pl.wallpaper_ids.len());
+                        if animated_pill(
+                            ui,
+                            ("named_pl_pill", &pl.id),
+                            &lbl,
+                            sel,
+                            true,
+                            ACCENT_CYAN,
+                        )
+                        .clicked()
+                        {
+                            select_pl = Some(pl.id.clone());
+                        }
+                    }
+                    if let Some(pid) = select_pl {
+                        self.local_config.active_playlist_id = Some(pid);
+                        dirty = true;
+                    }
                 });
+
+                // Create / edit named Smart Playlists inline
+                ui.add_space(10.0);
+                inspector_divider(ui);
+                ui.add_space(8.0);
+                let mut create_pl = false;
+                ui.horizontal_wrapped(|ui| {
+                    ui.spacing_mut().item_spacing = Vec2::new(6.0, 6.0);
+                    let input_w = (ui.available_width() - 144.0).clamp(130.0, 280.0);
+                    let resp = ui.add_sized(
+                        [input_w, 28.0],
+                        egui::TextEdit::singleline(&mut self.playlist_name_input)
+                            .id_salt("settings_new_playlist_name")
+                            .hint_text("New playlist name (e.g. Chill Night)")
+                            .desired_width(input_w),
+                    );
+                    let can_create = !self.playlist_name_input.trim().is_empty()
+                        && self.local_config.playlists.len() < MAX_PLAYLISTS;
+                    if can_create
+                        && resp.lost_focus()
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter))
+                    {
+                        create_pl = true;
+                    }
+                    let btn = egui::Button::new(
+                        RichText::new("+ Create Playlist")
+                            .font(font_semibold(11.4))
+                            .color(if can_create { TEXT_PRIMARY } else { TEXT_MUTED }),
+                    )
+                    .fill(BG_CARD_HOVER)
+                    .stroke(Stroke::new(1.0, BORDER_SUBTLE))
+                    .corner_radius(CornerRadius::same(8))
+                    .min_size(Vec2::new(124.0, 28.0));
+                    if ui.add_enabled(can_create, btn).clicked() {
+                        create_pl = true;
+                    }
+                });
+                if create_pl {
+                    let clean_name: String = self
+                        .playlist_name_input
+                        .chars()
+                        .filter(|c| !c.is_control())
+                        .collect::<String>()
+                        .trim()
+                        .chars()
+                        .take(48)
+                        .collect();
+                    if !clean_name.is_empty() {
+                        let base_id = format!(
+                            "pl_{}",
+                            clean_name
+                                .to_ascii_lowercase()
+                                .chars()
+                                .map(|c| if c.is_ascii_alphanumeric() { c } else { '_' })
+                                .collect::<String>()
+                        );
+                        let mut id = base_id.clone();
+                        let mut n = 2u32;
+                        while self.local_config.playlists.iter().any(|p| p.id == id) {
+                            id = format!("{base_id}_{n}");
+                            n += 1;
+                        }
+                        self.local_config.playlists.push(NamedPlaylist {
+                            id: id.clone(),
+                            name: clean_name,
+                            wallpaper_ids: Vec::new(),
+                        });
+                        self.local_config.active_playlist_id = Some(id);
+                        self.playlist_name_input.clear();
+                        dirty = true;
+                    }
+                }
+
+                // Manage items in the currently selected named playlist
+                if let Some(active_pl_id) = self.local_config.active_playlist_id.clone()
+                    && let Some(pl_idx) = self
+                        .local_config
+                        .playlists
+                        .iter()
+                        .position(|p| p.id == active_pl_id)
+                {
+                    ui.add_space(8.0);
+                    let mut delete_pl = false;
+                    let pl_name = self.local_config.playlists[pl_idx].name.clone();
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!("Wallpapers in '{pl_name}':"))
+                                .font(font_semibold(11.6))
+                                .color(TEXT_SECONDARY),
+                        );
+                        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+                            if ui
+                                .add(
+                                    egui::Button::new(
+                                        RichText::new("Delete Playlist")
+                                            .font(font_semibold(10.8))
+                                            .color(ACCENT_ROSE),
+                                    )
+                                    .fill(Color32::from_rgba_unmultiplied(244, 63, 94, 18))
+                                    .stroke(Stroke::new(
+                                        0.9,
+                                        Color32::from_rgba_unmultiplied(244, 63, 94, 90),
+                                    ))
+                                    .corner_radius(CornerRadius::same(6)),
+                                )
+                                .clicked()
+                            {
+                                delete_pl = true;
+                            }
+                        });
+                    });
+                    if delete_pl {
+                        self.local_config.playlists.remove(pl_idx);
+                        self.local_config.active_playlist_id = None;
+                        dirty = true;
+                    } else {
+                        ui.add_space(4.0);
+                        let all_wps: Vec<(String, String)> = std::iter::once((
+                            DEFAULT_WALLPAPER_ID.to_string(),
+                            "Starfield Nebula".to_string(),
+                        ))
+                        .chain(
+                            self.local_config
+                                .custom_wallpapers
+                                .iter()
+                                .map(|w| (w.id.clone(), w.name.clone())),
+                        )
+                        .collect();
+                        ui.horizontal_wrapped(|ui| {
+                            ui.spacing_mut().item_spacing = Vec2::new(5.0, 5.0);
+                            for (wid, wname) in all_wps {
+                                let in_pl = self.local_config.playlists[pl_idx]
+                                    .wallpaper_ids
+                                    .iter()
+                                    .any(|id| id == &wid);
+                                let short: String = wname.chars().take(24).collect();
+                                if animated_pill(
+                                    ui,
+                                    ("pl_member", &active_pl_id, &wid),
+                                    &short,
+                                    in_pl,
+                                    true,
+                                    ACCENT_CYAN,
+                                )
+                                .on_hover_text(&wname)
+                                .clicked()
+                                {
+                                    let list = &mut self.local_config.playlists[pl_idx].wallpaper_ids;
+                                    if let Some(pos) = list.iter().position(|id| id == &wid) {
+                                        list.remove(pos);
+                                    } else {
+                                        list.push(wid);
+                                    }
+                                    dirty = true;
+                                }
+                            }
+                        });
+                    }
+                }
             });
         self.last_settings_card_rects
             .push(("Auto-Cycle Playlist", playlist_frame.response.rect, stage_avail));

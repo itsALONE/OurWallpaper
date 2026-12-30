@@ -24,6 +24,23 @@ impl Transition {
     }
 }
 
+#[derive(Default, Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TransitionStyle {
+    #[default]
+    Crossfade,
+    BlurDissolve,
+}
+
+impl TransitionStyle {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Crossfade => "Smooth Crossfade",
+            Self::BlurDissolve => "Blur Dissolve",
+        }
+    }
+}
+
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct Period {

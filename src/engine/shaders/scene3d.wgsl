@@ -110,9 +110,10 @@ fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
     let vig = 1.0 - smoothstep(0.45, 1.35, length(p));
     col *= (0.72 + 0.28 * vig);
 
-    let mapped = aces_tonemap(col) * clamp(u_frame.light_dir.w, 0.30, 1.0);
-    let srgb = pow(max(mapped, vec3<f32>(0.0001)), vec3<f32>(1.0 / 2.2));
-    return vec4<f32>(apply_visual_grade_3d(srgb), 1.0);
+    let mapped = aces_tonemap(col) * clamp(u_frame.light_dir.w, 0.0, 1.0);
+    let srgb = select(vec3<f32>(0.0), pow(max(mapped, vec3<f32>(0.0001)), vec3<f32>(1.0 / 2.2)), u_frame.light_dir.w > 0.001);
+    let black_gate = smoothstep(0.0, 0.015, u_frame.light_dir.w);
+    return vec4<f32>(apply_visual_grade_3d(srgb) * black_gate, 1.0);
 }
 
 // -----------------------------------------------------------------------------
@@ -218,7 +219,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0)
     // Emissive contribution (for crystal energy core / glowing accents)
     lit += albedo * emissive_strength;
 
-    let mapped = aces_tonemap(lit) * clamp(u_frame.light_dir.w, 0.30, 1.0);
-    let srgb = pow(max(mapped, vec3<f32>(0.0001)), vec3<f32>(1.0 / 2.2));
-    return vec4<f32>(apply_visual_grade_3d(srgb), alpha);
+    let mapped = aces_tonemap(lit) * clamp(u_frame.light_dir.w, 0.0, 1.0);
+    let srgb = select(vec3<f32>(0.0), pow(max(mapped, vec3<f32>(0.0001)), vec3<f32>(1.0 / 2.2)), u_frame.light_dir.w > 0.001);
+    let black_gate = smoothstep(0.0, 0.015, u_frame.light_dir.w);
+    return vec4<f32>(apply_visual_grade_3d(srgb) * black_gate, alpha);
 }

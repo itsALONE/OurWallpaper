@@ -41,6 +41,8 @@ pub const MIN_SATURATION: f32 = 0.00;
 pub const MAX_SATURATION: f32 = 2.00;
 pub const MIN_BLUR: f32 = 0.0;
 pub const MAX_BLUR: f32 = 10.0;
+pub const MIN_SHARPENING: f32 = 0.0;
+pub const MAX_SHARPENING: f32 = 1.0;
 pub const MIN_PLAYBACK_SPEED: f32 = 0.25;
 pub const MAX_PLAYBACK_SPEED: f32 = 2.00;
 pub const MIN_TRIM_START: f32 = 0.0;
@@ -50,6 +52,9 @@ pub const MAX_TRIM_END: f32 = 1.00;
 pub const MIN_TRIM_GAP: f32 = 0.05;
 pub const MIN_FPS_CAP: u32 = 15;
 pub const MAX_FPS_CAP: u32 = 240;
+pub const MAX_PLAYLISTS: usize = 32;
+pub const MAX_PLAYLIST_ITEMS: usize = 500;
+pub const MAX_CUSTOM_CATALOGS: usize = 16;
 
 /// Enforce safe normalized trim bounds: `start` in `0.0..=0.90`, `end` in `0.10..=1.0`,
 /// and `end - start >= 0.05`.
@@ -291,8 +296,188 @@ impl Framing {
     }
 }
 
+/// Lightweight GPU live motion overlays rendered directly inside `shaders/video_blit.wgsl`
+/// for static 4K/8K image wallpapers (`0% GPU` when paused/covered).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StillMotionFx {
+    #[default]
+    Off,
+    SubtleParallax,
+    EmbersParallax,
+    RainParallax,
+    CinematicGlow,
+}
+
+impl StillMotionFx {
+    pub const ALL: [StillMotionFx; 5] = [
+        Self::Off,
+        Self::SubtleParallax,
+        Self::EmbersParallax,
+        Self::RainParallax,
+        Self::CinematicGlow,
+    ];
+
+    pub fn shader_code(self) -> f32 {
+        match self {
+            Self::Off => 0.0,
+            Self::SubtleParallax => 1.0,
+            Self::EmbersParallax => 2.0,
+            Self::RainParallax => 3.0,
+            Self::CinematicGlow => 4.0,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::SubtleParallax => "Subtle Parallax",
+            Self::EmbersParallax => "Embers + Parallax",
+            Self::RainParallax => "Rain + Parallax",
+            Self::CinematicGlow => "Cinematic Glow",
+        }
+    }
+}
+
+/// Real GPU tail-to-start loop crossfade duration for video wallpapers (zero re-encoding).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LoopCrossfade {
+    #[default]
+    Off,
+    HalfSec,
+    OneSec,
+    TwoSec,
+}
+
+impl LoopCrossfade {
+    pub const ALL: [LoopCrossfade; 4] = [
+        Self::Off,
+        Self::HalfSec,
+        Self::OneSec,
+        Self::TwoSec,
+    ];
+
+    pub fn millis(self) -> u64 {
+        match self {
+            Self::Off => 0,
+            Self::HalfSec => 500,
+            Self::OneSec => 1000,
+            Self::TwoSec => 2000,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Off => "Off",
+            Self::HalfSec => "0.5s",
+            Self::OneSec => "1.0s",
+            Self::TwoSec => "2.0s",
+        }
+    }
+}
+
+/// Smart Focus Blur / Dim configuration: softly blurs and/or dims the wallpaper on displays
+/// that have visible non-desktop application windows open, restoring full clarity when desktop is clear.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FocusBlurConfig {
+    pub enabled: bool,
+    /// Additional GPU blur radius (0..=10 px, default 4).
+    pub blur_strength: u8,
+    /// Additional dimming percentage (0..=60 %, default 20).
+    pub dim_percent: u8,
+}
+
+impl Default for FocusBlurConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            blur_strength: 4,
+            dim_percent: 20,
+        }
+    }
+}
+
+impl FocusBlurConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.blur_strength = self.blur_strength.min(10);
+        self.dim_percent = self.dim_percent.min(60);
+        self
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum OledIdleAction {
+    /// Smoothly dim displays down to 15% luminance while idle.
+    Dim,
+    /// Smoothly fade all the way to pure OLED `#000000` black while idle.
+    #[default]
+    PureBlack,
+}
+
+impl OledIdleAction {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Dim => "Soft Dim (15%)",
+            Self::PureBlack => "Pure Black (#000000)",
+        }
+    }
+}
+
+/// OLED Idle Auto-Dim / Pure Black shield complementing `oled_pixel_shift`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OledIdleConfig {
+    pub enabled: bool,
+    /// Minutes of keyboard/mouse inactivity before fading (5..=30, default 10).
+    pub timeout_mins: u16,
+    pub action: OledIdleAction,
+}
+
+impl Default for OledIdleConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            timeout_mins: 10,
+            action: OledIdleAction::PureBlack,
+        }
+    }
+}
+
+impl OledIdleConfig {
+    pub fn sanitized(mut self) -> Self {
+        self.timeout_mins = self.timeout_mins.clamp(5, 30);
+        self
+    }
+}
+
+/// User-defined named Smart Playlist.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct NamedPlaylist {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub wallpaper_ids: Vec<String>,
+}
+
+fn default_true() -> bool {
+    true
+}
+
+/// User-added external community `catalog.json` feed (strictly HTTPS + SSRF-protected via `egress.rs`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CustomCatalogSource {
+    pub name: String,
+    pub url: String,
+    #[serde(default = "default_true")]
+    pub enabled: bool,
+}
+
 /// Per-wallpaper saved rendering properties (`Brightness`, `Contrast`, `Saturation`, `Blur`,
-/// `Playback Speed`, `Fit Mode`, and video `Trim Start/End` + `Smooth Loop`).
+/// GPU Mastering (`Debanding`, `CAS Sharpening`, `Anime Clean-Sharp`), static `Live Motion FX`,
+/// `Playback Speed`, `Fit Mode`, and video `Trim Start/End` + `Loop Crossfade`).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct WallpaperTuning {
@@ -300,6 +485,14 @@ pub struct WallpaperTuning {
     pub contrast: f32,
     pub saturation: f32,
     pub blur: f32,
+    #[serde(default)]
+    pub debanding: bool,
+    #[serde(default)]
+    pub sharpening: f32,
+    #[serde(default)]
+    pub anime_clean_sharp: bool,
+    #[serde(default)]
+    pub still_motion_fx: StillMotionFx,
     pub playback_speed: f32,
     pub fit_mode: VideoScaling,
     #[serde(default)]
@@ -307,6 +500,8 @@ pub struct WallpaperTuning {
     pub trim_start_pct: f32,
     pub trim_end_pct: f32,
     pub smooth_loop: bool,
+    #[serde(default)]
+    pub loop_crossfade: LoopCrossfade,
 }
 
 impl Default for WallpaperTuning {
@@ -316,12 +511,17 @@ impl Default for WallpaperTuning {
             contrast: 1.0,
             saturation: 1.0,
             blur: 0.0,
+            debanding: false,
+            sharpening: 0.0,
+            anime_clean_sharp: false,
+            still_motion_fx: StillMotionFx::Off,
             playback_speed: 1.0,
             fit_mode: VideoScaling::Fill,
             framing: Framing::default(),
             trim_start_pct: 0.0,
             trim_end_pct: 1.0,
             smooth_loop: false,
+            loop_crossfade: LoopCrossfade::Off,
         }
     }
 }
@@ -348,6 +548,11 @@ impl WallpaperTuning {
         } else {
             0.0
         };
+        self.sharpening = if self.sharpening.is_finite() {
+            self.sharpening.clamp(MIN_SHARPENING, MAX_SHARPENING)
+        } else {
+            0.0
+        };
         self.playback_speed = if self.playback_speed.is_finite() {
             self.playback_speed
                 .clamp(MIN_PLAYBACK_SPEED, MAX_PLAYBACK_SPEED)
@@ -358,29 +563,55 @@ impl WallpaperTuning {
         self.framing = self.framing.sanitized();
         self.trim_start_pct = ts;
         self.trim_end_pct = te;
+        // Keep legacy `smooth_loop: true` seamlessly mapped to `0.5s` real GPU loop crossfade.
+        if self.smooth_loop && self.loop_crossfade == LoopCrossfade::Off {
+            self.loop_crossfade = LoopCrossfade::HalfSec;
+        }
+        self.smooth_loop = self.loop_crossfade != LoopCrossfade::Off;
         self
+    }
+
+    pub fn effective_loop_crossfade_ms(&self) -> u64 {
+        if self.loop_crossfade != LoopCrossfade::Off {
+            self.loop_crossfade.millis()
+        } else if self.smooth_loop {
+            LoopCrossfade::HalfSec.millis()
+        } else {
+            0
+        }
     }
 
     pub fn has_visual_adjustments(&self) -> bool {
         (self.contrast - 1.0).abs() >= 0.005
             || (self.saturation - 1.0).abs() >= 0.005
             || self.blur >= 0.05
+            || self.debanding
+            || self.sharpening >= 0.005
+            || self.anime_clean_sharp
+            || self.still_motion_fx != StillMotionFx::Off
     }
 
     pub fn has_trim_or_smooth_loop(&self) -> bool {
-        self.trim_start_pct >= 0.005 || self.trim_end_pct <= 0.995 || self.smooth_loop
+        self.trim_start_pct >= 0.005
+            || self.trim_end_pct <= 0.995
+            || self.effective_loop_crossfade_ms() > 0
     }
 
     pub fn reset_visual_adjustments(&mut self) {
         self.contrast = 1.0;
         self.saturation = 1.0;
         self.blur = 0.0;
+        self.debanding = false;
+        self.sharpening = 0.0;
+        self.anime_clean_sharp = false;
+        self.still_motion_fx = StillMotionFx::Off;
     }
 
     pub fn reset_trim_and_loop(&mut self) {
         self.trim_start_pct = 0.0;
         self.trim_end_pct = 1.0;
         self.smooth_loop = false;
+        self.loop_crossfade = LoopCrossfade::Off;
     }
 
     pub fn approx_eq(&self, other: &Self) -> bool {
@@ -388,12 +619,16 @@ impl WallpaperTuning {
             && (self.contrast - other.contrast).abs() < 0.005
             && (self.saturation - other.saturation).abs() < 0.005
             && (self.blur - other.blur).abs() < 0.05
+            && self.debanding == other.debanding
+            && (self.sharpening - other.sharpening).abs() < 0.005
+            && self.anime_clean_sharp == other.anime_clean_sharp
+            && self.still_motion_fx == other.still_motion_fx
             && (self.playback_speed - other.playback_speed).abs() < 0.005
             && self.fit_mode == other.fit_mode
             && self.framing == other.framing
             && (self.trim_start_pct - other.trim_start_pct).abs() < 0.002
             && (self.trim_end_pct - other.trim_end_pct).abs() < 0.002
-            && self.smooth_loop == other.smooth_loop
+            && self.effective_loop_crossfade_ms() == other.effective_loop_crossfade_ms()
     }
 }
 
@@ -429,6 +664,7 @@ pub fn sanitize_playlist_interval(mins: u32) -> u32 {
 #[derive(Debug, Clone)]
 pub struct PlaylistCycler {
     last_switch: Instant,
+    shuffle_state: u64,
 }
 
 impl Default for PlaylistCycler {
@@ -439,18 +675,53 @@ impl Default for PlaylistCycler {
 
 impl PlaylistCycler {
     pub fn new() -> Self {
+        let seed = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos() as u64)
+            .unwrap_or(0x9E37_79B9_7F4A_7C15)
+            ^ 0xA5A5_5A5A_1234_5678;
         Self {
             last_switch: Instant::now(),
+            shuffle_state: if seed == 0 { 1 } else { seed },
         }
     }
 
     #[cfg(test)]
     pub fn with_start(start: Instant) -> Self {
-        Self { last_switch: start }
+        Self {
+            last_switch: start,
+            shuffle_state: 0x5EED_CAFE_BABE_1337,
+        }
     }
 
     pub fn reset(&mut self, now: Instant) {
         self.last_switch = now;
+    }
+
+    fn next_rand(&mut self) -> u64 {
+        let mut x = self.shuffle_state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.shuffle_state = if x == 0 { 1 } else { x };
+        self.shuffle_state
+    }
+
+    /// Pick the next wallpaper immediately (used by `On Startup` rotation or manual Next).
+    pub fn pick_next(&mut self, config: &AppConfig) -> Option<String> {
+        if config.playlist_shuffle {
+            let candidates = config.playlist_candidates();
+            let others: Vec<&String> = candidates
+                .iter()
+                .filter(|id| id.as_str() != config.active_wallpaper.as_str())
+                .collect();
+            if !others.is_empty() {
+                let idx = (self.next_rand() as usize) % others.len();
+                return Some(others[idx].clone());
+            }
+            return None;
+        }
+        config.next_playlist_wallpaper_id()
     }
 
     /// Return the next candidate wallpaper ID if the auto-cycle interval has elapsed and the
@@ -469,7 +740,7 @@ impl PlaylistCycler {
         if now.saturating_duration_since(self.last_switch) < target {
             return None;
         }
-        let next = config.next_playlist_wallpaper_id()?;
+        let next = self.pick_next(config)?;
         self.last_switch = now;
         Some(next)
     }
@@ -611,6 +882,8 @@ pub struct AppConfig {
     #[serde(default)]
     pub transition: crate::automation::Transition,
     #[serde(default)]
+    pub transition_style: crate::automation::TransitionStyle,
+    #[serde(default)]
     pub schedule: crate::automation::Schedule,
     #[serde(default)]
     pub stats: crate::engine::stats::Stats,
@@ -641,6 +914,10 @@ pub struct AppConfig {
     pub gpu_preference: GpuPreference,
     #[serde(default)]
     pub oled_pixel_shift: bool,
+    #[serde(default)]
+    pub oled_idle: OledIdleConfig,
+    #[serde(default)]
+    pub focus_blur: FocusBlurConfig,
     pub mouse_reactive: bool,
     pub video_scaling: VideoScaling,
     /// Global wallpaper brightness multiplier (`0.30`..=`1.00`, default `1.00`).
@@ -653,10 +930,25 @@ pub struct AppConfig {
     pub wallpaper_overrides: HashMap<String, WallpaperTuning>,
     /// Ordered list of user-favorited wallpaper IDs.
     pub favorites: Vec<String>,
-    /// Auto-cycle playlist rotation interval in minutes (`0` = Off, `15`, `30`, `60`, etc.).
+    /// Auto-cycle playlist rotation interval in minutes (`0` = Off, `15`, `30`, `60`, `1440` = Daily).
     pub playlist_interval_mins: u32,
-    /// Pool of wallpapers used by the auto-cycle playlist.
+    /// Pool of wallpapers used by the auto-cycle playlist when `active_playlist_id` is `None`.
     pub playlist_source: PlaylistSource,
+    /// User-created named Smart Playlists.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub playlists: Vec<NamedPlaylist>,
+    /// Selected named playlist ID for rotation (`None` uses `playlist_source`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_playlist_id: Option<String>,
+    /// Shuffle playlist rotation order instead of sequential cycling.
+    #[serde(default)]
+    pub playlist_shuffle: bool,
+    /// Automatically advance/shuffle to the next playlist wallpaper when OurWallpaper starts.
+    #[serde(default)]
+    pub playlist_on_startup: bool,
+    /// External community `catalog.json` feed URLs added by the user (HTTPS + SSRF-checked).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub custom_catalog_urls: Vec<CustomCatalogSource>,
     /// Opt-in hands-free background GitHub Releases auto-update (default `false`).
     pub auto_update: bool,
     /// Opt-in automatic sync of a static PNG desktop frame via `SPI_SETDESKWALLPAPER` on wallpaper
@@ -692,6 +984,7 @@ impl Default for AppConfig {
             recovery_only: false,
             clock: Default::default(),
             transition: Default::default(),
+            transition_style: Default::default(),
             schedule: Default::default(),
             stats: Default::default(),
             stats_all_displays: None,
@@ -708,6 +1001,8 @@ impl Default for AppConfig {
             pause_on_battery: true,
             gpu_preference: GpuPreference::Auto,
             oled_pixel_shift: false,
+            oled_idle: OledIdleConfig::default(),
+            focus_blur: FocusBlurConfig::default(),
             mouse_reactive: true,
             video_scaling: VideoScaling::Fill,
             brightness: 1.0,
@@ -717,6 +1012,11 @@ impl Default for AppConfig {
             favorites: Vec::new(),
             playlist_interval_mins: 0,
             playlist_source: PlaylistSource::FavoritesOrMyWallpapers,
+            playlists: Vec::new(),
+            active_playlist_id: None,
+            playlist_shuffle: false,
+            playlist_on_startup: false,
+            custom_catalog_urls: Vec::new(),
             auto_update: false,
             sync_static_wallpaper: false,
             pause_apps: Vec::new(),
@@ -1025,6 +1325,81 @@ impl AppConfig {
             migrated = true;
         }
 
+        let clean_focus = self.focus_blur.sanitized();
+        if clean_focus != self.focus_blur {
+            self.focus_blur = clean_focus;
+            migrated = true;
+        }
+        let clean_oled = self.oled_idle.sanitized();
+        if clean_oled != self.oled_idle {
+            self.oled_idle = clean_oled;
+            migrated = true;
+        }
+
+        // Sanitize named Smart Playlists (trim names, deduplicate IDs & wallpaper IDs, enforce bounds).
+        let mut seen_pl = HashSet::new();
+        let before_pl = self.playlists.clone();
+        self.playlists.retain_mut(|pl| {
+            pl.id = pl.id.trim().chars().take(64).collect();
+            pl.name = pl
+                .name
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(64)
+                .collect();
+            if pl.id.is_empty() || pl.name.is_empty() || !seen_pl.insert(pl.id.clone()) {
+                return false;
+            }
+            let mut seen_wp = HashSet::new();
+            pl.wallpaper_ids.retain(|id| {
+                !id.trim().is_empty()
+                    && !RETIRED_BUILTIN_IDS.contains(&id.as_str())
+                    && seen_wp.insert(id.clone())
+            });
+            pl.wallpaper_ids.truncate(MAX_PLAYLIST_ITEMS);
+            true
+        });
+        self.playlists.truncate(MAX_PLAYLISTS);
+        if let Some(ref aid) = self.active_playlist_id
+            && !self.playlists.iter().any(|p| &p.id == aid)
+        {
+            self.active_playlist_id = None;
+            migrated = true;
+        }
+        if self.playlists != before_pl {
+            migrated = true;
+        }
+
+        // Sanitize custom community catalog URLs (HTTPS-only + SSRF-safe + deduplicated).
+        let before_cat = self.custom_catalog_urls.clone();
+        let mut seen_urls = HashSet::new();
+        self.custom_catalog_urls.retain_mut(|src| {
+            src.url = src.url.trim().to_string();
+            src.name = src
+                .name
+                .chars()
+                .filter(|c| !c.is_control())
+                .collect::<String>()
+                .trim()
+                .chars()
+                .take(64)
+                .collect();
+            if src.name.is_empty() {
+                src.name = "Community Catalog".to_string();
+            }
+            src.url.starts_with("https://")
+                && src.url.len() <= 2048
+                && crate::engine::egress::valid_link(&src.url)
+                && seen_urls.insert(src.url.to_ascii_lowercase())
+        });
+        self.custom_catalog_urls.truncate(MAX_CUSTOM_CATALOGS);
+        if self.custom_catalog_urls != before_cat {
+            migrated = true;
+        }
+
         if self.max_download_size_mb == Some(0) {
             self.max_download_size_mb = None;
             migrated = true;
@@ -1234,6 +1609,9 @@ impl AppConfig {
         }
         self.wallpaper_overrides.remove(wallpaper_id);
         self.favorites.retain(|id| id != wallpaper_id);
+        for pl in &mut self.playlists {
+            pl.wallpaper_ids.retain(|id| id != wallpaper_id);
+        }
     }
 
     /// Ordered candidate wallpaper IDs eligible for the auto-cycle playlist.
@@ -1245,6 +1623,20 @@ impl AppConfig {
             .collect();
         let is_valid_id =
             |id: &str| id == DEFAULT_WALLPAPER_ID || valid_custom.contains(id);
+
+        if let Some(ref active_pl_id) = self.active_playlist_id
+            && let Some(pl) = self.playlists.iter().find(|p| &p.id == active_pl_id)
+        {
+            let items: Vec<String> = pl
+                .wallpaper_ids
+                .iter()
+                .filter(|id| is_valid_id(id.as_str()))
+                .cloned()
+                .collect();
+            if !items.is_empty() {
+                return items;
+            }
+        }
 
         if self.playlist_source == PlaylistSource::FavoritesOrMyWallpapers {
             let favs: Vec<String> = self
@@ -1371,6 +1763,9 @@ impl AppConfig {
             self.wallpaper_overrides
                 .retain(|k, _| !removed_ids.contains(k));
             self.favorites.retain(|id| !removed_ids.contains(id));
+            for pl in &mut self.playlists {
+                pl.wallpaper_ids.retain(|id| !removed_ids.contains(id));
+            }
             if removed_ids.contains(&self.active_wallpaper) {
                 self.active_wallpaper = DEFAULT_WALLPAPER_ID.to_string();
             }
@@ -2776,6 +3171,7 @@ fit_mode = "fit"
                 trim_start_pct: 0.95,
                 trim_end_pct: 0.96,
                 smooth_loop: true,
+                ..Default::default()
             },
         );
         cfg.pause_apps = vec![
@@ -2836,5 +3232,103 @@ mod framing_tests {
                    Framing::default());
         assert_eq!(Framing { x: -1.0, y: 2.0, zoom: 9.0 }.sanitized().uniform(), [0., 1., 2.5, 0.]);
         assert_eq!(Framing { zoom: 0., ..Default::default() }.sanitized().zoom, 1.0);
+    }
+
+    #[test]
+    fn v130_mastering_loop_crossfade_focus_blur_oled_and_smart_playlists_roundtrip() {
+        let mut cfg = AppConfig::default();
+        for id in ["wp_a", "wp_b", "wp_c"] {
+            cfg.custom_wallpapers.push(CustomWallpaper {
+                id: id.into(),
+                name: id.into(),
+                kind: CustomWallpaperKind::Video,
+                path: format!("C:\\{id}.mp4"),
+                description: String::new(),
+                video_width: None,
+                video_height: None,
+                video_fps: None,
+                file_size_bytes: None,
+            });
+        }
+        let mut t = WallpaperTuning {
+            debanding: true,
+            sharpening: 1.8, // clamps to 1.0
+            anime_clean_sharp: true,
+            still_motion_fx: StillMotionFx::EmbersParallax,
+            loop_crossfade: LoopCrossfade::TwoSec,
+            ..Default::default()
+        };
+        t = t.sanitized();
+        assert_eq!(t.sharpening, 1.0);
+        assert_eq!(t.effective_loop_crossfade_ms(), 2000);
+        assert!(t.has_visual_adjustments());
+        assert!(t.has_trim_or_smooth_loop());
+
+        cfg.set_tuning_for("wp_a", t);
+        cfg.focus_blur = FocusBlurConfig {
+            enabled: true,
+            blur_strength: 99,
+            dim_percent: 99,
+        };
+        cfg.oled_idle = OledIdleConfig {
+            enabled: true,
+            timeout_mins: 1, // clamps to 5
+            action: OledIdleAction::PureBlack,
+        };
+        cfg.transition_style = crate::automation::TransitionStyle::BlurDissolve;
+        cfg.playlists.push(NamedPlaylist {
+            id: "chill".into(),
+            name: "Chill Night".into(),
+            wallpaper_ids: vec!["wp_a".into(), "wp_b".into(), "wp_c".into()],
+        });
+        cfg.active_playlist_id = Some("chill".into());
+        cfg.playlist_interval_mins = 1440; // Daily
+        cfg.playlist_shuffle = true;
+        cfg.playlist_on_startup = true;
+        cfg.custom_catalog_urls = vec![
+            CustomCatalogSource {
+                name: "Good".into(),
+                url: "https://example.org/catalog.json".into(),
+                enabled: true,
+            },
+            CustomCatalogSource {
+                name: "SSRF".into(),
+                url: "http://127.0.0.1/catalog.json".into(),
+                enabled: true,
+            },
+        ];
+
+        assert!(cfg.sanitize_and_migrate());
+        assert_eq!(cfg.focus_blur.blur_strength, 10);
+        assert_eq!(cfg.focus_blur.dim_percent, 60);
+        assert_eq!(cfg.oled_idle.timeout_mins, 5);
+        assert_eq!(cfg.custom_catalog_urls.len(), 1);
+        assert_eq!(cfg.custom_catalog_urls[0].url, "https://example.org/catalog.json");
+
+        // Named playlist + shuffle never repeats the active wallpaper
+        cfg.active_wallpaper = "wp_a".into();
+        let t0 = Instant::now();
+        let mut cycler = PlaylistCycler::with_start(t0);
+        let picked = cycler
+            .next_due_at(&cfg, false, t0 + Duration::from_secs(1440 * 60))
+            .expect("daily playlist due");
+        assert!(picked == "wp_b" || picked == "wp_c");
+        assert_ne!(picked, "wp_a");
+
+        // Deleting a wallpaper prunes it from named playlists too
+        cfg.prune_wallpaper_metadata("wp_b");
+        assert_eq!(cfg.playlists[0].wallpaper_ids, vec!["wp_a", "wp_c"]);
+
+        // Full TOML round-trip preserves all v1.3.0 fields
+        let text = toml::to_string_pretty(&cfg).unwrap();
+        let loaded: AppConfig = toml::from_str(&text).unwrap();
+        assert_eq!(loaded.focus_blur, cfg.focus_blur);
+        assert_eq!(loaded.oled_idle, cfg.oled_idle);
+        assert_eq!(loaded.transition_style, cfg.transition_style);
+        assert_eq!(loaded.playlists, cfg.playlists);
+        assert_eq!(loaded.active_playlist_id, Some("chill".into()));
+        assert!(loaded.playlist_shuffle && loaded.playlist_on_startup);
+        assert_eq!(loaded.custom_catalog_urls, cfg.custom_catalog_urls);
+        assert_eq!(loaded.effective_tuning_for("wp_a"), t);
     }
 }

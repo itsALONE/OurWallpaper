@@ -39,6 +39,7 @@ pub(super) struct Snapshot {
     bind: BindGroup,
     progress: Buffer,
     duration: Duration,
+    blur_dissolve: bool,
     created: Instant,
     started: Option<Instant>,
 }
@@ -50,6 +51,7 @@ impl Snapshot {
         width: u32,
         height: u32,
         ms: u64,
+        blur_dissolve: bool,
     ) -> Self {
         let texture = device.create_texture(&TextureDescriptor {
             label: Some("Previous wallpaper"),
@@ -92,6 +94,7 @@ impl Snapshot {
             bind,
             progress,
             duration: Duration::from_millis(ms),
+            blur_dissolve,
             created: Instant::now(),
             started: None,
         }
@@ -160,7 +163,8 @@ impl Fade {
             let start = *s.started.get_or_insert(now);
             let amount =
                 now.saturating_duration_since(start).as_secs_f32() / s.duration.as_secs_f32();
-            queue.write_buffer(&s.progress, 0, &amount.to_le_bytes());
+            let uniform = [amount, if s.blur_dissolve { 1.0 } else { 0.0 }, 0.0, 0.0];
+            queue.write_buffer(&s.progress, 0, bytemuck::cast_slice(&uniform));
             s.draw(pipeline, encoder, view);
         }
     }
@@ -191,7 +195,7 @@ mod tests {
             let format = TextureFormat::Rgba8Unorm;
             let pipe = pipeline(d, format);
             let mut fade = Fade::default();
-            let old = Snapshot::new(d, &pipe, format, 4, 4, 800);
+            let old = Snapshot::new(d, &pipe, format, 4, 4, 800, false);
             let mut encoder = d.create_command_encoder(&Default::default());
             fill(&mut encoder, &old.view(), Color::RED);
             q.submit(Some(encoder.finish()));
@@ -228,11 +232,55 @@ mod tests {
                 assert!(image[0].abs_diff(red) <= 1 && image[2].abs_diff(255 - red) <= 1);
             }
             assert!(fade.current().is_none());
-            fade.replace(Snapshot::new(d, &pipe, format, 4, 4, 800));
+            fade.replace(Snapshot::new(d, &pipe, format, 4, 4, 800, false));
             assert!(fade.expire(Instant::now() + Duration::from_secs(9)));
-            fade.replace(Snapshot::new(d, &pipe, format, 4, 4, 400));
+            fade.replace(Snapshot::new(d, &pipe, format, 4, 4, 400, true));
             assert!(fade.clear());
             assert!(fade.current().is_none());
+        });
+    }
+
+    #[test]
+    fn blur_dissolve_mode_blends_smoothly_to_incoming_frame() {
+        with_test_device(|d, q| {
+            let format = TextureFormat::Rgba8Unorm;
+            let pipe = pipeline(d, format);
+            let mut fade = Fade::default();
+            let old = Snapshot::new(d, &pipe, format, 8, 8, 800, true);
+            let mut encoder = d.create_command_encoder(&Default::default());
+            fill(&mut encoder, &old.view(), Color::GREEN);
+            q.submit(Some(encoder.finish()));
+            fade.replace(old);
+
+            let tex = d.create_texture(&TextureDescriptor {
+                label: None,
+                size: Extent3d { width: 8, height: 8, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: TextureDimension::D2,
+                format,
+                usage: TextureUsages::RENDER_ATTACHMENT | TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let v = tex.create_view(&Default::default());
+            let buf = d.create_buffer(&BufferDescriptor {
+                label: None,
+                size: 2048,
+                usage: BufferUsages::MAP_READ | BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let t = Instant::now() + Duration::from_secs(1);
+            let mut enc = d.create_command_encoder(&Default::default());
+            fill(&mut enc, &v, Color::BLUE);
+            fade.composite(q, &pipe, &mut enc, &v, t);
+            let start_px = readback_texture_rgba(d, q, enc, &tex, &buf, 32, 256).unwrap();
+            assert!(start_px[1] >= 250 && start_px[2] <= 5);
+
+            let mut enc2 = d.create_command_encoder(&Default::default());
+            fill(&mut enc2, &v, Color::BLUE);
+            fade.composite(q, &pipe, &mut enc2, &v, t + Duration::from_millis(400));
+            let mid_px = readback_texture_rgba(d, q, enc2, &tex, &buf, 32, 256).unwrap();
+            assert!(mid_px[1].abs_diff(128) <= 2 && mid_px[2].abs_diff(127) <= 2);
         });
     }
 }

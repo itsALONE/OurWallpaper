@@ -76,6 +76,11 @@ mod tests {
     #[test]
     fn all_builtin_wgsl_shaders_validate_cleanly() {
         validate_wgsl(VIDEO_BLIT_WGSL).expect("video_blit.wgsl must validate");
+        validate_wgsl(include_str!("shaders/fade.wgsl")).expect("fade.wgsl must validate");
+        validate_wgsl(include_str!("shaders/clock.wgsl")).expect("clock.wgsl must validate");
+        validate_wgsl(include_str!("shaders/scene3d.wgsl")).expect("scene3d.wgsl must validate");
+        validate_wgsl(include_str!("shaders/parallax_scene.wgsl"))
+            .expect("parallax_scene.wgsl must validate");
 
         assert_eq!(BUILTIN_SHADERS.len(), 1);
         assert_eq!(BUILTIN_SHADERS[0].id, "starfield_nebula");

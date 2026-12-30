@@ -9,9 +9,11 @@ use windows::Win32::Graphics::Gdi::{
     EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
 };
 use windows::Win32::System::Power::{GetSystemPowerStatus, SYSTEM_POWER_STATUS};
+use windows::Win32::System::SystemInformation::GetTickCount;
 use windows::Win32::System::Threading::{
     OpenProcess, PROCESS_NAME_FORMAT, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
 };
+use windows::Win32::UI::Input::KeyboardAndMouse::{GetLastInputInfo, LASTINPUTINFO};
 use windows::Win32::UI::Shell::{
     QUNS_NOT_PRESENT, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
     SHQueryUserNotificationState,
@@ -41,6 +43,9 @@ pub struct ActivityDecision {
     /// Per-monitor device names (e.g. `\\.\DISPLAY2`) currently covered by a fullscreen/maximized app
     /// while other monitors remain visible.
     pub paused_monitors: HashSet<String>,
+    /// Per-monitor device names that currently have at least one visible non-desktop application
+    /// window open (used by opt-in Smart Focus Blur / Dim).
+    pub occupied_monitors: HashSet<String>,
     pub reason: String,
     /// Detailed forensic metadata (process name, window class, monitor(s)) logged on state transitions.
     pub diagnostic: String,
@@ -52,10 +57,32 @@ impl ActivityDecision {
             pause_all: false,
             can_release_vram: false,
             paused_monitors: HashSet::new(),
+            occupied_monitors: HashSet::new(),
             reason: "Desktop visible".to_string(),
             diagnostic: String::new(),
         }
     }
+}
+
+/// Pure wrapping-safe millisecond delta for Win32 32-bit `GetTickCount` vs `LASTINPUTINFO.dwTime`
+/// (handles 49.7-day uptime rollover cleanly).
+pub fn compute_idle_elapsed_ms(now_tick: u32, last_input_tick: u32) -> u32 {
+    now_tick.wrapping_sub(last_input_tick)
+}
+
+/// Query Windows keyboard/mouse inactivity duration via `GetLastInputInfo`.
+pub fn system_idle_duration() -> Duration {
+    let mut info = LASTINPUTINFO {
+        cbSize: std::mem::size_of::<LASTINPUTINFO>() as u32,
+        dwTime: 0,
+    };
+    unsafe {
+        if GetLastInputInfo(&mut info).as_bool() {
+            let now = GetTickCount();
+            return Duration::from_millis(u64::from(compute_idle_elapsed_ms(now, info.dwTime)));
+        }
+    }
+    Duration::ZERO
 }
 
 /// Pure, time-injected confirmation debouncer for Auto-Pause:
@@ -108,13 +135,17 @@ impl AutoPauseDebouncer {
         };
 
         if !confirmed_all && confirmed_monitors.is_empty() {
-            return ActivityDecision::active();
+            return ActivityDecision {
+                occupied_monitors: raw.occupied_monitors,
+                ..ActivityDecision::active()
+            };
         }
 
         ActivityDecision {
             pause_all: confirmed_all,
             can_release_vram: confirmed_all && raw.can_release_vram,
             paused_monitors: confirmed_monitors,
+            occupied_monitors: raw.occupied_monitors,
             reason: raw.reason,
             diagnostic: raw.diagnostic,
         }
@@ -232,6 +263,7 @@ impl ActivityMonitor {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn poll(
         &mut self,
         mode: PauseMode,
@@ -240,6 +272,7 @@ impl ActivityMonitor {
         total_monitors: usize,
         pause_apps: &[String],
         never_pause_apps: &[String],
+        track_focus_blur: bool,
     ) -> &ActivityDecision {
         if let Some(prev) = self.last_poll
             && prev.elapsed() < self.poll_interval
@@ -256,6 +289,7 @@ impl ActivityMonitor {
             self.self_pid,
             pause_apps,
             never_pause_apps,
+            track_focus_blur,
         );
         self.last_decision = self.debouncer.filter(raw, now);
         &self.last_decision
@@ -494,6 +528,7 @@ pub fn rect_covers_monitor_fullscreen(
     rc.left <= mon.left && rc.top <= mon.top && rc.right >= mon.right && rc.bottom >= mon.bottom
 }
 
+#[allow(clippy::too_many_arguments)]
 fn evaluate_desktop_activity(
     mode: PauseMode,
     keep_others_running: bool,
@@ -502,6 +537,7 @@ fn evaluate_desktop_activity(
     self_pid: u32,
     pause_apps: &[String],
     never_pause_apps: &[String],
+    track_focus_blur: bool,
 ) -> ActivityDecision {
     // 0. Battery / Windows Power Saver check (honored even if PauseMode == AlwaysRun or UI is focused).
     // Desktop stays visible to the user -> `can_release_vram = false` (freeze last frame visibly!).
@@ -510,12 +546,13 @@ fn evaluate_desktop_activity(
             pause_all: true,
             can_release_vram: false,
             paused_monitors: HashSet::new(),
+            occupied_monitors: HashSet::new(),
             reason: reason.to_string(),
             diagnostic: format!("power_state='{reason}', monitors=all (visible freeze)"),
         };
     }
 
-    if mode == PauseMode::AlwaysRun && pause_apps.is_empty() {
+    if mode == PauseMode::AlwaysRun && pause_apps.is_empty() && !track_focus_blur {
         return ActivityDecision::active();
     }
 
@@ -559,7 +596,13 @@ fn evaluate_desktop_activity(
                         never_pause_apps,
                     );
                     if fg_rule != AppRuleMatch::NeverPause {
-                        let scan = scan_covered_monitors(mode, self_pid, pause_apps, never_pause_apps);
+                        let scan = scan_covered_monitors(
+                            mode,
+                            self_pid,
+                            pause_apps,
+                            never_pause_apps,
+                            track_focus_blur,
+                        );
                         let forced_app = scan.forced_app_proc.or_else(|| {
                             (fg_rule == AppRuleMatch::ForcePause).then(|| fg_proc.clone())
                         });
@@ -579,6 +622,7 @@ fn evaluate_desktop_activity(
                             pause_all,
                             can_release_vram,
                             paused_monitors: scan.covered,
+                            occupied_monitors: scan.occupied,
                             reason,
                             diagnostic: format!(
                                 "quns=D3D_FULLSCREEN, fg_proc='{fg_proc}', fg_class='{fg_class}', forced_app={forced_app:?}, monitors={total_monitors}"
@@ -591,6 +635,7 @@ fn evaluate_desktop_activity(
                         pause_all: true,
                         can_release_vram: true,
                         paused_monitors: HashSet::new(),
+                        occupied_monitors: HashSet::new(),
                         reason: "Windows presentation mode".to_string(),
                         diagnostic: format!("quns=PRESENTATION_MODE, fg_proc='{fg_proc}', fg_class='{fg_class}'"),
                     };
@@ -600,6 +645,7 @@ fn evaluate_desktop_activity(
                         pause_all: true,
                         can_release_vram: true,
                         paused_monitors: HashSet::new(),
+                        occupied_monitors: HashSet::new(),
                         reason: "Screen locked / away".to_string(),
                         diagnostic: "quns=NOT_PRESENT (locked/away)".to_string(),
                     };
@@ -609,8 +655,8 @@ fn evaluate_desktop_activity(
     }
 
     // 2. Scan visible non-minimized non-cloaked opaque top-level windows across ALL monitors
-    //    (including multi-monitor spanning windows & windowed `pause_apps` rules).
-    let scan = scan_covered_monitors(mode, self_pid, pause_apps, never_pause_apps);
+    //    (including multi-monitor spanning windows, windowed `pause_apps` rules, and Focus Blur occupancy).
+    let scan = scan_covered_monitors(mode, self_pid, pause_apps, never_pause_apps, track_focus_blur);
 
     if let Some(app_proc) = scan.forced_app_proc {
         let all_fullscreen =
@@ -620,13 +666,17 @@ fn evaluate_desktop_activity(
             // Windowed apps leave desktop visible -> visible freeze (0% GPU, zero native-wallpaper flash).
             can_release_vram: all_fullscreen,
             paused_monitors: scan.covered,
+            occupied_monitors: scan.occupied,
             reason: format!("App pause rule ({app_proc})"),
             diagnostic: format!("pause_app='{app_proc}', visible_freeze={}", !all_fullscreen),
         };
     }
 
     if scan.covered.is_empty() {
-        return ActivityDecision::active();
+        return ActivityDecision {
+            occupied_monitors: scan.occupied,
+            ..ActivityDecision::active()
+        };
     }
 
     // When the user is actively interacting with OurWallpaper Control Panel on one screen,
@@ -636,6 +686,7 @@ fn evaluate_desktop_activity(
             pause_all: false,
             can_release_vram: false,
             paused_monitors: scan.covered,
+            occupied_monitors: scan.occupied,
             reason: scan
                 .reason
                 .unwrap_or_else(|| "Fullscreen app active".to_string()),
@@ -650,6 +701,7 @@ fn evaluate_desktop_activity(
         pause_all,
         can_release_vram,
         paused_monitors: scan.covered,
+        occupied_monitors: scan.occupied,
         reason: scan
             .reason
             .unwrap_or_else(|| "Fullscreen app active".to_string()),
@@ -705,9 +757,16 @@ fn enumerate_monitor_rects() -> Vec<MonitorRectInfo> {
 struct MonitorScanResult {
     covered: HashSet<String>,
     fullscreen: HashSet<String>,
+    occupied: HashSet<String>,
     reason: Option<String>,
     diagnostics: Vec<String>,
     forced_app_proc: Option<String>,
+}
+
+fn rect_intersects_monitor(rc: RECT, mon: RECT) -> bool {
+    let ix = (rc.right.min(mon.right) - rc.left.max(mon.left)).max(0);
+    let iy = (rc.bottom.min(mon.bottom) - rc.top.max(mon.top)).max(0);
+    ix >= 80 && iy >= 60
 }
 
 fn scan_covered_monitors(
@@ -715,6 +774,7 @@ fn scan_covered_monitors(
     self_pid: u32,
     pause_apps: &[String],
     never_pause_apps: &[String],
+    track_focus_blur: bool,
 ) -> MonitorScanResult {
     let monitors = enumerate_monitor_rects();
     struct ScanCtx<'a> {
@@ -723,8 +783,10 @@ fn scan_covered_monitors(
         monitors: &'a [MonitorRectInfo],
         pause_apps: &'a [String],
         never_pause_apps: &'a [String],
+        track_focus_blur: bool,
         covered: HashSet<String>,
         fullscreen: HashSet<String>,
+        occupied: HashSet<String>,
         reason: Option<String>,
         diagnostics: Vec<String>,
         forced_app_proc: Option<String>,
@@ -763,8 +825,9 @@ fn scan_covered_monitors(
             let is_zoomed = IsZoomed(hwnd).as_bool();
 
             let mut matched_monitors: Vec<(&str, bool)> = Vec::new();
-            if ctx.mode != PauseMode::AlwaysRun {
-                for m in ctx.monitors {
+            let mut intersected_monitors: Vec<&str> = Vec::new();
+            for m in ctx.monitors {
+                if ctx.mode != PauseMode::AlwaysRun {
                     let is_fs = rect_covers_monitor_fullscreen(
                         rc,
                         m.mon,
@@ -780,12 +843,15 @@ fn scan_covered_monitors(
                         matched_monitors.push((m.name.as_str(), is_fs));
                     }
                 }
+                if ctx.track_focus_blur && rect_intersects_monitor(rc, m.mon) {
+                    intersected_monitors.push(m.name.as_str());
+                }
             }
 
             let check_windowed_rule =
                 ctx.forced_app_proc.is_none() && !ctx.pause_apps.is_empty();
 
-            if matched_monitors.is_empty() && !check_windowed_rule {
+            if matched_monitors.is_empty() && intersected_monitors.is_empty() && !check_windowed_rule {
                 return BOOL(1);
             }
 
@@ -813,6 +879,16 @@ fn scan_covered_monitors(
                 if !is_explorer_file_window && is_ignored_process_name(exe) {
                     return BOOL(1);
                 }
+            }
+
+            // Any genuine visible non-shell app window marks its intersecting monitor(s) as occupied
+            // for Smart Focus Blur / Dim.
+            for mon_name in intersected_monitors {
+                ctx.occupied.insert(mon_name.to_string());
+            }
+
+            if matched_monitors.is_empty() && !check_windowed_rule {
+                return BOOL(1);
             }
 
             let win_title = if proc_opt.is_none()
@@ -870,8 +946,10 @@ fn scan_covered_monitors(
         monitors: &monitors,
         pause_apps,
         never_pause_apps,
+        track_focus_blur,
         covered: HashSet::new(),
         fullscreen: HashSet::new(),
+        occupied: HashSet::new(),
         reason: None,
         diagnostics: Vec::new(),
         forced_app_proc: None,
@@ -882,6 +960,7 @@ fn scan_covered_monitors(
     MonitorScanResult {
         covered: ctx.covered,
         fullscreen: ctx.fullscreen,
+        occupied: ctx.occupied,
         reason: ctx.reason,
         diagnostics: ctx.diagnostics,
         forced_app_proc: ctx.forced_app_proc,
@@ -1265,6 +1344,7 @@ mod tests {
             pause_all: false,
             can_release_vram: false,
             paused_monitors: HashSet::from([r"\\.\DISPLAY2".to_string()]),
+            occupied_monitors: HashSet::new(),
             reason: "Fullscreen active (chrome.exe)".to_string(),
             diagnostic: "monitor='\\\\.\\DISPLAY2' proc='chrome.exe'".to_string(),
         };
@@ -1523,4 +1603,16 @@ fn session_and_display_pause_are_independent_and_preserve_manual_pause() {
     assert!(sm.evaluate(false, false, "").1);
     sm.set_visibility((false, false));
     assert_eq!(sm.evaluate(false, false, ""), (true, false, "Manually paused".into()));
+}
+
+#[test]
+fn idle_elapsed_ms_handles_32bit_tick_rollover_and_monitor_intersection() {
+    assert_eq!(compute_idle_elapsed_ms(5_000, 2_000), 3_000);
+    // 49.7-day GetTickCount 32-bit rollover wrap-around
+    assert_eq!(compute_idle_elapsed_ms(1_500, u32::MAX - 999), 2_500);
+
+    let mon = RECT { left: 0, top: 0, right: 2560, bottom: 1440 };
+    assert!(rect_intersects_monitor(RECT { left: 200, top: 150, right: 900, bottom: 700 }, mon));
+    // Window fully on second monitor (-1920..0) does not occupy primary monitor
+    assert!(!rect_intersects_monitor(RECT { left: -1600, top: 100, right: -200, bottom: 900 }, mon));
 }

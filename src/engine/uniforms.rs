@@ -34,8 +34,8 @@ impl Default for ShaderUniforms {
     }
 }
 
-/// Uniform buffer for the hardware-accelerated video presentation shader (`shaders/video_blit.wgsl`).
-/// Total size: 48 bytes (strictly 16-byte aligned).
+/// Uniform buffer for the hardware-accelerated video & static-image mastering shader (`shaders/video_blit.wgsl`).
+/// Total size: 128 bytes (strictly 16-byte aligned).
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
 pub struct VideoUniforms {
@@ -57,6 +57,10 @@ pub struct VideoUniforms {
     pub _pad: f32,
     pub framing: [f32; 4],
     pub color: [[f32; 4]; 2],
+    /// `[deband (0/1), cas_sharpening (0..=1), anime_clean_sharp (0/1), oled_dim (0..=1)]`.
+    pub mastering: [f32; 4],
+    /// `[still_fx_mode (0..=4), time_secs, cursor_nx (0..=1), cursor_ny (0..=1)]`.
+    pub fx_params: [f32; 4],
 }
 
 impl Default for VideoUniforms {
@@ -74,6 +78,8 @@ impl Default for VideoUniforms {
             framing: crate::config::Framing::default().uniform(),
             color: super::video::VideoColor::default().0,
             _pad: 0.0,
+            mastering: [0.0; 4],
+            fx_params: [0.0, 0.0, 0.5, 0.5],
         }
     }
 }
@@ -137,7 +143,7 @@ mod tests {
     fn uniforms_are_16_byte_aligned_with_visual_defaults() {
         assert_eq!(std::mem::size_of::<ShaderUniforms>(), 320);
         assert_eq!(std::mem::size_of::<ShaderUniforms>() % 16, 0);
-        assert_eq!(std::mem::size_of::<VideoUniforms>(), 96);
+        assert_eq!(std::mem::size_of::<VideoUniforms>(), 128);
         assert_eq!(std::mem::size_of::<VideoUniforms>() % 16, 0);
 
         let su = ShaderUniforms::default();

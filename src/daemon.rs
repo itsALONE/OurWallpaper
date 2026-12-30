@@ -942,6 +942,8 @@ pub(crate) fn merge_ui_settings_with_mask(
     config.pause_on_battery = new_cfg.pause_on_battery;
     config.gpu_preference = new_cfg.gpu_preference;
     config.oled_pixel_shift = new_cfg.oled_pixel_shift;
+    config.oled_idle = new_cfg.oled_idle;
+    config.focus_blur = new_cfg.focus_blur;
     config.mouse_reactive = new_cfg.mouse_reactive;
     config.video_scaling = new_cfg.video_scaling;
     config.brightness = new_cfg.brightness;
@@ -951,6 +953,11 @@ pub(crate) fn merge_ui_settings_with_mask(
     config.favorites = new_cfg.favorites;
     config.playlist_interval_mins = new_cfg.playlist_interval_mins;
     config.playlist_source = new_cfg.playlist_source;
+    config.playlists = new_cfg.playlists;
+    config.active_playlist_id = new_cfg.active_playlist_id;
+    config.playlist_shuffle = new_cfg.playlist_shuffle;
+    config.playlist_on_startup = new_cfg.playlist_on_startup;
+    config.custom_catalog_urls = new_cfg.custom_catalog_urls;
     config.clock = new_cfg.clock;
     config.stats = new_cfg.stats;
     config.stats_all_displays = new_cfg.stats_all_displays;
@@ -958,6 +965,7 @@ pub(crate) fn merge_ui_settings_with_mask(
     config.display_stats = new_cfg.display_stats;
     config.schedule = new_cfg.schedule;
     config.transition = new_cfg.transition;
+    config.transition_style = new_cfg.transition_style;
     config.shortcuts = new_cfg.shortcuts;
     config.auto_update = new_cfg.auto_update;
     config.sync_static_wallpaper = new_cfg.sync_static_wallpaper;
@@ -979,6 +987,10 @@ enum MediaProbe {
 fn playlist_changed(current: &AppConfig, next: &AppConfig) -> bool {
     current.playlist_interval_mins != next.playlist_interval_mins
         || current.playlist_source != next.playlist_source
+        || current.active_playlist_id != next.active_playlist_id
+        || current.playlist_shuffle != next.playlist_shuffle
+        || current.playlist_on_startup != next.playlist_on_startup
+        || current.playlists != next.playlists
 }
 
 fn failed_selection(config: &mut AppConfig, name: &str, failed: &str) -> String {
@@ -1106,6 +1118,18 @@ pub fn run_daemon() -> Result<()> {
     }
     sanitize_startup_wallpapers(&mut config);
 
+    // Optional Smart Playlist `On Startup` rotation (advances or shuffles once on daemon launch).
+    let mut playlist_cycler = PlaylistCycler::new();
+    if config.playlist_on_startup
+        && !config.schedule.enabled
+        && let Some(candidate) = playlist_cycler.pick_next(&config)
+        && let Some(valid_next) = pick_valid_playlist_candidate(&config, &candidate)
+    {
+        config.active_wallpaper = valid_next;
+        config.per_monitor_wallpapers.clear();
+        let _ = config.save();
+    }
+
     let mut host = discover_desktop_host().context("Desktop attachment discovery failed")?;
     let mut renderer =
         Renderer::new(&host, &config).context("wgpu renderer initialization failed")?;
@@ -1143,7 +1167,6 @@ pub fn run_daemon() -> Result<()> {
     let mut studio_quit = None;
     let mut next_ui_check = Instant::now();
     let mut pause_sm = PauseStateMachine::new();
-    let mut playlist_cycler = PlaylistCycler::new();
     let mut shortcuts = crate::automation::Registrations::default();
     shortcuts.install(config.shortcuts);
     let mut widgets_hidden = false;
@@ -2462,7 +2485,7 @@ pub fn run_daemon() -> Result<()> {
             break;
         }
 
-        // 5. Per-monitor Smart Pause & Battery/Power-Saver evaluation (500ms debounced).
+        // 5. Per-monitor Smart Pause, Focus Blur occupancy & Battery/Power-Saver evaluation (500ms debounced).
         let decision = activity.poll(
             config.pause_mode,
             config.keep_other_displays_running,
@@ -2470,7 +2493,14 @@ pub fn run_daemon() -> Result<()> {
             renderer.monitors.len(),
             &config.pause_apps,
             &config.never_pause_apps,
+            config.focus_blur.enabled,
         );
+        let idle_secs = if config.oled_idle.enabled {
+            crate::monitor::activity::system_idle_duration().as_secs()
+        } else {
+            0
+        };
+        renderer.update_workspace_state(&decision.occupied_monitors, idle_secs);
         last_auto_pause_all = decision.pause_all;
         if last_auto_reason != decision.reason {
             last_auto_reason.clone_from(&decision.reason);
@@ -3048,7 +3078,7 @@ fn sync_video_decoders(
             slot.decoder.set_trim_and_loop(
                 tuning.trim_start_pct,
                 tuning.trim_end_pct,
-                tuning.smooth_loop,
+                tuning.effective_loop_crossfade_ms() > 0,
             );
             if initially_paused {
                 slot.decoder.set_paused(true);
@@ -3059,7 +3089,7 @@ fn sync_video_decoders(
                 tuning.playback_speed,
                 tuning.trim_start_pct,
                 tuning.trim_end_pct,
-                tuning.smooth_loop,
+                tuning.effective_loop_crossfade_ms() > 0,
                 initially_paused,
                 Some(gpu.clone()),
             );

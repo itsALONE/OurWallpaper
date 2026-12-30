@@ -63,9 +63,84 @@ struct VideoSurfaceState {
     bind_group: Option<wgpu::BindGroup>,
     uniform_buffer: wgpu::Buffer,
     last_loop_fade: f32,
-    last_tuning_bits: [u32; 10],
+    last_loop_wrap_gen: u64,
+    last_tuning_bits: [u32; 14],
     dirty: bool,
     has_frame: bool,
+}
+
+/// Pure per-surface Smart Focus Blur / Dim animation state machine.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct FocusBlurState {
+    pub factor: f32,
+}
+
+impl FocusBlurState {
+    /// Advance smooth ease-in (0.28s) when an app window occupies the display, or ease-out (0.32s)
+    /// when the desktop is clear / feature disabled. Returns `(factor, is_animating)`.
+    pub fn step(&mut self, occupied: bool, enabled: bool, dt: f32) -> (f32, bool) {
+        let target = if enabled && occupied { 1.0 } else { 0.0 };
+        let diff = target - self.factor;
+        if diff.abs() <= 0.001 {
+            self.factor = target;
+            return (self.factor, false);
+        }
+        let rate = if target > self.factor { 1.0 / 0.28 } else { 1.0 / 0.32 };
+        let step = (dt.max(0.0) * rate).min(diff.abs());
+        self.factor = (self.factor + diff.signum() * step).clamp(0.0, 1.0);
+        let animating = (target - self.factor).abs() > 0.001;
+        if !animating {
+            self.factor = target;
+        }
+        (self.factor, animating)
+    }
+}
+
+/// Pure OLED Idle Auto-Dim / Pure Black fade state machine.
+#[derive(Debug, Default, Clone, Copy)]
+pub(crate) struct OledIdleState {
+    pub fade: f32,
+}
+
+impl OledIdleState {
+    /// Advance idle fade: smoothly fades `0.0 -> 1.0` over 2.5s once `idle_secs >= timeout_mins * 60`,
+    /// and wakes rapidly (`1.0 -> 0.0` in 0.18s) on mouse/keyboard activity.
+    pub fn step(
+        &mut self,
+        idle_secs: u64,
+        cfg: crate::config::OledIdleConfig,
+        dt: f32,
+    ) -> (f32, bool) {
+        let threshold = u64::from(cfg.sanitized().timeout_mins) * 60;
+        let target = if cfg.enabled && idle_secs >= threshold {
+            1.0
+        } else {
+            0.0
+        };
+        let diff = target - self.fade;
+        if diff.abs() <= 0.001 {
+            self.fade = target;
+            return (self.fade, false);
+        }
+        let rate = if target > self.fade { 1.0 / 2.5 } else { 1.0 / 0.18 };
+        let step = (dt.max(0.0) * rate).min(diff.abs());
+        self.fade = (self.fade + diff.signum() * step).clamp(0.0, 1.0);
+        let animating = (target - self.fade).abs() > 0.001;
+        if !animating {
+            self.fade = target;
+        }
+        (self.fade, animating)
+    }
+}
+
+/// Compute shader `oled_dim` amount (`0.0` = full brightness, `0.85` = soft dim 15%, `1.0` = `#000000` pure black).
+pub(crate) fn oled_dim_amount(fade: f32, action: crate::config::OledIdleAction) -> f32 {
+    let t = fade.clamp(0.0, 1.0);
+    let smooth = t * t * (3.0 - 2.0 * t);
+    match action {
+        crate::config::OledIdleAction::Dim => smooth * 0.85,
+        crate::config::OledIdleAction::PureBlack => smooth,
+    }
 }
 
 // A fresh channel is the generation token. Dropping the receiver on pause,
@@ -289,6 +364,7 @@ pub struct RenderSurface {
     new_video_frame: bool,
     widget_shift: [i32; 2],
     fade: super::fade::Fade,
+    focus_blur: FocusBlurState,
     shader_time: f64,
 }
 
@@ -395,6 +471,9 @@ pub struct Renderer {
     pub shader_frames_rendered: u64,
     vram_released: bool,
     pub(crate) framing_preview: Option<(String, crate::config::Framing, Instant)>,
+    occupied_monitors: HashSet<String>,
+    system_idle_secs: u64,
+    oled_idle: OledIdleState,
     device_lost: Arc<AtomicBool>,
 }
 
@@ -689,6 +768,9 @@ impl Renderer {
             shader_frames_rendered: 0,
             vram_released: false,
             framing_preview: None,
+            occupied_monitors: HashSet::new(),
+            system_idle_secs: 0,
+            oled_idle: OledIdleState::default(),
             device_lost,
         };
 
@@ -750,6 +832,7 @@ impl Renderer {
                 new_video_frame: false,
                 widget_shift: [0; 2],
                 fade: Default::default(),
+                focus_blur: FocusBlurState::default(),
                 shader_time: 0.0,
             });
         }
@@ -763,6 +846,11 @@ impl Renderer {
                 widget.occluded = covered.contains(&self.monitors[widget.monitor].device_name);
             }
         }
+    }
+
+    pub(crate) fn update_workspace_state(&mut self, occupied: &HashSet<String>, idle_secs: u64) {
+        self.occupied_monitors.clone_from(occupied);
+        self.system_idle_secs = idle_secs;
     }
 
     pub fn sync_present_mode(&mut self, fps_cap: u32) {
@@ -931,7 +1019,7 @@ impl Renderer {
 
     // Replay the exact last draw with existing GPU buffers before replacing the content.
     // No history copies during steady playback, and no double exposure of desktop widgets.
-    fn snapshot(&mut self, idx: usize, duration: u64) {
+    fn snapshot(&mut self, idx: usize, duration: u64, blur_dissolve: bool) {
         let s = &mut self.surfaces[idx];
         if duration == 0 {
             s.fade.clear();
@@ -941,7 +1029,7 @@ impl Renderer {
         if !s.presented { return; }
         let pipe = self.fade_pipeline.get_or_insert_with(|| super::fade::pipeline(&self.device, s.config.format));
         let old = super::fade::Snapshot::new(&self.device, pipe, s.config.format,
-            s.config.width, s.config.height, duration);
+            s.config.width, s.config.height, duration, blur_dissolve);
         let view = old.view();
         let mut enc = self.device.create_command_encoder(&Default::default());
         match &s.content {
@@ -1039,7 +1127,9 @@ impl Renderer {
                 self.surfaces[idx].release_clock();
             }
             if !was_web && !is_web && self.surfaces[idx].wallpaper_id != resolved.id {
-                self.snapshot(idx, config.transition.millis());
+                let blur_dissolve =
+                    config.transition_style == crate::automation::TransitionStyle::BlurDissolve;
+                self.snapshot(idx, config.transition.millis(), blur_dissolve);
             }
             self.surfaces[idx].presented = false;
             self.surfaces[idx].has_swapchain_frame = false;
@@ -1201,6 +1291,31 @@ impl Renderer {
             );
         }
 
+        // Real GPU seamless loop crossfade: capture the outgoing tail frame BEFORE uploading
+        // the incoming loop-start frame into the shared texture (zero jump cut, zero re-encoding).
+        for &surf_idx in surface_indices {
+            let needs_loop_snap = self.surfaces.get(surf_idx).and_then(|surf| {
+                if !visible_video(surf) {
+                    return None;
+                }
+                let SurfaceContent::Video(vs) = &surf.content else {
+                    return None;
+                };
+                if !vs.has_frame || frame.loop_wrap_gen <= vs.last_loop_wrap_gen {
+                    return None;
+                }
+                let tuning = config.effective_tuning_for(&surf.wallpaper_id);
+                let ms = crate::engine::video::clamp_loop_crossfade_ms(
+                    tuning.effective_loop_crossfade_ms(),
+                    frame.loop_span_ms,
+                );
+                (ms > 0).then_some(ms)
+            });
+            if let Some(ms) = needs_loop_snap {
+                self.snapshot(surf_idx, ms, false);
+            }
+        }
+
         let Some(entry) = self.shared_video_textures.get(path_key) else {
             return;
         };
@@ -1228,50 +1343,15 @@ impl Renderer {
             if !visible_video(surf) {
                 continue;
             }
-            let tuning = config.effective_tuning_for(&surf.wallpaper_id);
             let SurfaceContent::Video(vs) = &mut surf.content else {
                 continue;
             };
             if vs.bind_group.is_none() || vs.tex_generation != tex_gen {
                 vs.bind_shared(&self.device, &self.video_bgl, &self.video_sampler, entry);
             }
-            let (brightness, contrast, saturation, blur_radius) =
-                crate::engine::uniforms::clamp_visual_params(
-                    tuning.brightness,
-                    tuning.contrast,
-                    tuning.saturation,
-                    tuning.blur,
-                );
             vs.last_loop_fade = loop_fade;
-            vs.last_tuning_bits = [
-                brightness.to_bits(),
-                contrast.to_bits(),
-                saturation.to_bits(),
-                blur_radius.to_bits(),
-                tuning.fit_mode.as_u32(),
-                tuning.framing.x.to_bits(),
-                tuning.framing.y.to_bits(),
-                tuning.framing.zoom.to_bits(),
-                surf.config.width,
-                surf.config.height,
-            ];
+            vs.last_loop_wrap_gen = frame.loop_wrap_gen;
             vs.color = frame.color.0;
-            let vu = VideoUniforms {
-                color: vs.color,
-                screen_size: [surf.config.width as f32, surf.config.height as f32],
-                video_size: [frame.width as f32, frame.height as f32],
-                scaling_mode: tuning.fit_mode.as_u32(),
-                framing: tuning.framing.uniform(),
-                pixel_format: frame.format.uniform_code(),
-                brightness,
-                contrast,
-                saturation,
-                blur_radius,
-                loop_fade,
-                _pad: 0.0,
-            };
-            self.queue
-                .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
             vs.has_frame = true;
             vs.dirty = true;
             surf.new_video_frame = true;
@@ -1485,20 +1565,42 @@ impl Renderer {
         let second = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
 
+        // Advance OLED Idle Auto-Dim / Pure Black smoothly (wakes rapidly on mouse/keyboard activity).
+        let (oled_fade, oled_animating) =
+            self.oled_idle.step(self.system_idle_secs, config.oled_idle, dt);
+        let oled_dim = oled_dim_amount(oled_fade, config.oled_idle.action);
+        let oled_pure_black_active = oled_dim >= 0.98;
+
         for surf in &mut self.surfaces {
             let is_mon_paused = if surf.monitor_name == "SpanAll" {
                 !paused_monitors.is_empty()
             } else {
                 paused_monitors.contains(&surf.monitor_name)
             };
+            let is_mon_occupied = if surf.monitor_name == "SpanAll" {
+                !self.occupied_monitors.is_empty()
+            } else {
+                self.occupied_monitors.contains(&surf.monitor_name)
+            };
+            let (focus_factor, focus_animating) = surf.focus_blur.step(
+                is_mon_occupied && !is_mon_paused,
+                config.focus_blur.enabled,
+                dt,
+            );
             let mut tuning = config.effective_tuning_for(&surf.wallpaper_id);
             if self.night == Some(true) && config.schedule.applies(&surf.monitor_name) {
                 tuning.brightness *= 1.0 - config.schedule.dim_percent as f32 / 100.0;
             }
-            let finished = if is_mon_paused || config.transition.millis() == 0 {
+            let focus_blur_extra = focus_factor * (config.focus_blur.blur_strength as f32);
+            let focus_dim_mul = 1.0 - focus_factor * (config.focus_blur.dim_percent as f32 / 100.0);
+            let finished = if is_mon_paused {
                 surf.fade.clear()
-            } else { surf.fade.expire(now) };
-            if finished && let SurfaceContent::Video(v) = &mut surf.content {
+            } else {
+                surf.fade.expire(now)
+            };
+            if (finished || focus_animating || oled_animating)
+                && let SurfaceContent::Video(v) = &mut surf.content
+            {
                 v.dirty = true;
             }
             if let Some((id, framing, _)) = &self.framing_preview
@@ -1506,13 +1608,15 @@ impl Renderer {
             {
                 tuning.framing = *framing;
             }
-            let (brightness, contrast, saturation, blur_radius) =
+            let (base_brightness, contrast, saturation, base_blur) =
                 crate::engine::uniforms::clamp_visual_params(
                     tuning.brightness,
                     tuning.contrast,
                     tuning.saturation,
                     tuning.blur,
                 );
+            let brightness = (base_brightness * focus_dim_mul).clamp(0.0, 1.0);
+            let blur_radius = (base_blur + focus_blur_extra).clamp(0.0, 10.0);
             let visual_params = [contrast, saturation, blur_radius, 1.0];
             let speed = tuning.playback_speed;
             if !is_mon_paused {
@@ -1521,7 +1625,8 @@ impl Renderer {
             let elapsed = surf.shader_time as f32;
 
             if let SurfaceContent::Web3D(wv) = &mut surf.content {
-                wv.update_live_state(global_cursor, brightness, is_mon_paused, is_mon_paused);
+                let web_bright = (brightness * (1.0 - oled_dim)).clamp(0.0, 1.0);
+                wv.update_live_state(global_cursor, web_bright, is_mon_paused, is_mon_paused);
                 continue;
             }
 
@@ -1575,6 +1680,9 @@ impl Renderer {
             // Skip redundant video GPU blits/presents when neither a new decoded frame nor a
             // visual tuning/size change occurred since the last presented frame (cuts 30 FPS video
             // GPU usage by ~50% at 60 FPS cap).
+            let still_fx_active = matches!(&surf.content, SurfaceContent::Video(vs) if vs.still)
+                && tuning.still_motion_fx != crate::config::StillMotionFx::Off
+                && !oled_pure_black_active;
             let cur_tuning_bits = [
                 brightness.to_bits(),
                 contrast.to_bits(),
@@ -1586,6 +1694,10 @@ impl Renderer {
                 tuning.framing.zoom.to_bits(),
                 surf.config.width,
                 surf.config.height,
+                u32::from(tuning.debanding) | (u32::from(tuning.anime_clean_sharp) << 1),
+                tuning.sharpening.to_bits(),
+                tuning.still_motion_fx.shader_code().to_bits(),
+                oled_dim.to_bits(),
             ];
             let mut tick = None;
             for widget in &surf.widgets {
@@ -1602,7 +1714,10 @@ impl Renderer {
                 SurfaceContent::Video(vs) => {
                     vs.has_frame
                         && vs.bind_group.is_some()
-                        && (vs.dirty || surf.widget_tick != tick || surf.fade.current().is_some()
+                        && (vs.dirty
+                            || still_fx_active
+                            || surf.widget_tick != tick
+                            || surf.fade.current().is_some()
                             || vs.last_tuning_bits != cur_tuning_bits)
                 }
                 SurfaceContent::Shader(ss) => ss.pipeline.is_some(),
@@ -1697,7 +1812,7 @@ impl Renderer {
 
                     let uniforms = ShaderUniforms {
                         i_resolution: [w, h, w / h, brightness],
-                        i_time_params: [elapsed, dt * speed, self.frame_counter as f32, 0.0],
+                        i_time_params: [elapsed, dt * speed, self.frame_counter as f32, oled_dim],
                         i_mouse: [mx, my, nx, ny],
                         i_audio_levels: visual_params,
                         i_audio: [[0.0; 4]; 16],
@@ -1734,9 +1849,23 @@ impl Renderer {
                     }
                 }
                 SurfaceContent::Video(vs) => {
+                    let w = surf.config.width.max(1) as f32;
+                    let h = surf.config.height.max(1) as f32;
+                    let (nx, ny) = if let Some((cx, cy)) = global_cursor {
+                        let lx = (cx - surf.window.screen_x) as f32;
+                        let ly = (cy - surf.window.screen_y) as f32;
+                        ((lx / w).clamp(0.0, 1.0), (ly / h).clamp(0.0, 1.0))
+                    } else {
+                        (0.5, 0.5)
+                    };
+                    let fx_mode = if vs.still {
+                        tuning.still_motion_fx.shader_code()
+                    } else {
+                        0.0
+                    };
                     let vu = VideoUniforms {
                         color: vs.color,
-                        screen_size: [surf.config.width as f32, surf.config.height as f32],
+                        screen_size: [w, h],
                         video_size: [
                             vs.video_width.max(1) as f32,
                             vs.video_height.max(1) as f32,
@@ -1750,6 +1879,13 @@ impl Renderer {
                         blur_radius,
                         loop_fade: vs.last_loop_fade,
                         _pad: 0.0,
+                        mastering: [
+                            if tuning.debanding { 1.0 } else { 0.0 },
+                            tuning.sharpening,
+                            if tuning.anime_clean_sharp { 1.0 } else { 0.0 },
+                            oled_dim,
+                        ],
+                        fx_params: [fx_mode, elapsed, nx, ny],
                     };
                     self.queue
                         .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
@@ -1797,6 +1933,7 @@ impl Renderer {
                     } else {
                         (0.5, 0.5)
                     };
+                    let effective_3d_bright = (brightness * (1.0 - oled_dim)).clamp(0.0, 1.0);
                     if let Some(ref pipes) = self.scene3d_pipelines {
                         s3d.render(
                             &self.device,
@@ -1810,7 +1947,7 @@ impl Renderer {
                             dt,
                             nx,
                             ny,
-                            brightness,
+                            effective_3d_bright,
                             visual_params,
                         );
                         drew_shader = true;
@@ -1826,6 +1963,7 @@ impl Renderer {
                     } else {
                         (0.5, 0.5)
                     };
+                    let effective_par_bright = (brightness * (1.0 - oled_dim)).clamp(0.0, 1.0);
                     if let Some(ref pipes) = self.parallax_pipelines {
                         par.render(
                             &self.queue,
@@ -1838,7 +1976,7 @@ impl Renderer {
                             dt,
                             nx,
                             ny,
-                            brightness,
+                            effective_par_bright,
                             visual_params,
                         );
                         drew_shader = true;
@@ -1850,9 +1988,11 @@ impl Renderer {
             if let Some(pipeline) = &self.fade_pipeline {
                 surf.fade.composite(&self.queue, pipeline, &mut encoder, &view, Instant::now());
             }
-            for widget in &surf.widgets {
-                widget.clock.draw(&mut encoder, &view, surf.widget_shift);
-                widget.hud.draw(&mut encoder, &view, surf.widget_shift);
+            if !oled_pure_black_active {
+                for widget in &surf.widgets {
+                    widget.clock.draw(&mut encoder, &view, surf.widget_shift);
+                    widget.hud.draw(&mut encoder, &view, surf.widget_shift);
+                }
             }
             surf.presented = true;
             surf.has_swapchain_frame = true;
@@ -1915,6 +2055,8 @@ impl Renderer {
                     blur_radius: 0.0,
                     loop_fade: 1.0,
                     _pad: 0.0,
+                    mastering: [0.0; 4],
+                    fx_params: [0.0, 0.0, 0.5, 0.5],
                 };
                 let uniform_buffer =
                     self.device
@@ -1936,7 +2078,8 @@ impl Renderer {
                     bind_group: None,
                     uniform_buffer,
                     last_loop_fade: 1.0,
-                    last_tuning_bits: [0; 10],
+                    last_loop_wrap_gen: 0,
+                    last_tuning_bits: [0; 14],
                     dirty: false,
                     has_frame: false,
                 }))
@@ -3052,7 +3195,7 @@ mod tests {
                     label: None, size: 64, usage: wgpu::BufferUsages::UNIFORM,
                     mapped_at_creation: false,
                 }),
-                last_loop_fade: 1., last_tuning_bits: [0; 10], dirty: true, has_frame: true,
+                last_loop_fade: 1., last_loop_wrap_gen: 0, last_tuning_bits: [0; 14], dirty: true, has_frame: true,
             };
             assert!(state.release_frame());
             assert_eq!((Arc::strong_count(&y), Arc::strong_count(&uv)), (1, 1));
@@ -3104,5 +3247,243 @@ mod tests {
             std::fs::remove_file(file).unwrap();
         }
         std::fs::remove_dir(dir).unwrap();
+    }
+
+    #[test]
+    fn focus_blur_and_oled_idle_state_machines_animate_and_wake_cleanly() {
+        let mut fb = FocusBlurState::default();
+        let (f0, anim0) = fb.step(false, true, 0.016);
+        assert_eq!(f0, 0.0);
+        assert!(!anim0);
+        // Occupied desktop eases in smoothly over ~0.28s
+        let (f1, anim1) = fb.step(true, true, 0.14);
+        assert!(f1 > 0.45 && f1 < 0.55 && anim1);
+        let (f2, anim2) = fb.step(true, true, 0.30);
+        assert_eq!(f2, 1.0);
+        assert!(!anim2);
+        // Desktop cleared eases smoothly back to 0.0
+        let (f3, anim3) = fb.step(false, true, 0.16);
+        assert!(f3 > 0.40 && f3 < 0.60 && anim3);
+        let (f4, anim4) = fb.step(false, true, 0.40);
+        assert_eq!(f4, 0.0);
+        assert!(!anim4);
+
+        // OLED Idle Auto-Dim & Pure Black
+        let cfg_black = crate::config::OledIdleConfig {
+            enabled: true,
+            timeout_mins: 5,
+            action: crate::config::OledIdleAction::PureBlack,
+        };
+        let mut oled = OledIdleState::default();
+        // Below 5-min timeout -> stays bright (0.0)
+        assert_eq!(oled.step(299, cfg_black, 1.0), (0.0, false));
+        // Past timeout -> fades smoothly to 1.0 over 2.5s
+        let (mid, a_mid) = oled.step(300, cfg_black, 1.25);
+        assert!((mid - 0.5).abs() < 0.02 && a_mid);
+        let (full, a_full) = oled.step(305, cfg_black, 2.0);
+        assert_eq!((full, a_full), (1.0, false));
+        assert_eq!(oled_dim_amount(full, crate::config::OledIdleAction::PureBlack), 1.0);
+        assert!((oled_dim_amount(full, crate::config::OledIdleAction::Dim) - 0.85).abs() < 1e-5);
+        // Instant wake on activity (< timeout) snaps back to 0.0 within 0.2s
+        let (woke, a_woke) = oled.step(0, cfg_black, 0.25);
+        assert_eq!((woke, a_woke), (0.0, false));
+    }
+
+    #[test]
+    fn headless_wgpu_renders_mastering_live_fx_and_oled_pure_black() {
+        crate::engine::thumbnail::with_test_device(|device, queue| {
+            let format = wgpu::TextureFormat::Rgba8Unorm;
+            let module = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+                label: Some("video_blit_test"),
+                source: wgpu::ShaderSource::Wgsl(VIDEO_BLIT_WGSL.into()),
+            });
+            let bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+                label: None,
+                entries: &[
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 0,
+                        visibility: wgpu::ShaderStages::VERTEX_FRAGMENT,
+                        ty: wgpu::BindingType::Buffer {
+                            ty: wgpu::BufferBindingType::Uniform,
+                            has_dynamic_offset: false,
+                            min_binding_size: None,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 1,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 2,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Texture {
+                            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+                            view_dimension: wgpu::TextureViewDimension::D2,
+                            multisampled: false,
+                        },
+                        count: None,
+                    },
+                    wgpu::BindGroupLayoutEntry {
+                        binding: 3,
+                        visibility: wgpu::ShaderStages::FRAGMENT,
+                        ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                        count: None,
+                    },
+                ],
+            });
+            let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+                label: None,
+                bind_group_layouts: &[Some(&bgl)],
+                immediate_size: 0,
+            });
+            let pipe = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: None,
+                layout: Some(&pl),
+                vertex: wgpu::VertexState {
+                    module: &module,
+                    entry_point: Some("vs_main"),
+                    buffers: &[],
+                    compilation_options: Default::default(),
+                },
+                fragment: Some(wgpu::FragmentState {
+                    module: &module,
+                    entry_point: Some("fs_main"),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format,
+                        blend: None,
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                    compilation_options: Default::default(),
+                }),
+                primitive: Default::default(),
+                depth_stencil: None,
+                multisample: Default::default(),
+                multiview_mask: None,
+                cache: None,
+            });
+
+            let src_tex = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            });
+            let mut src_px = vec![0u8; 16 * 16 * 4];
+            for (i, px) in src_px.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[0] = ((i % 16) * 12 + 40) as u8;
+                px[1] = 110;
+                px[2] = 180;
+                px[3] = 255;
+            }
+            queue.write_texture(
+                src_tex.as_image_copy(),
+                &src_px,
+                wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(64), rows_per_image: Some(16) },
+                wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+            );
+            let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+                mag_filter: wgpu::FilterMode::Linear,
+                min_filter: wgpu::FilterMode::Linear,
+                ..Default::default()
+            });
+            let ubuf = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: std::mem::size_of::<VideoUniforms>() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            let sv = src_tex.create_view(&Default::default());
+            let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: None,
+                layout: &bgl,
+                entries: &[
+                    wgpu::BindGroupEntry { binding: 0, resource: ubuf.as_entire_binding() },
+                    wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(&sv) },
+                    wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(&sv) },
+                    wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::Sampler(&sampler) },
+                ],
+            });
+            let dst = device.create_texture(&wgpu::TextureDescriptor {
+                label: None,
+                size: wgpu::Extent3d { width: 16, height: 16, depth_or_array_layers: 1 },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+                view_formats: &[],
+            });
+            let dv = dst.create_view(&Default::default());
+            let readback = device.create_buffer(&wgpu::BufferDescriptor {
+                label: None,
+                size: 256 * 16,
+                usage: wgpu::BufferUsages::MAP_READ | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+
+            // 1. Test Debanding + CAS + Anime Clean-Sharp + all 4 Static Live FX modes render cleanly
+            for fx in crate::config::StillMotionFx::ALL {
+                let vu = VideoUniforms {
+                    screen_size: [16.0, 16.0],
+                    video_size: [16.0, 16.0],
+                    mastering: [1.0, 0.75, 1.0, 0.0],
+                    fx_params: [fx.shader_code(), 1.5, 0.4, 0.6],
+                    ..Default::default()
+                };
+                queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&vu));
+                let mut enc = device.create_command_encoder(&Default::default());
+                {
+                    let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                        label: None,
+                        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                            view: &dv, resolve_target: None, depth_slice: None,
+                            ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::BLACK), store: wgpu::StoreOp::Store },
+                        })],
+                        ..Default::default()
+                    });
+                    pass.set_pipeline(&pipe);
+                    pass.set_bind_group(0, &bg, &[]);
+                    pass.draw(0..3, 0..1);
+                }
+                let px = crate::engine::thumbnail::readback_texture_rgba(device, queue, enc, &dst, &readback, 64, 256).unwrap();
+                assert!(px[0] > 0 || px[1] > 0 || px[2] > 0, "Expected non-black output for {fx:?}");
+            }
+
+            // 2. Test OLED Pure Black (#000000) zeroes every RGB channel exactly
+            let vu_black = VideoUniforms {
+                screen_size: [16.0, 16.0],
+                video_size: [16.0, 16.0],
+                mastering: [0.0, 0.0, 0.0, 1.0],
+                ..Default::default()
+            };
+            queue.write_buffer(&ubuf, 0, bytemuck::bytes_of(&vu_black));
+            let mut enc = device.create_command_encoder(&Default::default());
+            {
+                let mut pass = enc.begin_render_pass(&wgpu::RenderPassDescriptor {
+                    label: None,
+                    color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                        view: &dv, resolve_target: None, depth_slice: None,
+                        ops: wgpu::Operations { load: wgpu::LoadOp::Clear(wgpu::Color::WHITE), store: wgpu::StoreOp::Store },
+                    })],
+                    ..Default::default()
+                });
+                pass.set_pipeline(&pipe);
+                pass.set_bind_group(0, &bg, &[]);
+                pass.draw(0..3, 0..1);
+            }
+            let px = crate::engine::thumbnail::readback_texture_rgba(device, queue, enc, &dst, &readback, 64, 256).unwrap();
+            assert_eq!(&px[0..4], &[0, 0, 0, 255], "OLED Pure Black must output exact #000000");
+        });
     }
 }

@@ -145,7 +145,8 @@ fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let luma = dot(col, vec3<f32>(0.2126, 0.7152, 0.0722));
     col = clamp(mix(vec3<f32>(luma), col, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
     let bright = select(u.iResolution.w, 1.0, u.iResolution.w <= 0.001);
-    col = col * clamp(bright, 0.3, 1.0);
+    let oled_mul = 1.0 - clamp(u.iTimeParams.w, 0.0, 1.0);
+    col = col * clamp(bright, 0.0, 1.0) * oled_mul;
 
     return vec4<f32>(col, 1.0);
 }

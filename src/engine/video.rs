@@ -197,8 +197,13 @@ pub struct VideoFrameBuffer {
     pub uv_stride: u32,
     /// Presentation timestamp in 100ns ticks (Media Foundation clock).
     pub pts_100ns: i64,
-    /// Smooth-loop crossfade luminance multiplier (`0.18..=1.0`, always `1.0` when `smooth_loop` is off).
+    /// Legacy luminance multiplier (`1.0` during real GPU loop crossfade).
     pub loop_fade: f32,
+    /// Monotonically incremented each time the video wraps from loop end back to loop start,
+    /// triggering a seamless GPU tail-to-start crossfade in `Renderer` with zero jump cut.
+    pub loop_wrap_gen: u64,
+    /// Effective trimmed loop duration in milliseconds (used to bound loop crossfade duration safely).
+    pub loop_span_ms: u32,
     pub seq: u64,
 }
 
@@ -219,6 +224,8 @@ impl Default for VideoFrameBuffer {
             uv_stride: 0,
             pts_100ns: 0,
             loop_fade: 1.0,
+            loop_wrap_gen: 0,
+            loop_span_ms: 0,
             seq: 0,
         }
     }
@@ -334,8 +341,25 @@ pub fn compute_trim_window_100ns(duration_100ns: i64, start_pct: f32, end_pct: f
     (start_ticks, end_ticks)
 }
 
+/// Bound a requested GPU loop crossfade duration (`0` / `500` / `1000` / `2000` ms) to at most
+/// 45% of the trimmed loop length so short clips always finish blending cleanly before the next wrap.
+pub fn clamp_loop_crossfade_ms(requested_ms: u64, loop_span_ms: u32) -> u64 {
+    if requested_ms == 0 {
+        return 0;
+    }
+    if loop_span_ms == 0 {
+        return requested_ms.min(2000);
+    }
+    let max_safe = ((loop_span_ms as u64) * 45) / 100;
+    if max_safe < 150 {
+        return 0;
+    }
+    requested_ms.min(max_safe).min(2000)
+}
+
 /// Smooth luminance crossfade multiplier across the first/final `0.35s` of a trimmed loop segment
 /// so non-seamless clips wrap cleanly without jarring jumps when `smooth_loop` is enabled.
+#[cfg(test)]
 pub fn compute_smooth_loop_fade(
     pts_100ns: i64,
     start_100ns: i64,
@@ -1011,6 +1035,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
     let mut work_buf = VideoFrameBuffer::default();
     let mut last_preview = None;
     let mut seq = 0u64;
+    let mut loop_wrap_gen = 0u64;
     let mut pacer = PtsPacer::new(Duration::from_secs_f64(1.0 / 30.0), Instant::now());
     let mut resume_pts_100ns: i64 = 0;
     let mut has_logged_open = false;
@@ -1144,7 +1169,7 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
 
         let cur_trim = shared.trim_bounds.load(Ordering::Acquire);
         let (trim_start_pct, trim_end_pct) = unpack_trim(cur_trim);
-        let smooth_loop = shared.smooth_loop.load(Ordering::Relaxed);
+        let _smooth_loop = shared.smooth_loop.load(Ordering::Relaxed);
         let (trim_start_100ns, trim_end_100ns) =
             compute_trim_window_100ns(opened.duration_100ns, trim_start_pct, trim_end_pct);
 
@@ -1228,6 +1253,9 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                 consecutive_trim_wraps = consecutive_trim_wraps.saturating_add(1);
             } else {
                 consecutive_eos = consecutive_eos.saturating_add(1);
+            }
+            if seq > 0 && consecutive_eos + consecutive_trim_wraps == 1 {
+                loop_wrap_gen = loop_wrap_gen.wrapping_add(1);
             }
             resume_pts_100ns = trim_start_100ns;
             preroll_target = trim_start_100ns;
@@ -1347,12 +1375,11 @@ fn video_worker_loop(path: &str, shared: &SharedVideoState) {
                         seq = seq.wrapping_add(1);
                         work_buf.seq = seq;
                         work_buf.pts_100ns = effective_pts_100ns;
-                        work_buf.loop_fade = compute_smooth_loop_fade(
-                            timestamp_100ns,
-                            trim_start_100ns,
-                            trim_end_100ns,
-                            smooth_loop,
-                        );
+                        work_buf.loop_fade = 1.0;
+                        work_buf.loop_wrap_gen = loop_wrap_gen;
+                        work_buf.loop_span_ms = ((trim_end_100ns - trim_start_100ns).max(0)
+                            / 10_000)
+                            .min(u32::MAX as i64) as u32;
                         let preview = work_buf.preview.take();
                         if let Some(mut rgba) = preview {
                             if work_buf.upload.is_none() {
@@ -2875,6 +2902,20 @@ pub(crate) mod tests {
         assert!(fade_mid_edge > fade_edge && fade_mid_edge < 0.95);
         assert!((fade_center - 1.0).abs() < 1e-5);
         assert!((fade_end_edge - fade_edge).abs() < 1e-5);
+    }
+
+    #[test]
+    fn gpu_loop_crossfade_timing_bounds_short_and_standard_clips() {
+        assert_eq!(clamp_loop_crossfade_ms(0, 10_000), 0);
+        assert_eq!(clamp_loop_crossfade_ms(500, 10_000), 500);
+        assert_eq!(clamp_loop_crossfade_ms(1000, 10_000), 1000);
+        assert_eq!(clamp_loop_crossfade_ms(2000, 10_000), 2000);
+        // Unknown duration keeps requested duration up to 2000ms
+        assert_eq!(clamp_loop_crossfade_ms(2000, 0), 2000);
+        // Short 2.0s trimmed clip caps 2.0s crossfade at 45% (900ms) so blend completes before next wrap
+        assert_eq!(clamp_loop_crossfade_ms(2000, 2_000), 900);
+        // Ultra-short 0.3s clip disables crossfade (< 150ms budget) cleanly
+        assert_eq!(clamp_loop_crossfade_ms(500, 300), 0);
     }
 
     #[repr(C)]

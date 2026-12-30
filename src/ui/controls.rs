@@ -1,6 +1,6 @@
 use super::clock_card::{caption, choice};
 use super::*;
-use crate::automation::{ACTIONS, Period, Transition};
+use crate::automation::{ACTIONS, Period, Transition, TransitionStyle};
 
 fn hint(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(12.).color(TEXT_MUTED));
@@ -107,13 +107,29 @@ impl ControlPanelApp {
             "Wallpaper transition",
             t,
             &[
-                (Transition::Off, "Off (Instant)"),
+                (Transition::Off, "Instant"),
                 (Transition::Fast, "Fast (0.4s)"),
                 (Transition::Smooth, "Smooth (0.8s)"),
                 (Transition::Cinematic, "Cinematic (1.4s)"),
             ],
         );
-        old != *t
+        let mut changed = old != *t;
+        if *t != Transition::Off {
+            ui.add_space(4.0);
+            let style = &mut self.local_config.transition_style;
+            let old_style = *style;
+            choice(
+                ui,
+                "Transition style",
+                style,
+                &[
+                    (TransitionStyle::Crossfade, TransitionStyle::Crossfade.label()),
+                    (TransitionStyle::BlurDissolve, TransitionStyle::BlurDissolve.label()),
+                ],
+            );
+            changed |= old_style != *style;
+        }
+        changed
     }
 
     pub(super) fn automation_cards(&mut self, ui: &mut egui::Ui, jump: Option<SettingsSection>) {
