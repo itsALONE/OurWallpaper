@@ -1,0 +1,114 @@
+name: WinGet Release
+
+on:
+  release:
+    types: [published]
+  workflow_run:
+    workflows: ["Release"]
+    types: [completed]
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'Release version or tag to publish (e.g. 1.3.0 or v1.3.0; leave blank for latest)'
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+concurrency:
+  group: winget-release
+  cancel-in-progress: false
+
+jobs:
+  publish-winget:
+    name: Submit manifest update to microsoft/winget-pkgs
+    runs-on: ubuntu-latest
+    if: >-
+      github.event_name == 'workflow_dispatch' ||
+      (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v'))
+    steps:
+      - name: Check WINGET_TOKEN configuration
+        id: token_check
+        shell: pwsh
+        env:
+          WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
+        run: |
+          if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) {
+            Write-Output "::notice::Skipping WinGet submission because secret WINGET_TOKEN is not configured."
+            "configured=false" >> $env:GITHUB_OUTPUT
+          } else {
+            "configured=true" >> $env:GITHUB_OUTPUT
+          }
+
+      - name: Resolve release tag and version
+        id: resolve
+        if: steps.token_check.outputs.configured == 'true'
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+          EVENT_NAME: ${{ github.event_name }}
+          EVENT_RELEASE_TAG: ${{ github.event.release.tag_name }}
+          WORKFLOW_RUN_TAG: ${{ github.event.workflow_run.head_branch }}
+          INPUT_VERSION: ${{ inputs.version }}
+          REPO: ${{ github.repository }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $tag = switch ($env:EVENT_NAME) {
+            'release'      { $env:EVENT_RELEASE_TAG }
+            'workflow_run' { $env:WORKFLOW_RUN_TAG }
+            default {
+              $raw = ($env:INPUT_VERSION + '').Trim()
+              if ([string]::IsNullOrEmpty($raw)) {
+                (gh api "repos/$env:REPO/releases/latest" --jq '.tag_name').Trim()
+              } elseif ($raw.StartsWith('v')) {
+                $raw
+              } else {
+                "v$raw"
+              }
+            }
+          }
+
+          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+            throw "Invalid release tag format: '$tag'"
+          }
+
+          $rel = gh api "repos/$env:REPO/releases/tags/$tag" | ConvertFrom-Json
+          if ($rel.draft -or $rel.prerelease) {
+            Write-Output "::notice::Skipping WinGet submission for draft or prerelease '$tag'."
+            "skip=true" >> $env:GITHUB_OUTPUT
+            exit 0
+          }
+
+          $ver = $tag.Substring(1)
+          "skip=false" >> $env:GITHUB_OUTPUT
+          "tag=$tag" >> $env:GITHUB_OUTPUT
+          "version=$ver" >> $env:GITHUB_OUTPUT
+          Write-Output "Resolved WinGet target: itsALONE.OurWallpaper version $ver (tag $tag)"
+
+      - name: Submit WinGet manifest PR
+        id: publish
+        if: steps.token_check.outputs.configured == 'true' && steps.resolve.outputs.skip != 'true'
+        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
+        with:
+          identifier: itsALONE.OurWallpaper
+          version: ${{ steps.resolve.outputs.version }}
+          release-tag: ${{ steps.resolve.outputs.tag }}
+          installers-regex: '^OurWallpaper-v.*-win-x64\.zip$'
+          release-notes-url: https://github.com/${{ github.repository }}/releases/tag/${{ steps.resolve.outputs.tag }}
+          token: ${{ secrets.WINGET_TOKEN }}
+
+      - name: Write WinGet PR summary
+        if: steps.publish.outputs.pr-url != ''
+        shell: pwsh
+        env:
+          PR_URL: ${{ steps.publish.outputs.pr-url }}
+          VER: ${{ steps.resolve.outputs.version }}
+        run: |
+          $lines = @(
+            '### WinGet Manifest Submission'
+            "- Package: ``itsALONE.OurWallpaper`` ``$env:VER``"
+            "- Pull Request: $env:PR_URL"
+          )
+          $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
