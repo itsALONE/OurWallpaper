@@ -5,6 +5,7 @@
 <p align="center">
   <a href="https://itsalone.github.io/OurWallpaper/"><img src="https://img.shields.io/badge/Official%20Website-3B82F6?style=flat-square" alt="Official website" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.3.0"><img src="https://img.shields.io/badge/release-v1.3.0-2842E2?style=flat-square" alt="Release v1.3.0" /></a>
+  <a href="#install-via-winget"><img src="https://img.shields.io/badge/winget-itsALONE.OurWallpaper-0078D4?style=flat-square" alt="WinGet package itsALONE.OurWallpaper" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-passing-10B981?style=flat-square" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
   <img src="https://img.shields.io/badge/size-~18.56%20MB%20Portable-10B981?style=flat-square" alt="~18.56 MB Portable" />
@@ -51,6 +52,16 @@ The local Windows x64 executable is **18,292,224 bytes**. Verification passed **
 - **Live Studio previews & raised-desktop shell attachment (v1.2.12, [#6](https://github.com/itsALONE/OurWallpaper/pull/6) & [#7](https://github.com/itsALONE/OurWallpaper/pull/7) by [@onkeld2313](https://github.com/onkeld2313)).** Live Studio previews reuse the daemon decoder with `0%` extra Studio `VideoDecode`, and Windows 11 24H2+ raised desktops attach directly to `Progman` with a lightweight `SetWinEventHook` watcher.
 
 ## Quick Start
+
+### Install via WinGet
+
+```powershell
+winget install itsALONE.OurWallpaper
+```
+
+Once installed, launch `ourwallpaper` from the terminal or Start menu (portable package — no bundled browser or background bloat).
+
+### Portable Download (No Installer)
 
 1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.3.0-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer or bundled browser required. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
