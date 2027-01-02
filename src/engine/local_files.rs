@@ -128,6 +128,20 @@ pub(crate) fn inside(root: &Path, path: &Path) -> bool {
         })
 }
 
+/// Like `inside`, for a destination file path that does not yet exist on disk (verifies
+/// lexical containment, zero symlink/junction ancestors, and canonical containment of its parent).
+pub(crate) fn inside_for_create(root: &Path, path: &Path) -> bool {
+    path_is_inside_dir(root, path)
+        && ordinary(path)
+        && path.parent().is_some_and(|parent| {
+            root.canonicalize().is_ok_and(|base| {
+                parent.canonicalize().is_ok_and(|real_parent| {
+                    real_parent == base || path_is_inside_dir(&base, &real_parent)
+                })
+            })
+        })
+}
+
 pub(crate) fn read_small(path: &Path, limit: u64) -> std::io::Result<Vec<u8>> {
     use std::io::Read;
     let mut data = Vec::new();

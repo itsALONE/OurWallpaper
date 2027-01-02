@@ -45,23 +45,89 @@ pub(crate) fn active_youtube_cookies_browser() -> Option<String> {
         .filter(|s| !s.is_empty())
 }
 
+/// Returns `true` strictly for YouTube domains (`youtube.com`, `youtu.be`, `youtube-nocookie.com`)
+/// so optional `--cookies-from-browser` credentials are NEVER forwarded to arbitrary third-party hosts.
+pub(crate) fn is_youtube_host(url: &str) -> bool {
+    let Some(host) = extract_url_host(url) else {
+        return false;
+    };
+    let h = host.to_ascii_lowercase();
+    ["youtube.com", "youtu.be", "youtube-nocookie.com"]
+        .iter()
+        .any(|d| h == *d || h.ends_with(&format!(".{d}")))
+}
+
 /// Shared CLI flags appended to every `yt-dlp` invocation:
 /// - `--ignore-config` prevents local/user `yt-dlp.conf` files from injecting `--exec` or breaking `--print`/`-J` parsing.
 /// - `--force-ipv4` avoids YouTube's aggressive residential IPv6 `/64` bot-check blocks
 ///   (callers fall back to `force_ipv4 = false` automatically on IPv6-only networks).
 /// - Detected local JS runtimes (`deno`/`node`/`bun`/`quickjs`) unlock full 4K/2K formats.
-/// - Optional `--cookies-from-browser <browser>` when explicitly enabled in Settings.
-pub(crate) fn yt_dlp_common_args(force_ipv4: bool) -> Vec<String> {
+/// - Optional `--cookies-from-browser <browser>` when explicitly enabled in Settings AND `allow_cookies == true`.
+pub(crate) fn yt_dlp_common_args_for_url(force_ipv4: bool, allow_cookies: bool) -> Vec<String> {
     let mut args = vec!["--ignore-config".to_string()];
     if force_ipv4 {
         args.push("--force-ipv4".to_string());
     }
     args.extend(detect_js_runtime_args().iter().cloned());
-    if let Some(browser) = active_youtube_cookies_browser() {
+    if allow_cookies
+        && let Some(browser) = active_youtube_cookies_browser()
+    {
         args.push("--cookies-from-browser".to_string());
         args.push(browser);
     }
     args
+}
+
+#[cfg(test)]
+pub(crate) fn yt_dlp_common_args(force_ipv4: bool) -> Vec<String> {
+    yt_dlp_common_args_for_url(force_ipv4, true)
+}
+
+/// Resolve an executable strictly inside `%SystemRoot%\System32` so PATH/CWD hijacking cannot
+/// intercept built-in Windows tools such as `taskkill.exe`.
+pub(crate) fn system32_exe(name: &str) -> PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from(r"C:\Windows"));
+    root.join("System32").join(name)
+}
+
+/// Generate an unpredictable per-invocation hex nonce for `yt-dlp --print` output markers so
+/// untrusted video metadata or stderr cannot forge `OURWALLPAPER_FILE:` paths.
+fn next_marker_nonce() -> String {
+    #[link(name = "bcrypt")]
+    unsafe extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut std::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let mut bytes = [0u8; 8];
+    let status = unsafe {
+        BCryptGenRandom(
+            std::ptr::null_mut(),
+            bytes.as_mut_ptr(),
+            bytes.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        let mut out = String::with_capacity(16);
+        for b in bytes {
+            use std::fmt::Write as _;
+            let _ = write!(&mut out, "{b:02x}");
+        }
+        return out;
+    }
+    let nanos = SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos() as u64)
+        .unwrap_or(0);
+    format!("{:016x}", nanos ^ (u64::from(std::process::id()) << 32))
 }
 
 /// Read raw bytes from a child process pipe up to `max_bytes` and decode lossily as UTF-8.
@@ -105,7 +171,9 @@ const YT_DLP_DOWNLOAD_URL: &str =
     "https://github.com/yt-dlp/yt-dlp/releases/download/2026.12.12/yt-dlp.exe";
 const YT_DLP_SHA256: &str = "4ecf269cf8d492df9a1e5c8b52658a2b531bb18cb7739045229707fa3d8c76b6";
 const MAX_BACKEND_BYTES: u64 = 128 * 1024 * 1024;
+#[cfg(test)]
 const FINAL_PATH_PREFIX: &str = "OURWALLPAPER_FILE:";
+#[cfg(test)]
 const FINAL_TITLE_PREFIX: &str = "OURWALLPAPER_TITLE:";
 const PROBE_TIMEOUT: Duration = Duration::from_secs(20);
 
@@ -670,6 +738,7 @@ pub(crate) fn detect_js_runtime_args() -> &'static [String] {
     })
 }
 
+#[cfg(test)]
 pub fn build_download_args_with_options(
     url: &str,
     out_dir: &Path,
@@ -677,6 +746,29 @@ pub fn build_download_args_with_options(
     suffix: Option<&str>,
     speed_limit_kbps: u64,
     clip_range: Option<ClipRange>,
+) -> Vec<String> {
+    build_download_args_with_markers(
+        url,
+        out_dir,
+        format_sel,
+        suffix,
+        speed_limit_kbps,
+        clip_range,
+        FINAL_PATH_PREFIX,
+        FINAL_TITLE_PREFIX,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_download_args_with_markers(
+    url: &str,
+    out_dir: &Path,
+    format_sel: &str,
+    suffix: Option<&str>,
+    speed_limit_kbps: u64,
+    clip_range: Option<ClipRange>,
+    path_prefix: &str,
+    title_prefix: &str,
 ) -> Vec<String> {
     let file_tpl = match suffix {
         Some(tag) => format!("%(title).55s [{tag} %(id)s].%(ext)s"),
@@ -704,15 +796,15 @@ pub fn build_download_args_with_options(
         "--no-simulate".to_string(),
         "--progress".to_string(),
         "--print".to_string(),
-        format!("after_move:{FINAL_PATH_PREFIX}%(filepath)s"),
+        format!("after_move:{path_prefix}%(filepath)s"),
         "--print".to_string(),
-        format!("after_move:{FINAL_TITLE_PREFIX}%(title)s"),
+        format!("after_move:{title_prefix}%(title)s"),
         "-P".to_string(),
         out_dir.to_string_lossy().to_string(),
         "-o".to_string(),
         file_tpl,
     ];
-    args.extend(yt_dlp_common_args(true));
+    args.extend(yt_dlp_common_args_for_url(true, is_youtube_host(url)));
 
     if is_generic_webpage_candidate(url) {
         args.push("--user-agent".to_string());
@@ -1932,7 +2024,7 @@ fn friendly_video_engine_error(raw: &str, fallback: &str) -> String {
 /// that survives a plain `child.kill()`, holding stdout pipes open and finishing the download!).
 pub(crate) fn kill_process_tree(child: &mut std::process::Child) {
     let pid = child.id();
-    let _ = Command::new("taskkill")
+    let _ = Command::new(system32_exe("taskkill.exe"))
         .args(["/PID", &pid.to_string(), "/T", "/F"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
@@ -2062,7 +2154,7 @@ where
             "--no-playlist".to_string(),
             "--no-warnings".to_string(),
         ];
-        cmd_args.extend(yt_dlp_common_args(force_ipv4));
+        cmd_args.extend(yt_dlp_common_args_for_url(force_ipv4, is_youtube_host(&url)));
         cmd_args.push(url.clone());
 
         let mut child_guard = ChildKillGuard::new(
@@ -2186,6 +2278,50 @@ enum SingleDownloadOutcome {
 }
 
 #[allow(clippy::too_many_arguments)]
+fn parse_download_output_line(
+    is_err: bool,
+    line: &str,
+    out_dir: &Path,
+    path_prefix: &str,
+    title_prefix: &str,
+    final_path: &mut Option<PathBuf>,
+    final_title: &mut Option<String>,
+    saw_max_filesize_abort: &mut bool,
+) -> Option<(f32, String)> {
+    let trimmed = line.trim();
+    if !is_err
+        && final_path.is_none()
+        && let Some(p) = trimmed.strip_prefix(path_prefix)
+    {
+        let p = p.trim();
+        if !p.is_empty() {
+            let cand = PathBuf::from(p);
+            if crate::engine::local_files::inside(out_dir, &cand) {
+                *final_path = Some(cand);
+            } else {
+                log::warn!("Ignored out-of-directory video engine filepath marker");
+            }
+        }
+        return None;
+    }
+    if !is_err
+        && final_title.is_none()
+        && let Some(t) = trimmed.strip_prefix(title_prefix)
+    {
+        let t = t.trim();
+        if !t.is_empty() {
+            *final_title = Some(t.to_string());
+        }
+        return None;
+    }
+    let low = trimmed.to_ascii_lowercase();
+    if low.contains("max-filesize") || low.contains("file is larger than") {
+        *saw_max_filesize_abort = true;
+    }
+    parse_download_progress(trimmed)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn execute_single_download<F>(
     engine_path: &Path,
     url: &str,
@@ -2203,13 +2339,18 @@ where
     F: FnMut(DownloadUpdate),
 {
     let started_at = SystemTime::now();
-    let mut args = build_download_args_with_options(
+    let nonce = next_marker_nonce();
+    let path_prefix = format!("OURWALLPAPER_FILE_{nonce}:");
+    let title_prefix = format!("OURWALLPAPER_TITLE_{nonce}:");
+    let mut args = build_download_args_with_markers(
         url,
         out_dir,
         format_sel,
         suffix,
         speed_limit_kbps,
         clip_range,
+        &path_prefix,
+        &title_prefix,
     );
     if !force_ipv4 {
         args.retain(|a| a != "--force-ipv4");
@@ -2270,27 +2411,19 @@ where
     let mut last_dir_bytes = dir_total_file_bytes(out_dir);
 
     let exit_status = loop {
-        while let Ok((_is_err, line)) = line_rx.try_recv() {
+        while let Ok((is_err, line)) = line_rx.try_recv() {
             last_activity = Instant::now();
-            let trimmed = line.trim();
-            if let Some(p) = trimmed.strip_prefix(FINAL_PATH_PREFIX) {
-                let p = p.trim();
-                if !p.is_empty() {
-                    final_path = Some(PathBuf::from(p));
-                }
-            } else if let Some(t) = trimmed.strip_prefix(FINAL_TITLE_PREFIX) {
-                let t = t.trim();
-                if !t.is_empty() {
-                    final_title = Some(t.to_string());
-                }
-            } else {
-                let low = trimmed.to_ascii_lowercase();
-                if low.contains("max-filesize") || low.contains("file is larger than") {
-                    saw_max_filesize_abort = true;
-                }
-                if let Some((fraction, message)) = parse_download_progress(trimmed) {
-                    on_update(DownloadUpdate::Progress { fraction, message });
-                }
+            if let Some((fraction, message)) = parse_download_output_line(
+                is_err,
+                &line,
+                out_dir,
+                &path_prefix,
+                &title_prefix,
+                &mut final_path,
+                &mut final_title,
+                &mut saw_max_filesize_abort,
+            ) {
+                on_update(DownloadUpdate::Progress { fraction, message });
             }
         }
 
@@ -2346,24 +2479,17 @@ where
     let _ = out_handle.join();
     let stderr_lines = err_handle.join().unwrap_or_default();
 
-    while let Ok((_is_err, line)) = line_rx.try_recv() {
-        let trimmed = line.trim();
-        if let Some(p) = trimmed.strip_prefix(FINAL_PATH_PREFIX) {
-            let p = p.trim();
-            if !p.is_empty() {
-                final_path = Some(PathBuf::from(p));
-            }
-        } else if let Some(t) = trimmed.strip_prefix(FINAL_TITLE_PREFIX) {
-            let t = t.trim();
-            if !t.is_empty() {
-                final_title = Some(t.to_string());
-            }
-        } else {
-            let low = trimmed.to_ascii_lowercase();
-            if low.contains("max-filesize") || low.contains("file is larger than") {
-                saw_max_filesize_abort = true;
-            }
-        }
+    while let Ok((is_err, line)) = line_rx.try_recv() {
+        let _ = parse_download_output_line(
+            is_err,
+            &line,
+            out_dir,
+            &path_prefix,
+            &title_prefix,
+            &mut final_path,
+            &mut final_title,
+            &mut saw_max_filesize_abort,
+        );
     }
 
     if saw_max_filesize_abort
@@ -2413,7 +2539,7 @@ where
     }
 
     let resolved_path = final_path
-        .filter(|p| p.is_file())
+        .filter(|p| p.is_file() && crate::engine::local_files::inside(out_dir, p))
         .or_else(|| find_newest_video(out_dir, started_at))
         .with_context(|| {
             if let Some(mb) = max_download_size_mb.filter(|&m| m > 0) {
@@ -2430,7 +2556,9 @@ where
         && meta.len() > mb.saturating_mul(1024 * 1024)
     {
         let actual_mb = meta.len() as f64 / (1024.0 * 1024.0);
-        let _ = std::fs::remove_file(&resolved_path);
+        if crate::engine::local_files::inside(out_dir, &resolved_path) {
+            let _ = std::fs::remove_file(&resolved_path);
+        }
         bail!(
             "Downloaded video ({actual_mb:.1} MB) exceeds your Max Download Size limit ({mb} MB). Increase or remove the limit in Settings."
         );
@@ -2470,7 +2598,10 @@ pub(crate) fn try_remux_or_transcode_with_ffmpeg(
     let remux_ok = run_ffmpeg_job(
         &ffmpeg,
         &[
+            "-nostdin",
             "-y",
+            "-protocol_whitelist",
+            "file",
             "-i",
             &src_path.to_string_lossy(),
             "-an",
@@ -2502,7 +2633,10 @@ pub(crate) fn try_remux_or_transcode_with_ffmpeg(
     let transcode_ok = run_ffmpeg_job(
         &ffmpeg,
         &[
+            "-nostdin",
             "-y",
+            "-protocol_whitelist",
+            "file",
             "-i",
             &src_path.to_string_lossy(),
             "-an",
@@ -3121,7 +3255,13 @@ impl TempDirGuard {
     // Keep both download and decoder repair outputs private until verification succeeds.
     fn stream_paths(&self, title: &str, extension: &str) -> (PathBuf, PathBuf) {
         let stem = crate::config::sanitize_windows_filename(title, "Imported_Video", 56);
-        let ext = if extension.is_empty() { "mp4" } else { extension };
+        let ext = match extension.trim().to_ascii_lowercase().as_str() {
+            "mp4" => "mp4",
+            "webm" => "webm",
+            "mkv" => "mkv",
+            "mov" => "mov",
+            _ => "mp4",
+        };
         (self.0.join("stream.part"), self.0.join(format!("{stem}.{ext}")))
     }
 }
@@ -6036,5 +6176,98 @@ mod tests {
             "timed-out child must be terminated promptly, took {:?}",
             t0.elapsed()
         );
+    }
+
+    #[test]
+    fn download_marker_parser_rejects_stderr_outside_dir_and_unsafe_extensions() {
+        let root = std::env::temp_dir().join(format!("ow_marker_sec_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let out_dir = root.join("staging");
+        let outside = root.join("victim.mp4");
+        std::fs::create_dir_all(&out_dir).unwrap();
+        std::fs::write(&outside, b"important").unwrap();
+        let valid_file = out_dir.join("real_clip.mp4");
+        std::fs::write(&valid_file, b"video").unwrap();
+
+        let pfx = "OURWALLPAPER_FILE_abc123:";
+        let tpfx = "OURWALLPAPER_TITLE_abc123:";
+        let mut final_path = None;
+        let mut final_title = None;
+        let mut saw_max = false;
+
+        // 1. Stderr marker injection must be ignored even if path is inside out_dir.
+        parse_download_output_line(
+            true,
+            &format!("{pfx}{}", valid_file.display()),
+            &out_dir,
+            pfx,
+            tpfx,
+            &mut final_path,
+            &mut final_title,
+            &mut saw_max,
+        );
+        assert!(final_path.is_none());
+
+        // 2. Stdout marker pointing outside out_dir must be rejected.
+        parse_download_output_line(
+            false,
+            &format!("{pfx}{}", outside.display()),
+            &out_dir,
+            pfx,
+            tpfx,
+            &mut final_path,
+            &mut final_title,
+            &mut saw_max,
+        );
+        assert!(final_path.is_none());
+
+        // 3. First valid stdout path inside out_dir is accepted and cannot be overwritten later.
+        parse_download_output_line(
+            false,
+            &format!("{pfx}{}", valid_file.display()),
+            &out_dir,
+            pfx,
+            tpfx,
+            &mut final_path,
+            &mut final_title,
+            &mut saw_max,
+        );
+        assert_eq!(final_path.as_deref(), Some(valid_file.as_path()));
+        let second_file = out_dir.join("second.mp4");
+        std::fs::write(&second_file, b"v2").unwrap();
+        parse_download_output_line(
+            false,
+            &format!("{pfx}{}", second_file.display()),
+            &out_dir,
+            pfx,
+            tpfx,
+            &mut final_path,
+            &mut final_title,
+            &mut saw_max,
+        );
+        assert_eq!(final_path.as_deref(), Some(valid_file.as_path()));
+
+        // 4. Cookies are restricted to YouTube hosts only.
+        assert!(is_youtube_host("https://www.youtube.com/watch?v=dQw4w9WgXcQ"));
+        assert!(is_youtube_host("https://youtu.be/dQw4w9WgXcQ"));
+        assert!(!is_youtube_host("https://motionbgs.com/full-moon-samurai"));
+        assert!(!is_youtube_host("https://evil-youtube.com.attacker.test/v"));
+
+        // 5. Extension allowlist coerces arbitrary/traversal extensions to mp4.
+        let staging = TempDirGuard(out_dir.clone());
+        let (_, safe_path) = staging.stream_paths("Clip", "../../evil.exe");
+        assert_eq!(safe_path.extension().and_then(|e| e.to_str()), Some("mp4"));
+        std::fs::write(&safe_path, b"video").unwrap();
+        assert!(crate::engine::local_files::inside(&out_dir, &safe_path));
+        drop(staging);
+
+        // 6. Nonce prefix differs across invocations and contains 16 hex chars.
+        let n1 = next_marker_nonce();
+        let n2 = next_marker_nonce();
+        assert_eq!(n1.len(), 16);
+        assert!(n1.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert_ne!(n1, n2);
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

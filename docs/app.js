@@ -1,11 +1,12 @@
 'use strict';
 
-// The HTML is the offline copy of the verified v1.2.14 release, including all three URLs.
+// The HTML is the offline copy of the latest verified GitHub release (v1.3.0);
+// `updateRelease()` automatically upgrades the live page to v1.3.1+ once tagged and published.
 const byId = id => document.getElementById(id);
 const repo = 'itsALONE/OurWallpaper';
 const pinned = {
-  tag: 'v1.2.14', bytes: 18297344, zipBytes: 7636144,
-  hash: 'e437822c49135039ae42fa5512351789443476b10829c5fb5261f66590be6930'
+  tag: 'v1.3.0', bytes: 18565120, zipBytes: 7719468,
+  hash: '2a437680de44d3af313e394ae7e741ece4a61aa0e1b573b9fb20ef8883b2ae3d'
 };
 
 function bindRelease({ tag, bytes, zipBytes, hash }) {

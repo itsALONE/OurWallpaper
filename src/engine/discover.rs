@@ -1432,7 +1432,7 @@ pub fn load_or_fetch_discover_thumbnail_rgba(id: &str, thumb_url: &str) -> Resul
     if std::fs::write(&tmp, &buf).is_ok() {
         if std::fs::rename(&tmp, &cache_file).is_err() {
             let _ = std::fs::remove_file(&tmp);
-        } else {
+        } else if seq.is_multiple_of(32) {
             evict_discover_cache_if_needed(
                 &cache_dir,
                 MAX_DISCOVER_CACHE_FILES,

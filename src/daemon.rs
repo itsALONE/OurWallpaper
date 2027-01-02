@@ -637,13 +637,14 @@ fn prepare_rebuilt_renderer_for_pause(
     video_slots: &HashMap<String, VideoSlot>,
     config: &AppConfig,
     can_release_vram: bool,
+    hidden: &HashSet<String>,
 ) {
     if can_release_vram {
         renderer.release_vram_for_pause();
         return;
     }
-    let _ = renderer.render_frame(config, &HashSet::new());
-    if !wake_unpresented_frozen_videos(renderer, video_slots, &HashSet::new()) {
+    let _ = renderer.render_frame(config, hidden);
+    if !wake_unpresented_frozen_videos(renderer, video_slots, hidden) {
         renderer.pause_visible_freeze();
     }
 }
@@ -692,6 +693,7 @@ fn recover_failed_web3d_surfaces(
     last_error: &mut Option<String>,
     paused: bool,
     can_release_vram: bool,
+    hidden: &HashSet<String>,
     pause_reason: &str,
 ) -> bool {
     let failed = renderer.failed_web3d_surfaces();
@@ -757,7 +759,7 @@ fn recover_failed_web3d_surfaces(
     }
 
     if (rebuilt_any || fell_back) && paused {
-        prepare_rebuilt_renderer_for_pause(renderer, video_slots, config, can_release_vram);
+        prepare_rebuilt_renderer_for_pause(renderer, video_slots, config, can_release_vram, hidden);
     }
 
     true
@@ -846,6 +848,7 @@ fn rebuild_renderer_after_device_lost(
     video_slots: &mut HashMap<String, VideoSlot>,
     paused: bool,
     can_release_vram: bool,
+    hidden: &HashSet<String>,
 ) -> Result<()> {
     log::warn!(
         "GPU device lost (driver reset / TDR / Win+Ctrl+Shift+B); rebuilding wgpu device & desktop surfaces..."
@@ -857,9 +860,9 @@ fn rebuild_renderer_after_device_lost(
     *renderer = new_renderer;
     sync_video_decoders(renderer, video_slots, config, paused);
     if paused {
-        prepare_rebuilt_renderer_for_pause(renderer, video_slots, config, can_release_vram);
+        prepare_rebuilt_renderer_for_pause(renderer, video_slots, config, can_release_vram, hidden);
     } else {
-        let _ = renderer.render_frame(config, &HashSet::new());
+        let _ = renderer.render_frame(config, hidden);
     }
     log::info!(
         "GPU device-lost recovery succeeded [mode: {} | monitors: {}]",
@@ -876,6 +879,7 @@ fn ensure_desktop_attached(
     video_slots: &mut HashMap<String, VideoSlot>,
     paused: bool,
     can_release_vram: bool,
+    hidden: &HashSet<String>,
 ) -> bool {
     if !host.has_new_shell_layer() && renderer.ensure_surfaces_visible(host) {
         return false;
@@ -894,6 +898,7 @@ fn ensure_desktop_attached(
                         video_slots,
                         config,
                         can_release_vram,
+                        hidden,
                     );
                 }
                 return true;
@@ -1304,16 +1309,20 @@ pub fn run_daemon() -> Result<()> {
                 &mut last_error,
                 effective_paused,
                 effective_can_release_vram,
+                &last_paused_monitors,
                 &pause_reason,
             );
-            ensure_desktop_attached(
+            if ensure_desktop_attached(
                 &mut host,
                 &mut renderer,
                 &config,
                 &mut video_slots,
                 effective_paused,
                 effective_can_release_vram,
-            );
+                &last_paused_monitors,
+            ) {
+                last_paused_monitors.clear();
+            }
             if effective_paused && effective_can_release_vram && !renderer.is_vram_released() {
                 renderer.release_vram_for_pause();
             }
@@ -1379,14 +1388,17 @@ pub fn run_daemon() -> Result<()> {
                 TrayAction::SelectWallpaper(wp_id) => {
                     let prev_active = config.active_wallpaper.clone();
                     let prev_per_mon = config.per_monitor_wallpapers.clone();
-                    ensure_desktop_attached(
+                    if ensure_desktop_attached(
                         &mut host,
                         &mut renderer,
                         &config,
                         &mut video_slots,
                         effective_paused,
                         effective_can_release_vram,
-                    );
+                        &last_paused_monitors,
+                    ) {
+                        last_paused_monitors.clear();
+                    }
                     config.active_wallpaper = wp_id.clone();
                     config.per_monitor_wallpapers.clear();
                     if let Err(err) = renderer.apply_wallpaper(None, &wp_id, &config) {
@@ -1425,14 +1437,17 @@ pub fn run_daemon() -> Result<()> {
                     if let Some(next) = pick_next_cycle_wallpaper(&config, &all_builtins) {
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
-                        ensure_desktop_attached(
+                        if ensure_desktop_attached(
                             &mut host,
                             &mut renderer,
                             &config,
                             &mut video_slots,
                             effective_paused,
                             effective_can_release_vram,
-                        );
+                            &last_paused_monitors,
+                        ) {
+                            last_paused_monitors.clear();
+                        }
                         config.active_wallpaper = next.clone();
                         config.per_monitor_wallpapers.clear();
                         if let Err(err) = renderer.apply_wallpaper(None, &next, &config) {
@@ -1660,14 +1675,17 @@ pub fn run_daemon() -> Result<()> {
                 } => 'apply: {
                     let prev_active = config.active_wallpaper.clone();
                     let prev_per_mon = config.per_monitor_wallpapers.clone();
-                    ensure_desktop_attached(
+                    if ensure_desktop_attached(
                         &mut host,
                         &mut renderer,
                         &config,
                         &mut video_slots,
                         effective_paused,
                         effective_can_release_vram,
-                    );
+                        &last_paused_monitors,
+                    ) {
+                        last_paused_monitors.clear();
+                    }
                     if !valid_target(
                         monitor.as_deref(),
                         config.monitor_layout == crate::config::MonitorLayout::SpanAll,
@@ -1744,14 +1762,17 @@ pub fn run_daemon() -> Result<()> {
                     if let Some(next) = pick_next_cycle_wallpaper(&config, &all_builtins) {
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
-                        ensure_desktop_attached(
+                        if ensure_desktop_attached(
                             &mut host,
                             &mut renderer,
                             &config,
                             &mut video_slots,
                             effective_paused,
                             effective_can_release_vram,
-                        );
+                            &last_paused_monitors,
+                        ) {
+                            last_paused_monitors.clear();
+                        }
                         config.active_wallpaper = next.clone();
                         config.per_monitor_wallpapers.clear();
                         match renderer.apply_wallpaper(None, &next, &config) {
@@ -1816,14 +1837,17 @@ pub fn run_daemon() -> Result<()> {
                     if let Some(next_id) = pick_next_valid_playlist_wallpaper(&config) {
                         let prev_active = config.active_wallpaper.clone();
                         let prev_per_mon = config.per_monitor_wallpapers.clone();
-                        ensure_desktop_attached(
+                        if ensure_desktop_attached(
                             &mut host,
                             &mut renderer,
                             &config,
                             &mut video_slots,
                             effective_paused,
                             effective_can_release_vram,
-                        );
+                            &last_paused_monitors,
+                        ) {
+                            last_paused_monitors.clear();
+                        }
                         config.active_wallpaper = next_id.clone();
                         config.per_monitor_wallpapers.clear();
                         match renderer.apply_wallpaper(None, &next_id, &config) {
@@ -2035,6 +2059,7 @@ pub fn run_daemon() -> Result<()> {
                                 host = candidate_host;
                                 video_slots.clear();
                                 renderer = new_renderer;
+                                let hidden_snapshot = last_paused_monitors.clone();
                                 last_paused_monitors.clear();
                                 sync_video_decoders(
                                     &renderer,
@@ -2048,6 +2073,7 @@ pub fn run_daemon() -> Result<()> {
                                         &video_slots,
                                         &config,
                                         effective_can_release_vram,
+                                        &hidden_snapshot,
                                     );
                                 }
                                 last_error = None;
@@ -2180,14 +2206,17 @@ pub fn run_daemon() -> Result<()> {
                         if apply {
                             let prev_active = config.active_wallpaper.clone();
                             let prev_per_mon = config.per_monitor_wallpapers.clone();
-                            ensure_desktop_attached(
+                            if ensure_desktop_attached(
                                 &mut host,
                                 &mut renderer,
                                 &config,
                                 &mut video_slots,
                                 effective_paused,
                                 effective_can_release_vram,
-                            );
+                                &last_paused_monitors,
+                            ) {
+                                last_paused_monitors.clear();
+                            }
                             if !valid_target(
                                 monitor.as_deref(),
                                 config.monitor_layout == crate::config::MonitorLayout::SpanAll,
@@ -2576,14 +2605,17 @@ pub fn run_daemon() -> Result<()> {
                 fps_window_start = Instant::now();
             } else if was_paused {
                 log::info!("Resuming OurWallpaper (was: '{prev_reason}')");
-                ensure_desktop_attached(
+                if ensure_desktop_attached(
                     &mut host,
                     &mut renderer,
                     &config,
                     &mut video_slots,
                     false,
                     false,
-                );
+                    &HashSet::new(),
+                ) {
+                    last_paused_monitors.clear();
+                }
                 if renderer.is_vram_released() {
                     if let Err(err) = renderer.resume_from_pause() {
                         log::error!("Failed to resume renderer: {err}");
@@ -2636,21 +2668,28 @@ pub fn run_daemon() -> Result<()> {
                 }
                 last_paused_monitors.clone_from(active_paused_mons);
             }
+            let oled_settled = renderer.is_oled_pure_black_settled();
             for slot in video_slots.values_mut() {
-                let all_occluded = !slot.surface_indices.is_empty()
-                    && slot.surface_indices.iter().all(|&idx| {
-                        renderer.surfaces.get(idx).is_some_and(|s| {
-                            if s.monitor_name == "SpanAll" {
-                                !active_paused_mons.is_empty()
-                            } else {
-                                active_paused_mons.contains(&s.monitor_name)
-                            }
-                        })
-                    });
+                let all_occluded = oled_settled
+                    || (!slot.surface_indices.is_empty()
+                        && slot.surface_indices.iter().all(|&idx| {
+                            renderer.surfaces.get(idx).is_some_and(|s| {
+                                if s.monitor_name == "SpanAll" {
+                                    !active_paused_mons.is_empty()
+                                } else {
+                                    active_paused_mons.contains(&s.monitor_name)
+                                }
+                            })
+                        }));
                 slot.decoder.set_paused(all_occluded);
             }
-        } else if !last_paused_monitors.is_empty() {
+        } else if effective_can_release_vram {
             last_paused_monitors.clear();
+        } else if active_paused_mons != &last_paused_monitors {
+            if !active_paused_mons.is_empty() {
+                renderer.release_occluded_monitor_vram(active_paused_mons);
+            }
+            last_paused_monitors.clone_from(active_paused_mons);
         }
 
         if config.schedule.enabled && config.schedule.day.start != config.schedule.night.start {
@@ -2903,8 +2942,10 @@ pub fn run_daemon() -> Result<()> {
                 &mut video_slots,
                 effective_paused,
                 effective_can_release_vram,
+                active_paused_mons,
             ) {
                 Ok(()) => {
+                    last_paused_monitors.clear();
                     last_error = None;
                     trim_working_set();
                 }
@@ -2912,6 +2953,20 @@ pub fn run_daemon() -> Result<()> {
                     log::warn!("GPU device-lost auto-rebuild failed (will retry in 2s): {err}");
                 }
             }
+        }
+
+        // True 0% GPU / 0% VideoDecode / 0% CPU idle sleep once OLED Pure Black has settled.
+        if renderer.is_oled_pure_black_settled() {
+            for slot in video_slots.values() {
+                if !slot.decoder.is_paused() {
+                    slot.decoder.set_paused(true);
+                }
+            }
+            smoothed_fps = 0.0;
+            fps_frames = 0;
+            fps_window_start = Instant::now();
+            std::thread::sleep(Duration::from_millis(120));
+            continue;
         }
 
         // 9. Rolling FPS calculation and smooth FPS-cap pacing.
@@ -3792,13 +3847,13 @@ mod tests {
         //    on every display and then immediately re-pause + unload the decoder.
         let mut renderer = Renderer::new(&host, &cfg)?;
         let mut video_slots = HashMap::new();
+        let visible = HashSet::new();
         sync_video_decoders(&renderer, &mut video_slots, &cfg, true);
-        prepare_rebuilt_renderer_for_pause(&mut renderer, &video_slots, &cfg, false);
+        prepare_rebuilt_renderer_for_pause(&mut renderer, &video_slots, &cfg, false, &visible);
         assert!(
             video_slots.values().any(|s| !s.decoder.is_paused()),
             "unpresented video slot should wake briefly for freeze-frame bootstrap"
         );
-        let visible = HashSet::new();
         let mut deadline = None;
         let start = Instant::now();
         while !video_slots.values().all(|s| s.decoder.is_paused()) {
@@ -3825,7 +3880,7 @@ mod tests {
         renderer = renderer.reattach(&host, &cfg)?;
         video_slots.clear();
         sync_video_decoders(&renderer, &mut video_slots, &cfg, true);
-        prepare_rebuilt_renderer_for_pause(&mut renderer, &video_slots, &cfg, false);
+        prepare_rebuilt_renderer_for_pause(&mut renderer, &video_slots, &cfg, false, &visible);
         let start = Instant::now();
         while !(0..renderer.surfaces.len()).all(|i| renderer.has_presented_surface(i)) {
             renderer.finish_frozen_stills(&cfg, &visible);

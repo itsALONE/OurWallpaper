@@ -161,23 +161,36 @@ fn watch_shell_layers(progman: HWND) {
         let progman = HWND(raw as *mut c_void);
         let mut pid = 0;
         let tid = GetWindowThreadProcessId(progman, Some(&mut pid));
+        if tid == 0 || pid == 0 {
+            log::warn!("Desktop layer events unavailable (Progman pid/tid=0); relying on periodic placement check");
+            return;
+        }
         // Create, destroy, show, hide and reorder of the desktop thread only.
         let hook = SetWinEventHook(
             EVENT_OBJECT_CREATE, EVENT_OBJECT_REORDER, None, Some(shell_layer_event),
             pid, tid, WINEVENT_OUTOFCONTEXT | WINEVENT_SKIPOWNPROCESS,
         );
-        if tid == 0 || hook.is_invalid() {
+        if hook.is_invalid() {
             log::warn!("Desktop layer events unavailable; relying on the periodic placement check");
         } else {
             raise_over_shell_worker(progman);
-            // The timer only wakes the loop so it can end once Explorer has restarted.
-            SetTimer(None, 0, 30_000, None);
+            // The timer wakes the loop periodically so it exits promptly on shutdown or Explorer restart.
+            SetTimer(None, 0, 5_000, None);
             let mut msg = MSG::default();
-            while IsWindow(Some(progman)).as_bool() && GetMessageW(&mut msg, None, 0, 0).0 > 0 {
+            while !shutdown_requested()
+                && WATCHED_PROGMAN.load(Ordering::Acquire) == raw
+                && IsWindow(Some(progman)).as_bool()
+            {
+                let mut cur_pid = 0;
+                let cur_tid = GetWindowThreadProcessId(progman, Some(&mut cur_pid));
+                if cur_tid != tid || cur_pid != pid {
+                    break;
+                }
+                if GetMessageW(&mut msg, None, 0, 0).0 <= 0 {
+                    break;
+                }
                 let _ = DispatchMessageW(&msg);
             }
-        }
-        if !hook.is_invalid() {
             let _ = UnhookWinEvent(hook);
         }
     });
@@ -190,7 +203,13 @@ fn watch_shell_layers(progman: HWND) {
 unsafe extern "system" fn shell_layer_event(
     _: windows::Win32::UI::Accessibility::HWINEVENTHOOK, _: u32, _: HWND, _: i32, _: i32, _: u32, _: u32,
 ) {
-    unsafe { raise_over_shell_worker(HWND(WATCHED_PROGMAN.load(Ordering::Acquire) as *mut c_void)) }
+    if shutdown_requested() {
+        return;
+    }
+    let raw = WATCHED_PROGMAN.load(Ordering::Acquire);
+    if raw != 0 {
+        unsafe { raise_over_shell_worker(HWND(raw as *mut c_void)) }
+    }
 }
 
 /// Move our surfaces back in front of Explorer's WorkerW, directly behind the desktop icons.
@@ -1216,7 +1235,7 @@ impl ShellEventListener {
             let hmodule = GetModuleHandleW(None).context("GetModuleHandleW failed")?;
             let hinstance = HINSTANCE(hmodule.0);
             // Prime registered TaskbarCreated message before window creation.
-            let _ = taskbar_created_msg();
+            let tb_msg = taskbar_created_msg();
             SHELL_CLASS_REGISTERED.get_or_init(|| {
                 let wc = WNDCLASSEXW {
                     cbSize: std::mem::size_of::<WNDCLASSEXW>() as u32,
@@ -1243,6 +1262,12 @@ impl ShellEventListener {
                 None,
             )
             .context("CreateWindowExW failed for shell event listener")?;
+            if tb_msg != 0 {
+                use windows::Win32::UI::WindowsAndMessaging::{
+                    ChangeWindowMessageFilterEx, MSGFLT_ALLOW,
+                };
+                let _ = ChangeWindowMessageFilterEx(hwnd, tb_msg, MSGFLT_ALLOW, None);
+            }
             use windows::Win32::System::{RemoteDesktop::*, Power::RegisterPowerSettingNotification,
                 SystemServices::GUID_SESSION_DISPLAY_STATUS};
             let session_events = WTSRegisterSessionNotification(hwnd, NOTIFY_FOR_THIS_SESSION).is_ok();

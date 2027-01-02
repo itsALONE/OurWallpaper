@@ -80,6 +80,9 @@ fn apply_visual_grade_3d(srgb_in: vec3<f32>) -> vec3<f32> {
 
 @fragment
 fn fs_bg(in: BgOut) -> @location(0) vec4<f32> {
+    if (u_frame.light_dir.w <= 0.001) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     let aspect = max(u_frame.viewport_params.x, 1.0) / max(u_frame.viewport_params.y, 1.0);
     let mx = (u_frame.viewport_params.z - 0.5) * 0.18;
     let my = (u_frame.viewport_params.w - 0.5) * 0.14;
@@ -148,6 +151,9 @@ fn vs_main(in: VertexIn) -> VertexOut {
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) is_front: bool) -> @location(0) vec4<f32> {
+    if (u_frame.light_dir.w <= 0.001) {
+        return vec4<f32>(0.0, 0.0, 0.0, clamp(u_mat.base_color.a * in.color.a, 0.0, 1.0));
+    }
     let raw_n = safe_normalize(in.world_normal);
     let n = select(-raw_n, raw_n, is_front);
     let v = safe_normalize(u_frame.camera_pos.xyz - in.world_pos);

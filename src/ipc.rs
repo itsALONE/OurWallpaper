@@ -8,7 +8,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Hard ceiling for any single JSON-line IPC payload so malformed/hostile local traffic cannot exhaust RAM.
 const MAX_IPC_LINE_BYTES: u64 = 1024 * 1024;
@@ -295,7 +295,6 @@ fn spawn_ipc_listener(
     token: String,
     stop: Arc<std::sync::atomic::AtomicBool>,
 ) -> Result<(Receiver<InboundIpcCommand>, std::thread::JoinHandle<()>)> {
-    let _ = listener.set_nonblocking(true);
     let (tx, rx) = mpsc::channel::<InboundIpcCommand>();
     let token = Arc::new(token);
     let active = Arc::new(AtomicUsize::new(0));
@@ -303,13 +302,12 @@ fn spawn_ipc_listener(
     let handle = std::thread::Builder::new()
         .name("ourwallpaper-ipc".to_string())
         .spawn(move || {
-            // Each connection is served on its own short-lived thread so a stalled, half-open,
-            // or deliberately slow client can never head-of-line block the UI / tray / CLI.
-            // Non-blocking accept with short poll guarantees `IpcServer::drop` NEVER deadlocks!
+            // Blocking accept() guarantees 0 wakeups/sec when idle (`IpcServer::drop` self-connects
+            // to unblock cleanly). Each connection runs on a short-lived worker thread so stalled
+            // or slow clients never head-of-line block the UI / tray / CLI.
             while !stop.load(Ordering::Acquire) {
                 match listener.accept() {
                     Ok((stream, _)) => {
-                        let _ = stream.set_nonblocking(false);
                         if stop.load(Ordering::Acquire) {
                             break;
                         }
@@ -330,9 +328,6 @@ fn spawn_ipc_listener(
                         if spawned.is_err() {
                             // `_conn_guard` was not moved into a running thread, already dropped on Err.
                         }
-                    }
-                    Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(12));
                     }
                     Err(_) => {
                         if stop.load(Ordering::Acquire) {
@@ -373,6 +368,7 @@ fn reject_busy(mut stream: TcpStream) {
 }
 
 // A peer can disconnect after writing valid JSON but before completing the frame.
+#[cfg(test)]
 fn read_ipc_frame(input: impl Read) -> Result<Vec<u8>> {
     let mut raw = Vec::new();
     let mut reader = BufReader::new(input.take(MAX_IPC_LINE_BYTES));
@@ -386,15 +382,52 @@ fn read_ipc_frame(input: impl Read) -> Result<Vec<u8>> {
     Ok(raw)
 }
 
+/// Read one newline-delimited IPC frame under a strict total wall-clock deadline so a local
+/// slow-loris peer trickling 1 byte every 2 seconds cannot pin a worker thread indefinitely.
+fn read_ipc_frame_with_deadline(stream: &TcpStream, total_timeout: Duration) -> Result<Vec<u8>> {
+    let deadline = Instant::now() + total_timeout;
+    let max_len = MAX_IPC_LINE_BYTES as usize;
+    let mut raw = Vec::new();
+    let mut buf = [0u8; 4096];
+    let mut reader = stream;
+
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            bail!("IPC frame timed out before completing the message");
+        }
+        let _ = stream.set_read_timeout(Some(remaining));
+
+        let cap = max_len.saturating_sub(raw.len()).min(buf.len());
+        if cap == 0 {
+            bail!("IPC message exceeded safety size limit");
+        }
+        match reader.read(&mut buf[..cap]) {
+            Ok(0) => bail!("IPC connection closed before completing the message"),
+            Ok(n) => {
+                if let Some(nl_pos) = buf[..n].iter().position(|&b| b == b'\n') {
+                    raw.extend_from_slice(&buf[..=nl_pos]);
+                    return Ok(raw);
+                }
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() >= max_len {
+                    bail!("IPC message exceeded safety size limit");
+                }
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
 fn handle_ipc_connection(
     mut stream: TcpStream,
     token: &str,
     tx: &Sender<InboundIpcCommand>,
 ) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(3)));
 
-    let raw = match read_ipc_frame(&stream) {
+    let raw = match read_ipc_frame_with_deadline(&stream, Duration::from_secs(3)) {
         Ok(raw) => raw,
         Err(err) => {
             let response = IpcResponse::Error { message: err.to_string() };
@@ -518,7 +551,8 @@ pub fn send_request_with_timeout(
     read_timeout: Duration,
 ) -> Result<IpcResponse> {
     let stream = open_request(request, read_timeout)?;
-    let raw_reply = read_ipc_frame(&stream).context("Reading daemon IPC response")?;
+    let raw_reply =
+        read_ipc_frame_with_deadline(&stream, read_timeout).context("Reading daemon IPC response")?;
     let reply_line =
         std::str::from_utf8(&raw_reply).context("Daemon IPC response is not valid UTF-8")?;
 
@@ -623,6 +657,7 @@ mod tests {
             assert!(matches!(serde_json::from_str(&reply), Ok(IpcResponse::Ok)));
         }
         stop.store(true, std::sync::atomic::Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", port));
         worker.join().unwrap();
         assert_eq!(handler.join().unwrap(), expected);
     }
@@ -632,7 +667,7 @@ mod tests {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
-        let (rx, _worker) = spawn_ipc_listener(listener, "tok".to_string(), Arc::clone(&stop)).unwrap();
+        let (rx, worker) = spawn_ipc_listener(listener, "tok".to_string(), Arc::clone(&stop)).unwrap();
 
         // Fake daemon loop answering every request with Ok.
         std::thread::spawn(move || {
@@ -669,6 +704,35 @@ mod tests {
         let wrong = send_raw(port, b"{\"token\":\"nope\",\"request\":{\"type\":\"ping\"}}\n").unwrap();
         assert!(wrong.contains("Invalid IPC auth token"));
         drop(stallers);
+        stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", port));
+        worker.join().unwrap();
+    }
+
+    #[test]
+    fn slow_loris_drip_times_out_within_total_deadline() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let client_thread = std::thread::spawn(move || {
+            let mut c = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            for _ in 0..20 {
+                if c.write_all(b"a").is_err() {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(80));
+            }
+        });
+        let (server_stream, _) = listener.accept().unwrap();
+        let t0 = Instant::now();
+        let res = read_ipc_frame_with_deadline(&server_stream, Duration::from_millis(350));
+        let elapsed = t0.elapsed();
+        assert!(res.is_err(), "slow-loris stream must fail on total deadline");
+        assert!(
+            elapsed < Duration::from_millis(900),
+            "total deadline took too long: {elapsed:?}"
+        );
+        drop(server_stream);
+        let _ = client_thread.join();
     }
 
     #[test]
@@ -691,6 +755,7 @@ mod tests {
         let frame = (0..4).find_map(|_| read_frame(&mut input).unwrap());
         assert_eq!(frame.map(|(path, rgba)| (path, rgba[0])), Some(("c:\\clip.mp4".into(), 9)));
         stop.store(true, Ordering::Release);
+        let _ = TcpStream::connect(("127.0.0.1", port));
         worker.join().unwrap();
     }
 

@@ -4,11 +4,11 @@
 
 <p align="center">
   <a href="https://itsalone.github.io/OurWallpaper/"><img src="https://img.shields.io/badge/Official%20Website-3B82F6?style=flat-square" alt="Official website" /></a>
-  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.3.0"><img src="https://img.shields.io/badge/release-v1.3.0-2842E2?style=flat-square" alt="Release v1.3.0" /></a>
+  <a href="https://github.com/itsALONE/OurWallpaper/releases/tag/v1.3.1"><img src="https://img.shields.io/badge/release-v1.3.1-2842E2?style=flat-square" alt="Release v1.3.1" /></a>
   <a href="#install-via-winget"><img src="https://img.shields.io/badge/winget-itsALONE.OurWallpaper-0078D4?style=flat-square" alt="WinGet package itsALONE.OurWallpaper" /></a>
   <a href="https://github.com/itsALONE/OurWallpaper/actions/workflows/ci.yml"><img src="https://img.shields.io/badge/CI-passing-10B981?style=flat-square" alt="CI" /></a>
   <img src="https://img.shields.io/badge/platform-Windows%2011%20%2F%2010%20x64-0EA5E9?style=flat-square" alt="Windows 11 / 10 x64" />
-  <img src="https://img.shields.io/badge/size-~18.56%20MB%20Portable-10B981?style=flat-square" alt="~18.56 MB Portable" />
+  <img src="https://img.shields.io/badge/size-~18.44%20MB%20Portable-10B981?style=flat-square" alt="~18.44 MB Portable" />
   <img src="https://img.shields.io/badge/stack-Rust%20%2B%20wgpu%20%2B%20Media%20Foundation-6366F1?style=flat-square" alt="Rust + wgpu + Media Foundation" />
   <a href="LICENSE"><img src="https://img.shields.io/badge/license-MIT-64748B?style=flat-square" alt="MIT License" /></a>
 </p>
@@ -19,7 +19,20 @@
 
 ---
 
-## New in v1.3.0
+## New in v1.3.1
+
+- **Security & Supply-Chain Hardening:**
+  - Hardened `yt-dlp` and `ffmpeg` subprocess execution: per-invocation `BCryptGenRandom` nonce markers ignored on `stderr` with strict `local_files::inside` boundary verification, `-nostdin -protocol_whitelist file` on `ffmpeg`, YouTube-host-only `--cookies-from-browser` scoping, strict `mp4|webm|mkv|mov` extension allowlist, and full `%SystemRoot%\System32\taskkill.exe` / `%SystemRoot%\explorer.exe` / `ShellExecuteW` (`steam://`) launches.
+  - Hardened the built-in self-updater: gated `OURWALLPAPER_UPDATE_REPO` strictly behind `#[cfg(test)]`, and when running elevated (Administrator), verifies staged `%APPDATA%` executables against live GitHub Releases SHA-256 metadata for `itsALONE/OurWallpaper` before swapping.
+  - Enforced bounded `project.json` reads (`2 MB`), `decode_limited` image pixel/byte caps, digits-only `publishedfileid`, and `inside_for_create` extraction boundaries in Steam Workshop imports, plus an 8K cap on dynamic Media Foundation format changes.
+  - Eliminated idle 12 ms busy-polling in local IPC & Web3D loopback servers in favor of blocking `accept()` (`0` idle wakeups/s), added a total wall-clock slow-loris read deadline in IPC, and replaced `winget-releaser` in CI with a direct SHA-256-verified `komac` (`v2.17.2`) release step.
+- **True `0% GPU` OLED Pure Black & Multi-Monitor Stability:**
+  - Once **OLED Pure Black (`#000000`)** finishes its fade and presents its first `#000000` frame, `video_slots`, `Web3D`, and PDH sampling all pause cleanly at `0% GPU` / `0% VideoDecode` until user input resumes, with WGSL early-outs and unclamped `oled_mul` across `Scene3D`, `Parallax3D`, and `Web3D` so OLED Dim reaches 15% and Pure Black reaches exact `#000000`.
+  - Hardened `win32_desktop.rs` (`pid/tid` guard before `SetWinEventHook`, `TaskbarCreated` `ChangeWindowMessageFilterEx`, `watch_shell_layers` shutdown/identity validation) and `daemon.rs` (covered-monitor VRAM release while paused, clean `last_paused_monitors` reset on renderer rebuilds), plus smooth cursor parallax and accurate HUD FPS reporting for static `StillMotionFx`, Discover thumbnail job cancellation, and throttled Discover cache eviction.
+
+The local Windows x64 executable is **18,444,800 bytes** (`18.44 MB` / `17.59 MiB`, `--locked`, zero new crates). Verification passed **306 automated unit tests**, `cargo clippy --locked --all-targets -- -W clippy::all -D warnings` (0 warnings), `--smoke-test`, `--ui-smoke-test`, and **16/16 Studio layout stress checks** (`0.0px` overflow).
+
+## Previously in v1.3.0
 
 - **Real-Time GPU Visual Mastering & Static 4K/8K Live Overlays (`~0%` cost when off):**
   - Clean-room WGSL post-processing per wallpaper inside **Visual Adjustments**: multi-tap rotated **Debanding** (eliminates dark-scene 8-bit compression banding in 4K movies & anime), **CAS Sharpening** (`0%–100%` contrast-adaptive detail without haloing), and **Anime Clean-Sharp** (cel-zone smoothing + crisp ink edges), all `naga`-validated with a zero-overhead bypass path when disabled.
@@ -63,16 +76,16 @@ Once installed, launch `ourwallpaper` from the terminal or Start menu (portable 
 
 ### Portable Download (No Installer)
 
-1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.3.0-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
+1. Download **`ourwallpaper.exe`** (or **`OurWallpaper-v1.3.1-win-x64.zip`**) from the [Latest Release](https://github.com/itsALONE/OurWallpaper/releases/latest).
 2. Double-click **`ourwallpaper.exe`** — no installer or bundled browser required. Click the system tray icon (or re-launch `ourwallpaper.exe`) anytime to open the Control Panel.
 
 ### Verify the download
 
-The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.3.0/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
+The portable executable is unsigned, so Windows SmartScreen may show a warning. Compare the SHA-256 of your download with [SHA256SUMS.txt](https://github.com/itsALONE/OurWallpaper/releases/download/v1.3.1/SHA256SUMS.txt). GitHub CLI can also verify the build provenance against the release workflow.
 
 ```powershell
 Get-FileHash .\ourwallpaper.exe -Algorithm SHA256
-gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.3.0
+gh attestation verify .\ourwallpaper.exe --repo itsALONE/OurWallpaper --source-ref refs/tags/v1.3.1
 ```
 
 ## Key Features
@@ -136,18 +149,18 @@ CPU is process time across all 32 threads after warmup. Memory is the final samp
 
 The video row used the interactive Rust playback test with a generated clip and four Studio open/close cycles over 90 seconds. On the same clip, mean CPU fell from **5.19% on v1.2.6 to 0.92% on v1.2.7** with DXVA hardware decoding. Windows reported 25–29% VideoDecode utilization in sampled intervals. Private memory rose from 327.5 to 477.5 MiB. The v1.2.6 run lasted 18 seconds with one Studio cycle. Studio ran in a separate process and is excluded.
 
-**Portable build:** The local x64 executable is 17.7 MiB (18,561,024 bytes). No DLLs ship alongside it. These workloads use Windows graphics and media APIs without WebView2 or Chromium. Optional Web3D scenes use the Windows WebView2 runtime.
+**Portable build:** The local x64 executable is 17.59 MiB (18,444,800 bytes). No DLLs ship alongside it. These workloads use Windows graphics and media APIs without WebView2 or Chromium. Optional Web3D scenes use the Windows WebView2 runtime.
 
 ## Resource Usage Comparison
 
-| Metric | **OurWallpaper v1.3.0** | Wallpaper Engine | Lively Wallpaper |
+| Metric | **OurWallpaper v1.3.1** | Wallpaper Engine | Lively Wallpaper |
 | :--- | :---: | :---: | :---: |
 | **Runtime Stack** | Pure Rust + `wgpu` (DX12 / Vulkan) | C++ / DirectX + CEF | .NET / WinUI + WebView2 / mpv |
 | **Daemon RAM (Active)** | Varies with codec, resolution and driver | ~60–180 MB | ~150–400+ MB |
 | **Daemon RAM (Paused)** | Media buffers released when occluded | ~40–90 MB | ~120–250 MB |
 | **GPU Usage When Gaming** | **0.0%** *(per-monitor auto-pause + VRAM release)* | ~0% | ~0–2% |
 | **Resume Latency** | Depends on decoder and device | ~50–200 ms | ~100–500 ms |
-| **Package Size** | **Single portable ~18.56 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
+| **Package Size** | **Single portable ~18.44 MB `.exe`** | ~400 MB+ installed | ~300 MB+ installed |
 | **Win11 24H2+ Raised Desktop** | Native auto-detection | Supported | Supported |
 | **License** | **MIT (Open Source)** | Proprietary | GPL-3.0 |
 
@@ -184,7 +197,7 @@ The app code uses the MIT license. The unmodified [Orbitron](assets/fonts/Orbitr
 # Build optimized single-file release executable (LTO + stripped)
 cargo build --release
 
-# Run 300 unit tests and check all targets
+# Run 306 unit tests and check all targets
 cargo clippy --locked --all-targets -- -W clippy::all -D warnings
 cargo test --locked
 

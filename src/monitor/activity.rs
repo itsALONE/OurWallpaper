@@ -486,19 +486,20 @@ pub fn rect_covers_monitor_fullscreen(
     has_caption: bool,
     is_zoomed: bool,
 ) -> bool {
-    let mw = (mon.right - mon.left) as i64;
-    let mh = (mon.bottom - mon.top) as i64;
+    let mw = i64::from(mon.right) - i64::from(mon.left);
+    let mh = i64::from(mon.bottom) - i64::from(mon.top);
     if mw <= 0 || mh <= 0 {
         return false;
     }
 
-    let covers_edges = rc.left <= mon.left + 8
-        && rc.top <= mon.top + 8
-        && rc.right >= mon.right - 8
-        && rc.bottom >= mon.bottom - 8;
-    let ix = (rc.right.min(mon.right) - rc.left.max(mon.left)).max(0) as i64;
-    let iy = (rc.bottom.min(mon.bottom) - rc.top.max(mon.top)).max(0) as i64;
-    let covers_area = (ix * iy) * 100 >= (mw * mh) * 98;
+    let covers_edges = i64::from(rc.left) <= i64::from(mon.left) + 8
+        && i64::from(rc.top) <= i64::from(mon.top) + 8
+        && i64::from(rc.right) >= i64::from(mon.right) - 8
+        && i64::from(rc.bottom) >= i64::from(mon.bottom) - 8;
+    let ix = (i64::from(rc.right.min(mon.right)) - i64::from(rc.left.max(mon.left))).max(0);
+    let iy = (i64::from(rc.bottom.min(mon.bottom)) - i64::from(rc.top.max(mon.top))).max(0);
+    let covers_area =
+        ix.saturating_mul(iy).saturating_mul(100) >= mw.saturating_mul(mh).saturating_mul(98);
 
     if !(covers_edges || covers_area) {
         return false;
@@ -764,8 +765,8 @@ struct MonitorScanResult {
 }
 
 fn rect_intersects_monitor(rc: RECT, mon: RECT) -> bool {
-    let ix = (rc.right.min(mon.right) - rc.left.max(mon.left)).max(0);
-    let iy = (rc.bottom.min(mon.bottom) - rc.top.max(mon.top)).max(0);
+    let ix = (i64::from(rc.right.min(mon.right)) - i64::from(rc.left.max(mon.left))).max(0);
+    let iy = (i64::from(rc.bottom.min(mon.bottom)) - i64::from(rc.top.max(mon.top))).max(0);
     ix >= 80 && iy >= 60
 }
 
@@ -813,8 +814,8 @@ fn scan_covered_monitors(
             let Some(rc) = dwm_or_window_rect(hwnd) else {
                 return BOOL(1);
             };
-            let win_w = rc.right - rc.left;
-            let win_h = rc.bottom - rc.top;
+            let win_w = i64::from(rc.right) - i64::from(rc.left);
+            let win_h = i64::from(rc.bottom) - i64::from(rc.top);
             if win_w < 120 || win_h < 80 {
                 return BOOL(1);
             }
@@ -968,22 +969,22 @@ fn scan_covered_monitors(
 }
 
 fn rect_covers_work_area(rc: RECT, work: RECT) -> bool {
-    rc.left <= work.left + 4
-        && rc.top <= work.top + 4
-        && rc.right >= work.right - 4
-        && rc.bottom >= work.bottom - 4
+    i64::from(rc.left) <= i64::from(work.left) + 4
+        && i64::from(rc.top) <= i64::from(work.top) + 4
+        && i64::from(rc.right) >= i64::from(work.right) - 4
+        && i64::from(rc.bottom) >= i64::from(work.bottom) - 4
 }
 
 fn rect_mostly_covers_work_area(rc: RECT, work: RECT) -> bool {
-    let work_w = (work.right - work.left).max(0) as i64;
-    let work_h = (work.bottom - work.top).max(0) as i64;
-    let work_area = work_w * work_h;
+    let work_w = (i64::from(work.right) - i64::from(work.left)).max(0);
+    let work_h = (i64::from(work.bottom) - i64::from(work.top)).max(0);
+    let work_area = work_w.saturating_mul(work_h);
     if work_area <= 0 {
         return false;
     }
-    let ix = (rc.right.min(work.right) - rc.left.max(work.left)).max(0) as i64;
-    let iy = (rc.bottom.min(work.bottom) - rc.top.max(work.top)).max(0) as i64;
-    (ix * iy) * 100 >= work_area * 85
+    let ix = (i64::from(rc.right.min(work.right)) - i64::from(rc.left.max(work.left))).max(0);
+    let iy = (i64::from(rc.bottom.min(work.bottom)) - i64::from(rc.top.max(work.top))).max(0);
+    ix.saturating_mul(iy).saturating_mul(100) >= work_area.saturating_mul(85)
 }
 
 fn compact_title_label(title: &str) -> Option<String> {

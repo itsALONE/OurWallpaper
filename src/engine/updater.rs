@@ -85,7 +85,9 @@ pub fn is_newer_version(current: &str, candidate: &str) -> bool {
 }
 
 /// Resolve the GitHub `owner/repo` slug used for release checks (`itsALONE/OurWallpaper` by default).
+/// In release builds this ALWAYS resolves to the compiled-in `DEFAULT_GITHUB_REPO` (no env override).
 pub fn github_repo_slug() -> String {
+    #[cfg(test)]
     if let Ok(custom) = std::env::var("OURWALLPAPER_UPDATE_REPO") {
         let trimmed = custom.trim();
         if let Some((owner, repo)) = trimmed.split_once('/')
@@ -103,6 +105,38 @@ pub fn github_repo_slug() -> String {
         }
     }
     DEFAULT_GITHUB_REPO.to_string()
+}
+
+/// Returns `true` when the current process holds an elevated (Administrator) Win32 access token.
+pub(crate) fn is_process_elevated() -> bool {
+    use windows::Win32::Foundation::{CloseHandle, HANDLE};
+    use windows::Win32::Security::{
+        GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
+    };
+    use windows::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+
+    let mut token = HANDLE::default();
+    if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) }.is_err()
+        || token.is_invalid()
+    {
+        return false;
+    }
+    let mut elev = TOKEN_ELEVATION::default();
+    let mut ret_len = 0u32;
+    let ok = unsafe {
+        GetTokenInformation(
+            token,
+            TokenElevation,
+            Some((&raw mut elev).cast()),
+            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+            &mut ret_len,
+        )
+    }
+    .is_ok();
+    unsafe {
+        let _ = CloseHandle(token);
+    }
+    ok && elev.TokenIsElevated != 0
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -950,6 +984,94 @@ pub fn launch_deferred_ui_relaunch(plan: &DeferredUiRelaunch) -> Result<()> {
     )
 }
 
+fn verify_release_json_matches_staged_digest(
+    json_str: &str,
+    expected_version: &str,
+    staged_digest: &str,
+) -> Result<()> {
+    let release: GitHubRelease =
+        serde_json::from_str(json_str).context("Could not parse live GitHub release metadata")?;
+    if release.draft || release.prerelease {
+        bail!("Refusing non-stable GitHub release while elevated");
+    }
+    let Some(parsed) = parse_semver(&release.tag_name) else {
+        bail!("Live GitHub release tag is invalid");
+    };
+    if !parsed.is_stable || parsed.to_string() != expected_version {
+        bail!(
+            "Staged version v{expected_version} does not match live GitHub release {}",
+            release.tag_name
+        );
+    }
+    let expected_prefix = format!(
+        "https://github.com/{DEFAULT_GITHUB_REPO}/releases/download/{}/",
+        release.tag_name
+    );
+    let matched_exe = release.assets.iter().any(|asset| {
+        let name = asset.name.trim();
+        let lower = name.to_ascii_lowercase();
+        let url = asset.browser_download_url.trim();
+        crate::engine::local_files::valid_leaf(name)
+            && lower.ends_with(".exe")
+            && lower.contains("ourwallpaper")
+            && url == format!("{expected_prefix}{name}")
+            && asset
+                .digest
+                .as_deref()
+                .is_some_and(|d| d.eq_ignore_ascii_case(staged_digest))
+    });
+    if !matched_exe {
+        bail!(
+            "Refusing elevated staged update from %APPDATA%: binary SHA-256 did not match live GitHub release digest for {DEFAULT_GITHUB_REPO}"
+        );
+    }
+    Ok(())
+}
+
+fn verify_staged_digest_against_live_github(version: &str, staged_digest: &str) -> Result<()> {
+    if !version.bytes().all(|b| b.is_ascii_digit() || b == b'.') {
+        bail!("Invalid staged version string");
+    }
+    let ua = format!("OurWallpaper/{CURRENT_VERSION}");
+    let agent = build_updater_agent(10);
+    let urls = [
+        format!("https://api.github.com/repos/{DEFAULT_GITHUB_REPO}/releases/tags/v{version}"),
+        format!("https://api.github.com/repos/{DEFAULT_GITHUB_REPO}/releases/latest"),
+    ];
+    let mut last_err = anyhow::anyhow!(
+        "Could not verify staged update against live GitHub release metadata while running elevated"
+    );
+    for url in urls {
+        match agent
+            .get(&url)
+            .header("User-Agent", &ua)
+            .header("Accept", "application/vnd.github+json")
+            .header("X-GitHub-Api-Version", "2022-11-28")
+            .call()
+        {
+            Ok(mut resp) => {
+                if let Ok(body) = resp
+                    .body_mut()
+                    .with_config()
+                    .limit(4 * 1024 * 1024)
+                    .read_to_string()
+                {
+                    match verify_release_json_matches_staged_digest(&body, version, staged_digest) {
+                        Ok(()) => return Ok(()),
+                        Err(err) => last_err = err,
+                    }
+                }
+            }
+            Err(err) => {
+                last_err = anyhow::anyhow!(
+                    "Refusing unverified elevated staged update (GitHub verification failed: {err})"
+                );
+            }
+        }
+    }
+    Err(last_err)
+}
+
 /// Apply an already-staged update binary cleanly (either immediately with relaunch or silently on exit).
 /// When `relaunch && reopen_ui`, returns a `DeferredUiRelaunch` plan so Studio spawns the new `--ui`
 /// process ONLY after dropping its single-instance mutex (never racing itself!).
@@ -967,12 +1089,20 @@ pub fn apply_staged_update(
     let lock = lock_staging(&dir)?;
     let (exe, metadata) = staged_paths_in(&dir);
     let manifest = String::from_utf8(crate::engine::local_files::read_small(&metadata, 1024)?)?;
+    let actual_digest = file_digest(&exe)?;
     if staged.staged_exe != exe || !is_newer_version(CURRENT_VERSION, &staged.version)
-        || manifest != format!("{}\n{}", staged.version, file_digest(&exe)?)
+        || manifest != format!("{}\n{actual_digest}", staged.version)
     {
         bail!("Staged update changed. Please check for updates again.");
     }
     validate_windows_pe_binary(&staged.staged_exe, MIN_RELEASE_EXE_BYTES)?;
+
+    // Hardening: when running elevated (Administrator), NEVER blindly swap an executable staged
+    // in user-writable `%APPDATA%` without matching its SHA-256 directly against live GitHub API
+    // release metadata for the hardcoded `DEFAULT_GITHUB_REPO`.
+    if is_process_elevated() {
+        verify_staged_digest_against_live_github(&staged.version, &actual_digest)?;
+    }
 
     if let Err(err) = verify_exe_dir_writable(&current_exe) {
         // Clear unapplyable staged metadata & binary so the user is not trapped in a
@@ -982,7 +1112,7 @@ pub fn apply_staged_update(
         return Err(err);
     }
 
-    let digest = manifest.lines().nth(1).context("Missing staged SHA-256")?;
+    let digest = actual_digest.as_str();
     let previous_digest = file_digest(&current_exe)?;
     swap_executable_files(&current_exe, &staged.staged_exe)?;
     if let Err(err) = checked_image(&current_exe, digest) {
@@ -1309,7 +1439,7 @@ mod tests {
 
     #[test]
     fn github_release_json_selects_windows_exe_and_zip_assets_accurately() {
-        assert_eq!(CURRENT_VERSION, "1.3.0");
+        assert_eq!(CURRENT_VERSION, "1.3.1");
         assert_eq!(DEFAULT_GITHUB_REPO, "itsALONE/OurWallpaper");
 
         let json_exe = r#"{
@@ -1537,5 +1667,56 @@ mod tests {
         assert!(pid_bak.is_file(), "Update .bak must be preserved");
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn elevated_staged_digest_verification_and_release_repo_gating_enforce_hardening() {
+        let _ = is_process_elevated();
+        let good_digest = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let live_json = format!(
+            r#"{{
+                "tag_name": "v1.3.2",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/itsALONE/OurWallpaper/releases/tag/v1.3.2",
+                "assets": [
+                    {{
+                        "name": "ourwallpaper.exe",
+                        "browser_download_url": "https://github.com/itsALONE/OurWallpaper/releases/download/v1.3.2/ourwallpaper.exe",
+                        "digest": "{good_digest}",
+                        "size": 18600000
+                    }}
+                ]
+            }}"#
+        );
+        assert!(verify_release_json_matches_staged_digest(&live_json, "1.3.2", good_digest).is_ok());
+        assert!(
+            verify_release_json_matches_staged_digest(
+                &live_json,
+                "1.3.2",
+                "sha256:ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
+            )
+            .is_err()
+        );
+        assert!(verify_release_json_matches_staged_digest(&live_json, "1.3.1", good_digest).is_err());
+
+        // Foreign repo download URL must be rejected even if SHA-256 matches.
+        let foreign_json = live_json.replace("itsALONE/OurWallpaper", "attacker/OurWallpaper");
+        assert!(verify_release_json_matches_staged_digest(&foreign_json, "1.3.2", good_digest).is_err());
+
+        // Verify non-test release builds gate OURWALLPAPER_UPDATE_REPO strictly behind #[cfg(test)].
+        let src = include_str!("updater.rs");
+        let slug_fn = src
+            .split_once("pub fn github_repo_slug()")
+            .expect("github_repo_slug present")
+            .1
+            .split_once("pub(crate) fn is_process_elevated()")
+            .expect("is_process_elevated follows")
+            .0;
+        assert!(
+            slug_fn.contains("#[cfg(test)]\n    if let Ok(custom) = std::env::var(\"OURWALLPAPER_UPDATE_REPO\")")
+                || slug_fn.contains("#[cfg(test)]\r\n    if let Ok(custom) = std::env::var(\"OURWALLPAPER_UPDATE_REPO\")"),
+            "OURWALLPAPER_UPDATE_REPO must be strictly gated behind #[cfg(test)]"
+        );
     }
 }

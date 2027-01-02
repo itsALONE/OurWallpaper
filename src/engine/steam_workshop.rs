@@ -19,6 +19,9 @@ static COPY_PART_SEQ: AtomicU64 = AtomicU64::new(0);
 const MAX_ZIP_ENTRIES: usize = 2_000;
 const MAX_ZIP_EXTRACTED_BYTES: u64 = 512 * 1024 * 1024;
 const MAX_PKG_ENTRIES: usize = 10_000;
+const MAX_WORKSHOP_PROJECT_JSON_BYTES: u64 = 2 * 1024 * 1024;
+const MAX_WORKSHOP_IMAGE_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_WORKSHOP_IMAGE_PIXELS: u64 = 64 * 1024 * 1024;
 const APP_USER_AGENT: &str = concat!("OurWallpaper/", env!("CARGO_PKG_VERSION"), " (Windows)");
 
 const MAX_FS_RECURSION_DEPTH: usize = 12;
@@ -218,9 +221,11 @@ pub fn parse_workshop_details_json(
         .get("publishedfileid")
         .and_then(|v| {
             v.as_str()
+                .map(str::trim)
                 .map(str::to_string)
                 .or_else(|| v.as_u64().map(|n| n.to_string()))
         })
+        .filter(|s| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
         .unwrap_or_else(|| published_file_id.to_string());
 
     let raw_title = item.get("title").and_then(|v| v.as_str()).unwrap_or("");
@@ -747,8 +752,11 @@ fn inspect_local_workshop_item_dir(app_id: u32, dir: &Path) -> Option<LocalSteam
 
     let project_json = dir.join("project.json");
     if project_json.is_file()
-        && let Ok(text) = std::fs::read_to_string(&project_json)
-        && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+        && crate::engine::local_files::inside(dir, &project_json)
+        && let Ok(bytes) =
+            crate::engine::local_files::read_small(&project_json, MAX_WORKSHOP_PROJECT_JSON_BYTES)
+        && let Ok(text) = std::str::from_utf8(&bytes)
+        && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
     {
         if let Some(t) = val.get("title").and_then(|v| v.as_str()) {
             let clean = sanitize_video_title(t);
@@ -980,7 +988,8 @@ pub struct ExtractedPkgAssets {
     pub images: Vec<PathBuf>,
 }
 
-/// Extract an embedded standard PNG or JPEG payload out of a Wallpaper Engine `.tex` container.
+/// Extract an embedded standard PNG or JPEG payload out of a Wallpaper Engine `.tex` container,
+/// enforcing strict byte and decoded-pixel limits via `thumbnail::decode_limited`.
 fn extract_embedded_image_from_tex(bytes: &[u8]) -> Option<(&'static str, Vec<u8>)> {
     // Look for PNG signature (`\x89PNG\r\n\x1a\n`) through `IEND` chunk + 4-byte CRC.
     const PNG_SIG: &[u8] = b"\x89PNG\r\n\x1a\n";
@@ -992,7 +1001,10 @@ fn extract_embedded_image_from_tex(bytes: &[u8]) -> Option<(&'static str, Vec<u8
             .map(|p| (p + 8).min(slice.len()))
             .unwrap_or(slice.len());
         let candidate = &slice[..end];
-        if image::load_from_memory(candidate).is_ok() {
+        if candidate.len() as u64 <= MAX_WORKSHOP_IMAGE_BYTES
+            && crate::engine::thumbnail::decode_limited(candidate, MAX_WORKSHOP_IMAGE_PIXELS)
+                .is_ok()
+        {
             return Some(("png", candidate.to_vec()));
         }
     }
@@ -1006,7 +1018,10 @@ fn extract_embedded_image_from_tex(bytes: &[u8]) -> Option<(&'static str, Vec<u8
             .map(|p| p + 2)
             .unwrap_or(slice.len());
         let candidate = &slice[..end];
-        if image::load_from_memory(candidate).is_ok() {
+        if candidate.len() as u64 <= MAX_WORKSHOP_IMAGE_BYTES
+            && crate::engine::thumbnail::decode_limited(candidate, MAX_WORKSHOP_IMAGE_PIXELS)
+                .is_ok()
+        {
             return Some(("jpg", candidate.to_vec()));
         }
     }
@@ -1159,7 +1174,9 @@ pub fn extract_assets_from_pkg_reader<R: Read + Seek>(
                 if let Some(p) = dest.parent() {
                     let _ = std::fs::create_dir_all(p);
                 }
-                if std::fs::write(&dest, &img_bytes).is_ok() {
+                if crate::engine::local_files::inside_for_create(out_dir, &dest)
+                    && std::fs::write(&dest, &img_bytes).is_ok()
+                {
                     assets.images.push(dest);
                 }
             }
@@ -1174,6 +1191,9 @@ pub fn extract_assets_from_pkg_reader<R: Read + Seek>(
         let dest = out_dir.join(rel);
         if let Some(p) = dest.parent() {
             let _ = std::fs::create_dir_all(p);
+        }
+        if !crate::engine::local_files::inside_for_create(out_dir, &dest) {
+            bail!("Package entry path escaped extraction directory");
         }
         let mut out_file = std::fs::File::create(&dest)?;
         let mut limited = reader.take(entry.size);
@@ -1301,6 +1321,9 @@ fn unpack_zip_to_dir(zip_path: &Path, out_dir: &Path) -> Result<bool> {
         if let Some(p) = dest.parent() {
             let _ = std::fs::create_dir_all(p);
         }
+        if !crate::engine::local_files::inside_for_create(out_dir, &dest) {
+            bail!("Archive entry path escaped extraction directory");
+        }
         let mut out = std::fs::File::create(&dest)?;
         let mut limited = entry.take(remaining.saturating_add(1));
         let copied = std::io::copy(&mut limited, &mut out)?;
@@ -1356,8 +1379,11 @@ pub fn resolve_workshop_payload(
             .file_name()
             .and_then(|n| n.to_str())
             .is_some_and(|n| n.eq_ignore_ascii_case("project.json"))
-            && let Ok(text) = std::fs::read_to_string(path)
-            && let Ok(val) = serde_json::from_str::<serde_json::Value>(&text)
+            && crate::engine::local_files::ordinary(path)
+            && let Ok(bytes) =
+                crate::engine::local_files::read_small(path, MAX_WORKSHOP_PROJECT_JSON_BYTES)
+            && let Ok(text) = std::str::from_utf8(&bytes)
+            && let Ok(val) = serde_json::from_str::<serde_json::Value>(text)
         {
             let ptype = val.get("type").and_then(|v| v.as_str()).unwrap_or("");
             if ptype.eq_ignore_ascii_case("web")
@@ -1515,7 +1541,12 @@ pub fn resolve_workshop_payload(
         if is_preview_filename(&img_path.to_string_lossy()) {
             continue;
         }
-        if let Ok(img) = image::open(&img_path) {
+        if crate::engine::local_files::ordinary(&img_path)
+            && let Ok(bytes) =
+                crate::engine::local_files::read_small(&img_path, MAX_WORKSHOP_IMAGE_BYTES)
+            && let Ok(img) =
+                crate::engine::thumbnail::decode_limited(&bytes, MAX_WORKSHOP_IMAGE_PIXELS)
+        {
             let (w, h) = (img.width() as u64, img.height() as u64);
             if w >= 256 && h >= 128 {
                 let rgba = img.to_rgba8();
@@ -2413,5 +2444,71 @@ mod tests {
             "'Video Games' genre tag must not misclassify a Scene as Video"
         );
         assert_eq!(details.resolution_label.as_deref(), Some("3840×2160"));
+    }
+
+    #[test]
+    fn workshop_enforces_image_project_json_and_extraction_boundary_budgets() {
+        let root = std::env::temp_dir().join(format!(
+            "ourwallpaper_ws_budget_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let _guard = TempDirGuard(root.clone());
+
+        // 1. Non-digit publishedfileid from tampered API response falls back safely to caller ID.
+        let tampered_id_json = r#"{
+            "response": {
+                "publishedfiledetails": [{
+                    "result": 1,
+                    "publishedfileid": "../../evil",
+                    "title": "Tampered",
+                    "consumer_app_id": 431960,
+                    "file_size": 1000
+                }]
+            }
+        }"#;
+        let parsed = parse_workshop_details_json("123456", tampered_id_json).unwrap();
+        assert_eq!(parsed.published_file_id, "123456");
+
+        // 2. Oversized project.json (> 2 MB) is safely ignored without unbounded read.
+        let item_dir = root.join("431960").join("777777");
+        std::fs::create_dir_all(&item_dir).unwrap();
+        let huge_json = vec![b' '; (MAX_WORKSHOP_PROJECT_JSON_BYTES as usize) + 64];
+        std::fs::write(item_dir.join("project.json"), &huge_json).unwrap();
+        std::fs::write(item_dir.join("clip.mp4"), vec![0u8; 8192]).unwrap();
+        let item = inspect_local_workshop_item_dir(431960, &item_dir)
+            .expect("oversized project.json must fall back cleanly instead of OOM");
+        assert_eq!(item.title, "clip");
+
+        // 3. Embedded .tex with a PNG claiming huge dimensions (> 8192px) is rejected by decode_limited.
+        // Minimal PNG header + IHDR (16384 x 16384) + IEND
+        let mut bomb_png = Vec::new();
+        bomb_png.extend_from_slice(b"\x89PNG\r\n\x1a\n");
+        bomb_png.extend_from_slice(&13u32.to_be_bytes());
+        bomb_png.extend_from_slice(b"IHDR");
+        bomb_png.extend_from_slice(&16384u32.to_be_bytes());
+        bomb_png.extend_from_slice(&16384u32.to_be_bytes());
+        bomb_png.extend_from_slice(&[8, 6, 0, 0, 0]);
+        bomb_png.extend_from_slice(&[0u8; 4]); // CRC
+        bomb_png.extend_from_slice(&0u32.to_be_bytes());
+        bomb_png.extend_from_slice(b"IEND");
+        bomb_png.extend_from_slice(&[0xAE, 0x42, 0x60, 0x82]);
+        assert!(
+            extract_embedded_image_from_tex(&bomb_png).is_none(),
+            "Oversized PNG dimensions inside .tex must be rejected by decode_limited"
+        );
+
+        // 4. inside_for_create rejects paths escaping extraction root.
+        let extract_root = root.join("extract");
+        std::fs::create_dir_all(&extract_root).unwrap();
+        assert!(crate::engine::local_files::inside_for_create(
+            &extract_root,
+            &extract_root.join("ok.mp4")
+        ));
+        assert!(!crate::engine::local_files::inside_for_create(
+            &extract_root,
+            &root.join("escaped.mp4")
+        ));
     }
 }

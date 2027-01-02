@@ -65,6 +65,7 @@ struct VideoSurfaceState {
     last_loop_fade: f32,
     last_loop_wrap_gen: u64,
     last_tuning_bits: [u32; 14],
+    smooth_cursor: [f32; 2],
     dirty: bool,
     has_frame: bool,
 }
@@ -474,6 +475,8 @@ pub struct Renderer {
     occupied_monitors: HashSet<String>,
     system_idle_secs: u64,
     oled_idle: OledIdleState,
+    oled_pure_black_active: bool,
+    oled_black_presented: bool,
     device_lost: Arc<AtomicBool>,
 }
 
@@ -771,6 +774,8 @@ impl Renderer {
             occupied_monitors: HashSet::new(),
             system_idle_secs: 0,
             oled_idle: OledIdleState::default(),
+            oled_pure_black_active: false,
+            oled_black_presented: false,
             device_lost,
         };
 
@@ -851,6 +856,16 @@ impl Renderer {
     pub(crate) fn update_workspace_state(&mut self, occupied: &HashSet<String>, idle_secs: u64) {
         self.occupied_monitors.clone_from(occupied);
         self.system_idle_secs = idle_secs;
+        if idle_secs < 5 {
+            self.oled_pure_black_active = false;
+            self.oled_black_presented = false;
+        }
+    }
+
+    /// True once OLED Pure Black has finished fading to `#000000` AND presented a `#000000` frame
+    /// across all visible surfaces, so decoders and the daemon loop can sleep at 0% GPU/VideoDecode.
+    pub fn is_oled_pure_black_settled(&self) -> bool {
+        self.oled_pure_black_active && self.oled_black_presented
     }
 
     pub fn sync_present_mode(&mut self, fps_cap: u32) {
@@ -1149,6 +1164,7 @@ impl Renderer {
         }
         self.prune_unused_shared_video_textures();
         self.vram_released = false;
+        self.oled_black_presented = false;
         Ok(())
     }
 
@@ -1363,6 +1379,7 @@ impl Renderer {
     pub fn release_vram_for_pause(&mut self) {
         self.freeze_pending = false;
         self.still_job = None;
+        self.oled_black_presented = false;
         self.sampler.stop();
         if self.vram_released {
             return;
@@ -1499,10 +1516,47 @@ impl Renderer {
             .as_secs_f32()
             .clamp(0.0001, 0.25);
         self.last_frame_time = now;
+
+        // Advance OLED Idle Auto-Dim / Pure Black FIRST so we can short-circuit all GPU draws,
+        // PDH sampling, and Web3D animation once Pure Black settles after presenting 1 `#000000` frame.
+        let prev_oled_pure_black = self.oled_pure_black_active;
+        let (oled_fade, oled_animating) =
+            self.oled_idle.step(self.system_idle_secs, config.oled_idle, dt);
+        let oled_dim = oled_dim_amount(oled_fade, config.oled_idle.action);
+        let oled_mul = (1.0 - oled_dim).clamp(0.0, 1.0);
+        let oled_pure_black_active = oled_dim >= 0.999;
+        self.oled_pure_black_active = oled_pure_black_active;
+        if !oled_pure_black_active {
+            self.oled_black_presented = false;
+        }
+        let oled_black_transition = oled_pure_black_active != prev_oled_pure_black;
+
+        if oled_pure_black_active {
+            self.sampler.stop();
+            if self.oled_black_presented {
+                for surf in &mut self.surfaces {
+                    if let SurfaceContent::Web3D(wv) = &mut surf.content {
+                        let is_mon_paused = if surf.monitor_name == "SpanAll" {
+                            !paused_monitors.is_empty()
+                        } else {
+                            paused_monitors.contains(&surf.monitor_name)
+                        };
+                        wv.update_live_state(None, 1.0, 0.0, true, is_mon_paused);
+                    }
+                    surf.fps = Default::default();
+                }
+                if std::mem::take(&mut self.video_writes_pending) {
+                    self.queue.submit([]);
+                    self.draining_missed_frame = true;
+                }
+                return Ok(());
+            }
+        }
+
         self.shader_time += dt as f64;
         self.frame_counter = self.frame_counter.wrapping_add(1);
 
-        let global_cursor = if config.mouse_reactive {
+        let global_cursor = if config.mouse_reactive && !oled_pure_black_active {
             cursor_position()
         } else {
             None
@@ -1515,9 +1569,11 @@ impl Renderer {
         let mut requested = super::stats::Stats {
             cpu: false, gpu: false, ram: false, battery: false, ..Default::default()
         };
+        // Decide whether a held image needs a widget repaint without staging any pixels.
+        let second = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
         let shift = if config.oled_pixel_shift {
-            let elapsed = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap_or_default();
-            super::clock::pixel_shift(elapsed.as_secs())
+            super::clock::pixel_shift(second)
         } else { [0; 2] };
         for surface in &mut self.surfaces {
             if surface.widget_shift != shift {
@@ -1526,7 +1582,12 @@ impl Renderer {
                     v.dirty = true;
                 }
             }
-            let hidden = self.widgets_hidden || paused_monitors.contains(&surface.monitor_name)
+            if (oled_black_transition || (oled_pure_black_active && !self.oled_black_presented))
+                && let SurfaceContent::Video(v) = &mut surface.content
+            {
+                v.dirty = true;
+            }
+            let hidden = oled_pure_black_active || self.widgets_hidden || paused_monitors.contains(&surface.monitor_name)
                 || (surface.monitor_name == "SpanAll" && !paused_monitors.is_empty())
                 || matches!(surface.content, SurfaceContent::Web3D(_));
             for widget in &mut surface.widgets {
@@ -1556,21 +1617,16 @@ impl Renderer {
                 widget.settings = (clock, stats);
             }
         }
-        let reading = self.sampler.update(requested, requested.enabled, now);
+        let reading = if oled_pure_black_active {
+            super::stats::Reading::default()
+        } else {
+            self.sampler.update(requested, requested.enabled, now)
+        };
         let mut drew_shader = false;
         let mut drew_video = false;
         self.cancel_unused_still(paused_monitors);
 
-        // Decide whether a held image needs a widget repaint without staging any pixels.
-        let second = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH).unwrap_or_default().as_secs();
-
-        // Advance OLED Idle Auto-Dim / Pure Black smoothly (wakes rapidly on mouse/keyboard activity).
-        let (oled_fade, oled_animating) =
-            self.oled_idle.step(self.system_idle_secs, config.oled_idle, dt);
-        let oled_dim = oled_dim_amount(oled_fade, config.oled_idle.action);
-        let oled_pure_black_active = oled_dim >= 0.98;
-
+        let mut all_visible_black_presented = oled_pure_black_active;
         for surf in &mut self.surfaces {
             let is_mon_paused = if surf.monitor_name == "SpanAll" {
                 !paused_monitors.is_empty()
@@ -1619,14 +1675,19 @@ impl Renderer {
             let blur_radius = (base_blur + focus_blur_extra).clamp(0.0, 10.0);
             let visual_params = [contrast, saturation, blur_radius, 1.0];
             let speed = tuning.playback_speed;
-            if !is_mon_paused {
+            if !is_mon_paused && !oled_pure_black_active {
                 surf.shader_time += (dt as f64) * (speed as f64);
             }
             let elapsed = surf.shader_time as f32;
 
             if let SurfaceContent::Web3D(wv) = &mut surf.content {
-                let web_bright = (brightness * (1.0 - oled_dim)).clamp(0.0, 1.0);
-                wv.update_live_state(global_cursor, web_bright, is_mon_paused, is_mon_paused);
+                wv.update_live_state(
+                    global_cursor,
+                    brightness,
+                    oled_mul,
+                    is_mon_paused || oled_pure_black_active,
+                    is_mon_paused,
+                );
                 continue;
             }
 
@@ -1700,14 +1761,16 @@ impl Renderer {
                 oled_dim.to_bits(),
             ];
             let mut tick = None;
-            for widget in &surf.widgets {
-                let (clock, stats) = widget.settings;
-                if stats.visible() || (clock.enabled && clock.seconds) {
-                    tick = Some((second, reading));
-                    break;
-                }
-                if clock.enabled {
-                    tick = Some((second / 60, super::stats::Reading::default()));
+            if !oled_pure_black_active {
+                for widget in &surf.widgets {
+                    let (clock, stats) = widget.settings;
+                    if stats.visible() || (clock.enabled && clock.seconds) {
+                        tick = Some((second, reading));
+                        break;
+                    }
+                    if clock.enabled {
+                        tick = Some((second / 60, super::stats::Reading::default()));
+                    }
                 }
             }
             let content_ready = match &surf.content {
@@ -1754,6 +1817,7 @@ impl Renderer {
                         wgpu::CurrentSurfaceTexture::Lost
                         | wgpu::CurrentSurfaceTexture::Outdated
                         | wgpu::CurrentSurfaceTexture::Validation => {
+                            all_visible_black_presented = false;
                             if surf.failures.needs_rebuild() {
                                 log::warn!(
                                     "Surface '{}' failed three consecutive reconfigurations, rebuilding GPU device",
@@ -1764,10 +1828,14 @@ impl Renderer {
                             }
                             continue;
                         }
-                        _ => continue,
+                        _ => {
+                            all_visible_black_presented = false;
+                            continue;
+                        }
                     }
                 }
                 wgpu::CurrentSurfaceTexture::Timeout => {
+                    all_visible_black_presented = false;
                     log::debug!(
                         "DXGI surface timeout on '{}' — keeping last presented frame visible",
                         surf.monitor_name
@@ -1851,13 +1919,18 @@ impl Renderer {
                 SurfaceContent::Video(vs) => {
                     let w = surf.config.width.max(1) as f32;
                     let h = surf.config.height.max(1) as f32;
-                    let (nx, ny) = if let Some((cx, cy)) = global_cursor {
+                    let (tx, ty) = if let Some((cx, cy)) = global_cursor {
                         let lx = (cx - surf.window.screen_x) as f32;
                         let ly = (cy - surf.window.screen_y) as f32;
                         ((lx / w).clamp(0.0, 1.0), (ly / h).clamp(0.0, 1.0))
                     } else {
                         (0.5, 0.5)
                     };
+                    if still_fx_active {
+                        let alpha = (dt * 6.0).clamp(0.02, 0.35);
+                        vs.smooth_cursor[0] += (tx - vs.smooth_cursor[0]) * alpha;
+                        vs.smooth_cursor[1] += (ty - vs.smooth_cursor[1]) * alpha;
+                    }
                     let fx_mode = if vs.still {
                         tuning.still_motion_fx.shader_code()
                     } else {
@@ -1885,7 +1958,7 @@ impl Renderer {
                             if tuning.anime_clean_sharp { 1.0 } else { 0.0 },
                             oled_dim,
                         ],
-                        fx_params: [fx_mode, elapsed, nx, ny],
+                        fx_params: [fx_mode, elapsed, vs.smooth_cursor[0], vs.smooth_cursor[1]],
                     };
                     self.queue
                         .write_buffer(&vs.uniform_buffer, 0, bytemuck::bytes_of(&vu));
@@ -1933,7 +2006,6 @@ impl Renderer {
                     } else {
                         (0.5, 0.5)
                     };
-                    let effective_3d_bright = (brightness * (1.0 - oled_dim)).clamp(0.0, 1.0);
                     if let Some(ref pipes) = self.scene3d_pipelines {
                         s3d.render(
                             &self.device,
@@ -1944,10 +2016,11 @@ impl Renderer {
                             w,
                             h,
                             elapsed,
-                            dt,
+                            if oled_pure_black_active { 0.0 } else { dt },
                             nx,
                             ny,
-                            effective_3d_bright,
+                            brightness,
+                            oled_mul,
                             visual_params,
                         );
                         drew_shader = true;
@@ -1963,7 +2036,6 @@ impl Renderer {
                     } else {
                         (0.5, 0.5)
                     };
-                    let effective_par_bright = (brightness * (1.0 - oled_dim)).clamp(0.0, 1.0);
                     if let Some(ref pipes) = self.parallax_pipelines {
                         par.render(
                             &self.queue,
@@ -1973,10 +2045,11 @@ impl Renderer {
                             w,
                             h,
                             elapsed,
-                            dt,
+                            if oled_pure_black_active { 0.0 } else { dt },
                             nx,
                             ny,
-                            effective_par_bright,
+                            brightness,
+                            oled_mul,
                             visual_params,
                         );
                         drew_shader = true;
@@ -1985,7 +2058,9 @@ impl Renderer {
                 SurfaceContent::Web3D(_) => {}
             }
 
-            if let Some(pipeline) = &self.fade_pipeline {
+            if !oled_pure_black_active
+                && let Some(pipeline) = &self.fade_pipeline
+            {
                 surf.fade.composite(&self.queue, pipeline, &mut encoder, &view, Instant::now());
             }
             if !oled_pure_black_active {
@@ -1999,7 +2074,9 @@ impl Renderer {
             self.queue.submit(Some(encoder.finish()));
             self.queue.present(frame);
             self.video_writes_pending = false;
-            if std::mem::take(&mut surf.new_video_frame) || surf.fade.running()
+            if std::mem::take(&mut surf.new_video_frame)
+                || still_fx_active
+                || surf.fade.running()
                 || !matches!(surf.content, SurfaceContent::Video(_))
             {
                 surf.fps.count();
@@ -2011,6 +2088,9 @@ impl Renderer {
             }
         }
 
+        if oled_pure_black_active && all_visible_black_presented {
+            self.oled_black_presented = true;
+        }
         // Video planes arrive before render_frame. Flush once if no surface submitted them.
         if std::mem::take(&mut self.video_writes_pending) {
             self.queue.submit([]);
@@ -2080,6 +2160,7 @@ impl Renderer {
                     last_loop_fade: 1.0,
                     last_loop_wrap_gen: 0,
                     last_tuning_bits: [0; 14],
+                    smooth_cursor: [0.5, 0.5],
                     dirty: false,
                     has_frame: false,
                 }))
@@ -3195,7 +3276,7 @@ mod tests {
                     label: None, size: 64, usage: wgpu::BufferUsages::UNIFORM,
                     mapped_at_creation: false,
                 }),
-                last_loop_fade: 1., last_loop_wrap_gen: 0, last_tuning_bits: [0; 14], dirty: true, has_frame: true,
+                last_loop_fade: 1., last_loop_wrap_gen: 0, last_tuning_bits: [0; 14], smooth_cursor: [0.5, 0.5], dirty: true, has_frame: true,
             };
             assert!(state.release_frame());
             assert_eq!((Arc::strong_count(&y), Arc::strong_count(&uv)), (1, 1));
@@ -3485,5 +3566,43 @@ mod tests {
             let px = crate::engine::thumbnail::readback_texture_rgba(device, queue, enc, &dst, &readback, 64, 256).unwrap();
             assert_eq!(&px[0..4], &[0, 0, 0, 255], "OLED Pure Black must output exact #000000");
         });
+    }
+
+    #[test]
+    fn oled_idle_state_reaches_pure_black_pause_threshold_and_wakes_instantly() {
+        let mut oled = OledIdleState::default();
+        let cfg_black = crate::config::OledIdleConfig {
+            enabled: true,
+            timeout_mins: 5,
+            action: crate::config::OledIdleAction::PureBlack,
+        };
+        let cfg_dim = crate::config::OledIdleConfig {
+            enabled: true,
+            timeout_mins: 5,
+            action: crate::config::OledIdleAction::Dim,
+        };
+
+        // Before 5 minutes (300s) idle, dim remains 0.0.
+        let (f0, _) = oled.step(120, cfg_black, 0.25);
+        assert_eq!(oled_dim_amount(f0, cfg_black.action), 0.0);
+
+        // Once idle >= 300s, stepping to completion reaches >= 0.999 Pure Black (and 0.85 Dim -> 15% luminance).
+        let mut fade = 0.0;
+        for _ in 0..40 {
+            let (f, _) = oled.step(301, cfg_black, 0.25);
+            fade = f;
+        }
+        assert!(
+            oled_dim_amount(fade, cfg_black.action) >= 0.999,
+            "PureBlack must reach >= 0.999 threshold for 0% GPU pause"
+        );
+        assert!(
+            (oled_dim_amount(fade, cfg_dim.action) - 0.85).abs() < 1e-5,
+            "OLED Dim must reach 85% dimming (15% luminance)"
+        );
+
+        // User input resets idle to 0s and wakes immediately.
+        let (woke, _) = oled.step(0, cfg_black, 0.25);
+        assert_eq!(woke, 0.0);
     }
 }

@@ -76,7 +76,7 @@ use std::collections::{HashMap, HashSet};
 use std::os::windows::process::CommandExt;
 use std::path::Path;
 use std::process::{Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -1451,7 +1451,8 @@ impl UpdaterUiState {
 }
 
 type DiscoverPageResult = (u64, bool, Result<DiscoverPage, String>);
-type DiscoverThumbChannels = (Sender<(String, String)>, Receiver<(String, Option<Vec<u8>>)>);
+type DiscoverThumbJob = (u64, String, String);
+type DiscoverThumbChannels = (Sender<DiscoverThumbJob>, Receiver<(String, Option<Vec<u8>>)>);
 const THUMB_LIMIT: usize = 64;
 const THUMB_UPLOADS: usize = 3;
 const THUMB_JOBS: usize = 8;
@@ -1669,8 +1670,12 @@ fn spawn_custom_thumb_pool(
     job_tx
 }
 
-fn spawn_discover_thumb_pool(egui_ctx: egui::Context) -> DiscoverThumbChannels {
-    let (job_tx, job_rx) = mpsc::channel::<(String, String)>();
+fn spawn_discover_thumb_pool(
+    egui_ctx: egui::Context,
+    active_gen: Arc<AtomicU64>,
+    shutdown: Arc<AtomicBool>,
+) -> DiscoverThumbChannels {
+    let (job_tx, job_rx) = mpsc::channel::<DiscoverThumbJob>();
     let (res_tx, res_rx) = mpsc::channel::<(String, Option<Vec<u8>>)>();
     let shared_rx = Arc::new(Mutex::new(job_rx));
 
@@ -1678,10 +1683,15 @@ fn spawn_discover_thumb_pool(egui_ctx: egui::Context) -> DiscoverThumbChannels {
         let rx_clone = Arc::clone(&shared_rx);
         let tx_clone = res_tx.clone();
         let ctx_clone = egui_ctx.clone();
+        let gen_clone = Arc::clone(&active_gen);
+        let shutdown_clone = Arc::clone(&shutdown);
         let _ = std::thread::Builder::new()
             .name(format!("ourwallpaper-discover-thumb-{worker_idx}"))
             .spawn(move || {
                 loop {
+                    if shutdown_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
                     let job = {
                         let guard = match rx_clone.lock() {
                             Ok(g) => g,
@@ -1689,14 +1699,24 @@ fn spawn_discover_thumb_pool(egui_ctx: egui::Context) -> DiscoverThumbChannels {
                         };
                         guard.recv().ok()
                     };
-                    let Some((id, url)) = job else {
+                    let Some((job_gen, id, url)) = job else {
                         break;
                     };
+                    if shutdown_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    // Immediately skip stale thumbnail jobs from previous categories/searches!
+                    if job_gen != gen_clone.load(Ordering::Relaxed) {
+                        continue;
+                    }
                     let rgba = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
                         load_or_fetch_discover_thumbnail_rgba(&id, &url).ok()
                     }))
                     .ok()
                     .flatten();
+                    if shutdown_clone.load(Ordering::Relaxed) {
+                        break;
+                    }
                     if tx_clone.send((id, rgba)).is_err() {
                         break;
                     }
@@ -1791,7 +1811,9 @@ struct ControlPanelApp {
     discover_req_seq: u64,
     discover_page_tx: Sender<DiscoverPageResult>,
     discover_page_rx: Receiver<DiscoverPageResult>,
-    discover_thumb_job_tx: Sender<(String, String)>,
+    discover_thumb_gen: Arc<AtomicU64>,
+    discover_pool_shutdown: Arc<AtomicBool>,
+    discover_thumb_job_tx: Sender<DiscoverThumbJob>,
     discover_thumb_rx: Receiver<(String, Option<Vec<u8>>)>,
     discover_thumbs: HashMap<String, TextureHandle>,
     discover_thumbs_last_used: HashMap<String, u64>,
@@ -1896,8 +1918,13 @@ impl ControlPanelApp {
         let (ipc_tx, ipc_rx) = spawn_ipc_worker(cc.egui_ctx.clone());
         let (delete_outcome_tx, delete_outcome_rx) = mpsc::channel();
         let (discover_page_tx, discover_page_rx) = mpsc::channel();
-        let (discover_thumb_job_tx, discover_thumb_rx) =
-            spawn_discover_thumb_pool(cc.egui_ctx.clone());
+        let discover_thumb_gen = Arc::new(AtomicU64::new(1));
+        let discover_pool_shutdown = Arc::new(AtomicBool::new(false));
+        let (discover_thumb_job_tx, discover_thumb_rx) = spawn_discover_thumb_pool(
+            cc.egui_ctx.clone(),
+            Arc::clone(&discover_thumb_gen),
+            Arc::clone(&discover_pool_shutdown),
+        );
 
         let shared_wgpu = cc
             .wgpu_render_state
@@ -2024,6 +2051,8 @@ impl ControlPanelApp {
             discover_req_seq: 0,
             discover_page_tx,
             discover_page_rx,
+            discover_thumb_gen,
+            discover_pool_shutdown,
             discover_thumb_job_tx,
             discover_thumb_rx,
             discover_thumbs: HashMap::new(),
@@ -2671,14 +2700,15 @@ impl ControlPanelApp {
             self.discover_loading_more = true;
             self.discover_failed_next_page = Some(url.clone());
         } else {
+            // Cancel any queued stale thumbnail jobs from the previous category/search immediately.
+            self.discover_thumb_gen.fetch_add(1, Ordering::Relaxed);
             self.discover_loading = true;
             self.discover_loading_more = false;
             self.discover_items.clear();
             self.discover_next_page = None;
             self.discover_failed_next_page = None;
-            for failed_id in self.discover_thumbs_failed.drain() {
-                self.discover_thumbs_queued.remove(&failed_id);
-            }
+            self.discover_thumbs_queued.clear();
+            self.discover_thumbs_failed.clear();
         }
 
         let tx = self.discover_page_tx.clone();
@@ -2710,10 +2740,11 @@ impl ControlPanelApp {
         {
             return;
         }
+        let cur_gen = self.discover_thumb_gen.load(Ordering::Relaxed);
         self.discover_thumbs_queued.insert(id.to_string());
         let _ = self
             .discover_thumb_job_tx
-            .send((id.to_string(), thumb_url.to_string()));
+            .send((cur_gen, id.to_string(), thumb_url.to_string()));
     }
 
     fn queue_discover_thumbnails(&mut self) {
@@ -6009,7 +6040,7 @@ impl ControlPanelApp {
                                     ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
                                         if compact_segment_pill(
                                             ui,
-                                            "insp_reset_loop",
+                                            ("insp_reset_loop", &active_id),
                                             "Reset",
                                             true,
                                         )
@@ -8656,15 +8687,7 @@ impl ControlPanelApp {
                                         )
                                         .clicked()
                                 {
-                                    let _ = Command::new("cmd")
-                                        .args([
-                                            "/C",
-                                            "start",
-                                            "",
-                                            &format!("steam://url/CommunityFilePage/{item_id}"),
-                                        ])
-                                        .creation_flags(CREATE_NO_WINDOW)
-                                        .spawn();
+                                    open_steam_workshop_page(item_id);
                                 }
                             });
                         });
@@ -11476,6 +11499,8 @@ impl Drop for ControlPanelApp {
         for task in self.discover_downloads.values() {
             task.cancel.store(true, Ordering::SeqCst);
         }
+        self.discover_pool_shutdown.store(true, Ordering::SeqCst);
+        self.discover_thumb_gen.fetch_add(1, Ordering::Relaxed);
         if self.test_mode == UiTestMode::Normal
             && !self.updater_relaunching
             && let Some(staged) = self
@@ -12073,15 +12098,43 @@ fn send_or_autostart_daemon(req: IpcRequest) -> Result<IpcResponse> {
     send_request(req)
 }
 
+fn windows_root_exe(name: &str) -> std::path::PathBuf {
+    let root = std::env::var_os("SystemRoot")
+        .filter(|v| !v.is_empty())
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::path::PathBuf::from(r"C:\Windows"));
+    root.join(name)
+}
+
+fn open_steam_workshop_page(item_id: &str) {
+    let trimmed = item_id.trim();
+    if trimmed.is_empty() || !trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        return;
+    }
+    let url = format!("steam://url/CommunityFilePage/{trimmed}");
+    let wide_url: Vec<u16> = url.encode_utf16().chain(std::iter::once(0)).collect();
+    let wide_open: Vec<u16> = "open".encode_utf16().chain(std::iter::once(0)).collect();
+    unsafe {
+        let _ = windows::Win32::UI::Shell::ShellExecuteW(
+            None,
+            windows::core::PCWSTR(wide_open.as_ptr()),
+            windows::core::PCWSTR(wide_url.as_ptr()),
+            windows::core::PCWSTR::null(),
+            windows::core::PCWSTR::null(),
+            windows::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL,
+        );
+    }
+}
+
 fn open_folder_in_explorer(path: &Path) {
     let _ = std::fs::create_dir_all(path);
-    let _ = Command::new("explorer.exe").arg(path).spawn();
+    let _ = Command::new(windows_root_exe("explorer.exe")).arg(path).spawn();
 }
 
 fn reveal_file_in_explorer(path: &Path) {
     if path.exists() {
         let arg = format!("/select,\"{}\"", path.display());
-        let _ = Command::new("explorer.exe").raw_arg(arg).spawn();
+        let _ = Command::new(windows_root_exe("explorer.exe")).raw_arg(arg).spawn();
     } else if let Some(parent) = path.parent() {
         open_folder_in_explorer(parent);
     }

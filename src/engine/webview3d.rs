@@ -77,7 +77,8 @@ const WEBVIEW_INIT_SCRIPT: &str = r#"
   };
 
   window.__ourwallpaperSetBrightness = function(b) {
-    var v = Math.max(0.3, Math.min(1.0, Number(b) || 1.0));
+    var n = Number(b);
+    var v = Number.isFinite(n) ? Math.max(0.0, Math.min(1.0, n)) : 1.0;
     try {
       if (document.documentElement) {
         document.documentElement.style.filter = v < 0.999 ? ('brightness(' + v.toFixed(3) + ')') : '';
@@ -257,7 +258,6 @@ impl LocalWebAssetServer {
 
         let listener =
             TcpListener::bind("127.0.0.1:0").context("Failed to bind local WebGL asset server")?;
-        listener.set_nonblocking(true)?;
         let port = listener.local_addr()?.port();
         let stop = Arc::new(AtomicBool::new(false));
         let stop_bg = Arc::clone(&stop);
@@ -267,9 +267,12 @@ impl LocalWebAssetServer {
         let worker = std::thread::Builder::new()
             .name("ourwallpaper-web-assets".to_string())
             .spawn(move || {
-                while !stop_bg.load(Ordering::Relaxed) {
+                while !stop_bg.load(Ordering::Acquire) {
                     match listener.accept() {
                         Ok((mut stream, _)) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
                             let root_clone = root_dir.clone();
                             let prev = active_workers_bg.fetch_add(1, Ordering::AcqRel);
                             if prev < MAX_CONCURRENT_HTTP_WORKERS {
@@ -285,17 +288,18 @@ impl LocalWebAssetServer {
                                 }
                             } else {
                                 active_workers_bg.fetch_sub(1, Ordering::AcqRel);
-                                let _ = stream.set_nonblocking(false);
                                 let _ = stream.set_write_timeout(Some(Duration::from_millis(200)));
                                 let _ = stream.write_all(
                                     b"HTTP/1.1 503 Service Unavailable\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
                                 );
                             }
                         }
-                        Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(12));
+                        Err(_) => {
+                            if stop_bg.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(25));
                         }
-                        Err(_) => break,
                     }
                 }
             })
@@ -633,14 +637,25 @@ impl WebViewWallpaperHost {
         ok
     }
 
-    /// Forward live desktop cursor coordinates & live Brightness control into the WebView2 3D page.
+    /// Forward live desktop cursor coordinates & live Brightness/OLED Dim into the WebView2 3D page.
     pub fn update_live_state(
         &mut self,
         global_cursor: Option<(i32, i32)>,
         brightness: f32,
+        oled_mul: f32,
         paused: bool,
         hide_surface: bool,
     ) {
+        let clamped_b = (brightness.clamp(0.30, 1.0) * oled_mul.clamp(0.0, 1.0)).clamp(0.0, 1.0);
+        if let Some(ref wv) = self.webview
+            && (clamped_b - self.last_brightness).abs() >= 0.01
+        {
+            self.last_brightness = clamped_b;
+            let _ = wv.evaluate_script(&format!(
+                "if(window.__ourwallpaperSetBrightness)window.__ourwallpaperSetBrightness({clamped_b:.3});"
+            ));
+        }
+
         self.set_paused(paused, hide_surface);
         if paused {
             return;
@@ -648,14 +663,6 @@ impl WebViewWallpaperHost {
         let Some(ref wv) = self.webview else {
             return;
         };
-
-        let clamped_b = brightness.clamp(0.30, 1.0);
-        if (clamped_b - self.last_brightness).abs() >= 0.01 {
-            self.last_brightness = clamped_b;
-            let _ = wv.evaluate_script(&format!(
-                "if(window.__ourwallpaperSetBrightness)window.__ourwallpaperSetBrightness({clamped_b:.3});"
-            ));
-        }
 
         if let Some((cx, cy)) = global_cursor
             && self

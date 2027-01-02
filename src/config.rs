@@ -1284,16 +1284,13 @@ impl AppConfig {
                 || tuning.contrast.is_nan()
                 || tuning.saturation.is_nan()
                 || tuning.blur.is_nan()
+                || tuning.sharpening.is_nan()
                 || tuning.playback_speed.is_nan()
                 || tuning.trim_start_pct.is_nan()
                 || tuning.trim_end_pct.is_nan()
-                || (clean.brightness - tuning.brightness).abs() > f32::EPSILON
-                || (clean.contrast - tuning.contrast).abs() > f32::EPSILON
-                || (clean.saturation - tuning.saturation).abs() > f32::EPSILON
-                || (clean.blur - tuning.blur).abs() > f32::EPSILON
-                || (clean.playback_speed - tuning.playback_speed).abs() > f32::EPSILON
-                || (clean.trim_start_pct - tuning.trim_start_pct).abs() > f32::EPSILON
-                || (clean.trim_end_pct - tuning.trim_end_pct).abs() > f32::EPSILON
+                || !tuning.approx_eq(&clean)
+                || tuning.smooth_loop != clean.smooth_loop
+                || tuning.loop_crossfade != clean.loop_crossfade
             {
                 *tuning = clean;
                 migrated = true;
@@ -2693,7 +2690,13 @@ mod tests {
     #[test]
     fn workflows_pin_actions_lock_cargo_and_isolate_publication() {
         let release = include_str!("../.github/workflows/release.yml");
-        for workflow in [release, include_str!("../.github/workflows/ci.yml"), include_str!("../.github/workflows/pages.yml")] {
+        let winget = include_str!("../.github/workflows/winget-release.yml");
+        for workflow in [
+            release,
+            include_str!("../.github/workflows/ci.yml"),
+            include_str!("../.github/workflows/pages.yml"),
+            winget,
+        ] {
             for line in workflow.lines() {
                 if let Some((_, action)) = line.split_once("uses: ") {
                     let sha = action.split_once('@').unwrap().1.split_whitespace().next().unwrap();
@@ -2710,6 +2713,22 @@ mod tests {
         assert!(build.contains("github.ref_type == 'tag'"));
         assert!(build.contains(r#"$env:GITHUB_REF_NAME -cne "v$version""#));
         assert!(publish.contains("needs: build") && publish.contains("attestations: write"));
+
+        // WinGet workflow must never pull unpinned winget-releaser/cargo-binstall; must verify pinned Komac SHA-256.
+        assert!(!winget.contains("winget-releaser"), "winget-release.yml must not use unpinned winget-releaser");
+        assert!(!winget.contains("cargo-binstall"), "winget-release.yml must not invoke cargo-binstall");
+        assert!(winget.contains("$PSNativeCommandUseErrorActionPreference = $true"));
+        assert!(winget.contains("Get-FileHash -Algorithm SHA256"));
+        assert!(winget.contains("^[vV]"));
+        assert!(winget.contains("workflow_dispatch"));
+        assert!(winget.contains("OurWallpaper-[vV].*-win-x64\\.zip"));
+        let sha_line = winget
+            .lines()
+            .find(|l| l.contains("$expectedSha256 = '"))
+            .expect("pinned Komac SHA-256 must be present");
+        let sha = sha_line.split('\'').nth(1).unwrap();
+        assert_eq!(sha.len(), 64);
+        assert!(sha.bytes().all(|c| c.is_ascii_hexdigit()));
     }
 
     #[test]
@@ -3330,5 +3349,22 @@ mod framing_tests {
         assert!(loaded.playlist_shuffle && loaded.playlist_on_startup);
         assert_eq!(loaded.custom_catalog_urls, cfg.custom_catalog_urls);
         assert_eq!(loaded.effective_tuning_for("wp_a"), t);
+
+        // sanitize_and_migrate fixes sharpening NaN and migrates legacy smooth_loop -> loop_crossfade
+        let mut legacy_loop = AppConfig::default();
+        legacy_loop.wallpaper_overrides.insert(
+            "wp_a".into(),
+            WallpaperTuning {
+                sharpening: f32::NAN,
+                smooth_loop: true,
+                loop_crossfade: LoopCrossfade::Off,
+                ..Default::default()
+            },
+        );
+        assert!(legacy_loop.sanitize_and_migrate());
+        let fixed = legacy_loop.wallpaper_overrides.get("wp_a").unwrap();
+        assert_eq!(fixed.sharpening, 0.0);
+        assert_eq!(fixed.loop_crossfade, LoopCrossfade::HalfSec);
+        assert!(fixed.smooth_loop);
     }
 }

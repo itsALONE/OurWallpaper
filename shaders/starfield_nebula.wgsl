@@ -88,6 +88,9 @@ fn star_layer(uv: vec2<f32>, scale: f32, t: f32, seed: f32, blur_norm: f32) -> v
 @fragment
 fn fs_main(@builtin(position) frag_pos: vec4<f32>) -> @location(0) vec4<f32> {
     let res = max(u.iResolution.xy, vec2<f32>(1.0, 1.0));
+    if (u.iTimeParams.w >= 0.999) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     let uv = vec2<f32>(frag_pos.x / res.x, 1.0 - frag_pos.y / res.y);
     let aspect = res.x / res.y;
     let p = vec2<f32>((uv.x - 0.5) * aspect, uv.y - 0.5);

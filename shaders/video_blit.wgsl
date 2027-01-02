@@ -244,6 +244,9 @@ fn apply_visual_grade(rgb_in: vec3<f32>, brightness: f32, contrast: f32, saturat
 
 @fragment
 fn fs_main(inp: VsOut) -> @location(0) vec4<f32> {
+    if (vp.mastering.w >= 0.999) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     let fx_mode = u32(round(clamp(vp.fx_params.x, 0.0, 4.0)));
     let t = vp.fx_params.y;
     var uv = inp.uv;

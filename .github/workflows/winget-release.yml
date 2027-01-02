@@ -9,7 +9,7 @@ on:
   workflow_dispatch:
     inputs:
       version:
-        description: 'Release version or tag to publish (e.g. 1.3.0 or v1.3.0; leave blank for latest)'
+        description: 'Release version or tag to publish (e.g. 1.3.1 or v1.3.1; leave blank for latest)'
         required: false
         type: string
 
@@ -27,7 +27,7 @@ jobs:
     if: >-
       github.event_name == 'workflow_dispatch' ||
       (github.event_name == 'release' && !github.event.release.draft && !github.event.release.prerelease) ||
-      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && startsWith(github.event.workflow_run.head_branch, 'v'))
+      (github.event_name == 'workflow_run' && github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && (startsWith(github.event.workflow_run.head_branch, 'v') || startsWith(github.event.workflow_run.head_branch, 'V')))
     steps:
       - name: Check WINGET_TOKEN configuration
         id: token_check
@@ -35,6 +35,8 @@ jobs:
         env:
           WINGET_TOKEN: ${{ secrets.WINGET_TOKEN }}
         run: |
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           if ([string]::IsNullOrWhiteSpace($env:WINGET_TOKEN)) {
             Write-Output "::notice::Skipping WinGet submission because secret WINGET_TOKEN is not configured."
             "configured=false" >> $env:GITHUB_OUTPUT
@@ -42,7 +44,7 @@ jobs:
             "configured=true" >> $env:GITHUB_OUTPUT
           }
 
-      - name: Resolve release tag and version
+      - name: Resolve release tag, version, and ZIP asset
         id: resolve
         if: steps.token_check.outputs.configured == 'true'
         shell: pwsh
@@ -55,22 +57,23 @@ jobs:
           REPO: ${{ github.repository }}
         run: |
           $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
           $tag = switch ($env:EVENT_NAME) {
-            'release'      { $env:EVENT_RELEASE_TAG }
-            'workflow_run' { $env:WORKFLOW_RUN_TAG }
+            'release'      { ($env:EVENT_RELEASE_TAG + '').Trim() }
+            'workflow_run' { ($env:WORKFLOW_RUN_TAG + '').Trim() }
             default {
               $raw = ($env:INPUT_VERSION + '').Trim()
               if ([string]::IsNullOrEmpty($raw)) {
                 (gh api "repos/$env:REPO/releases/latest" --jq '.tag_name').Trim()
-              } elseif ($raw.StartsWith('v')) {
-                $raw
+              } elseif ($raw -match '^[vV]') {
+                "v$($raw.Substring(1))"
               } else {
                 "v$raw"
               }
             }
           }
 
-          if ($tag -notmatch '^v[0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
+          if ($tag -notmatch '^[vV][0-9]+\.[0-9]+\.[0-9]+([.-][0-9A-Za-z.-]+)?$') {
             throw "Invalid release tag format: '$tag'"
           }
 
@@ -81,34 +84,63 @@ jobs:
             exit 0
           }
 
+          $expectedPrefix = "https://github.com/$env:REPO/releases/download/$tag/"
+          $zipAsset = $rel.assets | Where-Object {
+            $_.name -match '^OurWallpaper-[vV].*-win-x64\.zip$' -and
+            $_.state -eq 'uploaded' -and
+            $_.size -gt 0 -and
+            $_.browser_download_url -eq ($expectedPrefix + $_.name)
+          } | Select-Object -First 1
+
+          if ($null -eq $zipAsset) {
+            throw "Expected uploaded ZIP asset matching '^OurWallpaper-[vV].*-win-x64\.zip$' was not found on release '$tag'."
+          }
+
           $ver = $tag.Substring(1)
           "skip=false" >> $env:GITHUB_OUTPUT
           "tag=$tag" >> $env:GITHUB_OUTPUT
           "version=$ver" >> $env:GITHUB_OUTPUT
-          Write-Output "Resolved WinGet target: itsALONE.OurWallpaper version $ver (tag $tag)"
+          "zip_url=$($zipAsset.browser_download_url)" >> $env:GITHUB_OUTPUT
+          Write-Output "Resolved WinGet target: itsALONE.OurWallpaper version $ver (tag $tag, asset $($zipAsset.name))"
 
-      - name: Submit WinGet manifest PR
+      - name: Submit WinGet manifest PR via SHA-256-verified Komac
         id: publish
         if: steps.token_check.outputs.configured == 'true' && steps.resolve.outputs.skip != 'true'
-        uses: vedantmgoyal9/winget-releaser@b7370d4d152efdce803a26cc6ca9eee58cb2ad54 # v2
-        with:
-          identifier: itsALONE.OurWallpaper
-          version: ${{ steps.resolve.outputs.version }}
-          release-tag: ${{ steps.resolve.outputs.tag }}
-          installers-regex: '^OurWallpaper-v.*-win-x64\.zip$'
-          release-notes-url: https://github.com/${{ github.repository }}/releases/tag/${{ steps.resolve.outputs.tag }}
-          token: ${{ secrets.WINGET_TOKEN }}
-
-      - name: Write WinGet PR summary
-        if: steps.publish.outputs.pr-url != ''
         shell: pwsh
         env:
-          PR_URL: ${{ steps.publish.outputs.pr-url }}
-          VER: ${{ steps.resolve.outputs.version }}
+          GITHUB_TOKEN: ${{ secrets.WINGET_TOKEN }}
+          REPO: ${{ github.repository }}
+          TARGET_TAG: ${{ steps.resolve.outputs.tag }}
+          TARGET_VERSION: ${{ steps.resolve.outputs.version }}
+          INSTALLER_URL: ${{ steps.resolve.outputs.zip_url }}
         run: |
-          $lines = @(
-            '### WinGet Manifest Submission'
-            "- Package: ``itsALONE.OurWallpaper`` ``$env:VER``"
-            "- Pull Request: $env:PR_URL"
-          )
-          $lines -join "`n" | Out-File -FilePath $env:GITHUB_STEP_SUMMARY -Encoding utf8 -Append
+          $ErrorActionPreference = 'Stop'
+          $PSNativeCommandUseErrorActionPreference = $true
+
+          $komacVersion = '2.17.2'
+          $komacUrl = "https://github.com/russellbanks/Komac/releases/download/v$komacVersion/komac-$komacVersion-x86_64-unknown-linux-gnu.tar.gz"
+          $expectedSha256 = 'b03b020eec98acfb0b53e284a6e21815b884be33de6785b97e7a120f0e748966'
+
+          $workDir = Join-Path $env:RUNNER_TEMP 'komac-verified'
+          New-Item -ItemType Directory -Force -Path $workDir | Out-Null
+          $archivePath = Join-Path $workDir "komac-$komacVersion.tar.gz"
+
+          Invoke-WebRequest -Uri $komacUrl -OutFile $archivePath -MaximumRedirection 5
+          $actualSha256 = (Get-FileHash -Algorithm SHA256 -Path $archivePath).Hash.ToLowerInvariant()
+          if ($actualSha256 -cne $expectedSha256) {
+            throw "Komac SHA-256 mismatch! Expected $expectedSha256, got $actualSha256"
+          }
+
+          tar -xzf $archivePath -C $workDir
+          $komacBin = Get-ChildItem -Path $workDir -Recurse -File | Where-Object { $_.Name -eq 'komac' } | Select-Object -First 1
+          if ($null -eq $komacBin) {
+            throw "Verified Komac archive did not contain 'komac' executable."
+          }
+          chmod +x $komacBin.FullName
+
+          & $komacBin.FullName update itsALONE.OurWallpaper `
+            --version $env:TARGET_VERSION `
+            --urls $env:INSTALLER_URL `
+            --release-notes-url "https://github.com/$env:REPO/releases/tag/$env:TARGET_TAG" `
+            --submit `
+            --skip-pr-check

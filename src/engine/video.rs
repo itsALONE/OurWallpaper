@@ -2415,7 +2415,12 @@ fn extract_frame_bgra_with_seek(
             }
             if (flags & (MF_SOURCE_READERF_CURRENTMEDIATYPECHANGED.0 as u32)) != 0 {
                 refresh_reader_metrics(&mut opened, stream_index);
-                dst.resize((opened.width as usize) * (opened.height as usize) * 4, 0);
+                let resized_bytes = (opened.width as usize)
+                    .checked_mul(opened.height as usize)
+                    .and_then(|px| px.checked_mul(4))
+                    .filter(|&b| b > 0 && b <= 7680 * 4320 * 4)
+                    .context("Video stream changed to dimensions exceeding safe 8K limit")?;
+                dst.resize(resized_bytes, 0);
             }
             if let Some(sample) = sample_opt {
                 let reached_target = target_ticks <= 0

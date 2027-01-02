@@ -292,6 +292,7 @@ pub fn render_parallax_thumbnail_rgba(
         0.58,
         0.46,
         1.0,
+        1.0,
         [1.0, 1.0, 0.0, 1.0],
     );
     readback_texture_rgba(
@@ -432,6 +433,7 @@ fn render_scene3d_thumb_into(
         1.0,
         0.64,
         0.44,
+        1.0,
         1.0,
         [1.0, 1.0, 0.0, 1.0],
     );

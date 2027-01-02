@@ -1155,6 +1155,7 @@ impl GpuScene3DState {
             0.5,
             0.5,
             1.0,
+            1.0,
             [1.0, 1.0, 0.0, 1.0],
             cpu.is_procedural_showcase,
         );
@@ -1361,6 +1362,7 @@ impl GpuScene3DState {
         mouse_nx: f32,
         mouse_ny: f32,
         brightness: f32,
+        oled_mul: f32,
         visual_params: [f32; 4],
     ) {
         if self.meshes.is_empty() {
@@ -1376,7 +1378,11 @@ impl GpuScene3DState {
         }
 
         // Weighted smooth exponential camera parallax so desktop cursor tracking feels silky.
-        let lerp_t = (1.0 - (-dt * 7.5).exp()).clamp(0.02, 1.0);
+        let lerp_t = if dt <= 0.0 {
+            0.0
+        } else {
+            (1.0 - (-dt * 7.5).exp()).clamp(0.02, 1.0)
+        };
         self.smooth_mx += (mouse_nx - self.smooth_mx) * lerp_t;
         self.smooth_my += (mouse_ny - self.smooth_my) * lerp_t;
 
@@ -1387,10 +1393,31 @@ impl GpuScene3DState {
             self.smooth_mx,
             self.smooth_my,
             brightness,
+            oled_mul,
             visual_params,
             self.is_procedural,
         );
         queue.write_buffer(&self.frame_buf, 0, bytemuck::bytes_of(&uniforms));
+
+        if oled_mul <= 0.001 {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("OurWallpaper 3D Scene OLED Black Clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            return;
+        }
 
         self.draw_existing(pipelines, encoder, color_view);
     }
@@ -1480,6 +1507,7 @@ fn build_frame_uniforms(
     mouse_nx: f32,
     mouse_ny: f32,
     brightness: f32,
+    oled_mul: f32,
     visual_params: [f32; 4],
     is_procedural: bool,
 ) -> FrameUniforms3D {
@@ -1519,7 +1547,12 @@ fn build_frame_uniforms(
         model,
         normal_mat,
         camera_pos: [eye[0], eye[1], eye[2], elapsed],
-        light_dir: [light_dir[0], light_dir[1], light_dir[2], brightness.clamp(0.30, 1.0)],
+        light_dir: [
+            light_dir[0],
+            light_dir[1],
+            light_dir[2],
+            brightness.clamp(0.30, 1.0) * oled_mul.clamp(0.0, 1.0),
+        ],
         rim_color_a: [0.22, 0.74, 0.97, 1.15], // #38BDF8 cyan
         rim_color_b: [
             0.51,
@@ -1820,6 +1853,7 @@ impl GpuParallaxSceneState {
         mouse_nx: f32,
         mouse_ny: f32,
         brightness: f32,
+        oled_mul: f32,
         visual_params: [f32; 4],
     ) {
         if self.layers.is_empty() {
@@ -1827,20 +1861,45 @@ impl GpuParallaxSceneState {
         }
         let target_mx = (mouse_nx - 0.5) * 2.0;
         let target_my = (mouse_ny - 0.5) * 2.0;
-        let lerp_t = (1.0 - (-dt * 8.0).exp()).clamp(0.02, 1.0);
+        let lerp_t = if dt <= 0.0 {
+            0.0
+        } else {
+            (1.0 - (-dt * 8.0).exp()).clamp(0.02, 1.0)
+        };
         self.smooth_mx += (target_mx - self.smooth_mx) * lerp_t;
         self.smooth_my += (target_my - self.smooth_my) * lerp_t;
 
+        let oled_dim = (1.0 - oled_mul.clamp(0.0, 1.0)).clamp(0.0, 1.0);
         for (idx, layer) in self.layers.iter().enumerate() {
             let u = ParallaxUniforms {
                 screen_size: [width.max(1) as f32, height.max(1) as f32],
                 tex_size: [layer.width as f32, layer.height as f32],
                 mouse_offset: [self.smooth_mx, self.smooth_my],
                 depth_scale: [layer.depth, layer.scale],
-                time_bright: [elapsed, brightness.clamp(0.30, 1.0), idx as f32, 0.0],
+                time_bright: [elapsed, brightness.clamp(0.30, 1.0), idx as f32, oled_dim],
                 visual_params,
             };
             queue.write_buffer(&layer.uniform_buf, 0, bytemuck::bytes_of(&u));
+        }
+
+        if oled_mul <= 0.001 {
+            let _pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("OurWallpaper 3D Parallax OLED Black Clear"),
+                color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                    view: color_view,
+                    resolve_target: None,
+                    depth_slice: None,
+                    ops: wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(wgpu::Color::BLACK),
+                        store: wgpu::StoreOp::Store,
+                    },
+                })],
+                depth_stencil_attachment: None,
+                occlusion_query_set: None,
+                timestamp_writes: None,
+                multiview_mask: None,
+            });
+            return;
         }
 
         self.draw_existing(pipelines, encoder, color_view);
@@ -2014,5 +2073,15 @@ pub(super) mod tests {
         let total_tris: usize = scene.primitives.iter().map(|p| p.indices.len() / 3).sum();
         assert!(total_verts > 500, "expected rich procedural 3D geometry");
         assert!(total_tris > 800, "expected rich procedural 3D triangles");
+    }
+
+    #[test]
+    fn scene3d_oled_mul_reaches_dim_and_pure_black_without_030_clamp() {
+        let normal = build_frame_uniforms(1920, 1080, 0.0, 0.5, 0.5, 0.0, 1.0, [1.0, 1.0, 0.0, 1.0], false);
+        assert!((normal.light_dir[3] - 0.30).abs() < 1e-6);
+        let dimmed = build_frame_uniforms(1920, 1080, 0.0, 0.5, 0.5, 1.0, 0.15, [1.0, 1.0, 0.0, 1.0], false);
+        assert!((dimmed.light_dir[3] - 0.15).abs() < 1e-6);
+        let black = build_frame_uniforms(1920, 1080, 0.0, 0.5, 0.5, 1.0, 0.0, [1.0, 1.0, 0.0, 1.0], false);
+        assert_eq!(black.light_dir[3], 0.0);
     }
 }

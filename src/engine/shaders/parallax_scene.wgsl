@@ -7,7 +7,7 @@ struct ParallaxUniforms {
     tex_size: vec2<f32>,
     mouse_offset: vec2<f32>,  // smoothed normalized cursor offset (-1..1)
     depth_scale: vec2<f32>,   // x = depth parallax factor (0..1), y = over-zoom scale (>= 1.05)
-    time_bright: vec4<f32>,   // x = elapsed time, y = brightness (0.30..1.00), z = layer_idx, w = 0
+    time_bright: vec4<f32>,   // x = elapsed time, y = brightness (0.30..1.00), z = layer_idx, w = oled_dim (0..1)
     visual_params: vec4<f32>, // x = contrast, y = saturation, z = blur_radius, w = active_flag (1.0)
 };
 
@@ -41,6 +41,10 @@ fn vs_main(@builtin(vertex_index) vid: u32) -> VsOut {
 
 @fragment
 fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
+    let oled_mul = 1.0 - clamp(u_par.time_bright.w, 0.0, 1.0);
+    if (oled_mul <= 0.001) {
+        return vec4<f32>(0.0, 0.0, 0.0, 1.0);
+    }
     let screen_aspect = max(u_par.screen_size.x, 1.0) / max(u_par.screen_size.y, 1.0);
     let tex_aspect = max(u_par.tex_size.x, 1.0) / max(u_par.tex_size.y, 1.0);
 
@@ -88,6 +92,6 @@ fn fs_main(in: VsOut) -> @location(0) vec4<f32> {
     var rgb = clamp((sampled.rgb - vec3<f32>(0.5)) * contrast + vec3<f32>(0.5), vec3<f32>(0.0), vec3<f32>(1.0));
     let luma = dot(rgb, vec3<f32>(0.2126, 0.7152, 0.0722));
     rgb = clamp(mix(vec3<f32>(luma), rgb, saturation), vec3<f32>(0.0), vec3<f32>(1.0));
-    let bright = clamp(u_par.time_bright.y, 0.0, 1.0);
+    let bright = clamp(u_par.time_bright.y, 0.0, 1.0) * oled_mul;
     return vec4<f32>(rgb * bright, sampled.a);
 }
